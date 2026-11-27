@@ -356,8 +356,7 @@ class AggregateFieldCompletenessTests(unittest.TestCase):
         cls._tmp.cleanup()
 
     def test_schema_and_budget_faces(self):
-        self.assertEqual(self.payload["schema"], "governance-bootstrap/2")
-        self.assertEqual(self.payload["task"], "FEAT-033")
+        self.assertEqual(self.payload["schema"], "governance-bootstrap/3")
         self.assertEqual(self.payload["budget_ms"], ba.DEFAULT_BUDGET_MS)
         self.assertEqual(self.payload["deferred"], [])
 

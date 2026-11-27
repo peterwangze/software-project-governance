@@ -79,8 +79,7 @@ from risk_rows import (iter_active_risks, iter_positional_tables as _iter_positi
 import resolve_entry  # peer leaf — the dual-root authority (DEC-096)
 import task_priority  # peer leaf — pure dependency analysis (FIX-226)
 
-REPORT_SCHEMA = "governance-bootstrap/2"
-TASK_ID = "FEAT-033"
+REPORT_SCHEMA = "governance-bootstrap/3"
 
 DEFAULT_BUDGET_MS = 3000
 MAX_JSON_BYTES = 8192
@@ -513,7 +512,6 @@ def _build_payload(host_root, envelope, budget_ms, profile, started, *, include_
     caps = PROFILE_CAPS[profile]
     payload = {
         "schema": REPORT_SCHEMA,
-        "task": TASK_ID,
         "generated_at": datetime.now(timezone.utc).isoformat(
             timespec="seconds").replace("+00:00", "Z"),
         "budget_ms": budget_ms,
@@ -1096,7 +1094,6 @@ def cmd_governance_bootstrap(args):
         # DEC-080 / RISK-038 fail-closed: refuse to present governance state.
         payload = {
             "schema": REPORT_SCHEMA,
-            "task": TASK_ID,
             "resolve": envelope,
             "health": _health_face(),
             "next_actions": ["先解决 HOST_PROJECT_ROOT 解析失败（见 diagnostic）"

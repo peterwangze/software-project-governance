@@ -184,6 +184,20 @@ class ReviewSources:
         from plan_status import _status_is_completed_cell
         return _status_is_completed_cell(cell)
 
+    def reviewer_roles(self):
+        """Formal reviewer roles from the loop-engineering registry.
+
+        REL-108 S22: the read side loads this table once per scan and hands
+        it to the shared normalizer. Fail-closed to no roles when the
+        registry is unreadable.
+        """
+        from loop_engine import load_loop_registry
+        registry, issues = load_loop_registry()
+        if issues or not isinstance(registry, dict):
+            return ()
+        roles = registry.get("reviewer_gates")
+        return tuple(roles) if isinstance(roles, dict) else ()
+
 
 _sources = ReviewSources()
 
@@ -443,8 +457,26 @@ def _review_text_has_reviewer_marker(text):
     return any(marker in text for marker in REVIEWER_ROLE_MARKERS)
 
 
-def _review_entry_skip_reason(author, description, file_location, notes=""):
-    """Classify review-like evidence that must not count as independent review."""
+def _author_is_registered_reviewer(author, reviewer_roles=None):
+    """REL-108 S22: read the author cell with the write-side formal-role rule.
+
+    ``reviewer_roles`` is loaded once per scan by the caller; a direct call
+    without it loads the table itself (fail-closed to no roles).
+    """
+    from loop_engine import resolve_reviewer_role
+    if reviewer_roles is None:
+        reviewer_roles = _sources.reviewer_roles()
+    return resolve_reviewer_role(author, reviewer_roles) is not None
+
+
+def _review_entry_skip_reason(author, description, file_location, notes="", reviewer_roles=None):
+    """Classify review-like evidence that must not count as independent review.
+
+    REL-108 S22: when no marker matches, the author cell is resolved with the
+    write side's formal-role rule — role short names (``code-reviewer`` ...)
+    still count as independent review. Degraded and self-review judgments stay
+    first and keep their meaning; unknown short names stay ignored.
+    """
     combined = " ".join([author, description, file_location, notes])
     if _review_text_is_degraded(combined):
         return "degraded evidence does not count as independent review"
@@ -456,7 +488,10 @@ def _review_entry_skip_reason(author, description, file_location, notes=""):
     ):
         return "self-review evidence does not count as independent review"
 
-    if not _review_text_has_reviewer_marker(combined):
+    if (
+        not _review_text_has_reviewer_marker(combined)
+        and not _author_is_registered_reviewer(author, reviewer_roles)
+    ):
         return "review evidence lacks independent reviewer marker"
 
     return ""
@@ -511,6 +546,8 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
     evidence_content = evidence_path.read_text(encoding="utf-8")
     if cold_rows is None and live_mode:
         cold_rows = _cold_review_evidence_lines()
+    # REL-108 S22: the formal-role table is loaded once per scan, not per row.
+    reviewer_roles = _sources.reviewer_roles()
 
     def add_coverage(source, raw_text):
         for match in re.finditer(r"([A-Z]+-\d+(?:~\d+)?)", raw_text):
@@ -547,7 +584,8 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
             if not is_review_entry:
                 continue
 
-            skip_reason = _review_entry_skip_reason(author, description, file_location, notes)
+            skip_reason = _review_entry_skip_reason(
+                author, description, file_location, notes, reviewer_roles)
             if skip_reason:
                 ignored.append({"source": evd_id, "reason": skip_reason, "task_ids": raw_ids})
                 continue
@@ -572,7 +610,8 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
         for review_file in review_dir.glob("review-*.md"):
             try:
                 content = review_file.read_text(encoding="utf-8")
-                skip_reason = _review_entry_skip_reason("", content, review_file.name)
+                skip_reason = _review_entry_skip_reason(
+                    "", content, review_file.name, reviewer_roles=reviewer_roles)
                 if skip_reason:
                     ignored.append({
                         "source": review_file.name,

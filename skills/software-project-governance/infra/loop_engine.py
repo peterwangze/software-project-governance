@@ -166,17 +166,33 @@ def gate_requires_children(gate, plugin_home=None):
     return gate in registry["child_completion_gates"]
 
 
+def resolve_reviewer_role(text, reviewer_roles):
+    """Normalize a reviewer label to a registered formal role, or ``None``.
+
+    REL-108 S22 (FIX-476): one source for both sides. The write side binds a
+    gate for a free-text ``--reviewer`` value; the read side parses the author
+    cell of machine-written review rows. Both must read the same rule:
+    lowercase, hyphens/underscores to spaces, drop a leading ``governance``
+    and then a leading ``independent`` token, then accept an exact role match
+    or a ``role + " "`` prefix (so ``design-reviewer-G3`` is the design
+    reviewer). ``reviewer_roles`` is the registry's ``reviewer_gates`` table
+    (iterating it yields the formal role names). PURE — no I/O.
+    """
+    identity = " ".join(text.lower().replace("-", " ").replace("_", " ").split()).removeprefix("governance ")
+    identity = identity.removeprefix("independent ")
+    for role in reviewer_roles:
+        if identity == role or identity.startswith(role + " "):
+            return role
+    return None
+
+
 def reviewer_gates(reviewer, plugin_home=None):
     """Resolve formal roles; projects can also name their own independent signatory."""
     registry, issues = load_loop_registry(plugin_home)
     if issues:
         raise ValueError("; ".join(issues))
-    identity = " ".join(reviewer.lower().replace("-", " ").replace("_", " ").split()).removeprefix("governance ")
-    identity = identity.removeprefix("independent ")
-    for role, allowed in registry["reviewer_gates"].items():
-        if identity == role or identity.startswith(role + " "):
-            return allowed
-    return None
+    role = resolve_reviewer_role(reviewer, registry["reviewer_gates"])
+    return registry["reviewer_gates"][role] if role is not None else None
 
 
 def get_pause_point(pp_id, plugin_home=None):

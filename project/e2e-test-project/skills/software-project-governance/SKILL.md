@@ -132,7 +132,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 ### B3 提问规则三清单（entry 模板「提问规则」承接）
 
-范围、架构、发布、风险接受、外部依赖、Profile/模式变更或接受未解决风险，无论权限模式都用 AskUserQuestion 确认。已确认范围内的实现、测试和记录自动推进。附件或长文本按 M5.1c 提供聊天框回退选项。
+范围、用户可见行为、发布、风险接受、「带成本、许可证或长期运维负担的外部依赖」与「数据格式或对外接口的不兼容变更」、Profile/模式变更或接受未解决风险，无论权限模式都用 AskUserQuestion 确认。已确认范围内的实现、测试和记录自动推进。附件或长文本按 M5.1c 提供聊天框回退选项。
 
 破坏性 Git 或文件操作、外部副作用及不可逆操作按 `permission_mode` 处理。default-confirm 先取得确认。maximum-autonomy 在已授权范围内自动执行，仍受上述关键决策和升级确认门约束。具体适用条件见[交互边界](references/interaction-boundary.md)和[行为协议](references/behavior-protocol.md) M5。
 
@@ -140,7 +140,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 **干活前检查（每次收到任务时）**：这个任务在计划跟踪表里吗？不在就先入账。做完后需要补什么证据？先想清楚。这个任务会不会影响依赖方？影响就先记风险。**用户视角三问**：①用户怎么获得变更（update/init/手动？）②用户怎么知道变更存在？③用户体验真的变了吗？
 
-**收工前检查（session 结束前）**：1. 输出本轮完成事项摘要。2. 补证据到 `.governance/evidence-log.md`。3. 更新 plan-tracker 任务状态（已完成/进行中）。4. **生成跨会话快照**：写入 `.governance/session-snapshot.md`。5. **auto git commit + push**（maximum-autonomy 模式）或 **auto git commit**（default-confirm 模式——push 需确认）。commit message 必须引用 task ID。6. 用 AskUserQuestion 确认下一步优先级。
+**收工前检查（session 结束前）**：1. 输出本轮完成事项摘要。2. 补证据到 `.governance/evidence-log.md`。3. 更新 plan-tracker 任务状态（已完成/进行中）。4. **生成跨会话快照**：写入 `.governance/session-snapshot.md`。5. **auto git commit + push**（maximum-autonomy 模式）或 **auto git commit**（default-confirm 模式——push 需确认）；按 M7.4 第 4 步暂行提交、用户尚未答复的成品不推送。commit message 必须引用 task ID。6. 用 AskUserQuestion 确认下一步优先级。
 
 ### B5 故障排除四步（Agent 行为异常时）
 

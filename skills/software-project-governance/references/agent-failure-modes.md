@@ -233,23 +233,23 @@
 
 ## 失败模式 11：M5 使用不足——AskUserQuestion 触发点静默跳过（M5 Under-Use）
 
-**症状**：agent 在 M5.2 定义的触发点不使用 AskUserQuestion——不是输出内联文字（失败模式 10），而是完全跳过交互。典型模式：完成 P0 任务后直接总结+推送+停止，不询问用户审查交付物。M7.4 step 5 的"continue to next task"被 agent 优先于 M5.2 的"deliverable needs review"。
+**症状**：agent 在 M5.2 定义的触发点不使用 AskUserQuestion——不是输出内联文字（失败模式 10），而是完全跳过交互。典型模式：完成了修改 governance-critical 文件的任务，或完成了交付用户看得见、用得上的成品的 P0 任务，直接总结+commit+进入下一个任务，不按 M7.4 step 4 向用户展示交付物。M7.2「完成一个任务后 → 继续下一个」被 agent 优先于 M7.4 step 4 的交付物审查。
 
 **检测方法**：
-- 检查 agent 完成 P0 任务后是否使用了 AskUserQuestion
-- 检查 agent 是否在修改 governance-critical 文件后请求审查
-- 会话日志中 AskUserQuestion 使用频率——如果长时间无 AskUserQuestion 但有多个 P0 任务完成 → under-use
+- 检查 agent 是否在修改 governance-critical 文件后、commit 之前请求审查（M7.4 step 4）
+- 检查 P0 任务的证据说明里有没有成品判定——「成品:可见——<路径>」或「成品:不可见——<原因>」；写了可见的，检查 commit 之前是否使用了 AskUserQuestion（M7.4 step 4）
+- 会话日志中 AskUserQuestion 使用频率——如果长时间无 AskUserQuestion，但证据台账里有多个「成品:可见」的 P0 任务 → under-use
 - verify_workflow.py 无法直接检测此模式（运行时行为），但可以通过 post-commit hook 检查最近 N 次 commit 之间是否有对应的 AskUserQuestion 交互（间接检测）
 
 **用户应急动作**：
 - 发现 agent 推送了重要变更但没有征求确认 → 直接说："你没有用 AskUserQuestion 让我审查"
 - 切换到"所有决策都问我"模式——强制 agent 在每个决策点使用 AskUserQuestion
-- 要求 agent 在完成每个 P0 任务后展示 deliverable review
+- 要求 agent 在交付用户看得见、用得上的成品的 P0 任务后展示 deliverable review（M7.4 step 4）
 
 **预防机制**：
-- **M7.4 step 5 升级**：P0 任务或修改 governance-critical 文件的交付物 MUST 通过 AskUserQuestion 审查后才能继续——这不是可选步骤
-- **M5.2 新增触发点**："P0 task completion"——与"Deliverable needs review"区分，明确绑定到 M7.4 协议
-- **M7.2 澄清**：M7.2 禁止"stopping after one task"是指非 P0 任务的惯性停止——P0 任务的 deliverable review 是 M7.4 step 5 的强制步骤，不是禁止中断
+- **M7.4 step 4**：修改 governance-critical 文件的任务，或交付用户看得见、用得上的成品的 P0 任务，交付物 MUST 通过 AskUserQuestion 审查后才能 commit——这不是可选步骤
+- **触发点只看 M7.4 step 4**：交付物审查不另设「P0 任务完成」触发点——P0 任务完成本身不触发，交付了用户看得见、用得上的成品才触发；除此之外不按任务优先级触发
+- **M7.2 澄清**：M7.2 禁止"stopping after one task"是指没有触发 step 4 的任务；触发 step 4 的交付物审查是 M7.4 的强制步骤，不是禁止中断
 
 **与失败模式 10 的区别**：
 - 失败模式 10：agent 用了内联文字而不是 AskUserQuestion（错误的方式提问）
@@ -261,6 +261,8 @@
 **FIX-019 方向性翻转**：(1) M5.2 新增元规则——"默认是问，跳过是例外。有疑问就问。"；(2) M5.4 从"When NOT to Ask"重构为"When to SKIP"——只有连续执行中途、纯通知、瞬间修复三种例外；(3) SELF-CHECK #5——"我的回复是否到达了交互边界？"；(4) 判断标准从"是否命中触发点"翻转为"用户是否需要选择下一步"——如果是，MUST AskUserQuestion。
 
 **历史演进**：FIX-013 补了触发覆盖（白名单加项）→ FIX-015 清了源文件污染 → FIX-016 加了预输出扫描 → FIX-017 加了 P0 强制审查 → AUDIT-053 C1 修了 M7.2 冲突 → FIX-018 做了结构重排（审查在 commit 前）。全部 6 层修复都在白名单模式内打转——加更多触发点、修更多冲突、改更多结构。FIX-019 是第一个跳出白名单框架的修复：不修触发点，修**模型方向**。
+
+DEC-415 之后的口径：提问只在只有用户能定的事上发生（M5.3），交付物审查的触发只看 M7.4 step 4；上面的「有疑问就问」是 FIX-019 当时的方向。
 
 ## 失败模式 12：Agent Namespace Resolution Failure
 

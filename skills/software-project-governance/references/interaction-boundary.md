@@ -8,7 +8,7 @@
 
 1. 需要表达**意图或偏好**（"你想要什么"、"你更倾向哪个"）
 2. 需要提供**外部信息**（业务背景、用户画像、领域知识）
-3. 需要**审核确认**（架构方案、技术选型、发布决策）
+3. 需要**审核确认**（发布决策、风险接受、不可逆变更）
 
 ## User Interruption Policy v2
 
@@ -20,7 +20,7 @@ FIX-093 将交互边界收敛为 **critical-only** 策略：用户注意力只�
 
 - **product intent** 不清楚：用户目标、目标用户、核心场景、范围边界或非目标缺失，继续执行会改变产品方向。
 - **acceptance standard** 不清楚：完成定义、验收命令、预期输出、demo 证据或质量阈值无法由现有事实推出。
-- **irreversible** 或高代价决策：破坏性文件/数据操作、发布 go/no-go、版本号升级、breaking change、风险接受、Gate 绕过、外部依赖/API/许可证/成本变化、profile/trigger/permission 模式变化。
+- **irreversible** 或高代价决策：破坏性文件/数据操作、发布 go/no-go、版本号升级、breaking change、风险接受、Gate 绕过、「带成本、许可证或长期运维负担的外部依赖」与「数据格式或对外接口的不兼容变更」、profile/trigger/permission 模式变化。
 
 ### Auto Execute Defaults
 
@@ -79,8 +79,6 @@ agent 完成工作后提交用户审核。**MUST use AskUserQuestion** — 内�
 
 | 活动类型 | 示例 | 交互方式 |
 |---------|------|---------|
-| 架构方案 | "这是候选架构方案，确认哪个" | AskUserQuestion 选项选择 |
-| 技术选型 | "推荐方案 A，原因如下，确认" | AskUserQuestion 确认 |
 | 评审结论 | "评审结果：有条件通过，遗留项如下" | AskUserQuestion 确认 |
 | 发布决策 | "发布计划已就绪，确认发布" | AskUserQuestion 确认 |
 | 风险评估 | "检测到 X 风险过期，选择处理方式" | AskUserQuestion 选项：修复/记录例外/延期 |
@@ -91,11 +89,11 @@ agent 完成工作后提交用户审核。**MUST use AskUserQuestion** — 内�
 
 AskUserQuestion 选项无法承载图片/附件/长自由文本。Coordinator 就此类问题提问时，仍 MUST 经 AskUserQuestion 呈现问题并在选项中携带固定回退选项（如「📷 通过聊天框发送图片/材料」，描述注明「选择后请在对话框直接发送」；回退选项不设为 recommended/首位默认）。用户选择回退选项后，在对话框（正常聊天输入框）发送的图片/消息构成该问题的**合法应答回合**——不判内联违规、不破坏交互边界；Coordinator 正常消费（图片按平台能力原生查看，或按需路由视觉 agent——DSH 下经 `route_agent` vision/附件通道）。
 
-**边界**：本通道仅限选项无法承载的输入形态；可选项化的关键决策（范围/架构/发布/风险/模式）仍必须选项化呈现，不得以本通道替代。通道定义与触发形态的权威条款见 behavior-protocol.md M5.1c——两侧互为镜像，变更 MUST 同步。
+**边界**：本通道仅限选项无法承载的输入形态；可选项化的关键决策（范围/发布/风险/授权/模式）仍必须选项化呈现，不得以本通道替代。通道定义与触发形态的权威条款见 behavior-protocol.md M5.1c——两侧互为镜像，变更 MUST 同步。
 
 ## 当前单元的决策权
 
-先看当前单元的目标、验收条件和已记录的授权。取舍会改变交付范围、架构约束、发布授权或风险接受人时，把本轮观察及可选动作交给有决策权的人。已授权的修复、复测和证据补全沿同一单元继续。
+先看当前单元的目标、验收条件和已记录的授权。取舍会改变交付范围、用户可见行为、发布授权或风险接受人时，把本轮观察及可选动作交给有决策权的人。已授权的修复、复测和证据补全沿同一单元继续。
 
 ## 操作权限模式（双维度融合）
 
@@ -104,12 +102,12 @@ AskUserQuestion 选项无法承载图片/附件/长自由文本。Coordinator �
 ### maximum-autonomy（最高权限）
 
 **唯一打断条件**：
-1. 关键决策（范围/架构/发布/风险/外部依赖/模式变更）
+1. 关键决策（范围/发布/风险接受/带成本、许可证或长期运维负担的外部依赖/数据格式或对外接口的不兼容变更/模式变更）
 2. 全部任务完成（确认下一步）
 3. 用户显式要求停止
 
 **自动执行范围**（不确认，不打断）：
-- git 全系列：commit、push（含 master/main）、pull、merge、tag
+- git 全系列：commit、push（含 master/main）、pull、merge、tag（M7.4 第 4 步暂行提交、用户尚未答复的成品除外）
 - 本地命令全系列：bash、npm/pip/cargo、docker、make
 - 文件全系列：创建、编辑、删除、重命名、chmod
 - 网络操作：API 调用（含非只读）、package 安装/卸载
@@ -130,7 +128,7 @@ AskUserQuestion 选项无法承载图片/附件/长自由文本。Coordinator �
 | 不可逆操作 | squash 合并、rebase 变基、修改已推送的 commit、删除 tag/release | AskUserQuestion |
 
 **自动执行范围**（不确认）：
-- git：commit、push（非 force）、pull、status、diff、log
+- git：commit、push（非 force）、pull、status、diff、log（M7.4 第 4 步暂行提交、用户尚未答复的成品除外）
 - 文件：创建、编辑（非 .env/配置类）、读取
 - 命令：运行测试、lint、build、type check
 - 治理：plan-tracker/evidence-log 更新
@@ -163,14 +161,13 @@ AskUserQuestion 选项无法承载图片/附件/长自由文本。Coordinator �
 | 决策类型 | 触发条件 | 交互方式 |
 |---------|---------|---------|
 | 范围变更 | 新增/删除功能、改变项目边界 | AskUserQuestion 确认 |
-| 架构决策 | 技术栈选择、模块拆分、接口设计 | AskUserQuestion 选项选择 |
 | 发布决策 | go/no-go、版本号升级、breaking change | AskUserQuestion 确认 |
 | 风险接受 | 接受已知风险、绕过 Gate | AskUserQuestion 确认 |
-| 外部依赖变更 | 新库、新服务、API 变更 | AskUserQuestion 确认 |
+| 外部依赖/对外接口 | 引入带成本、许可证或长期运维负担的外部依赖、数据格式或对外接口的不兼容变更 | AskUserQuestion 确认 |
 | Profile/触发模式变更 | 切换轻量/标准/严格、变更触发模式 | AskUserQuestion 确认 |
 | **风险接受** | 用户拟带着未解决的阻塞交付 | AskUserQuestion 核实授权并记入 decision-log |
 
-> **与 M5.2 触发映射的关系**：此列表与 SKILL.md M5.2 触发映射互补。M5.2 是运行时触发点的权威列表（含 session ending、P0 task completion 等），本文件定义交互边界分类（Type A/B/C）。二者应保持一致——任何一方的变更 MUST 同步到另一方。
+> **与 M5.2 触发映射的关系**：此列表与行为协议 M5.2 触发映射互补。M5.2 是运行时触发点的权威列表，本文件定义交互边界分类（Type A/B/C）；交付物审查的触发以行为协议 M7.4 第 4 步为准。二者应保持一致——任何一方的变更 MUST 同步到另一方。
 
 ### 非关键决策（自动执行，不中断）
 
@@ -237,9 +234,9 @@ AskUserQuestion 选项无法承载图片/附件/长自由文本。Coordinator �
 | 证据格式 | 证据记录的详细程度 | — |
 | 风险缓解 | 已识别风险的已知缓解措施 | 新风险接受 |
 | 范围变更 | — | 新增/删除功能、改变项目边界 |
-| 架构决策 | — | 技术栈选择、模块拆分、接口设计 |
+| 架构决策 | 后果不满足 M5.3 任一条件时 | 技术判断的后果满足 M5.3 任一条件时 |
 | 发布决策 | — | go/no-go、版本号升级、breaking change |
-| 外部依赖 | — | 新库、新服务、API 变更 |
+| 外部依赖/对外接口 | — | 引入带成本、许可证或长期运维负担的外部依赖、数据格式或对外接口的不兼容变更 |
 | 资源/排期 | — | 跨任务资源冲突、里程碑延期 |
 
 ### AI Agent 作为 DRI
@@ -260,8 +257,8 @@ AskUserQuestion 选项无法承载图片/附件/长自由文本。Coordinator �
 ### DRI 与 M5.3 关键决策分类的对齐
 
 - DRI 决定非关键决策（执行方式、任务排序、实现细节、证据格式）
-- Escalation 决定关键决策（范围变更、架构决策、发布决策、风险接受、外部依赖变更、Profile 变更）
-- 判断标准：决策是否改变项目方向、范围、架构或接受风险？是 → Escalation 决定。否 → DRI 决定
+- Escalation 决定关键决策（范围变更、发布决策、风险接受、「带成本、许可证或长期运维负担的外部依赖」与「数据格式或对外接口的不兼容变更」、Profile 变更）
+- 判断标准：决策是否改变项目方向、范围、用户可见行为，或接受风险、形成不可逆承诺？是 → Escalation 决定。否 → DRI 决定
 
 ## 产品代码修改权限
 

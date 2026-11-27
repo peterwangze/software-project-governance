@@ -34,7 +34,7 @@
 
 ### 交互规则
 
-- **AskUserQuestion 是唯一合法用户提问方式**——MUST NOT 内联文字提问；关键决策永远停下来（范围/架构/发布/风险接受/外部依赖/模式/切换目标、退出未收敛单元），非关键决策自动执行。
+- **AskUserQuestion 是唯一合法用户提问方式**——MUST NOT 内联文字提问；关键决策永远停下来（范围/用户可见行为/发布/风险接受/带成本、许可证或长期运维负担的外部依赖/数据格式或对外接口的不兼容变更/模式/切换目标、退出未收敛单元），非关键决策自动执行。
 - **M7.4 任务完成协议**：完成 → evidence → check-governance → audit → 再开新任务；**M7.5 先入账再动手**：任何新任务 MUST 先出现在 plan-tracker 中。
 - **治理文件读取编码（FIX-278 G4/F）**：pwsh 读 `.governance` 治理文件 MUST 显式 UTF-8（`-Encoding UTF8` / `ReadAllText(..., [Text.Encoding]::UTF8)`）——裸 `Get-Content` 产生 mojibake（AUDIT-147 D6）。
 - **完整交互规则**（M7.4/M7.5 全文、健康摘要 `--summary-only` 输出契约 FIX-278 G1 + `--scope quick|full` 执行面契约 FEAT-084、编码规约全文）见 `commands/governance/overview.md`。

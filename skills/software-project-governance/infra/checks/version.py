@@ -275,21 +275,30 @@ STATIC_PIN_EXEMPTIONS = {
         (383, "0.86.0", _REASON_INSTRUMENT_VERSION),
     ],
     "skills/software-project-governance/infra/tests/test_task_row_update.py": [
-        (74, "0.85.0", _REASON_FIXTURE_ROW_TEXT),
-        (76, "0.85.0", _REASON_FIXTURE_ROW_TEXT),
+        # pins re-anchor op-aa36175b6c8c4bc696600c6b9bb28aed (FIX-462): 74->75 via machine writer (token unchanged)
+        (75, "0.85.0", _REASON_FIXTURE_ROW_TEXT, "<module>", "\"| **P1** | REL-081 | **0.85.0 版本规划与发布**（DEC-215② 授权——M-0 规划\""),
+        # pins re-anchor op-67dd370746714e16afc6c94abdbc2ec7 (FIX-462): 76->77 via machine writer (token unchanged)
+        (77, "0.85.0", _REASON_FIXTURE_ROW_TEXT, "<module>", "\"RISK-054~058 | 0.85.0 | 版本规划/任务排布（Release + Analyst → 双审 → \""),
         # 0.86.0 bump-time rows: fixture task-table rows written by the
         # FEAT-051 batch while 0.85.0 was active (the FIX-361 bump-time
         # double signal); the 目标版本 column is scenario payload.
-        (59, "0.86.0", _REASON_FIXTURE_ROW_TEXT),
-        (68, "0.86.0", _REASON_FIXTURE_ROW_TEXT),
-        (203, "0.86.0", _REASON_FIXTURE_ROW_TEXT),
-        (421, "0.86.0", _REASON_FIXTURE_ROW_TEXT),
-        (441, "0.86.0", _REASON_FIXTURE_ROW_TEXT),
-        (586, "0.86.0", _REASON_FIXTURE_ROW_TEXT),
+        # pins re-anchor op-9a73b7478ed9481f8c7927e68342e7cc (FIX-462): 59->60 via machine writer (token unchanged)
+        (60, "0.86.0", _REASON_FIXTURE_ROW_TEXT, "<module>", "\"TRIAGE-FEAT-049（机录 2026-09-19）；REL-082；DEC-221 | 0.86.0 | 产品代码\""),
+        # pins re-anchor op-4250cbbcdafa4894b2e600d3b6503b42 (FIX-462): 68->69 via machine writer (token unchanged)
+        (69, "0.86.0", _REASON_FIXTURE_ROW_TEXT, "<module>", "\"TRIAGE-FEAT-051（机录 2026-09-19）；REL-082；FEAT-049 | 0.86.0 | 产品\""),
+        # pins re-anchor op-da934dfbb3584956bf5603acceb2f606 (FIX-462): 203->204 via machine writer (token unchanged)
+        (204, "0.86.0", _REASON_FIXTURE_ROW_TEXT, "BaselineTests.test_status_cell_only_detection_ignores_narrative", "\"review | 0.86.0 | 执行面 review | 🔄 进行中——正常推进 |\")"),
+        # pins re-anchor op-afb63ab0ae9a4278aea6526c1b2b2a5b (FIX-462): 421->422 via machine writer (token unchanged)
+        (422, "0.86.0", _REASON_FIXTURE_ROW_TEXT, "PersistenceTests.test_chinese_content_byte_fidelity", "\"依据 | 0.86.0 | 执行面 | ⛔ BLOCKED——等待凭据修复 |\"))"),
+        # pins re-anchor op-01d2435d2ff547d591cb3348af656598 (FIX-462): 441->442 via machine writer (token unchanged)
+        (442, "0.86.0", _REASON_FIXTURE_ROW_TEXT, "PersistenceTests.test_special_characters_in_row_preserved", "\"与反引号 `code` | refs | 0.86.0 | 执行面 | 🔄 进行中——处理中 |\")"),
+        # pins re-anchor op-85a6995d6cae4f249047532639fbb60c (FIX-462): 586->587 via machine writer (token unchanged)
+        (587, "0.86.0", _REASON_FIXTURE_ROW_TEXT, "ReviewR1FixTests.test_flip_row_minimal_byte_diff", "row = (\"| **P2** | FIX-003 | 描述 cell | refs | 0.86.0 | 执行面 |\""),
         # FIX-422 re-audit: the committed-marker comment lines added to
         # test_flip_row_minimal_byte_diff shifted this row 594->597
         # (token unchanged, same row).
-        (597, "0.86.0", _REASON_FIXTURE_ROW_TEXT),
+        # pins re-anchor op-9ba6efdf885c491da9eb7216f3a62d2e (FIX-462): 597->598 via machine writer (token unchanged)
+        (598, "0.86.0", _REASON_FIXTURE_ROW_TEXT, "ReviewR1FixTests.test_flip_row_minimal_byte_diff", "expected = (\"| **P2** | FIX-003 | 描述 cell | refs | 0.86.0 | 执行面 |\""),
     ],
     "skills/software-project-governance/infra/tests/test_closure_chain.py": [
         # 0.86.0 bump-time row: FEAT-056 fixture tracker row (marked

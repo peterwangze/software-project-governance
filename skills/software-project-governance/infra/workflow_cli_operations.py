@@ -72,6 +72,19 @@ def register_task_review(subparsers):
     rr_p.add_argument("--reviewer", default=None,
                       help="Reviewer/agent name")
     rr_p.add_argument("--record-only", action="store_true", help="Archive an independent review without a gate decision")
+    rr_p.add_argument("--force", action="store_true",
+                      help="Overwrite an existing record, with the previous "
+                           "record backed up beside it. A record that names a "
+                           "reviewer is overwritten only with its own "
+                           "--reviewer (--record-only --force --reviewer "
+                           "<同一角色>); a record without a reviewer name is "
+                           "overwritten without it. Effective only for "
+                           "--record-only registrations (no --unit/--gate); "
+                           "it cannot overwrite a gate review — register a "
+                           "new review round instead: review-record --task <T> "
+                           "--round <n+1> --result <结论> --report <path> "
+                           "--reviewer <同一角色> --unit <id> --gate <Gx> "
+                           "--bind-file <path>")
     rr_p.add_argument("--unit", default=None,
                       help="Flow-unit id (wiring; optional — else registry mapping)")
     rr_p.add_argument("--gate", default=None,

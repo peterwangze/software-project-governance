@@ -921,8 +921,9 @@ class ReviewRecordOverwriteGuardTests(unittest.TestCase):
             len(list(self.gov.glob("review-FIX-236-R0.pre-*.md"))), 0)
 
     def test_cli_duplicate_round_fails_closed_exit_2(self):
-        # The review-record thin entry never passes force — a duplicate
-        # task+round must exit 2 (fail-closed) without touching the record.
+        # No --force on this command line: a duplicate task+round must
+        # exit 2 (fail-closed) without touching the record. --force is
+        # effective on the command line only with --record-only (REL-108 S4).
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / ".governance").mkdir()

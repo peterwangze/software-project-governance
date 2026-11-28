@@ -92,6 +92,17 @@ from pathlib import Path
 from cli_diagnostics import refused, refused_exc
 
 _TASK_ID_RE = re.compile(r"^[A-Z]+-\d+$")
+# REL-108 S4: the one command shape for a fresh round (--task, --result and
+# --report are required) and the one overwrite command shape shared by the
+# refusal remedy and the help text. The help lives in another module and
+# keeps a literal copy; the shape guard test compares the two.
+_NEW_ROUND_COMMAND = (
+    "review-record --task <T> --round <n+1> --result <结论> "
+    "--report <path> --reviewer <同一角色> --unit <id> --gate <Gx> "
+    "--bind-file <path>")
+_NEW_ROUND_REMEDY = (
+    "Register a new review round instead: " + _NEW_ROUND_COMMAND)
+_OVERWRITE_COMMAND = "--record-only --force --reviewer <同一角色>"
 # FEAT-094: ABORTED/UNKNOWN = supervisor-recorded agent-death terminal
 # states (never trigger a revisit, never discharge an open obligation).
 _RESULT_RE = re.compile(
@@ -896,6 +907,14 @@ def write_review_record(
             ``review-{id}-R{n}.pre-<ts>.md`` beside the record, the new record
             carries a ``- force_overwrite:`` marker naming the backup, and the
             summary reports ``force_overwrite`` + ``previous_record_backup``.
+            REL-108 S4: the overwrite is refused before any write when the
+            request binds a unit or gate (with or without ``record_only``),
+            when the existing record is unit/gate-bound (a ``- unit:`` /
+            ``- gate:`` field line, or a ledger ``review_recorded`` event
+            carrying ``loop_binding``), when the existing record cannot be
+            read (``backup_unreadable``), or when it names a reviewer and the
+            request supplies none. An unreadable ledger fails closed
+            (``ledger_refused``).
         scope / delta_base: FEAT-091 injection-scope record (unchanged).
         bind_files: FEAT-094 ① — repo paths to pin with ``git hash-object``
             blob hashes (untracked-safe immutable binding of the reviewed
@@ -965,6 +984,16 @@ def write_review_record(
     if runtime_file is not None and Path(runtime_file).resolve() != runtime_path.resolve():
         return refused("the scoped runtime must belong to the review's host", code="loop_binding")
     observed_loop = None
+    # S4: --force never touches a gate-bound record. The record-only face is
+    # its own refusal (CR0-06); the non-record-only face falls to the
+    # unit/gate registration guard below, once `assigned` is known.
+    if force and record_only and gate_id:
+        return refused(
+            "--record-only is an independent observation and carries no gate "
+            "verdict; --force cannot turn it into a gate review",
+            code="loop_binding",
+            cause_key="force_with_record_only_gate",
+            remedy=_NEW_ROUND_REMEDY)
     if record_only and gate_id:
         return refused("an independent observation cannot apply a gate verdict")
     from loop_workflow import _payload, review_binding
@@ -980,6 +1009,26 @@ def write_review_record(
                              "cas_version": subject["loop_state"].get("cas_version")}
     except (ValueError, OSError) as exc:
         return refused_exc(exc, code="loop_binding")
+    # S4 (CR0-03): the unit/gate-bound registration refusal is checked here —
+    # before key resolution, the report read, tree binding and
+    # review_binding — so a refused request activates no unit, writes no event
+    # and takes no revalidation reading.
+    if force and not record_only and (unit_id or gate_id or assigned):
+        return refused(
+            "--force does not apply to a registration that binds a unit or "
+            "gate; that review record is never overwritten",
+            code="loop_binding",
+            cause_key="force_on_bound_registration",
+            remedy=_NEW_ROUND_REMEDY)
+    # S4: a record-only registration that names a unit is still unit-scoped,
+    # so it takes the same immutable path as a gate review.
+    if force and record_only and unit_id:
+        return refused(
+            "--force applies only to --record-only registrations that bind "
+            "no unit or gate; a unit-scoped record is not overwritten",
+            code="loop_binding",
+            cause_key="force_with_record_only_unit",
+            remedy=_NEW_ROUND_REMEDY)
     # FIX-314 key-face resolution: the record key is (task, round, reviewer).
     # The canonical name stays the FIRST reviewer's slot — backward
     # compatible with every pre-FIX-314 record (a reviewer-less legacy file
@@ -1025,12 +1074,100 @@ def write_review_record(
     # with an audit trail.
     file_preexisted = review_file.exists()
     if file_preexisted and not force:
-        return refused("review record already exists: {0} — refusing to overwrite "
+        return refused(
+            "review record already exists: {0} — refusing to overwrite "
             "(FIX-289⑤ task+round+reviewer record guard; historical "
-            "backfill data is protected). To replace it deliberately, "
-            "re-run with force=True: the previous record is backed up "
-            "and the overwrite is marked in the new record.".format(
-                review_file))
+            "backfill data is protected). An independent record can be "
+            "replaced deliberately with force=True (CLI: --record-only "
+            "--force, plus the record's own --reviewer when it names one): "
+            "the previous record is backed up and the overwrite is marked "
+            "in the new record. A gate review cannot be overwritten — "
+            "register a new review round instead.".format(review_file),
+            code="review_record_exists",
+            remedy=_NEW_ROUND_REMEDY)
+
+    # 0b. REL-108 S4 overwrite guards (CR0-01): an existing record is read
+    # once here — the binding face and the reviewer-signature face share this
+    # read. A record bound to a unit or gate (field line, or a ledger
+    # review_recorded event carrying loop_binding) is never overwritten; a
+    # record that names a reviewer cannot be replaced anonymously. Both
+    # refusals precede the report read and any write.
+    if file_preexisted and force:
+        try:
+            existing_text = review_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return refused(
+                "cannot read existing review record for backup: {0} "
+                "(nothing written; repair the record encoding, then "
+                "re-run)".format(exc), code="backup_unreadable")
+        if re.search(r"^[-*][ \t]*(?:unit|gate):", existing_text,
+                     re.MULTILINE | re.IGNORECASE):
+            return refused(
+                "the existing review record is bound to a unit or gate and "
+                "is immutable; --force does not overwrite it",
+                code="loop_binding",
+                cause_key="force_on_bound_existing_record",
+                remedy=_NEW_ROUND_REMEDY)
+        try:
+            from authority_ledger import _read_events_raw, ledger_paths
+            import inspect
+            _ledger_call_ok = any(
+                p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                           inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                           inspect.Parameter.VAR_POSITIONAL)
+                for p in inspect.signature(_read_events_raw).parameters.values())
+        except (ImportError, AttributeError, TypeError, ValueError):
+            _ledger_call_ok = False  # ledger-face fallback: record face holds
+        if _ledger_call_ok:
+            try:
+                _ledger_dir, events_path, _snapshot_path = ledger_paths(
+                    evidence_dir)
+                events, integrity = _read_events_raw(events_path)
+            except UnicodeDecodeError as exc:
+                return refused(
+                    "the authority ledger events file is not valid UTF-8: "
+                    "{0} (nothing written; repair the ledger, then re-run)"
+                    .format(exc), code="ledger_refused")
+            except OSError as exc:
+                return refused(
+                    "cannot read the authority ledger events file: {0} "
+                    "(nothing written; repair the ledger, then re-run)"
+                    .format(exc), code="ledger_refused")
+            except Exception as exc:  # a JSON line that is not an object
+                return refused(
+                    "the authority ledger events file is malformed: a line "
+                    "is valid JSON but not an object ({0}); nothing written"
+                    .format(exc), code="ledger_refused")
+            if not integrity.get("ok"):
+                return refused(
+                    "the authority ledger integrity check failed: {0} "
+                    "(nothing written; repair the ledger, then re-run)"
+                    .format("; ".join(integrity.get("problems") or [])
+                            or "torn tail"),
+                    code="ledger_refused")
+            for event in events:
+                payload = event.get("payload") or {}
+                if (event.get("kind") == "review_recorded"
+                        and event.get("actor") == "review_record"
+                        and payload.get("review_id") == review_id
+                        and payload.get("loop_binding")):
+                    return refused(
+                        "the existing review record is bound to a unit or "
+                        "gate and is immutable; --force does not overwrite it",
+                        code="loop_binding",
+                        cause_key="force_on_bound_existing_record",
+                        remedy=_NEW_ROUND_REMEDY)
+        match = _RECORD_REVIEWER_RE.search(existing_text)
+        existing_reviewer = match.group(1).strip() if match else None
+        if (not reviewer and existing_reviewer
+                and existing_reviewer.lower() != "unknown"):
+            return refused(
+                "overwriting an existing record requires --reviewer: an "
+                "unnamed overwrite would replace its reviewer with unknown",
+                code="command_refused",
+                cause_key="force_overwrite_requires_reviewer",
+                remedy="Re-run with {0}, naming the reviewer whose record "
+                       "is replaced".format(_OVERWRITE_COMMAND))
 
     # ── FEAT-094 step 1 — 提交报告: read the report + pin its bytes ──
     report_face = _resolve_report_face(report_path, root)
@@ -1064,8 +1201,6 @@ def write_review_record(
                                             allowed_gates=allowed)
             if native_binding.get("release_reviewer") and reviewer != native_binding["release_reviewer"]:
                 raise ValueError("this version requires its designated release reviewer")
-            if force:
-                raise ValueError("a consumed gate review is immutable; use a new review round")
         except (ValueError, OSError) as exc:
             return refused_exc(exc, code="loop_binding")
 
@@ -1127,8 +1262,9 @@ def write_review_record(
             # already committed — disclosed via ledger_face.
             return refused("cannot read existing review record for backup: {0} "
                     "(ledger transaction {1} already committed — the "
-                    "review events are durable, re-run with force after "
-                    "repairing the record encoding)".format(
+                    "review events are durable, re-run with --record-only "
+                    "--force, plus the record's own --reviewer when it names "
+                    "one, after repairing the record encoding)".format(
                         exc, ledger_face.get("transaction_id")), code="backup_unreadable", ledger=ledger_face)
         backup_name = "{0}.pre-{1}.md".format(
             review_file.name[: -len(".md")],
@@ -1271,21 +1407,37 @@ def cmd_review_record(args, *, host_root):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    summary = write_review_record(
-        task_id=args.task,
-        round_n=args.round,
-        result=args.result,
-        report_path=args.report,
-        reviewer=args.reviewer,
-        unit_id=args.unit,
-        gate_id=args.gate,
-        scope=getattr(args, "scope", "full"),
-        delta_base=getattr(args, "delta_base", None),
-        bind_files=getattr(args, "bind_file", None) or (), bind_tree=getattr(args, "bind_tree", None),
-        abort_reason=getattr(args, "abort_reason", None),
-        root=host_root,
-        require_loop=True, record_only=getattr(args, "record_only", False),
-    )
+    force = getattr(args, "force", False)
+    record_only = getattr(args, "record_only", False)
+    if force and not record_only and not args.unit and not args.gate:
+        summary = refused(
+            "--force is effective only together with --record-only: an "
+            "independent record can be replaced deliberately, a registration "
+            "that may bind a unit or gate cannot",
+            code="loop_binding",
+            cause_key="force_without_record_only",
+            remedy=("Re-run with --record-only --force to replace an "
+                    "independent record (the previous record is backed up; "
+                    "add the record's own --reviewer when it names one). To "
+                    "bind a unit or gate, register a new review round "
+                    "instead: " + _NEW_ROUND_COMMAND))
+    else:
+        summary = write_review_record(
+            task_id=args.task,
+            round_n=args.round,
+            result=args.result,
+            report_path=args.report,
+            reviewer=args.reviewer,
+            unit_id=args.unit,
+            gate_id=args.gate,
+            scope=getattr(args, "scope", "full"),
+            delta_base=getattr(args, "delta_base", None),
+            bind_files=getattr(args, "bind_file", None) or (), bind_tree=getattr(args, "bind_tree", None),
+            abort_reason=getattr(args, "abort_reason", None),
+            root=host_root,
+            require_loop=True, record_only=record_only,
+            force=force,
+        )
     from cli_diagnostics import with_command_remedy
     print(json.dumps(with_command_remedy("review-record", summary),
                      ensure_ascii=False, indent=2))

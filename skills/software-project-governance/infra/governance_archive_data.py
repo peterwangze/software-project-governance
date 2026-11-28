@@ -34,6 +34,11 @@ class GovernanceDataSource:
         self.archive_evidence_dir = self.archive_root / "evidence"
         self.archive_decisions_dir = self.archive_root / "decisions"
         self.archive_risks_dir = self.archive_root / "risks"
+        # REL-108 S8b: the hot task-table parse error ("" when clean). Both
+        # hot readers go through ONE parse source; a broken table is recorded
+        # here instead of silently degrading to an empty result, so the
+        # aggregate face can WARN and the standalone command can FAIL.
+        self.task_table_parse_error = ""
 
     @staticmethod
     def _table_cells(line):
@@ -77,6 +82,31 @@ class GovernanceDataSource:
             for entry in self.get_all_completed_task_entries()
         }
 
+    def _parse_hot_task_rows(self):
+        """Parse the hot task table through the single parse source (S8b).
+
+        Returns ``(tasks, error)``. REL-108 §K2: the hot face of BOTH
+        ``get_all_completed_task_entries`` and ``get_all_task_ids`` reads
+        through ``task_priority.parse_task_dependencies`` — one semantic
+        source, header-driven, so an ID sitting in the SECOND column is read
+        like the pre-fix first-column regex never could.
+
+        A broken/unreadable table is NOT swallowed into an empty set: the
+        error text is returned (and kept on ``self.task_table_parse_error``)
+        so "completed tasks must have evidence" can never pass by emptiness —
+        the design's ``task_table_parse_error`` caliber.
+        """
+        try:
+            content = self.sample_path.read_text(encoding="utf-8")
+            # Deferred import, matching the module's TPA call style.
+            from task_priority import parse_task_dependencies  # noqa: WPS433
+            return parse_task_dependencies(content), ""
+        except Exception as exc:  # unreadable/unparsable → recorded, no crash
+            error = "{0}: {1}".format(type(exc).__name__, exc)
+            if not self.task_table_parse_error:
+                self.task_table_parse_error = error
+            return [], error
+
     def get_all_completed_task_entries(self):
         """Return completed task entries with source metadata.
 
@@ -90,15 +120,13 @@ class GovernanceDataSource:
         (``TaskDep.is_completed``) and the exact ``已完成`` cell (the
         lightweight/profile-column channel's word, kept so trackers using
         the bare word stay counted).
+
+        REL-108 S8b: a parse failure is recorded, not hidden — see
+        :meth:`_parse_hot_task_rows`.
         """
         completed = []
         if self.sample_path.is_file():
-            content = self.sample_path.read_text(encoding="utf-8")
-            try:
-                from task_priority import parse_task_dependencies  # noqa: WPS433 (deferred, matches the module's TPA call style)
-                tasks = parse_task_dependencies(content)
-            except Exception:  # unreadable/unparsable → empty, never crash
-                tasks = []
+            tasks, _error = self._parse_hot_task_rows()
             for dep in tasks:
                 if dep.is_completed() or dep.status.strip() == "已完成":
                     completed.append(
@@ -131,18 +159,22 @@ class GovernanceDataSource:
         return results
 
     def get_all_task_ids(self):
-        """Return set of all task IDs (any status) from hot + archive."""
+        """Return set of all task IDs (any status) from hot + archive.
+
+        REL-108 S8b: the hot face goes through the single parse source
+        (``task_priority.parse_task_dependencies``), same as
+        :meth:`get_all_completed_task_entries`. The pre-fix line regex
+        (``^| ID |``) only saw tables whose ID was the FIRST cell, so a
+        7-column priority table (ID in column 2) contributed nothing and
+        every live task leaked into the orphan cross-reference report. The
+        archive face keeps its first-column ID regex — an archive row with
+        the ID in column two follows with S24's reader relaxation.
+        """
         task_ids = set()
-        # Hot file
+        # Hot file — single parse source.
         if self.sample_path.is_file():
-            content = self.sample_path.read_text(encoding="utf-8")
-            for line in content.split("\n"):
-                stripped = line.strip()
-                if not stripped.startswith("| "):
-                    continue
-                m = re.match(r"\|\s*([A-Z]+-\d+)\s*\|", stripped)
-                if m:
-                    task_ids.add(m.group(1))
+            tasks, _error = self._parse_hot_task_rows()
+            task_ids.update(task.task_id for task in tasks)
         # Archive files
         for entry in self._scan_archive_files(self.archive_tasks_dir, self._extract_task_ids):
             task_ids.add(entry["id"])

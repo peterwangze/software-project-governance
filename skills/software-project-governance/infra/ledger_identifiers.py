@@ -117,6 +117,10 @@ def check_sequential_ids(*, governance_dir, data_source):
         "orphan_risk_refs": orphan_risk,
         "completed_missing_evidence": missing_evd,
         "historical_completed_missing_evidence": historical_missing_evd,
+        # REL-108 S8b: the hot task-table parse error ("" when clean). A
+        # broken table must not turn into an empty task set that passes —
+        # the aggregate face WARNs, the standalone command FAILs.
+        "task_table_parse_error": getattr(ds, "task_table_parse_error", ""),
     }
 
 
@@ -148,13 +152,31 @@ def _print_sequential_id_check(si_result):
     else:
         print(f"│  [PASS] {_format_id_sequence_status('RISK', si_result['risk_ids'])}")
 
-    # Orphan cross-references: info-only — these are historical cleanup residues
-    # (old task IDs removed from plan-tracker during intentional cleanup, not errors)
+    # REL-108 S8b/CR0-04: a broken task table must not pass as "no tasks".
+    # The parse error leads, because BOTH task-dependent readings below are
+    # not made — their [PASS] lines would be empty-set passes. Aggregate
+    # face stays WARN (non-blocking); the standalone command FAILs.
+    parse_error = si_result.get("task_table_parse_error", "")
+    if parse_error:
+        print(f"│  [WARN] task_table_parse_error — plan-tracker task table "
+              f"could not be parsed: {parse_error}")
+        print(f"│         任务表读不出来：下面两项（孤儿引用、已完成任务必须有"
+              f"证据）本轮未评估，先修任务表再读")
+
+    # Orphan cross-references (REL-108 S8b). Label caliber: WARN on BOTH
+    # exits — here (the aggregate face, where a WARN is non-blocking) and in
+    # ``governance_fact_cli.cmd_check_sequential_ids`` (the standalone
+    # command, where the same entry still means a non-zero exit: 任一问题即
+    # 非零退出). Same 10-entry cap on both sides. Historically these are
+    # cleanup residues, not schema breaks — hence WARN, never silent.
     orphans = (si_result.get("orphan_evidence_refs", []) +
                si_result.get("orphan_decision_refs", []) +
                si_result.get("orphan_risk_refs", []))
-    if orphans:
-        print(f"│  [INFO] {len(orphans)} cross-reference(s) to non-existent task ID(s)"
+    if parse_error:
+        print(f"│  [未评估] cross-referenced task IDs — task table unreadable "
+              f"({len(orphans)} candidate(s) not judged)")
+    elif orphans:
+        print(f"│  [WARN] {len(orphans)} cross-reference(s) to non-existent task ID(s)"
               f" (historical cleanup residue): {orphans[:10]}")
         if len(orphans) > 10:
             print(f"│         ... and {len(orphans) - 10} more")
@@ -162,7 +184,9 @@ def _print_sequential_id_check(si_result):
         print(f"│  [PASS] All cross-referenced task IDs exist in plan-tracker.")
 
     missing_evd = si_result.get("completed_missing_evidence", [])
-    if missing_evd:
+    if parse_error:
+        print("│  [未评估] completed tasks without evidence — task table unreadable")
+    elif missing_evd:
         issue_count += len(missing_evd)
         print(f"│  [WARN] {len(missing_evd)} completed task(s) without evidence: {missing_evd[:10]}")
     else:

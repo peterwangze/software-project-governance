@@ -165,8 +165,18 @@ def register_change_requests(subparsers):
     ctri_p.add_argument("--version", default="未规划版本",
                         help="Target version (semver X.Y.Z or 未规划版本)")
     ctri_p.add_argument("--depends-on", default="",
-                        help="Comma-separated task-family dependency IDs "
-                             "(cross-entity refs like RISK-/DEC- are ignored)")
+                        help="Comma-separated unit IDs of existing work units "
+                             "this task depends on, in PREFIX-123 form (e.g. "
+                             "--depends-on FIX-123). A task ID that is not a unit "
+                             "ID is refused before any write; the refusal names "
+                             "the unit IDs to use when the task has units, the "
+                             "command that creates them when it has none, or that "
+                             "the ID is unknown. Non-task refs like RISK-/DEC- are "
+                             "dropped and listed as hints. An entry is read only "
+                             "as the PREFIX-123 ID it contains; anything else in "
+                             "the entry is ignored, and an entry containing no "
+                             "such ID (for example a unit ID without a number) "
+                             "is not read and not listed.")
     ctri_p.add_argument("--files", required=True,
                         help="Comma-separated product files the task will "
                              "modify (quick lane covers .governance/ only)")

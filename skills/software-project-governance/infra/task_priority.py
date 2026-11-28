@@ -106,6 +106,12 @@ __version__ = "0.71.0"
 # the ``依赖`` column is a cross-entity reference (RISK / DEC / REVIEW / EVD /
 # TIER / CONSTRAINT / TOOL / ADR) — descriptive context that never blocks.
 #
+# REL-108 §K2 (0.102.1): this table is now a CONVENTION list, not the identity
+# oracle. ``is_task_reference`` decides "is this a task" — a live task-table
+# row (or a proven archived completion) wins over the prefix; a builtin prefix
+# with no row anywhere stays fail-closed (FIX-171 default kept); a
+# self-invented prefix with no row is a cross-entity reference.
+#
 # Kept as a local copy (rather than importing archive.py) so this module stays
 # pure-stdlib with no peer coupling, and so the allow-list is self-documenting
 # for the priority-analysis use case. Conservative: when uncertain, INCLUDE a
@@ -120,8 +126,10 @@ _TASK_FAMILY_PREFIXES = frozenset({
     "INIT", "PLAN", "FEAT", "DOC",
 })
 
-# Cross-entity prefixes — NEVER task IDs, never block. Documented for clarity;
-# the task-family allow-list above is authoritative.
+# Cross-entity prefixes — descriptive context that never blocks UNLESS the
+# same ID has a live task-table row (REL-108 §K2 rule one: the row wins; this
+# table is consulted only when no row proves the ID is a task). Documented for
+# clarity; the task-family allow-list above is the second branch's convention.
 _CROSS_ENTITY_PREFIXES = frozenset({
     "RISK", "DEC", "REVIEW", "EVD", "TIER", "CONSTRAINT", "TOOL", "ADR",
 })
@@ -179,12 +187,14 @@ _DEMAND_RANK = {
 
 
 def _is_task_family_id(task_id: str) -> bool:
-    """Return True if ``task_id``'s prefix is a task-family prefix.
+    """Return True if ``task_id``'s prefix is in the task-family convention.
 
-    A task-family ID is one that can appear as a Task ID in plan-tracker and
-    therefore can resolve to a status. Cross-entity refs (RISK-/DEC-/REVIEW-/
-    EVD-/TIER-/CONSTRAINT-/TOOL-/ADR-) are descriptive context, never tasks,
-    and must NOT block.
+    This is the CONVENTION branch only (REL-108 §K2 rule one): it answers
+    "would a builtin prefix make this a task even with no row?". Task
+    identity itself is decided by :func:`is_task_reference`, where a live
+    row (or an archived completion) wins over the prefix in either
+    direction: a self-invented prefix with a row IS a task, and a
+    cross-entity-shaped id with a row is one too.
 
     Args:
         task_id: an ID string of the form ``PREFIX-NNN``. The caller
@@ -194,6 +204,39 @@ def _is_task_family_id(task_id: str) -> bool:
         True if the prefix is in :data:`_TASK_FAMILY_PREFIXES`, False otherwise.
     """
     prefix = task_id.split("-", 1)[0]
+    return prefix in _TASK_FAMILY_PREFIXES
+
+
+def is_task_reference(value: str, known_task_ids=frozenset()) -> bool:
+    """Return True when ``value`` is a task per REL-108 §K2 rule one.
+
+    The authoritative answer is no longer the prefix convention alone; it is
+    the three-way rule (design K2, "是不是任务"):
+
+      1. a live task-table row (or a proven archived completion) → a task,
+         whatever the prefix — so a self-invented prefix that does have a row
+         is a task and blocks its dependents;
+      2. a builtin task-family prefix with no row anywhere → a task anyway
+         (fail-closed: FIX-171's conservative default is untouched — an
+         unresolvable builtin id blocks);
+      3. everything else (self-invented prefix with no row, or a cross-entity
+         prefix such as REVIEW/DEC) → NOT a task — descriptive context.
+
+    Args:
+        value: an ID string of the form ``PREFIX-NNN``.
+        known_task_ids: IDs proven to be tasks by the caller — normally the
+            live task-table rows plus the archive-completed IDs. Pure data in,
+            no I/O here (this module stays I/O-free on the compute path).
+
+    Returns:
+        True when ``value`` is a task; False when it is a cross-entity or
+        unregistered reference.
+    """
+    if value in known_task_ids:
+        return True
+    prefix = value.split("-", 1)[0]
+    if prefix in _CROSS_ENTITY_PREFIXES:
+        return False
     return prefix in _TASK_FAMILY_PREFIXES
 
 
@@ -313,6 +356,22 @@ def _status_is_completed(status_cell: str) -> bool:
     """
     return (_COMPLETED_EMOJI in status_cell
             or _status_is_writer_committed(status_cell))
+
+
+def status_is_unanchored_committed(status_cell: str) -> bool:
+    """True when the cell reads as a writer ``committed`` row WITHOUT its anchor.
+
+    REL-108 §K2 rule two / S8d: the hand-edited class — the word 「committed」
+    (or 已提交) with no 〔op-<32hex>〕 machine anchor. Per FIX-393 it is NOT
+    terminal, so the task stays in flight until its units all complete or a
+    ``task-row-update --anchor`` backfills the anchor. Exposed here (next to
+    the completion predicate) so the triage face explains "why in flight"
+    with the same chain that decides completion — never a second reading.
+    """
+    s = str(status_cell or "")
+    if _WRITER_OP_ANCHOR_RE.search(s):
+        return False
+    return _writer_chain_state(s) == "committed"
 
 
 # Third-class status filter (FIX-237.2 / ADR-017 §4.4 P1-3).
@@ -539,7 +598,7 @@ def _is_headerless_task_row(cells: list) -> bool:
     return has_id and has_status
 
 
-def _parse_dependency_cell(cell: str) -> tuple:
+def _parse_dependency_cell(cell: str, known_task_ids=frozenset()) -> tuple:
     """Parse a ``依赖`` cell into ``(task_family_ids, cross_entity_ids)``.
 
     The cell may contain:
@@ -556,7 +615,9 @@ def _parse_dependency_cell(cell: str) -> tuple:
 
     Returns two de-duplicated tuples preserving first-seen order:
       - task_family_ids: PREFIX-NNN whose prefix is in _TASK_FAMILY_PREFIXES
-      - cross_entity_ids: PREFIX-NNN whose prefix is NOT task-family
+        (or whose ID is in ``known_task_ids`` — REL-108 §K2 rule one: a row
+        beats the prefix convention)
+      - cross_entity_ids: PREFIX-NNN that is NOT a task
     """
     task_family = []
     cross_entity = []
@@ -566,7 +627,7 @@ def _parse_dependency_cell(cell: str) -> tuple:
         if tid in seen:
             continue
         seen.add(tid)
-        if _is_task_family_id(tid):
+        if is_task_reference(tid, known_task_ids):
             task_family.append(tid)
         else:
             cross_entity.append(tid)
@@ -1057,6 +1118,11 @@ def parse_task_dependencies(plan_tracker_text_or_path) -> list:
     lines = text.split("\n")
     tasks: list = []
     seen_ids: set = set()
+    # REL-108 §K2 rule one: dependency identity needs the WHOLE row set (a
+    # self-invented prefix is a task when it has a row), so the accepted
+    # rows are re-read after the scan. Kept as raw cells — the second pass
+    # reuses the same parser, no second semantic source.
+    parsed_rows: list = []
 
     # State machine: we are "in a priority table" between a recognized header
     # row and the next heading / blank-non-table boundary.
@@ -1159,13 +1225,32 @@ def parse_task_dependencies(plan_tracker_text_or_path) -> list:
         if not in_table:
             continue
 
-        task = _parse_task_row(cells, col_index, header_width)
+        task = _parse_task_row(cells, col_index, header_width,
+                               known_task_ids=frozenset())
         if task is None:
             continue
         if task.task_id in seen_ids:
             continue
         seen_ids.add(task.task_id)
         tasks.append(task)
+        parsed_rows.append((cells, col_index, header_width))
+
+    # Second pass (REL-108 §K2 rule one): re-derive the dependency split with
+    # the full row set as the "known task ids" input, so UX-001 -> DATA-002
+    # blocks when both are live rows. Skipped when no row carried anything
+    # the prefix convention could not already classify — the common path
+    # stays single-pass.
+    if tasks and any(t.cross_entity_refs for t in tasks):
+        known_ids = frozenset(t.task_id for t in tasks)
+        tasks = []
+        seen_ids = set()
+        for row_cells, row_columns, row_width in parsed_rows:
+            task = _parse_task_row(
+                row_cells, row_columns, row_width, known_ids)
+            if task is None or task.task_id in seen_ids:
+                continue
+            seen_ids.add(task.task_id)
+            tasks.append(task)
 
     return tasks
 
@@ -1309,7 +1394,8 @@ def _scan_demand_source(cells: list) -> str:
     return DEMAND_SOURCE_LEGACY
 
 
-def _parse_id_first_task_row(cells: list, col_index: dict):
+def _parse_id_first_task_row(cells: list, col_index: dict,
+                             known_task_ids=frozenset()):
     """Parse one ID-first (0.54-era) task-table row via header semantics.
 
     FIX-480 upgrade-path shape: the header leads with ``ID`` (the v0.54.1
@@ -1365,7 +1451,8 @@ def _parse_id_first_task_row(cells: list, col_index: dict):
                 break
 
     status = _strip_markdown(_cell_at("status"))
-    task_family, cross_entity = _parse_dependency_cell(_cell_at("deps"))
+    task_family, cross_entity = _parse_dependency_cell(
+        _cell_at("deps"), known_task_ids)
     target_version = _strip_markdown(_cell_at("version"))
 
     return TaskDep(
@@ -1379,7 +1466,8 @@ def _parse_id_first_task_row(cells: list, col_index: dict):
     )
 
 
-def _parse_task_row(cells: list, col_index: dict, header_width: int = 0):
+def _parse_task_row(cells: list, col_index: dict, header_width: int = 0,
+                    known_task_ids=frozenset()):
     """Parse one priority-table data row into a TaskDep, or None if not a task.
 
     Returns None for rows that do not yield a valid task ID (e.g. stray
@@ -1427,7 +1515,7 @@ def _parse_task_row(cells: list, col_index: dict, header_width: int = 0):
     # column 0 WITH a semantic 状态 column) parses strictly by header
     # semantics — the compact relative offsets below do not apply to it.
     if col_index.get("id") == 0 and "status" in col_index:
-        return _parse_id_first_task_row(cells, col_index)
+        return _parse_id_first_task_row(cells, col_index, known_task_ids)
 
     n = len(cells)
 
@@ -1452,7 +1540,7 @@ def _parse_task_row(cells: list, col_index: dict, header_width: int = 0):
     deps_cell = ""
     if id_idx + 2 < n:
         deps_cell = cells[id_idx + 2]
-    task_family, cross_entity = _parse_dependency_cell(deps_cell)
+    task_family, cross_entity = _parse_dependency_cell(deps_cell, known_task_ids)
 
     # Target version: ID+3.
     target_version = ""

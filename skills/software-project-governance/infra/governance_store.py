@@ -251,13 +251,13 @@ _GIT_OBJECT_RE = re.compile(r"^[0-9a-f]{7,40}$|^HEAD(?:~[0-9]+)?$")
 #:   * RECORD families (rows live in the other hot files) — kept
 #:     explicit: these are record registries, not task ids, and are
 #:     deliberately NOT part of the task-family vocabulary.
-#: Ad-hoc prefixes outside BOTH layers (the M-2 ``MES-001`` incident)
-#: remain unknown-family refusals.  The triage-side entry gate itself
-#: (shape-only ``PREFIX-NNN`` validation in change_triage.py, both the
-#: triage-record and the agent-locks-acquire paths) is unchanged —
-#: constraining it to the task-family vocabulary is a behavior change
-#: that belongs to its own triaged ticket (out of this one's file
-#: surface), see the proposed follow-up in the FIX-379 result.
+#: Ad-hoc prefixes outside BOTH layers are refused as unknown families UNLESS
+#: the ID has a live task-table row (or a proven archived completion) — REL-108
+#: §K2 rule one: the row wins over the prefix convention, and only an ID with
+#: no row anywhere stays the honest unknown-family refusal.  The triage-side
+#: entry gate is unchanged (shape-only ``PREFIX-NNN`` validation in
+#: change_triage.py, both the triage-record and the agent-locks-acquire
+#: paths).
 _PLAN_TRACKER_ID_FAMILIES = {
     family: ("plan-tracker.md",)
     for family in sorted(_TASK_FAMILY_PREFIXES_SOURCE)
@@ -271,6 +271,12 @@ _RECORD_ID_FAMILIES = {
     "TRIAGE": ("evidence-log.md",),
 }
 _GOVERNANCE_ID_FAMILIES = {**_RECORD_ID_FAMILIES, **_PLAN_TRACKER_ID_FAMILIES}
+
+#: REL-108 S8a — review receipt shape ``REVIEW-<task>-R<n>[-<slug>]``
+#: (``review_record.py:1010-1013``). A receipt is resolved from the review id
+#: in the ledger or from the receipt FILE — never from the task table.
+_REVIEW_RECEIPT_RE = re.compile(
+    r"^REVIEW-([A-Z]+-\d+)-R(\d+)(?:-([A-Za-z0-9][A-Za-z0-9._-]*))?$")
 
 #: CLI aliases for the contract kinds (documented shorthand, normalized to
 #: the frozen enum — the contract spelling is what gets stored).
@@ -989,6 +995,71 @@ def _validate_ref(ref: EvidenceRef, repo_root: Path, governance_dir: Path):
     })
 
 
+def _known_task_ids(governance_dir: Path) -> frozenset:
+    """REL-108 §K2 rule one input: live task rows ∪ archive-completed IDs.
+
+    The live face reads through the single parse source
+    (``task_priority.parse_task_dependencies``); the archived face uses both
+    existing archive readers. A read failure degrades to the empty set — the
+    caller then reports the honest "unknown family" refusal (never raises).
+    """
+    ids = set()
+    plan = Path(governance_dir) / "plan-tracker.md"
+    try:
+        from task_priority import (  # local: keeps this helper self-contained
+            parse_task_dependencies, read_archive_index_completed_ids)
+        if plan.is_file():
+            ids.update(
+                task.task_id
+                for task in parse_task_dependencies(
+                    plan.read_text(encoding="utf-8")))
+        ids.update(read_archive_index_completed_ids(governance_dir))
+    except (OSError, ValueError, ImportError):
+        pass
+    try:
+        from governance_archive_data import GovernanceDataSource
+        ids.update(GovernanceDataSource(governance_dir)
+                   .get_all_completed_task_ids())
+    except Exception:  # read-only face: a broken archive never blocks a ref
+        pass
+    return frozenset(ids)
+
+
+def _resolve_review_receipt(value, match, governance_dir: Path):
+    """Resolve ``REVIEW-<task>-R<n>[-<slug>]`` → (state, detail).
+
+    Two faces, neither of them the task table: the receipt FILE
+    (``review-<task>-R<n>[-<slug>].md`` beside the hot ledger) and the review
+    id recorded in the ledger (mention caliber, same as every other
+    governance_id row).
+    """
+    task_id, round_n, slug = match.group(1), match.group(2), match.group(3)
+    names = ["review-{0}-R{1}.md".format(task_id, round_n)]
+    if slug:
+        names.append("review-{0}-R{1}-{2}.md".format(task_id, round_n, slug.lower()))
+        names.append("review-{0}-R{1}-{2}.md".format(task_id, round_n, slug.upper()))
+    for name in names:
+        if (Path(governance_dir) / name).is_file():
+            return "resolvable", f"found review receipt file {name}"
+    pattern = re.compile(r"\b" + re.escape(value) + r"\b")
+    for name in _GOVERNANCE_ID_FAMILIES.get("REVIEW", ("evidence-log.md",)):
+        path = Path(governance_dir) / name
+        if path.is_file() and pattern.search(
+                _decode_utf8(path, _read_bytes(path))):
+            return "resolvable", f"found in {name}"
+    archive = Path(governance_dir) / ARCHIVE_DIR_NAME
+    if archive.is_dir():
+        for path in archive.rglob("*.md"):
+            try:
+                if pattern.search(path.read_text(
+                        encoding="utf-8", errors="replace")):
+                    return "resolvable", f"found in archive: {path.name}"
+            except OSError:
+                continue
+    return ("unresolvable",
+            f"{value} not found in the review receipts or the review ledger")
+
+
 def _validate_governance_id(value, governance_dir: Path):
     """Mention-level hot+archive search → (state, detail).
 
@@ -999,13 +1070,28 @@ def _validate_governance_id(value, governance_dir: Path):
     resolvability-only contract this cannot fabricate a sufficiency verdict;
     row-anchored tightening would change the resolvable face of existing
     legitimate references and is therefore deferred deliberately.
+
+    REL-108 S8a (design K2 rule one) adds two identity faces, both still
+    resolvability-only:
+
+      - a review receipt ``REVIEW-<task>-R<n>[-<slug>]`` resolves from its
+        receipt file or its ledger row (:func:`_resolve_review_receipt`);
+      - an UNREGISTERED prefix resolves when the id is a live task row (or a
+        proven archived completion) — the row beats the prefix convention;
+        with no row it stays the honest unknown-family refusal.
     """
     match = re.match(r"^([A-Z]+)-(\d+)$", value)
     if match is None:
+        receipt = _REVIEW_RECEIPT_RE.match(value)
+        if receipt is not None:
+            return _resolve_review_receipt(value, receipt, governance_dir)
         return "unresolvable", "expected FAMILY-NUMBER form (e.g. DEC-221)"
     family = match.group(1)
     files = _GOVERNANCE_ID_FAMILIES.get(family)
     if files is None:
+        if value in _known_task_ids(governance_dir):
+            return ("resolvable",
+                    f"{value} is a task row in plan-tracker.md or its archive")
         return ("unresolvable",
                 f"unknown governance id family {family!r} "
                 f"(known: {sorted(_GOVERNANCE_ID_FAMILIES)})")

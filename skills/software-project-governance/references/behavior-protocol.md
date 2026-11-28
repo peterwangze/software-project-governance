@@ -141,6 +141,8 @@
 
 **生产者-审查者分离**：Developer NEVER 审查自己的代码。Reviewer agents NEVER 修改代码。Coordinator NEVER 亲自执行——仅协调。Sub-agent NEVER 直接与用户交互——所有用户通信通过 Coordinator 进行（结构性 M5 强制）。
 
+**工单修订**：派发的工单带版本号；修订的送达、待确认项与在途作废，按调度模板「工单修订」一节（`agent-dispatch-template.md`）执行。
+
 ### M2.3 M5 交互信号（MANDATORY — 适用于所有子工作流执行）
 
 **执行 `stages/` 中的任何子工作流或技能时**，agent **MUST** 应用以下 M5 交互绑定：

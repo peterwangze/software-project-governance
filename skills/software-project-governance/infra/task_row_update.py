@@ -140,7 +140,13 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from contracts import (  # L0 — consumed read-only, frozen at revision m0-r1
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
+from contracts import (  # L0 — consumed read-only, frozen at revision m0-r1  # noqa: E402
     ERROR_CODE_DISPOSITIONS,
     EvidenceRef,
     RESULT_OK,

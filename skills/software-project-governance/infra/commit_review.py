@@ -1,12 +1,19 @@
 """Authorize the actual staged product change against the named unit's current evidence."""
 from pathlib import Path
+import os
 import sys
 
-from authority_ledger import LedgerWriter
-from checks.loop_receipts import verify_attempt
-from loop_engine import reviewer_gates
-from loop_workflow import _payload, runtime_path
-from review_facts import _git, derive_review_facts
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
+from authority_ledger import LedgerWriter  # noqa: E402
+from checks.loop_receipts import verify_attempt  # noqa: E402
+from loop_engine import reviewer_gates  # noqa: E402
+from loop_workflow import _payload, runtime_path  # noqa: E402
+from review_facts import _git, derive_review_facts  # noqa: E402
 
 
 def delivery_path(path):

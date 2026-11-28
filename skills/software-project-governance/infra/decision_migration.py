@@ -68,21 +68,28 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
 
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
 # Reused primitives (single lock/atomic-write source discipline).
-from contracts import ERROR_CODE_DISPOSITIONS
-from governance_store import (
+from contracts import ERROR_CODE_DISPOSITIONS  # noqa: E402
+from governance_store import (  # noqa: E402
     StoreError,
     _TargetLock,
     _atomic_write_bytes,
     _line_ending_of,
 )
-import decision_repository as drepo
+import decision_repository as drepo  # noqa: E402
 
 __all__ = [
     "COMMANDS",

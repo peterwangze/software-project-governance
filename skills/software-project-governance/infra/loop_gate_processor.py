@@ -82,15 +82,23 @@ Usage:
 """
 
 import json
+import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
 # loop_engine is a peer module (no import cycle). It holds the SACRED pure
 # functions derive_round / escalation_payload — both invoked read-only here.
-import loop_engine
+import loop_engine  # noqa: E402
 # loop_paro_engine is a peer module (FEAT-005 CAS writer). apply_transition /
 # activate_unit / TransitionResult are INVOKED here, not modified.
-import loop_paro_engine
+import loop_paro_engine  # noqa: E402
 
 # ─── Fixed anchors ─────────────────────────────────────────────
 PLUGIN_HOME = Path(__file__).resolve().parent.parent

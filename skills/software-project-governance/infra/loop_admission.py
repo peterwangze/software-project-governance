@@ -47,12 +47,20 @@ The default WIP budgets (§5.4 table) are the module-level
 """
 
 import json
+import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
 # loop_event_log is a peer module. The admission check records
 # dependency_block / wip_admit / wip_deny events there.
-import loop_event_log
+import loop_event_log  # noqa: E402
 
 
 # ═══════════════════════════════════════════════════════════════════════════

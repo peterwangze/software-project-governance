@@ -115,7 +115,13 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
-from contracts import (  # L0 — consumed read-only, never redefined
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
+from contracts import (  # L0 — consumed read-only, never redefined  # noqa: E402
     CONTINUATION_POLICIES,
     EVALUATION_RESULTS,
     ContractViolation,

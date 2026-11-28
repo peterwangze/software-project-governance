@@ -146,8 +146,14 @@ import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
-from checks.evidence_domain import read_structured_fact, requires_impact_evidence, structured_fact_result
-from contracts import (  # L0 — consumed read-only, never redefined
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
+from checks.evidence_domain import read_structured_fact, requires_impact_evidence, structured_fact_result  # noqa: E402
+from contracts import (  # L0 — consumed read-only, never redefined  # noqa: E402
     ERROR_CODE_DISPOSITIONS,
     EVIDENCE_REF_KINDS,
     ContractViolation,
@@ -167,7 +173,7 @@ from contracts import (  # L0 — consumed read-only, never redefined
 # underscore name is imported deliberately: growing task_priority a public
 # accessor is out of this ticket's file surface, and a third hand-copy of
 # the list here would re-create the drift the alignment removes.
-from task_priority import _TASK_FAMILY_PREFIXES as _TASK_FAMILY_PREFIXES_SOURCE
+from task_priority import _TASK_FAMILY_PREFIXES as _TASK_FAMILY_PREFIXES_SOURCE  # noqa: E402
 
 __all__ = [
     "COMMANDS",

@@ -923,7 +923,14 @@ def write_review_record(
     try:
         round_n = int(round_n)
     except (TypeError, ValueError):
-        return refused("round_n must be an integer")
+        return refused(
+            "--round must be a round number such as 3, R3 or r3 (got "
+            "{0!r})".format(round_n),
+            code="review_round_not_integer",
+            remedy="Pass the round as a number: 3, R3 and r3 all mean R3. "
+                   "To refer to an existing review, pass its id "
+                   "(REVIEW-<task>-R<n>) to the option that accepts review "
+                   "ids, for example loop gate --review, not to --round.")
     if round_n < 0:
         return refused("round_n must be >= 0")
     result_norm = str(result or "").strip().upper()

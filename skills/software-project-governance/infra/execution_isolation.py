@@ -112,6 +112,13 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (design S2; FIX-557 added
+# the --help-path local import, not a FIX-556 omission).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
 __all__ = [
     "CAPABILITY_REPORT_REF",
     "CODE_LEASE_EXPIRED",
@@ -202,6 +209,7 @@ ERROR_DISPOSITIONS = {
     CODE_MANUAL_INTERVENTION: "manual",
     CODE_SCHEMA_VIOLATION: "validation",
     CODE_LOCK_CONTENTION: "retryable",
+    "review_round_not_integer": "validation",
 }
 
 
@@ -1058,7 +1066,14 @@ def create_review_snapshot(task_id, files, *, review_round=0,
     try:
         review_round = int(review_round)
     except (TypeError, ValueError):
-        return _error(CODE_SCHEMA_VIOLATION, "review_round must be an int")
+        return _error(
+            "review_round_not_integer",
+            "--round must be a round number such as 3, R3 or r3 (got "
+            "{0!r})".format(review_round),
+            remedy="Pass the round as a number: 3, R3 and r3 all mean R3. "
+                   "To refer to an existing review, pass its id "
+                   "(REVIEW-<task>-R<n>) to the option that accepts review "
+                   "ids, for example loop gate --review, not to --round.")
     if review_round < 0:
         return _error(CODE_SCHEMA_VIOLATION,
                       "review_round must be >= 0 (got {0})"
@@ -1705,6 +1720,7 @@ def add_write_arguments(parser: argparse.ArgumentParser) -> None:
 
 def add_snapshot_arguments(parser: argparse.ArgumentParser) -> None:
     """Option fact source for ``isolation-snapshot``."""
+    from workflow_cli_operations import review_round_arg
     parser.add_argument("--action", required=True,
                         choices=("create", "release", "recover"))
     parser.add_argument("--task", required=True,
@@ -1718,8 +1734,9 @@ def add_snapshot_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--reason", help="recorded reason for recovery")
     parser.add_argument("--ttl", type=int, default=DEFAULT_REVIEW_TTL_SECONDS,
                         help="review lease in seconds before explicit recovery is allowed")
-    parser.add_argument("--round", type=int, default=0,
-                        help="review round stamped into the snapshot id")
+    parser.add_argument("--round", type=review_round_arg, default=0,
+                        help="Review round stamped into the snapshot id "
+                             "(e.g. 3 = R3; default 0 = R0)")
     parser.add_argument("--timeout", type=float, default=10.0)
 
 

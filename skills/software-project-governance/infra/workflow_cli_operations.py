@@ -1,5 +1,19 @@
 """Register work planning, review, write controls and governance ledgers."""
 
+import re
+
+_REVIEW_ROUND_ARG_RE = re.compile(r"[Rr]?([0-9]+)")
+
+
+def review_round_arg(text):
+    """``3``/``R3``/``r3`` → 3; anything else is returned unchanged.
+
+    Normalization only — the command that owns the parameter refuses what it
+    cannot use, on its own refusal face (FIX-557).
+    """
+    match = _REVIEW_ROUND_ARG_RE.fullmatch(text.strip())
+    return int(match.group(1)) if match else text
+
 
 def register_task_review(subparsers):
     # task-priority-analysis (FIX-226 / AUDIT-141 / DEC-134)
@@ -42,8 +56,8 @@ def register_task_review(subparsers):
     )
     rr_p.add_argument("--task", required=True,
                       help="Reviewed task id (PREFIX-NNN, e.g. FIX-236)")
-    rr_p.add_argument("--round", type=int, default=0,
-                      help="Review round (default 0 = R0)")
+    rr_p.add_argument("--round", type=review_round_arg, default=0,
+                      help="Review round number (e.g. 3 = R3; default 0 = R0)")
     rr_p.add_argument("--result", required=True,
                       choices=["APPROVED", "APPROVED_WITH_NOTES",
                                "NEEDS_CHANGE", "BLOCKED",

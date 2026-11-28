@@ -388,12 +388,17 @@ def _find(root, unit_id, query, ref, check, offset):
 
 
 def lookup(root, unit_id, *, query=None, ref=None, check=False, offset=None):
+    # Function-local import: the cold-start import budget is at its cap.
+    from cli_diagnostics import refused
     if offset is not None and (not ref or offset < 0):
-        return {"state": "invalid", "error": "--offset requires an exact --ref and a nonnegative location index."}
+        return refused("--offset requires an exact --ref and a nonnegative location index.",
+                       state="invalid")
     if not UNIT_ID.fullmatch(unit_id) or any(value is not None and
             (not value.strip() or len(value) > 256) for value in (query, ref)):
-        return {"state": "invalid", "error": "Supply a valid unit and a nonempty query or reference (up to 256 characters)."}
+        return refused("Supply a valid unit and a nonempty query or reference (up to 256 characters).",
+                       state="invalid")
     try:
         return _find(Path(root), unit_id, query, ref, check, offset)
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
-        return {"unit": unit_id, "state": "invalid", "error": "Unknown unit or unreadable material metadata. Check the registered unit and its records."}
+        return refused("Unknown unit or unreadable material metadata. Check the registered unit and its records.",
+                       unit=unit_id, state="invalid")

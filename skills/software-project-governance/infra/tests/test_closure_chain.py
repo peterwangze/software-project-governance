@@ -2688,6 +2688,9 @@ class CancellationCliRefusalTests(_CancellationFixture):
         payload = json.loads(out)
         self.assertEqual(payload["code"], "lock_contention", payload)
         self.assertEqual(payload["disposition"], "retryable")
+        # R4 T6 contrast: a non-validation refusal keeps the family status
+        # line (the retry really is "look at the closure, then retry").
+        self.assertIn("status --closure-id <ID>", payload["remedy"])
         # the journal is untouched by the refused finalize
         events = _chain_events(self.root, self.closure_id)
         self.assertFalse(any(e["event_type"] == "closure_finalized"
@@ -4128,6 +4131,96 @@ class RunLockOwnershipTests(_WorkspaceFixture):
             with self.assertRaises(cc.LockContention):
                 with probe:
                     pass
+
+
+class UnknownClosureIdRefusalTests(_WorkspaceFixture):
+    """S1a CR1-02 / R4 T6: unknown-ID refusals of every closure subcommand.
+
+    The remedy is selected by ``disposition`` (ADR1R3-03): a validation
+    refusal — every unknown/malformed-ID branch — carries the
+    input-correction line and never the ``status --closure-id`` lookup;
+    a non-validation refusal (lock contention) and a non-error verdict
+    keep the family status line.
+    """
+
+    VALIDATION_REMEDY = "按 `cause` 修正输入后重试"
+    UNKNOWN = "closure-" + "a" * 32
+
+    def _assert_envelope(self, payload, code):
+        self.assertIs(payload["error"], True)
+        self.assertEqual(payload["code"], code)
+        self.assertEqual(payload["disposition"], "validation")
+        self.assertEqual(payload["cause"], payload["detail"])
+        self.assertEqual(payload["details"], {})
+        self.assertEqual(payload["remedy"], self.VALIDATION_REMEDY)
+
+    def test_finalize_unknown_closure_id(self):
+        code, payload = _run_cli(
+            self.root, "finalize", "--closure-id", self.UNKNOWN,
+            "--commit-sha", "deadbee")
+        self.assertEqual(code, 2, payload)
+        self._assert_envelope(payload, "cross_record_violation")
+        self.assertIn("has no journal", payload["detail"])
+
+    def test_cancel_unknown_closure_id(self):
+        code, payload = _run_cli(
+            self.root, "cancel", "--closure-id", self.UNKNOWN,
+            "--authorized-by", "test-coordinator", "--reason", "probe")
+        self.assertEqual(code, 2, payload)
+        self._assert_envelope(payload, "cross_record_violation")
+        self.assertIn("has no journal", payload["detail"])
+
+    def test_reopen_unknown_closure_id(self):
+        code, payload = _run_cli(
+            self.root, "reopen", "--closure-id", self.UNKNOWN,
+            "--authorized-by", "test-coordinator", "--reason", "probe")
+        self.assertEqual(code, 2, payload)
+        self._assert_envelope(payload, "cross_record_violation")
+        self.assertIn("has no journal", payload["detail"])
+
+    def test_takeover_malformed_new_holder(self):
+        code, payload = _run_cli(
+            self.root, "takeover", "--task", TASK,
+            "--new-holder", "probe-holder",
+            "--authorized-by", "test-coordinator", "--reason", "probe")
+        self.assertEqual(code, 2, payload)
+        self._assert_envelope(payload, "schema_violation")
+        self.assertIn("does not match", payload["detail"])
+
+    def test_malformed_closure_ids_use_the_validation_remedy(self):
+        """The B-section finalize/cancel/reopen class ("does not match")."""
+        for subcommand, extra in (
+                ("finalize", ["--commit-sha", "deadbee"]),
+                ("cancel", ["--authorized-by", "test-coordinator",
+                            "--reason", "probe"]),
+                ("reopen", ["--authorized-by", "test-coordinator",
+                            "--reason", "probe"])):
+            with self.subTest(subcommand=subcommand):
+                code, payload = _run_cli(
+                    self.root, subcommand, "--closure-id", "NOPE-9", *extra)
+                self.assertEqual(code, 2, payload)
+                self._assert_envelope(payload, "schema_violation")
+                self.assertIn("does not match", payload["detail"])
+
+    def test_run_unregistered_task_uses_the_validation_remedy(self):
+        code, payload = _run_cli(
+            self.root, "run", "--task", "NOPE-9",
+            "--closure-id", self.UNKNOWN, "--dry-run")
+        self.assertEqual(code, 2, payload)
+        self._assert_envelope(payload, "schema_violation")
+        self.assertIn("no registered work unit owns this ticket",
+                      payload["detail"])
+
+    def test_status_unknown_closure_id_is_not_a_refusal(self):
+        """Current behavior, pinned: status of an unknown well-formed ID
+        returns exit 0 with a found:false face and NO envelope members."""
+        code, payload = _run_cli(
+            self.root, "status", "--closure-id", self.UNKNOWN)
+        self.assertEqual(code, 0, payload)
+        self.assertIs(payload["found"], False)
+        for key in ("error", "code", "disposition", "cause", "remedy",
+                    "details"):
+            self.assertNotIn(key, payload)
 
 
 if __name__ == "__main__":  # pragma: no cover

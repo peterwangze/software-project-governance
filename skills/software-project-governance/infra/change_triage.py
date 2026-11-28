@@ -112,6 +112,8 @@ import sys
 from datetime import date, datetime
 from pathlib import Path
 
+from cli_diagnostics import (COMMAND_REMEDIES, refused, refused_exc,
+                             with_command_remedy)
 import task_priority
 from task_priority import (
     compute_unblocked_tasks,
@@ -946,23 +948,23 @@ def append_demand_revision(*, task_id: str, to: str, demand_basis: str,
     """
     task_id = str(task_id or "").strip()
     if not _TASK_ID_RE.match(task_id):
-        return {"error": "task_id must match PREFIX-NNN (e.g. FIX-241)"}
+        return refused("task_id must match PREFIX-NNN (e.g. FIX-241)")
     to = str(to or "").strip().lower()
     if to not in DEMAND_SOURCES:
-        return {"error": "revision target 'to' must be one of "
+        return refused("revision target 'to' must be one of "
                          "user-named/active-defect/machine-signal (got "
                          "{0!r}) — ADR-021 §2.2.1 修订通道 fail-closed"
-                         .format(to)}
+                         .format(to))
     demand_basis = str(demand_basis or "").strip()
     if not demand_basis:
-        return {"error": "demand_basis is required for a demand_source "
+        return refused("demand_basis is required for a demand_source "
                          "revision（修订即重新主张需求源，溯源义务与初次"
-                         "标注相同——BC-4；ADR-021 §2.2.1）"}
+                         "标注相同——BC-4；ADR-021 §2.2.1）")
     basis_kind = str(basis_kind or "session-record").strip().lower()
     if basis_kind not in BASIS_KINDS:
-        return {"error": "basis_kind must be one of user-quote/dec-ref/"
+        return refused("basis_kind must be one of user-quote/dec-ref/"
                          "session-record (got {0!r}) — ADR-021 §2.2.1"
-                         .format(basis_kind)}
+                         .format(basis_kind))
     revised_by = str(revised_by or "").strip()
 
     if records_dir is None:
@@ -970,10 +972,10 @@ def append_demand_revision(*, task_id: str, to: str, demand_basis: str,
     records_dir = Path(records_dir)
     record_path = records_dir / "{0}.json".format(task_id)
     if not record_path.is_file():
-        return {"error": "task {0} has no triage record — a demand_source "
+        return refused("task {0} has no triage record — a demand_source "
                          "revision rides on an existing intake (revising a "
                          "nonexistent task is fail-closed; ADR-021 §2.2.1)"
-                         .format(task_id)}
+                         .format(task_id))
 
     # `from` derivation — the WRITER resolves the current effective value
     # (latest revision event > triage record; 行内标注 lives in the
@@ -1006,8 +1008,8 @@ def append_demand_revision(*, task_id: str, to: str, demand_basis: str,
         with events_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(event, ensure_ascii=False) + "\n")
     except OSError as exc:
-        return {"error": "cannot append demand-revision event: {0}".format(
-            exc)}
+        return refused("cannot append demand-revision event: {0}".format(
+            exc))
 
     if evidence_path is None:
         evidence_path = Path(governance_dir) / "evidence-log.md"
@@ -1027,10 +1029,10 @@ def append_demand_revision(*, task_id: str, to: str, demand_basis: str,
                     fh.truncate(prior_size)
         except OSError:
             pass  # disclosed below — never silently swallowed
-        return {"error": "cannot append revision evidence row: {0} (the "
+        return refused("cannot append revision evidence row: {0} (the "
                          "event line was rolled back; if the stream still "
                          "shows the event, remove the trailing line "
-                         "manually)".format(exc)}
+                         "manually)".format(exc))
 
     return {
         "event_id": event["event_id"],
@@ -1166,28 +1168,28 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
     """
     task_id = str(task_id or "").strip()
     if not _TASK_ID_RE.match(task_id):
-        return {"error": "task_id must match PREFIX-NNN (e.g. FIX-210)"}
+        return refused("task_id must match PREFIX-NNN (e.g. FIX-210)")
 
     lock_files = [_normalize_lock_path(f) for f in (files or [])]
     lock_files = [f for f in lock_files if f]
     if not lock_files:
-        return {"error": "files is required and must be non-empty — a "
-                         "dispatch lock without targets is RISK-046 drift"}
+        return refused("files is required and must be non-empty — a "
+                         "dispatch lock without targets is RISK-046 drift")
     new_files = {_normalize_lock_path(f) for f in (expected_new or [])}
     new_files.discard("")
     unknown = sorted(new_files - set(lock_files))
     if unknown:
-        return {"error": "expected_new must be a subset of files — "
+        return refused("expected_new must be a subset of files — "
                          "undeclared target(s): {0}".format(
-                             ", ".join(unknown))}
+                             ", ".join(unknown)))
 
     try:
         ttl_seconds = int(ttl_seconds)
     except (TypeError, ValueError):
-        return {"error": "ttl_seconds must be an integer"}
+        return refused("ttl_seconds must be an integer")
     if ttl_seconds <= 0:
-        return {"error": "ttl_seconds must be positive (got {0})".format(
-            ttl_seconds)}
+        return refused("ttl_seconds must be positive (got {0})".format(
+            ttl_seconds))
 
     if locks_path is None:
         locks_path = Path(governance_dir) / LOCK_FILE_NAME
@@ -1198,24 +1200,24 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
         try:
             loaded = json.loads(locks_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            return {"error": "agent-locks.json is unreadable ({0}) — "
+            return refused("agent-locks.json is unreadable ({0}) — "
                              "refusing to merge fail-closed; fix or remove "
-                             "the file first".format(exc)}
+                             "the file first".format(exc))
         if not isinstance(loaded, dict):
-            return {"error": "agent-locks.json root must be a JSON object "
-                             "— refusing to merge fail-closed"}
+            return refused("agent-locks.json root must be a JSON object "
+                             "— refusing to merge fail-closed")
         for key in ("active_tasks", "file_locks"):
             value = loaded.get(key, {})
             if not isinstance(value, dict):
-                return {"error": "agent-locks.json '{0}' must be a JSON "
+                return refused("agent-locks.json '{0}' must be a JSON "
                                  "object — refusing to merge "
-                                 "fail-closed".format(key)}
+                                 "fail-closed".format(key))
             data[key] = dict(value)
 
     if task_id in data["active_tasks"]:
-        return {"error": "task {0} already holds an active dispatch lock "
+        return refused("task {0} already holds an active dispatch lock "
                          "— release it before re-acquiring (M7.6a)".format(
-                             task_id)}
+                             task_id))
 
     held = []
     for f in lock_files:
@@ -1226,21 +1228,21 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
             held.append("{0} (locked_by {1})".format(
                 f, entry.get("locked_by")))
     if held:
-        return {"error": "file lock conflict — target(s) already locked by "
+        return refused("file lock conflict — target(s) already locked by "
                          "another active task: {0}; serialize or isolate "
-                         "(worktree) per M7.6".format("; ".join(held))}
+                         "(worktree) per M7.6".format("; ".join(held)))
 
     # Face 1 — pre-write path existence validation (RISK-046 ①).
     repo_root = Path(repo_root) if repo_root is not None else Path.cwd()
     missing = [f for f in lock_files
                if f not in new_files and not (repo_root / f).is_file()]
     if missing:
-        return {"error": "lock target(s) do not exist as files — {0}. "
+        return refused("lock target(s) do not exist as files — {0}. "
                          "先创建文件或修正路径；若该文件是本任务将新建的预创建"
                          "目标，须显式声明 expected_new（CLI --expected-new，"
                          "锁条目落 expected_new: true）——FEAT-013 / RISK-046 "
                          "写前校验：拒绝锁定不存在的路径".format(
-                             "; ".join(missing))}
+                             "; ".join(missing)))
 
     # Face 2 — same-day change-triage files cross-check (RISK-046 ②).
     moment = now if now is not None else datetime.now()
@@ -1284,7 +1286,7 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
             json.dumps(data, ensure_ascii=False, indent=4) + "\n",
             encoding="utf-8")
     except OSError as exc:
-        return {"error": "cannot write agent-locks.json: {0}".format(exc)}
+        return refused("cannot write agent-locks.json: {0}".format(exc))
 
     return {
         "task_id": task_id,
@@ -1692,11 +1694,11 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
     """
     task_id = str(task_id or "").strip()
     if not _TASK_ID_RE.match(task_id):
-        return {"error": "task_id must match PREFIX-NNN (e.g. FIX-241)"}
+        return refused("task_id must match PREFIX-NNN (e.g. FIX-241)")
     if not files:
-        return {"error": "files is required and must be non-empty for a "
+        return refused("files is required and must be non-empty for a "
                          "product-code task (quick lane covers .governance/ "
-                         "records only — FIX-228 boundary)"}
+                         "records only — FIX-228 boundary)")
 
     # ── prior-art intake gate (FEAT-111 / DEC-377④, fail-closed) ──
     prior_art_entries = normalize_prior_art_entries(prior_art)
@@ -1705,8 +1707,7 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
         placeholders = [e for e in prior_art_entries
                         if is_prior_art_placeholder(e)]
         if not prior_art_entries or placeholders:
-            return {"error":
-                    "prior-art external-input face is REQUIRED for "
+            return refused("prior-art external-input face is REQUIRED for "
                     "design/research family task {0} (PRIOR_ART_REQUIRED_"
                     "FAMILIES — DEC-377④ 终结自嗨)：entries MUST 引用先例/"
                     "竞品/外部证据（如 Rust RFC Prior art 节、专利审查 "
@@ -1715,13 +1716,13 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
                         task_id,
                         "占位/无效条目: {0}".format(
                             "; ".join(repr(e) for e in placeholders))
-                        if placeholders else "当前无任何条目")}
+                        if placeholders else "当前无任何条目"))
 
     # ── demand_source intake (FEAT-077 / ADR-021 §2.2.1, fail-closed) ──
     demand_source, demand_basis, intake_error = _intake_demand_source(
         task_id, priority, demand_source, demand_basis)
     if intake_error is not None:
-        return {"error": intake_error}
+        return refused(intake_error)
 
     # FIX-249 P3-3/P3-4: resolve the record path up front and reject a
     # re-triage BEFORE the pure dependency/priority/version analysis. The
@@ -1734,32 +1735,32 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
     records_dir = Path(records_dir)
     record_name = "{0}.json".format(task_id)
     if (records_dir / record_name).exists():
-        return {"error": "task {0} already has a triage record — re-triage "
+        return refused("task {0} already has a triage record — re-triage "
                          "is rejected (the machine record is immutable; use "
-                         "a new task id or resolve manually)".format(task_id)}
+                         "a new task id or resolve manually)".format(task_id))
 
     if not _checked_native_intake:
         try:
             origin = archived_task_origin(governance_dir, task_id)
         except (OSError, ValueError) as exc:
-            return {"error": f"cannot verify archived ownership of {task_id}: {exc}"}
+            return refused(f"cannot verify archived ownership of {task_id}: {exc}")
         if origin and not planned_task_matches(plan_tracker_text, task_id, title, acceptance):
-            return {"error": f"{task_id} already belongs to archived work in {origin}. "
-                             "Use an unused task ID or resume the original task."}
+            return refused(f"{task_id} already belongs to archived work in {origin}. "
+                             "Use an unused task ID or resume the original task.")
 
     depends_on = list(split_dep_ids(depends_on))
     try:
         priority_context = analyze_priority_context(
             plan_tracker_text, priority)
     except ValueError as exc:
-        return {"error": str(exc)}
+        return refused(str(exc))
 
     version_result = validate_version(
         target_version, current_version,
         version_chain=priority_context["version_chain"])
     if not version_result["ok"]:
-        return {"error": "version adaptation failed: {0}".format(
-            "; ".join(version_result["issues"]))}
+        return refused("version adaptation failed: {0}".format(
+            "; ".join(version_result["issues"])))
 
     # FIX-341: load the archive-index completed set here (the I/O layer of
     # the triage flow) and inject it into the pure step-a analysis — a dep
@@ -1769,13 +1770,13 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
         archive_completed_ids=task_priority.read_archive_index_completed_ids(
             governance_dir))
     if dependency["unknown_deps"]:
-        return {"error": "dependency analysis failed — unknown task-family "
+        return refused("dependency analysis failed — unknown task-family "
                          "dependency id(s): {0} (fail-closed, FIX-171 "
                          "conservative default)".format(
-                             ", ".join(dependency["unknown_deps"]))}
+                             ", ".join(dependency["unknown_deps"])))
     if dependency["new_task_cycle"]:
-        return {"error": "dependency analysis failed — new task {0} would "
-                         "create a dependency cycle".format(task_id)}
+        return refused("dependency analysis failed — new task {0} would "
+                         "create a dependency cycle".format(task_id))
 
     records = existing_records
     if records is None:
@@ -1806,7 +1807,7 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
     try:
         records_dir.mkdir(parents=True, exist_ok=True)
     except OSError as exc:
-        return {"error": "cannot create triage record dir: {0}".format(exc)}
+        return refused("cannot create triage record dir: {0}".format(exc))
 
     if native_intake is not None:
         record["loop_intake"] = native_intake
@@ -1814,7 +1815,7 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
         record, records_dir, record_name, evidence_path, task_id,
         demand_source)
     if write_error is not None:
-        return {"error": write_error}
+        return refused(write_error)
 
     return {
         "task_id": task_id,
@@ -1935,7 +1936,7 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
             output_json({"record_path": str(record_path), "unit": unit["flow_unit_id"], "replayed": True})
             return
     except (ValueError, OSError) as exc:
-        output_json({"error": str(exc)})
+        output_json(refused_exc(exc, remedy=COMMAND_REMEDIES["change-triage"]))
         sys.exit(2)
     # FIX-288 ⑨: project current version from the host roadmap — two-layer
     # version semantics (workflow version ≠ project version).
@@ -1961,7 +1962,7 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
         _checked_native_intake=statuses.get(args.task) != "completed",
     )
     if summary.get("error"):
-        output_json(summary)
+        output_json(with_command_remedy("change-triage", summary))
         sys.exit(2)
     # FIX-278 G3: write-time structural guard over the artifacts just written.
     # ``record_id`` identifies the JUST-WRITTEN evidence row (append semantics:
@@ -1972,21 +1973,26 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
         summary.get("record_path", ""),
         record_id=summary.get("record_id") or "")
     if guard_issues:
-        for issue in guard_issues:
-            print("change-triage write guard: {0}".format(issue),
-                  file=sys.stderr)
-        print("change-triage write guard: remediation — 修复写入产物（证据行/"
-              "记录 JSON）后重新入账；记录已存在时先人工处置 "
-              "(change-triage/{0}.json + TRIAGE-{0} evidence row) 再重试；"
-              "列数标准来源=evidence-log 行族首行（首个非本次写入的 TRIAGE 行，"
-              "无行族时 EVD fallback——DEC-168 行族权威），历史异构库中该标准行"
-              "可能为旧行（列数漂移）——写入行符合当前格式时先核对标准行本身"
-              .format(summary.get("task_id", "?")), file=sys.stderr)
+        output_json({
+            **summary,
+            **refused(
+                "change-triage write guard: " + "; ".join(guard_issues),
+                remedy=(
+                    "修复写入产物（证据行/记录 JSON）后重新入账；记录已存在时"
+                    "先人工处置 (change-triage/{0}.json + TRIAGE-{0} evidence "
+                    "row) 再重试；列数标准来源=evidence-log 行族首行（首个非本次"
+                    "写入的 TRIAGE 行，无行族时 EVD fallback——DEC-168 行族权威），"
+                    "历史异构库中该标准行可能为旧行（列数漂移）——写入行符合当前"
+                    "格式时先核对标准行本身".format(summary.get("task_id", "?"))),
+                details={"guard_issues": guard_issues},
+            ),
+        })
         sys.exit(2)
     try:
         unit = start(host_root, **declaration)
     except (OSError, ValueError) as exc:
-        output_json({**summary, "error": str(exc)})
+        output_json({**summary, **refused_exc(
+            exc, remedy=COMMAND_REMEDIES["change-triage"])})
         sys.exit(2)
     output_json({**summary, "unit": unit["flow_unit_id"]}, indent=2)
 

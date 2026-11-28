@@ -1651,11 +1651,29 @@ def _emit(payload, *, refused=None) -> int:
 
     ``refused`` lets a NON-error gate verdict (judge's
     ``allowed: false``) still exit 2 — callers branch on the code, the
-    JSON carries the reasons."""
+    JSON carries the reasons.
+
+    REL-108 §2.1 T1: this is also the family's envelope exit.  A refusal
+    keeps its boolean ``error``/``detail`` and gains ``code``/
+    ``disposition``/``cause``/``remedy``/``details``; a non-error verdict
+    (non-zero exit without ``error``) gains the same members but NOT
+    ``error: true`` — the verdict is the command's normal answer, not a
+    rejected request.  ``disposition: None`` counts as missing.  Any
+    envelope-construction failure prints the payload unchanged (a
+    refusal must never become a traceback); ``None`` values are skipped."""
+    exit_code = 2 if (payload.get("error") or refused) else 0
+    try:
+        if payload.get("error") or (exit_code and "error" not in payload):
+            from cli_diagnostics import COMMAND_REMEDIES, variant_envelope
+            members = variant_envelope(
+                payload, remedy=COMMAND_REMEDIES["isolation-write"])
+            for key, value in members.items():
+                if value is not None and payload.get(key) is None:
+                    payload[key] = value
+    except Exception:
+        pass
     print(json.dumps(payload, ensure_ascii=False, indent=2))
-    if payload.get("error") or refused:
-        return 2
-    return 0
+    return exit_code
 
 
 def add_write_arguments(parser: argparse.ArgumentParser) -> None:

@@ -89,6 +89,8 @@ import sys
 from datetime import date, datetime
 from pathlib import Path
 
+from cli_diagnostics import refused, refused_exc
+
 _TASK_ID_RE = re.compile(r"^[A-Z]+-\d+$")
 # FEAT-094: ABORTED/UNKNOWN = supervisor-recorded agent-death terminal
 # states (never trigger a revisit, never discharge an open obligation).
@@ -828,7 +830,7 @@ def _serialize_native_review(writer):
                 with _cross_process_lock(Path(evidence) / "review-record"):
                     return writer(**kwargs)
             except OSError as exc:
-                return {"error": str(exc), "code": "review_io"}
+                return refused(str(exc), code="review_io")
         return writer(**kwargs)
     return guarded
 
@@ -917,51 +919,47 @@ def write_review_record(
         from loop_workflow import UNIT_ID
         if not (root and UNIT_ID.fullmatch(str(task_id or "")) and
                 (Path(root) / ".governance" / "flow-unit-runtime.json").is_file()):
-            return {"error": "task_id must name a registered work unit or PREFIX-NNN task"}
+            return refused("task_id must name a registered work unit or PREFIX-NNN task")
     try:
         round_n = int(round_n)
     except (TypeError, ValueError):
-        return {"error": "round_n must be an integer"}
+        return refused("round_n must be an integer")
     if round_n < 0:
-        return {"error": "round_n must be >= 0"}
+        return refused("round_n must be >= 0")
     result_norm = str(result or "").strip().upper()
     if not _RESULT_RE.match(result_norm):
-        return {"error": (
-            "result must be APPROVED | APPROVED_WITH_NOTES | NEEDS_CHANGE | "
-            "BLOCKED | ABORTED | UNKNOWN (got {0!r})".format(result))}
+        return refused("result must be APPROVED | APPROVED_WITH_NOTES | NEEDS_CHANGE | "
+            "BLOCKED | ABORTED | UNKNOWN (got {0!r})".format(result))
     if not report_path:
-        return {"error": "report_path is required"}
+        return refused("report_path is required")
     if abort_reason is not None and result_norm not in ("ABORTED", "UNKNOWN"):
-        return {"error": (
-            "abort_reason requires result ABORTED|UNKNOWN (FEAT-094 ⑤ "
-            "supervisor terminal states; got {0})".format(result_norm))}
+        return refused("abort_reason requires result ABORTED|UNKNOWN (FEAT-094 ⑤ "
+            "supervisor terminal states; got {0})".format(result_norm))
     # FEAT-091: review injection-scope record (delta revisit). Default
     # "full" keeps every pre-FEAT-091 caller byte-compatible; "delta"
     # requires an anchor (prev-round report path or diff anchor).
     scope_norm = str(scope or "full").strip().lower()
     if scope_norm not in ("full", "delta"):
-        return {"error": (
-            "scope must be full | delta (FEAT-091; got {0!r})".format(scope))}
+        return refused("scope must be full | delta (FEAT-091; got {0!r})".format(scope))
     if delta_base is not None and not str(delta_base).strip():
-        return {"error": "delta_base must be a non-empty path/anchor"}
+        return refused("delta_base must be a non-empty path/anchor")
     if delta_base is not None and scope_norm != "delta":
-        return {"error": (
-            "delta_base requires scope=delta (FEAT-091; scope={0})".format(
-                scope_norm))}
+        return refused("delta_base requires scope=delta (FEAT-091; scope={0})".format(
+                scope_norm))
 
     # Resolve destinations.
     if evidence_dir is None:
         if root is None:
-            return {"error": "root or evidence_dir is required"}
+            return refused("root or evidence_dir is required")
         evidence_dir = Path(root) / ".governance"
     evidence_dir = Path(evidence_dir)
     native_binding = None
     runtime_path = evidence_dir / "flow-unit-runtime.json"
     if runtime_file is not None and Path(runtime_file).resolve() != runtime_path.resolve():
-        return {"error": "the scoped runtime must belong to the review's host", "code": "loop_binding"}
+        return refused("the scoped runtime must belong to the review's host", code="loop_binding")
     observed_loop = None
     if record_only and gate_id:
-        return {"error": "an independent observation cannot apply a gate verdict"}
+        return refused("an independent observation cannot apply a gate verdict")
     from loop_workflow import _payload, review_binding
     try:
         units = _payload(runtime_path)["flow_units"]
@@ -974,7 +972,7 @@ def write_review_record(
             observed_loop = {"unit": subject["flow_unit_id"], "attempt": len(subject.get("gate_history", [])),
                              "cas_version": subject["loop_state"].get("cas_version")}
     except (ValueError, OSError) as exc:
-        return {"error": str(exc), "code": "loop_binding"}
+        return refused_exc(exc, code="loop_binding")
     # FIX-314 key-face resolution: the record key is (task, round, reviewer).
     # The canonical name stays the FIRST reviewer's slot — backward
     # compatible with every pre-FIX-314 record (a reviewer-less legacy file
@@ -989,9 +987,8 @@ def write_review_record(
     if reviewer:
         reviewer_slug = _reviewer_slug(reviewer)
         if not reviewer_slug:
-            return {"error": (
-                "reviewer does not normalize to a filename-safe slug "
-                "(ASCII alnum runs joined by dashes): {0!r}".format(reviewer))}
+            return refused("reviewer does not normalize to a filename-safe slug "
+                "(ASCII alnum runs joined by dashes): {0!r}".format(reviewer))
         if review_file.exists():
             try:
                 owner = _read_record_reviewer(review_file)
@@ -1000,9 +997,8 @@ def write_review_record(
                 # non-UTF-8 record (the Windows GBK/ANSI mojibake family)
                 # must fail closed to the same error dict — review-FIX-314-
                 # CODE-R0 P1-1 — never escape as a raw traceback.
-                return {"error": (
-                    "cannot read existing review record to resolve the "
-                    "(task, round, reviewer) key: {0}".format(exc))}
+                return refused("cannot read existing review record to resolve the "
+                    "(task, round, reviewer) key: {0}".format(exc))
             if owner != str(reviewer).strip():
                 review_file = evidence_dir / (
                     "review-{0}-R{1}-{2}.md".format(
@@ -1022,21 +1018,19 @@ def write_review_record(
     # with an audit trail.
     file_preexisted = review_file.exists()
     if file_preexisted and not force:
-        return {"error": (
-            "review record already exists: {0} — refusing to overwrite "
+        return refused("review record already exists: {0} — refusing to overwrite "
             "(FIX-289⑤ task+round+reviewer record guard; historical "
             "backfill data is protected). To replace it deliberately, "
             "re-run with force=True: the previous record is backed up "
             "and the overwrite is marked in the new record.".format(
-                review_file))}
+                review_file))
 
     # ── FEAT-094 step 1 — 提交报告: read the report + pin its bytes ──
     report_face = _resolve_report_face(report_path, root)
     if report_face is None:
-        return {"error": (
-            "report not readable: {0} — FEAT-094 trust chain requires the "
+        return refused("report not readable: {0} — FEAT-094 trust chain requires the "
             "reviewed report's bytes (sha256 pin); no report, no record "
-            "(fail-closed)".format(report_path))}
+            "(fail-closed)".format(report_path))
     report_resolved, report_bytes, report_text = report_face
     report_sha256 = hashlib.sha256(report_bytes).hexdigest()
 
@@ -1044,13 +1038,13 @@ def write_review_record(
     if bind_tree is not None:
         if (not re.fullmatch(_GIT_OID, bind_tree) or _git_output(repo_root, "cat-file", "-t", bind_tree) != "tree"
                 or not re.search(r"(?<![0-9a-f])" + re.escape(bind_tree) + r"(?![0-9a-f])", report_text)):
-            return {"error": "the review report must identify the existing immutable candidate tree", "code": "tree_binding"}
+            return refused("the review report must identify the existing immutable candidate tree", code="tree_binding")
     try:
         binding = _snapshot_binding(repo_root, bind_files, bind_tree)
         if bind_tree is not None:
             binding["tree"] = bind_tree
     except ValueError as exc:
-        return {"error": str(exc), "code": "tree_binding"}
+        return refused_exc(exc, code="tree_binding")
 
     # review_binding may activate a newly eligible dormant unit and append its event.
     if not record_only and (unit_id or gate_id or assigned):
@@ -1066,42 +1060,38 @@ def write_review_record(
             if force:
                 raise ValueError("a consumed gate review is immutable; use a new review round")
         except (ValueError, OSError) as exc:
-            return {"error": str(exc), "code": "loop_binding"}
+            return refused_exc(exc, code="loop_binding")
 
     # ── FEAT-094 step 2 — 验证结构与修订: conflict check + snapshot ──
     report_verdicts = _report_verdict_tokens(report_text)
     if native_binding and result_norm in ("APPROVED", "APPROVED_WITH_NOTES") and report_verdicts != {result_norm}:
-        return {"error": "a scoped approval requires the review report's unambiguous verdict", "code": "review_verdict"}
+        return refused("a scoped approval requires the review report's unambiguous verdict", code="review_verdict")
     if native_binding and native_binding.get("release_version"):
         version = re.escape(native_binding["release_version"])
         if not re.search(r"(?<![0-9.])" + version + r"(?![0-9]|\.[0-9])", report_text):
-            return {"error": "the release report must identify the reviewed candidate version", "code": "release_version"}
+            return refused("the release report must identify the reviewed candidate version", code="release_version")
     if (report_verdicts
             and result_norm not in _CONFLICT_EXEMPT_RESULTS
             and result_norm not in report_verdicts):
-        return {
-            "error": (
-                "CONFLICT: report {0} clearly carries verdict token(s) "
+        return refused("CONFLICT: report {0} clearly carries verdict token(s) "
                 "{1} but the claimed result is {2} — refused (FEAT-094 ③ "
                 "禁乐观者胜出: report/machine-record divergence is never "
                 "auto-resolved). Disposition (manual): align the two (fix "
                 "the report's conclusion or the --result claim) and re-run; "
                 "a supervisor escalation may instead record BLOCKED / "
                 "ABORTED / UNKNOWN without a matching token".format(
-                    report_path, sorted(report_verdicts), result_norm)),
-            "code": "conflict_report_vs_record",
-            "conflict": {"report_verdicts": sorted(report_verdicts),
-                         "claimed": result_norm},
-        }
+                    report_path, sorted(report_verdicts), result_norm),
+                code="conflict_report_vs_record",
+                conflict={"report_verdicts": sorted(report_verdicts),
+                          "claimed": result_norm})
     if result_norm == "APPROVED_WITH_NOTES":
         fields = _conflicting_blocker_fields(report_text)
         if fields:
-            return {
-                "error": "CONFLICT: report {0} declares {1}; {2} requires zero "
-                         "unresolved blockers".format(report_path, fields, result_norm),
-                "code": "conflict_report_vs_record",
-                "conflict": {"report_fields": fields, "claimed": result_norm},
-            }
+            return refused(
+                "CONFLICT: report {0} declares {1}; {2} requires zero "
+                "unresolved blockers".format(report_path, fields, result_norm),
+                code="conflict_report_vs_record",
+                conflict={"report_fields": fields, "claimed": result_norm})
     evidence_dir.mkdir(parents=True, exist_ok=True)
 
     # ── FEAT-094 steps 3+4 — the atomic ledger core (登记发现 event +
@@ -1114,14 +1104,9 @@ def write_review_record(
             report_path=report_path, report_sha256=report_sha256,
             binding=binding, scope_norm=scope_norm, native_binding=native_binding, observed_loop=observed_loop)
     except Exception as exc:  # LedgerError family — structured, never raise
-        return {
-            "error": (
-                "authority ledger refused the review transaction — the "
+        return refused("authority ledger refused the review transaction — the "
                 "five-step transaction is refused wholesale (nothing "
-                "written; FEAT-094 fail-closed): {0}".format(exc)),
-            "code": "ledger_refused",
-            "ledger_detail": str(exc),
-        }
+                "written; FEAT-094 fail-closed): {0}".format(exc), code="ledger_refused", ledger_detail=str(exc))
 
     # ── FEAT-094 step 3 (file faces) + step 5 (状态) ──
     force_note = None
@@ -1133,16 +1118,11 @@ def write_review_record(
             # backup read — a non-UTF-8 record fails closed to the error
             # dict, not to a raw UnicodeDecodeError. The ledger transaction
             # already committed — disclosed via ledger_face.
-            return {
-                "error": (
-                    "cannot read existing review record for backup: {0} "
+            return refused("cannot read existing review record for backup: {0} "
                     "(ledger transaction {1} already committed — the "
                     "review events are durable, re-run with force after "
                     "repairing the record encoding)".format(
-                        exc, ledger_face.get("transaction_id"))),
-                "code": "backup_unreadable",
-                "ledger": ledger_face,
-            }
+                        exc, ledger_face.get("transaction_id")), code="backup_unreadable", ledger=ledger_face)
         backup_name = "{0}.pre-{1}.md".format(
             review_file.name[: -len(".md")],
             datetime.now().strftime("%Y%m%dT%H%M%S%f"))
@@ -1150,13 +1130,9 @@ def write_review_record(
             (evidence_dir / backup_name).write_text(
                 previous_text, encoding="utf-8")
         except OSError as exc:
-            return {
-                "error": "cannot write overwrite backup: {0} (ledger "
+            return refused("cannot write overwrite backup: {0} (ledger "
                          "transaction {1} already committed)".format(
-                             exc, ledger_face.get("transaction_id")),
-                "code": "backup_unwritable",
-                "ledger": ledger_face,
-            }
+                             exc, ledger_face.get("transaction_id")), code="backup_unwritable", ledger=ledger_face)
         force_note = backup_name
 
     trust_fields = [
@@ -1183,16 +1159,12 @@ def write_review_record(
     try:
         review_file.write_text(review_text, encoding="utf-8")
     except OSError as exc:
-        return {
-            "error": "cannot write review file: {0} (ledger transaction "
+        return refused("cannot write review file: {0} (ledger transaction "
                      "{1} already committed — the review events are "
                      "durable; re-running this command converges: the "
                      "obligation is already_open so no duplicate "
                      "registers)".format(
-                         exc, ledger_face.get("transaction_id")),
-            "code": "review_file_unwritable",
-            "ledger": ledger_face,
-        }
+                         exc, ledger_face.get("transaction_id")), code="review_file_unwritable", ledger=ledger_face)
 
     pins = "report_sha256={0}; commit={1}".format(
         report_sha256[:12],
@@ -1220,9 +1192,7 @@ def write_review_record(
                 review_file.unlink()
             except OSError:
                 pass
-        return {
-            "error": (
-                "cannot append evidence row: {0} — review file "
+        return refused("cannot append evidence row: {0} — review file "
                 "{1}was removed again (transaction compensated); the "
                 "ledger transaction {2} already committed (durable, "
                 "disclosed — re-run to converge)".format(
@@ -1230,10 +1200,7 @@ def write_review_record(
                     "" if not file_preexisted else
                     "kept (force overwrite; previous record preserved at "
                     "{0}) ".format(force_note),
-                    ledger_face.get("transaction_id"))),
-            "code": "evidence_row_unwritable",
-            "ledger": ledger_face,
-        }
+                    ledger_face.get("transaction_id")), code="evidence_row_unwritable", ledger=ledger_face)
 
     wiring = {"wired": False, "decision": "recorded", "reason": "independent or interrupted observation"}
     if native_binding and not record_only and result_norm not in ("ABORTED", "UNKNOWN"):
@@ -1241,8 +1208,8 @@ def write_review_record(
         try:
             wiring = gate_review(root or evidence_dir.parent, native_binding["unit"], native_binding["gate"], review_id)
         except (ValueError, OSError) as exc:
-            return {"error": str(exc), "review_id": review_id, "review_file": str(review_file),
-                    "code": "loop_gate_pending", "evidence_row_written": True}
+            return refused(str(exc), code="loop_gate_pending", review_id=review_id,
+                           review_file=str(review_file), evidence_row_written=True)
 
     summary = {
         "review_id": review_id,
@@ -1312,6 +1279,8 @@ def cmd_review_record(args, *, host_root):
         root=host_root,
         require_loop=True, record_only=getattr(args, "record_only", False),
     )
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    from cli_diagnostics import with_command_remedy
+    print(json.dumps(with_command_remedy("review-record", summary),
+                     ensure_ascii=False, indent=2))
     if summary.get("error"):
         sys.exit(2)

@@ -72,12 +72,20 @@ def cmd_gate_check(args):
     from loop_workflow import gate_review
     from resolve_entry import current_host_root
     if not getattr(args, "unit", None) or not getattr(args, "review", None):
-        print("gate-check requires --unit and --review from this unit and iteration", file=sys.stderr)
+        from cli_diagnostics import COMMAND_REMEDIES, refused_exc, render_text
+        render_text(
+            refused_exc(
+                ValueError(
+                    "gate-check requires --unit and --review from this unit and iteration"),
+                remedy=COMMAND_REMEDIES["gate-check"]),
+            program="gate-check")
         sys.exit(2)
     try:
         outcome = gate_review(current_host_root(), args.unit, args.gate_id.upper(), args.review)
     except (ValueError, OSError) as exc:
-        print(f"gate-check: {exc}", file=sys.stderr)
+        from cli_diagnostics import COMMAND_REMEDIES, refused_exc, render_text
+        render_text(refused_exc(exc, remedy=COMMAND_REMEDIES["gate-check"]),
+                    program="gate-check")
         sys.exit(2)
     print(json.dumps(outcome, ensure_ascii=False, indent=2))
     if outcome.get("decision") in ("escalate", "iterate") and getattr(args, "fail_on_blocked", False):

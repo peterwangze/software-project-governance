@@ -1,6 +1,7 @@
 """Build the governance CLI argument schema in public help order."""
 
 import argparse
+import functools
 import sys
 
 from resolve_entry import extract_project_root_arg as _extract_project_root_arg
@@ -337,6 +338,52 @@ def register_host_tools(subparsers, root, runtime_platforms):
     )
 
 
+#: The command key main parsed for THIS invocation.  Recorded after
+#: argparse so option values never masquerade as a command key (a global
+#: option value could equal one); read by the refusal boundary for the
+#: per-family exit ladder.
+_DISPATCH_COMMAND = None
+
+
+def _record_dispatch_command(command):
+    """Remember the parsed command key for the composition-root boundary."""
+    global _DISPATCH_COMMAND
+    _DISPATCH_COMMAND = command
+    return command
+
+
+def _dispatch_command():
+    """The parsed command key of the current dispatch (None before parse)."""
+    return _DISPATCH_COMMAND
+
+
+def _refusal_boundary(fn):
+    """Render a ``Refusal`` that escapes every command's own exit.
+
+    ``main``'s final dispatch statement is a frozen shape
+    (``cli_registration._has_dispatch`` reads it to prove the command
+    wiring), so the composition-root boundary wraps ``main`` instead of
+    enclosing the dispatch call.  Only ``Refusal`` is caught: every other
+    exception keeps today's traceback + exit 1.  The diagnostics module is
+    imported on the exception path only — the cold-start import budget
+    (RISK-039 R6) must not grow for the happy path.
+    """
+
+    @functools.wraps(fn)
+    def guarded(argv=None):
+        try:
+            return fn(argv)
+        except Exception as exc:
+            from cli_diagnostics import Refusal, exit_code_for, refused_exc, render_text
+            if not isinstance(exc, Refusal):
+                raise
+            render_text(refused_exc(exc))
+            sys.exit(exit_code_for(_dispatch_command(), exc.code))
+
+    return guarded
+
+
+@_refusal_boundary
 def main(argv=None):
     from workflow_project_roots import _apply_project_root_override
     import workflow_project_roots as paths
@@ -345,11 +392,13 @@ def main(argv=None):
     try:
         explicit_project_root, parser_argv = _extract_project_root_arg(raw_argv)
     except ValueError as exc:
-        print(f"verify_workflow: error: {exc}", file=sys.stderr)
+        from cli_diagnostics import refused_exc, render_text
+        render_text(refused_exc(exc))
         sys.exit(2)
 
     parser, _ = build_runtime_parser(parser_argv)
     args = parser.parse_args(parser_argv)
+    _record_dispatch_command(getattr(args, "command", None))
     if args.project_root and explicit_project_root is None:
         explicit_project_root = args.project_root
     args.project_root = explicit_project_root

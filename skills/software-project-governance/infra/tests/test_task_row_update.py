@@ -27,6 +27,7 @@ Run:
 """
 
 import contextlib
+import hashlib
 import importlib
 import io
 import json
@@ -847,6 +848,153 @@ class CliSurfaceTests(_WriterFixture):
         payload = json.loads(raw_stream.getvalue().decode("utf-8"))
         self.assertTrue(payload["would_execute"])
         self.assertIn("review", payload["preview"]["row_after"])
+
+
+class InspectEnvelopeTests(_WriterFixture):
+    """S1a A.2: inspect failures carry the shared refusal envelope, exit 3.
+
+    The report keeps every pre-existing key and its exact ``error`` text;
+    the three failure branches add ``code``/``disposition``/``cause``/
+    ``remedy``/``details`` and never touch the success report.
+    """
+
+    REMEDY = ("按 `cause` 修正目标文件或任务编号后重试；`inspect` 只读，"
+              "可原样重跑")
+
+    def _inspect(self, task="FEAT-999"):
+        return self.run_cli(
+            "--task", task, "--inspect", "--file", str(self.target))
+
+    def _assert_envelope(self, payload, code, cause, cause_key=None):
+        self.assertEqual(payload["code"], code)
+        self.assertEqual(payload["disposition"], "validation")
+        self.assertEqual(payload["cause"], cause)
+        self.assertEqual(payload["remedy"], self.REMEDY)
+        expected = {} if cause_key is None else {"cause_key": cause_key}
+        self.assertEqual(payload["details"], expected)
+        self.assertEqual(payload["mode"], "inspect")
+        self.assertFalse(payload["found"])
+
+    def test_missing_target(self):
+        code, payload, _raw = self._inspect()
+        self.assertEqual(code, tru.ExitCode.VALIDATION)
+        expected = "target file not found: {0}".format(self.target)
+        self.assertEqual(payload["error"], expected)
+        self._assert_envelope(
+            payload, "schema_violation", expected,
+            cause_key="target_not_found")
+
+    def test_unreadable_target(self):
+        self.target.write_bytes(b"\xff\xfe\x00not utf-8")
+        code, payload, _raw = self._inspect()
+        self.assertEqual(code, tru.ExitCode.VALIDATION)
+        self.assertTrue(
+            payload["error"].startswith(
+                "target unreadable (UnicodeDecodeError): "),
+            payload["error"])
+        self._assert_envelope(
+            payload, "schema_violation", payload["error"],
+            cause_key="target_unreadable")
+
+    def test_missing_task_row(self):
+        text = self.write_table(_table(_ROW_FEAT049))
+        try:
+            tru.locate_task_row(text, "FEAT-999")
+        except ValueError as exc:
+            expected = str(exc)
+        code, payload, _raw = self._inspect()
+        self.assertEqual(code, tru.ExitCode.VALIDATION)
+        self.assertEqual(payload["error"], expected)
+        self._assert_envelope(
+            payload, "cross_record_violation", expected)
+
+    def test_success_report_is_exactly_unchanged(self):
+        text = self.write_table(_table(_ROW_FEAT051_DEV))
+        report = tru.inspect_target(target=self.target, task_id="FEAT-051")
+        row_line = tru.locate_task_row(text, "FEAT-051")[1]
+        self.assertEqual(report, {
+            "mode": "inspect",
+            "target_file": str(self.target),
+            "task_id": "FEAT-051",
+            "found": True,
+            "observed_revision": tru.revision_of(text),
+            "state": "dev",
+            "row_sha256": hashlib.sha256(
+                row_line.encode("utf-8")).hexdigest(),
+            "receipts_on_record": 0,
+        })
+
+
+class RefsRefusalEnvelopeTests(_WriterFixture):
+    """R4 §2.14 item 4: a ``--refs`` parse failure carries the envelope.
+
+    The hand-built ``mode: result`` refusal keeps its ``result`` face
+    byte-for-byte and gains the five envelope members at the top level
+    (the same layer as ``--inspect``'s failure report); exit 3 unchanged.
+    """
+
+    REMEDY = "按 `cause` 修正 `--refs` 的写法后重试"
+
+    def _bad_refs(self, value):
+        return self.run_cli("--task", "FIX-1", "--refs", value)
+
+    def test_malformed_refs_pair(self):
+        code, payload, _raw = self._bad_refs("not-a-kv-pair")
+        self.assertEqual(code, tru.ExitCode.VALIDATION)
+        detail = payload["result"]["detail"]
+        self.assertIn("expected 'kind=value'", detail)
+        self.assertEqual(set(payload["result"]),
+                         {"operation_id", "code", "detail"})
+        self.assertIsNone(payload["result"]["operation_id"])
+        self.assertEqual(payload["result"]["code"], "schema_violation")
+        self.assertEqual(payload["mode"], "result")
+        self.assertEqual(payload["error"], detail)
+        self.assertEqual(payload["code"], "schema_violation")
+        self.assertEqual(payload["disposition"], "validation")
+        self.assertEqual(payload["cause"], detail)
+        self.assertEqual(payload["remedy"], self.REMEDY)
+        self.assertEqual(payload["details"], {"cause_key": "refs_invalid"})
+
+    def test_unknown_refs_kind(self):
+        code, payload, _raw = self._bad_refs("bogus_kind=value")
+        self.assertEqual(code, tru.ExitCode.VALIDATION)
+        detail = payload["result"]["detail"]
+        self.assertIn("bogus_kind", detail)
+        self.assertEqual(payload["error"], detail)
+        self.assertEqual(payload["code"], "schema_violation")
+        self.assertEqual(payload["disposition"], "validation")
+        self.assertEqual(payload["cause"], detail)
+        self.assertEqual(payload["remedy"], self.REMEDY)
+        self.assertEqual(payload["details"], {"cause_key": "refs_invalid"})
+
+    def test_malformed_operation_id_same_shape(self):
+        """The census's other two hand-built ``mode: result`` refusals
+        (refresh-suffix and dry-run) share this shape and get the same
+        envelope, with the operation-id cause_key/remedy."""
+        self.write_table(_table(_ROW_FEAT051_DEV))
+        invocations = (
+            ["--task", "FEAT-051", "--reason", "r",
+             "--file", str(self.target), "--operation-id", "bad",
+             "--refresh-suffix"],
+            ["--task", "FEAT-051", "--from", "dev", "--to", "review",
+             "--reason", "r", "--file", str(self.target),
+             "--operation-id", "bad", "--dry-run"],
+        )
+        for argv in invocations:
+            with self.subTest(mode=argv[-1]):
+                code, payload, _raw = self.run_cli(*argv)
+                self.assertEqual(code, tru.ExitCode.VALIDATION)
+                detail = payload["result"]["detail"]
+                self.assertIn("malformed operation id refused", detail)
+                self.assertEqual(payload["error"], detail)
+                self.assertEqual(payload["code"], "schema_violation")
+                self.assertEqual(payload["disposition"], "validation")
+                self.assertEqual(payload["cause"], detail)
+                self.assertEqual(
+                    payload["remedy"],
+                    "按 `cause` 修正 `--operation-id` 的写法后重试")
+                self.assertEqual(payload["details"],
+                                 {"cause_key": "operation_id_invalid"})
 
 
 class EngineDispatchFaceTests(_WriterFixture):

@@ -67,11 +67,19 @@ def write_cli_json(payload, *, indent=None):
 
 
 def cmd_loop(args, *, host_root, write_json):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    from cli_diagnostics import COMMAND_REMEDIES, refused_exc
     from loop_workflow import run
     try:
         result = run(host_root, args)
     except (OSError, ValueError) as exc:
-        write_json({"error": str(exc)})
+        # Expected refusals keep the loop family's "refusal → 2" ladder;
+        # the payload is the shared envelope (§K1), tracebacks stay for
+        # the exceptions that never reach this boundary.
+        write_json(refused_exc(exc, remedy=COMMAND_REMEDIES["loop"]))
         sys.exit(2)
     write_json(result, indent=2)
     if result.get("state") == "invalid" or (args.action in ("verify", "accept") and result["decision"] in ("iterate", "escalate")):

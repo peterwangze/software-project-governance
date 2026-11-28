@@ -1821,6 +1821,11 @@ def _validation_result(
 # ── Observation surface (the CAS expectation source) ────────────────────────
 
 
+#: S1a A.2: the one remedy for every inspect failure (read-only, re-runnable).
+_INSPECT_REMEDY = ("按 `cause` 修正目标文件或任务编号后重试；"
+                   "`inspect` 只读，可原样重跑")
+
+
 def inspect_target(
     *,
     target: Path,
@@ -1833,6 +1838,8 @@ def inspect_target(
     CAS.  Reads nothing but the target and (for context) the receipt count;
     writes nothing, locks nothing.
     """
+    # Function-local import: the cold-start import budget is at its cap.
+    from cli_diagnostics import refused
     ledger_path = ledger if ledger is not None else _ledger_path_for(target)
     report: Dict[str, Any] = {
         "mode": "inspect",
@@ -1844,17 +1851,23 @@ def inspect_target(
     try:
         text = _read_file_text(target)
     except FileNotFoundError:
-        report["error"] = "target file not found: {0}".format(target)
+        report.update(refused(
+            "target file not found: {0}".format(target),
+            code="schema_violation", cause_key="target_not_found",
+            remedy=_INSPECT_REMEDY))
         return report
     except (OSError, UnicodeDecodeError) as exc:
-        report["error"] = "target unreadable ({0}): {1}".format(
-            type(exc).__name__, exc)
+        report.update(refused(
+            "target unreadable ({0}): {1}".format(type(exc).__name__, exc),
+            code="schema_violation", cause_key="target_unreadable",
+            remedy=_INSPECT_REMEDY))
         return report
     report["observed_revision"] = revision_of(text)
     try:
         _, row_line = locate_task_row(text, task_id)
     except ValueError as exc:
-        report["error"] = str(exc)
+        report.update(refused(str(exc), code="cross_record_violation",
+                              remedy=_INSPECT_REMEDY))
         return report
     report["found"] = True
     report["state"] = detect_row_state(row_line)
@@ -2276,6 +2289,25 @@ def _build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _result_refusal(message, *, cause_key, remedy):
+    """A hand-built ``mode: result`` refusal with the shared envelope.
+
+    The ``result`` face keeps its exact three keys (``operation_id``,
+    ``code``, ``detail``); the envelope members sit at the top level, the
+    same layer as ``--inspect``'s failure report (R4 §2.14).  ``refused``
+    is imported in-function (the cold-start import budget is at its cap).
+    """
+    from cli_diagnostics import refused
+    payload = {
+        "mode": "result",
+        "result": {"operation_id": None, "code": "schema_violation",
+                   "detail": str(message)},
+    }
+    payload.update(refused(str(message), code="schema_violation",
+                           cause_key=cause_key, remedy=remedy))
+    return payload
+
+
 def _execute(args: argparse.Namespace,
              parser: argparse.ArgumentParser) -> int:
     """Shared executor behind ``main`` and the engine dispatch face.
@@ -2300,11 +2332,9 @@ def _execute(args: argparse.Namespace,
     try:
         refs = _parse_refs(args.refs)
     except ValueError as exc:
-        payload = {
-            "mode": "result",
-            "result": {"operation_id": None, "code": "schema_violation",
-                       "detail": str(exc)},
-        }
+        payload = _result_refusal(
+            str(exc), cause_key="refs_invalid",
+            remedy="按 `cause` 修正 `--refs` 的写法后重试")
         _emit(payload, args.json)
         return ExitCode.VALIDATION
 
@@ -2332,12 +2362,13 @@ def _execute(args: argparse.Namespace,
             try:
                 require_operation_id("operation_id", args.operation_id)
             except ValueError as exc:
-                _emit({"mode": "result", "result": {
-                    "operation_id": None, "code": "schema_violation",
-                    "detail": "malformed operation id refused (pass "
-                              "--operation-id as 'op-' + 32 hex, or omit "
-                              "it to mint one): {0}".format(exc),
-                }}, args.json)
+                _emit(_result_refusal(
+                    "malformed operation id refused (pass --operation-id "
+                    "as 'op-' + 32 hex, or omit it to mint one): {0}".format(
+                        exc),
+                    cause_key="operation_id_invalid",
+                    remedy="按 `cause` 修正 `--operation-id` 的写法后重试"),
+                    args.json)
                 return ExitCode.VALIDATION
         operation_id = args.operation_id or new_operation_id()
         if args.dry_run:
@@ -2398,12 +2429,13 @@ def _execute(args: argparse.Namespace,
             try:
                 require_operation_id("operation_id", args.operation_id)
             except ValueError as exc:
-                _emit({"mode": "result", "result": {
-                    "operation_id": None, "code": "schema_violation",
-                    "detail": "malformed operation id refused (pass "
-                              "--operation-id as 'op-' + 32 hex, or omit "
-                              "it to mint one): {0}".format(exc),
-                }}, args.json)
+                _emit(_result_refusal(
+                    "malformed operation id refused (pass --operation-id "
+                    "as 'op-' + 32 hex, or omit it to mint one): {0}".format(
+                        exc),
+                    cause_key="operation_id_invalid",
+                    remedy="按 `cause` 修正 `--operation-id` 的写法后重试"),
+                    args.json)
                 return ExitCode.VALIDATION
         operation_id = args.operation_id or new_operation_id()
         payload = _dry_run(

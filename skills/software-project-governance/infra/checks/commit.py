@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 from typing import Optional
 
+from cli_diagnostics import refused
 from release.context import RepositoryContext, run_git
 from release.git_facts import tag_facts, validate_remote_name
 from release.model import CheckResult
@@ -117,11 +118,11 @@ def check_commit_task_references(limit=20, *, product_root):
             errors="replace",
         )
         if result.returncode != 0:
-            return {"error": f"git log failed: {result.stderr}", "commits": [], "issues": []}
+            return refused(f"git log failed: {result.stderr}", commits=[], issues=[])
     except FileNotFoundError:
-        return {"error": "git command not found", "commits": [], "issues": []}
+        return refused("git command not found", commits=[], issues=[])
     except Exception as e:
-        return {"error": str(e), "commits": [], "issues": []}
+        return refused(str(e), commits=[], issues=[])
 
     commits = []
     issues = []
@@ -131,7 +132,7 @@ def check_commit_task_references(limit=20, *, product_root):
     revert_subject_pattern = re.compile(r'^Revert "([^"]*)"')
 
     if not result.stdout:
-        return {"error": "git log returned empty output", "commits": [], "issues": []}
+        return refused("git log returned empty output", commits=[], issues=[])
 
     for line in result.stdout.strip().split("\n"):
         if not line:
@@ -263,14 +264,14 @@ def check_commit_scope(limit=20, *, product_root):
             errors="replace",
         )
         if result.returncode != 0:
-            return {"error": f"git log failed: {result.stderr}", "issues": []}
+            return refused(f"git log failed: {result.stderr}", issues=[])
     except FileNotFoundError:
-        return {"error": "git command not found", "issues": []}
+        return refused("git command not found", issues=[])
     except Exception as e:
-        return {"error": str(e), "issues": []}
+        return refused(str(e), issues=[])
 
     if not result.stdout:
-        return {"error": "git log returned empty output", "issues": []}
+        return refused("git log returned empty output", issues=[])
 
     issues = []
     duo_commits = []        # commits with "also"/"顺带"/"顺便"

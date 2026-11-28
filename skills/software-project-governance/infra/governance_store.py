@@ -2601,6 +2601,23 @@ def _emit(payload) -> int:
     canonical per-family table lives at the verify_workflow.py dispatch
     comment) — differences stay DOCUMENTED, not silently unified.
     """
+    if payload.get("error"):
+        # REL-108 S1a: this family's refusal shape keeps its boolean
+        # ``error`` flag and ``detail`` string (re-typing ``error`` would
+        # break every structured caller); the shared envelope members are
+        # added from ONE table so the refusal still carries code + remedy.
+        # A payload the table cannot describe (variable/unregistered code)
+        # must NOT turn one refusal into a traceback: fall back to the
+        # original output and keep the family's exit code.
+        try:
+            from cli_diagnostics import GOVERNANCE_STORE_REMEDY, envelope_fields
+            message = payload.get("detail") or payload.get("error")
+            for key, value in envelope_fields(
+                    payload.get("code") or "command_refused", message,
+                    remedy=GOVERNANCE_STORE_REMEDY).items():
+                payload.setdefault(key, value)
+        except Exception:
+            pass
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     if payload.get("error"):
         return 3 if payload.get("disposition") == "retryable" else 2

@@ -1,5 +1,8 @@
 """Evaluate individual gate definitions against the current project evidence."""
+
 import re
+
+from cli_diagnostics import refused
 
 
 def _check_file_exists(relative_path, label, *, product_root):
@@ -464,11 +467,11 @@ def auto_judge_gate(gate_id, unit_id=None, *, parse_gate_detail, load_lifecycle_
 
     detail = parse_gate_detail(gate_id)
     if not detail:
-        return {"error": f"Gate {gate_id} not found", "items": []}
+        return refused(f"Gate {gate_id} not found", items=[])
 
     registry, registry_issues = load_lifecycle_registry()
     if registry_issues or not isinstance(registry, dict):
-        return {"error": f"Lifecycle registry unavailable for {gate_id}", "items": []}
+        return refused(f"Lifecycle registry unavailable for {gate_id}", items=[])
     registry_contract_issues = validate_registry(registry)
     if registry_contract_issues:
         detail_text = "; ".join(registry_contract_issues[:3])
@@ -493,7 +496,7 @@ def auto_judge_gate(gate_id, unit_id=None, *, parse_gate_detail, load_lifecycle_
         None,
     )
     if not gate_entry:
-        return {"error": f"Gate {gate_id} not found in execution registry", "items": []}
+        return refused(f"Gate {gate_id} not found in execution registry", items=[])
 
     # ── Execute auto-judgment ──
     items = []

@@ -2535,11 +2535,15 @@ def write_recommendation_snapshot(task_id, report, evidence_path):
     ``evidence_path`` is REQUIRED here (the engine alias supplies the
     rebinding-aware EVIDENCE_PATH default).
 
-    Returns ``{"row_id", "written": True}`` or ``{"error": ...}`` when the
+    Returns ``{"row_id", "written": True}`` or the refusal envelope when the
     task id is malformed (nothing is written in that case).
     """
+    # Function-local peer import: this writer is one of the documented
+    # orchestration-layer I/O exceptions, so the module-level purity
+    # contract (stdlib only) stays intact.
+    from cli_diagnostics import refused
     if not _ID_CELL_RE.match(str(task_id or "")):
-        return {"error": "task id must match PREFIX-NNN (e.g. FIX-262)"}
+        return refused("task id must match PREFIX-NNN (e.g. FIX-262)")
     path = Path(evidence_path)
     row = recommendation_snapshot_row_text(
         task_id, report, date.today().isoformat())
@@ -2547,7 +2551,7 @@ def write_recommendation_snapshot(task_id, report, evidence_path):
         with path.open("a", encoding="utf-8") as fh:
             fh.write("\n" + row)
     except OSError as exc:
-        return {"error": "cannot append recommendation snapshot row: {0}".format(exc)}
+        return refused("cannot append recommendation snapshot row: {0}".format(exc))
     return {"row_id": "RECO-{0}".format(task_id), "written": True}
 
 

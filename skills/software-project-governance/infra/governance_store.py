@@ -754,19 +754,38 @@ def _hot_id_numbers(text: str, prefix: str):
 
 
 def _next_row_id(governance_dir: Path, text: str, prefix: str):
-    """max(hot) + 1 with a hot∪archive collision refusal (Check 13 caliber:
-    appending max+1 can only shrink existing gaps, never create one, and a
-    collision with an archived id is refused instead of duplicated)."""
+    """max(hot) + 1; refuse when the candidate number is already carried by
+    a hot record row or by an archived record (Check 13 caliber: appending
+    max+1 can only shrink existing gaps, never create one, and an id that
+    already has a record is refused instead of duplicated).
+
+    The hot side is judged ROW-ANCHORED, the same caliber as
+    :func:`_hot_id_numbers`: only a line whose record key is ``PREFIX<n>``
+    counts.  A mention of the next id inside another row's body (a forward
+    reference) is prose, not a record — the SQLite unique-key caliber:
+    uniqueness is judged on the row's key value, not on the characters
+    present anywhere in the file.  The archive side keeps its
+    word-boundary scan (archive files are prose-shaped, not row-shaped).
+
+    Under a real scan the hot leg is unreachable: the candidate is
+    max(hot)+1, so it can never already be a hot row number.  It is kept
+    as an independent check that does not lean on the numbering arithmetic
+    (the max() and the regex agreeing on the same row set), not as a
+    reachable production path.
+    """
     numbers = _hot_id_numbers(text, prefix)
     next_number = (max(numbers) + 1) if numbers else 1
     candidate = f"{prefix}{next_number}"
+    candidate_row = re.compile(
+        r"^\s*\|?\s*" + re.escape(candidate) + r"\b", re.M)
     if next_number in _scan_archive_ids(governance_dir, prefix) \
-            or candidate in text:
+            or candidate_row.search(text) is not None:
         _refuse({
             "code": "cross_record_violation",
             "detail": f"next id {candidate} collides with an existing "
-                      f"record (hot text or archive) — ID continuity would "
-                      f"break; resolve the collision manually",
+                      f"record (a hot record row or the archive) — ID "
+                      f"continuity would break; resolve the collision "
+                      f"manually",
         })
     return candidate
 

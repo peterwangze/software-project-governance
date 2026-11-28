@@ -113,6 +113,19 @@ def _write_bytes(path: Path, text: str) -> None:
     path.write_bytes(text.encode("utf-8"))
 
 
+def _seed_decision_log_with_forward_ref(gov):
+    """Reshape the fixture's decision log to one DEC-1 record whose body
+    mentions DEC-2 (the 2026-11-28 wedge shape: a forward reference inside
+    another record's prose)."""
+    target = gov / "decision-log.md"
+    row = gs._build_decision_row(
+        dec_id="DEC-1", date_str="2026-11-28", decider="Coordinator",
+        content="暂行采纳另记 DEC-2，待下一次追加落行。", basis="种子",
+        op_id="op-seed-forward-ref")
+    header = target.read_text(encoding="utf-8").split("| DEC-201")[0]
+    _write_bytes(target, header + row + "\n")
+
+
 def _make_governance_dir(tmp, *, evidence=True, decision=True, locks=True,
                          archive=False):
     gov = tmp / ".governance"
@@ -395,6 +408,49 @@ class EvidenceAppendTests(StoreTestCase):
         payload = _call_evidence(gov2, operation_id=gs.new_operation_id())
         self.assertRefused(payload, "cross_record_violation")
         self.assertEqual((gov2 / "evidence-log.md").read_bytes(), before)
+
+    def test_forward_ref_in_other_row_body_does_not_block_next_id(self):
+        # FIX-576: a mention of the next id inside another record's body is
+        # prose, not a record — the hot collision check is row-anchored.
+        gov = _make_governance_dir(self.tmp / "fwd-evd", archive=False)
+        target = gov / "evidence-log.md"
+        seed, _ = gs._build_evidence_row(
+            evd_id="EVD-1", task_id="FEAT-046", evd_type="产品代码",
+            description=DESCRIPTION, basis=BASIS + " 另记 EVD-2，待落行。",
+            artifacts="test_governance_store.py", actor="tester",
+            date_str="2026-11-28", gate="G11", conclusion="✅ 完成",
+            refs=[], op_id="op-seed-evd-forward-ref")
+        header = target.read_text(encoding="utf-8").split("| EVD-902")[0]
+        _write_bytes(target, header + seed + "\n")
+        result = _call_evidence(gov, operation_id=gs.new_operation_id())
+        self.assertFalse(result.get("error"), result)
+        self.assertEqual(result["row_id"], "EVD-2")
+        rows = [line for line in
+                target.read_text(encoding="utf-8").split("\n")
+                if line.strip().startswith("| EVD-")]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(rows[-1].strip().startswith("| EVD-2 "))
+
+    def test_dry_run_forward_ref_in_other_row_body_yields_next_id(self):
+        # FIX-576 CR0-01(b): the EVD dry-run path shares _next_row_id with
+        # the real write — the forward reference must yield EVD-2 and write
+        # nothing.
+        gov = _make_governance_dir(self.tmp / "fwd-evd-dry", archive=False)
+        target = gov / "evidence-log.md"
+        seed, _ = gs._build_evidence_row(
+            evd_id="EVD-1", task_id="FEAT-046", evd_type="产品代码",
+            description=DESCRIPTION, basis=BASIS + " 另记 EVD-2，待落行。",
+            artifacts="test_governance_store.py", actor="tester",
+            date_str="2026-11-28", gate="G11", conclusion="✅ 完成",
+            refs=[], op_id="op-seed-evd-forward-ref")
+        header = target.read_text(encoding="utf-8").split("| EVD-902")[0]
+        _write_bytes(target, header + seed + "\n")
+        before = target.read_bytes()
+        payload = _call_evidence(gov, dry_run=True,
+                                 operation_id=gs.new_operation_id())
+        self.assertTrue(payload["dry_run"], payload)
+        self.assertEqual(payload["next_id"], "EVD-2")
+        self.assertEqual(target.read_bytes(), before)
 
     def test_legacy_x415_rows_untouched_after_append(self):
         gov2 = _make_governance_dir(self.tmp / "clean", archive=False)
@@ -825,6 +881,68 @@ class DecisionAppendTests(StoreTestCase):
         except gs.StoreError as exc:
             payload = exc.payload
         self.assertRefused(payload, "cross_record_violation")
+
+    def test_forward_ref_in_other_row_body_does_not_block_next_id(self):
+        # FIX-576: DEC-1's body mentions DEC-2; the next append mints DEC-2
+        # instead of being refused as a collision.
+        gov = _make_governance_dir(self.tmp / "fwd-dec", archive=False)
+        _seed_decision_log_with_forward_ref(gov)
+        result = self.call_decision(governance_dir=gov,
+                                    operation_id=gs.new_operation_id())
+        self.assertFalse(result.get("error"), result)
+        self.assertEqual(result["row_id"], "DEC-2")
+        rows = [line for line in
+                (gov / "decision-log.md").read_text(encoding="utf-8")
+                .split("\n") if line.strip().startswith("| DEC-")]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(rows[-1].strip().startswith("| DEC-2 "))
+
+    def test_dry_run_forward_ref_yields_next_id_and_writes_nothing(self):
+        # dry-run shares _next_row_id with the real write — the same
+        # forward-reference scenario must yield DEC-2 and write nothing.
+        gov = _make_governance_dir(self.tmp / "fwd-dec-dry", archive=False)
+        _seed_decision_log_with_forward_ref(gov)
+        before = (gov / "decision-log.md").read_bytes()
+        payload = self.call_decision(governance_dir=gov, dry_run=True,
+                                     operation_id=gs.new_operation_id())
+        self.assertTrue(payload["dry_run"], payload)
+        self.assertEqual(payload["next_id"], "DEC-2")
+        self.assertEqual((gov / "decision-log.md").read_bytes(), before)
+
+    def test_row_anchored_candidate_row_still_refused(self):
+        # Guard face: max+1 cannot reach an existing row id by construction,
+        # so the mock makes the candidate land on the DEC-2 record row that
+        # is already present — the independent row-anchored check (not the
+        # numbering arithmetic) must refuse instead of duplicating the key.
+        gov = _make_governance_dir(self.tmp / "guard-dec", archive=False)
+        text = ("| DEC-1 | 2026-11-28 | Coordinator | 种子 | 依据 |\n"
+                "| DEC-2 | 2026-11-28 | Coordinator | 已存在的记录行 | 依据 |\n")
+        with mock.patch.object(gs, "_hot_id_numbers", return_value=[1]):
+            with self.assertRaises(gs.StoreError) as caught:
+                gs._next_row_id(gov, text, gs.DEC_ROW_PREFIX)
+        self.assertEqual(caught.exception.payload["code"],
+                         "cross_record_violation")
+
+    def test_candidate_mentioned_in_body_without_row_is_not_a_collision(self):
+        # CR0-01(a): same mock, candidate DEC-2 appears only inside DEC-1's
+        # body — no row starts with DEC-2, so the id is returned.
+        gov = _make_governance_dir(self.tmp / "guard-body", archive=False)
+        text = ("| DEC-1 | 2026-11-28 | Coordinator | 另记 DEC-2 尚未落行"
+                " | 依据 |\n")
+        with mock.patch.object(gs, "_hot_id_numbers", return_value=[1]):
+            self.assertEqual(
+                gs._next_row_id(gov, text, gs.DEC_ROW_PREFIX), "DEC-2")
+
+    def test_candidate_word_boundary_skips_longer_row_ids(self):
+        # CR0-01(a): DEC-20 and DEC-2x rows do not end the DEC-2 token —
+        # dropping the trailing \b would make this refuse.
+        gov = _make_governance_dir(self.tmp / "guard-boundary", archive=False)
+        text = ("| DEC-1 | 2026-11-28 | Coordinator | 种子 | 依据 |\n"
+                "| DEC-20 | 2026-11-28 | Coordinator | 另一条记录 | 依据 |\n"
+                "| DEC-2x | 2026-11-28 | Coordinator | 非数字后缀 | 依据 |\n")
+        with mock.patch.object(gs, "_hot_id_numbers", return_value=[1]):
+            self.assertEqual(
+                gs._next_row_id(gov, text, gs.DEC_ROW_PREFIX), "DEC-2")
 
     def test_raw_pipe_refused(self):
         payload = self.call_decision(content="含 | 管道",

@@ -483,9 +483,12 @@ STATIC_PIN_EXEMPTIONS = {
         # writer-terminal-state vocabulary tests consume the status cells,
         # never the version cell.
         (103, "0.89.0", _REASON_FIXTURE_ROW_TEXT),
-        (174, "0.89.0", _REASON_FIXTURE_ROW_TEXT),
-        (311, "0.89.0", _REASON_FIXTURE_ROW_TEXT),
-        (313, "0.89.0", _REASON_FIXTURE_ROW_TEXT),
+        # pins re-anchor op-13887ac590b04860a0cb410a10b7dcaf (FIX-462): 174->202 via machine writer (token unchanged)
+        (202, "0.89.0", _REASON_FIXTURE_ROW_TEXT, "TestTaskPriorityWriterTerminal._row", "return \"| {0} | {1} | fixture {1} | {2} | 0.89.0 | 产品代码 | {3} |\\n\".format("),
+        # pins re-anchor op-ea1f2872d5d5436d93edb01c5285d665 (FIX-462): 311->339 via machine writer (token unchanged)
+        (339, "0.89.0", _REASON_FIXTURE_ROW_TEXT, "TestVerifyWorkflowWriterTerminal.test_active_execution_packet_tasks_excludes_delivered_rows", "\"| **P1** | FIX-9102 | t | — | 0.89.0 | 产品代码 | \""),
+        # pins re-anchor op-69482e0909f844c1ab6b538090f5d638 (FIX-462): 313->341 via machine writer (token unchanged)
+        (341, "0.89.0", _REASON_FIXTURE_ROW_TEXT, "TestVerifyWorkflowWriterTerminal.test_active_execution_packet_tasks_excludes_delivered_rows", "\"| **P1** | FIX-9103 | t | — | 0.89.0 | 产品代码 | \""),
     ],
     "skills/software-project-governance/infra/tests/test_fix394_progress_suffix_refresh.py": [
         # FIX-394 fixture tracker row + row template (version column =

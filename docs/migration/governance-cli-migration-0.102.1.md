@@ -15,7 +15,7 @@
 | `agent-locks-acquire` | `acquire_dispatch_locks` 的失败返回 `change_triage.py:1171-1289`，出口 `agent_locks_acquire_cli` `:1335-1337` | 字符串 | `error` 为真退 2 |
 | `demand-source-revise` | `append_demand_revision` 的失败返回 `change_triage.py:951-1035`，出口 `cmd_demand_source_revise` `:2025-2027` | 字符串 | `error` 为真退 2 |
 | `review-record` | 打印内部返回载荷的出口 `review_record.py:1282-1286` | 字符串 | `error` 为真退 2 |
-| `task-row-update` | `--inspect` 的失败报告：`task_row_update.py:1842-1871`，出口 `:2341-2345`；手搭的三处 `mode: result` 拒绝，信封由 `_result_refusal` 构造（`:2292-2308`）：`--refs` 解析失败 `:2332-2339`，`--operation-id` 写法不合法两处（`:2365`、`:2432`） | 字符串 | `--inspect` 找到退 0，否则退 3；手搭的三处都退 3 |
+| `task-row-update` | `--inspect` 的失败报告：`task_row_update.py:2355-2384`，出口 `:2965-2969`；手搭的三处 `mode: result` 拒绝，信封由 `_result_refusal` 构造（`:2842-2858`）：`--refs` 解析失败 `:2956-2963`，`--operation-id` 写法不合法两处（`:2994`、`:3061`） | 字符串 | `--inspect` 找到退 0，否则退 3；手搭的三处都退 3 |
 | `governance_store` 写入器族：`evidence-append`、`decision-append`、`locks-amend`、`locks-extend`、`locks-release`（`registry.py:306`、`:383`、`:408-410`） | `_emit`：`governance_store.py:2604-2624` | 布尔 | `error` 为真：`disposition=="retryable"` 退 3，其余退 2；否则 0 |
 | `decision_migration` | `_emit`：`decision_migration.py:983-1005` | 布尔 | 0；拒绝 2；可重试 3（按原载荷算，`:987-990`） |
 | `execution-isolation`（`isolation-write`、`isolation-snapshot`、`isolation-lease-reclaim`、`isolation-status`） | `_emit`：`execution_isolation.py:1649-1676` | 布尔 | `error` 为真或 `judge` 判负（`allowed` 为假）退 2；否则 0 |
@@ -46,8 +46,8 @@
 
 | 出口 | 改前 | 改后 |
 |---|---|---|
-| `task-row-update --inspect` 失败报告 | 只有 `error`、`found`、`mode`、`observed_revision` 等原有键 | 另有五个键；`details.cause_key` 在缺文件时为 `target_not_found`、不可读时为 `target_unreadable`、行定位失败时不设（`task_row_update.py:1853-1871`）；退 3 |
-| `task-row-update` 手搭的三处 `mode: result` 拒绝：`--refs` 解析失败，`--operation-id` 写法不合法两处（`--refresh-suffix`、`--dry-run`） | 只有 `mode`、`result`（`result` 里 `operation_id`、`code`、`detail`） | 顶层另有 `error`（字符串，与 `detail` 同文）加 `code`、`disposition`、`cause`、`remedy`、`details` 五个信封成员，连同原有的 `mode`、`result` 共八个顶层键；`result` 里的三个键逐值不变（`task_row_update.py:2292-2308`）；退 3 |
+| `task-row-update --inspect` 失败报告 | 只有 `error`、`found`、`mode`、`observed_revision` 等原有键 | 另有五个键；`details.cause_key` 在缺文件时为 `target_not_found`、不可读时为 `target_unreadable`、行定位失败时不设（`task_row_update.py:2366-2384`）；退 3 |
+| `task-row-update` 手搭的三处 `mode: result` 拒绝：`--refs` 解析失败，`--operation-id` 写法不合法两处（`--refresh-suffix`、`--dry-run`） | 只有 `mode`、`result`（`result` 里 `operation_id`、`code`、`detail`） | 顶层另有 `error`（字符串，与 `detail` 同文）加 `code`、`disposition`、`cause`、`remedy`、`details` 五个信封成员，连同原有的 `mode`、`result` 共八个顶层键；`result` 里的三个键逐值不变（`task_row_update.py:2842-2858`）；退 3 |
 | `decision-migration` 拒绝 JSON | `error`、`code`、`disposition`、`detail` | 另有 `cause`（与 `detail` 同文）、`remedy`、`details` |
 | `isolation-write` 拒绝 | `error`、`code`、`disposition` | 另有 `cause`、`remedy`、`details` |
 | `isolation-write --action judge` 判负 | `allowed` 为假，其余没有信封键 | 另有五个键，仍无 `error` |
@@ -93,8 +93,63 @@
 
 - `governance-write-guard` 管理模式（`--activate-block`、`--break-grant` 等）的拒绝仍是一行 stderr 文本、退出 2，不带 `code/disposition/remedy`；步一不改，步二 S1b 开工时接入信封。
 - `decision_migration freeze` 在缺 `decision-log.md` 时退 1、带 traceback；这是既有异常路径，不经 `_emit`。
-- `task-row-update` 由写入器 API 返回的结果面不带信封：`mode` 为 `result`，拒绝在 `result` 里，带 `code` 与 `detail`（例如 `skills/software-project-governance/infra/task_row_update.py:2450-2475`）；本切片没有给它们增信封成员。
-- `task-row-update` 的试跑（带 `--dry-run`，`skills/software-project-governance/infra/task_row_update.py:2009-2073`）输出里 `mode` 为 `dry-run`，可以带 `refusal`（`code` 与 `detail`）与为假的 `would_execute`。这是预览结论，不是裁决面：命令在报告「照这个入参执行会被拒」，自己没有拒绝；这种载荷没有 `error` 键，不带信封成员。退出码按预览结论算（`:2446-2448`）：`would_execute` 为真退 0，否则按 `refusal` 的 `code` 取该族的结果码表。
+- `task-row-update` 由写入器 API 返回的结果面不带信封：`mode` 为 `result`，拒绝在 `result` 里，带 `code` 与 `detail`（例如 `skills/software-project-governance/infra/task_row_update.py:3079-3104`）；本切片没有给它们增信封成员。
+- `task-row-update` 的试跑（带 `--dry-run`，`skills/software-project-governance/infra/task_row_update.py:2522-2605`）输出里 `mode` 为 `dry-run`，可以带 `refusal`（`code` 与 `detail`）与为假的 `would_execute`。这是预览结论，不是裁决面：命令在报告「照这个入参执行会被拒」，自己没有拒绝；这种载荷没有 `error` 键，不带信封成员。退出码按预览结论算（`:3075-3077`）：`would_execute` 为真退 0，否则按 `refusal` 的 `code` 取该族的结果码表。
 - `agent-locks-acquire` 的写后自检失败是 stderr 的文本数行、退出 2，不带信封（`skills/software-project-governance/infra/change_triage.py:1340-1350`）。
 - 写入器族带 `--text` 的命令遇到拒绝时输出的仍是 JSON（`skills/software-project-governance/infra/execution_isolation.py:1808-1813`、`skills/software-project-governance/infra/goal_bridge.py:1428-1431`）；`render_text` 的首行消息取自 `error`（`skills/software-project-governance/infra/cli_diagnostics.py:545`），变体的文本渲染不在本切片。
 - argparse 自己的用法报错不走信封：例如 gate-check 缺位置参数 `gate_id` 时，stderr 是 usage 加一行 `verify_workflow gate-check: error: the following arguments are required: gate_id`，退出 2。
+
+## S23 任务行状态格单一读取器与 `--anchor` 回填（FIX-472）
+
+行号取自本切片合入后的代码；之后的提交会让行号漂移，以函数名与键名为准。文内 `infra/` 同样指 `skills/software-project-governance/infra/`。
+
+### 范围
+
+本切片给任务表的状态格一个读取器（六条判定次序，首轮命中即定），并给写入器加 `--anchor` 回填面；状态列的定位、读取与拼接、回执取同一来源。
+
+| 面 | 代码位置（`infra/` 内） | 说明 |
+|---|---|---|
+| 单一读取器 | `task_priority.py:356`（`read_task_state_with_span`），包装 `:418`（`read_task_state`） | 依次为 ① 带操作锚且词形链首轮命中 `committed`；② 格首标记或格首词形；③ 格内含 ✅；④ 六个活跃标记；⑤ 其余词形链命中；⑥ 无标记。返回的决定区间供写入器拼接 |
+| 标记表与派生 | `task_priority.py:327`（`_STATUS_MARKER_STATES`） | `_ACTIVE_MARKER_STATES` 由它派生；`_NON_CANDIDATE_MARKERS` 逐项不变（🔴 一类里没有 🔄） |
+| 状态列定位 | `task_priority.py:1402`（`_row_status_index`）、`:1427`（`_row_status_columns`）、`:1443`（`task_row_layout`）、`:643`（`split_row_raw`） | 带表头的表里行宽等于表头宽时取声明的状态列（空格也认）；行宽不等或没有表头时取最后一个非空格；无尾管道的行以末个竖线之后的内容为末格，末个竖线之后只有空白时才把尾部空白当后缀（切分与重拼同一约定）；行号、列号与切分出自解析源的同一次 |
+| 写入器定位与拼接 | `task_row_update.py:575`（`detect_row_state`）、`:703`（`_locate_row_with_column`）、`:858`（`build_candidate_row`） | 首列 ID 的行形只在已识别的首列 ID 任务表里定位；不在任何已识别表里的裸夹具行只认恰好 7 个原始格；没有声明列的行，写入只在定位格是末格时落笔，否则拒绝定位；拼接取读取器返回的决定区间，目标状态的规范形已在格内时只补锚 |
+| `--anchor` | `task_row_update.py:1799`（`execute_anchor`）、`:1323`（`_classify_anchor_cell`）、`:1712`（`_require_anchor_machine_facts`）、`:1198`/`:1217`（`_project_owner`/`_runtime_lock`）、`:1243`（`_locked_replay`）、`:1363`（`_commit_row_and_receipt`） | 两类格：无标记（声明状态）与无锚 `committed`（只补锚）。声明 completed/committed 的机器事实：有单元走 `require_task_exit`，无单元走 `change_triage._archive_completed_ids`，都在运行时文件写锁内做 |
+| 回执 | `task_row_update.py:1679`、`:1781`、`:2288` | 翻转、补锚、后缀对齐三类回执都新增 `status_cell_before`（改写前状态格核心文字，逐字节；键只增） |
+| CLI 入口 | `task_row_update.py:2809`（`--anchor`）、`:2817`（`--state`）、`:2867`（`_run_anchor_mode`） | `--anchor --state <state> --basis <依据>`；`--anchor` 与 `--inspect`/`--refresh-suffix`/`--dry-run` 不组合 |
+
+链仍有两份副本：`task_priority.py:310` 与 `archive_parsing.py:326`（后者按设计不导入同伴），由逐字节比对守卫钉住；收敛另立任务。
+
+### 行为
+
+行为：写入器读数变化（读取侧完成判定只在两类格上变，见下）：本仓与基线的读数差共三类 17 行。14 行由 committed 变 completed：无锚的手写「✅ committed（…）」格先认格首对勾，不再认其中的 committed 词形（FIX-483、485、486、514 至 524）。1 行 REL-103 由 committed 变 completed：操作锚被后加的叙述包进同一个括号，严格的操作锚正则认不出，于是走格首对勾（「边界」小节写的那种情形）。2 行由 None 变 completed：旧读取器不认「已验收」「已完成」这两个完成词形；格首是对勾，按②读出（AUDIT-169、FEAT-112）。消费项目里有 2 行读数变化：committed 变为 completed，对应任务号记在本仓治理记录里。消费项目里有 64 行读数变化：读不出变为读得出（63 行读 completed，1 行读 dev），对应任务号记在本仓治理记录里。消费项目里有 3 行读数变化：review/blocked 变为 completed，对应任务号记在本仓治理记录里。读取侧的变化有两类：格首是非对勾的状态记号而叙述带 ✅ 的格，与格首是状态词形而叙述带 ✅ 的格，都由完成改为在途（两仓今天没有这样的行）。写入侧新增一种拒绝：没有声明列的行（没有表头的表里的行、表头没有「状态」列的表里的行、行宽不等于表头宽的行）在定位格之后还有空格时，`--anchor` 与 `--to` 拒绝定位，remedy 按成因分两句——表没有表头、或表头没有「状态」列的（含裸夹具行）给两条出路（在表头里声明状态列后重跑 `--anchor`——没有表头的补上模板的表头行，有表头的加一列「状态」——或在末格手写标记后改用 `--to`），行宽不等于表头宽的只给「改回表头宽度后重跑」一条、不给手写状态标记的出路；改前会把标记写进邻格；读取不变。不在任何已识别表里的裸夹具行，只有恰好 7 个原始格的才定位得到（改前不限宽）。
+
+### 操作者复验
+
+以下命令从仓库根执行。先建一个用完即删的样例目录 `<样例目录>`，在其中写入 `.governance/plan-tracker.md`（七列任务表；第三行刻意留空状态格、邻格含词形）。拒绝路径在走到目标锁后会留下 `<目标>.lock` 伴生文件（基线既有行为）。
+
+```text
+| 优先级 | ID | 描述 | 依据 | 版本 | 执行面与验收 | 状态 |
+| --- | --- | --- | --- | --- | --- | --- |
+| **P1** | FIX-9201 | 手写行 | — | 0.102.1 | deliver | 待定 |
+| **P1** | FIX-9202 | 空状态格 | — | 0.102.1 | 验收 review 通过 |  |
+```
+
+| 命令 | 退出码 | 期望现象 |
+|---|---|---|
+| `python skills/software-project-governance/infra/task_row_update.py --file <样例目录>/.governance/plan-tracker.md --task FIX-9201 --inspect --json` | 0 | `found` 为真，`state` 为 `null`（无标记读 None，不再是词形猜测） |
+| `python skills/software-project-governance/infra/task_row_update.py --file <样例目录>/.governance/plan-tracker.md --task FIX-9201 --anchor --state dev --basis 存量手写行补锚 --json` | 0 | 状态格变为 `🔄 进行中 〔op-<32hex>〕`；旁文件 `plan-tracker.md.ops.jsonl` 多一行回执，`action` 为 `anchor`、`declared_from` 为 `handwritten`、`status_cell_before` 为 `待定`；其余格逐字节不变 |
+| `python skills/software-project-governance/infra/task_row_update.py --file <样例目录>/.governance/plan-tracker.md --task FIX-9202 --anchor --state completed --basis 无事实 --json` | 3 | `code` 为 `cross_record_violation`；`detail` 带可执行的 `loop start --unit FIX-9202 --tier inner --goal <goal> --acceptance <criterion>`；零行写入（拒绝路径会留下目标 `.lock` 伴生文件）、无回执 |
+| `python skills/software-project-governance/infra/task_row_update.py --file <样例目录>/.governance/plan-tracker.md --task FIX-9202 --inspect --json` | 0 | `state` 为 `null`——空的状态格读 None，邻格的 `review` 不冒充状态 |
+| `python skills/software-project-governance/infra/task_row_update.py --file <样例目录>/.governance/plan-tracker.md --task FIX-9202 --anchor --state dev --basis 空状态格补锚 --json` | 0 | 只写声明的状态列（0-based 第 6 格），邻格 `验收 review 通过` 逐字节不变 |
+
+对任意一份 plan-tracker 只读重放两侧读数（不写任何 `.governance`）：
+
+```bash
+python -I -c "import sys; sys.path.insert(0, 'skills/software-project-governance/infra'); import plan_status, task_priority as tp, task_row_update as tru; text = open(sys.argv[1], encoding='utf-8').read(); [print(t.task_id, tru.detect_row_state(tru.locate_task_row(text, t.task_id)[1]), tp.read_task_state(t.status), tp._status_is_completed(t.status)) for t in tp.parse_task_dependencies(text)]" <plan-tracker.md>
+```
+
+覆盖本切片的测试在 `skills/software-project-governance/infra/tests/test_rel108_s23_row_state.py`（读取器、区间、状态列、回执、机器事实、拼接与守卫）与 `skills/software-project-governance/infra/tests/test_fix393_writer_terminal_states.py`（链恰好两处的守卫）。
+
+### 边界
+
+边界：状态格叙述含 BLOCKED 或 ⛔ 的完成态行，--to committed 会被拼接自检拒绝（逐行清单见版本计划）；REL-103 的操作锚被后加的叙述包进同一个括号，严格正则认不出，读成 completed。`--inspect`、`--dry-run` 与 `--anchor`、`--to` 共用同一个定位函数：没有声明列、定位格又不是末格的行，四个入口都报 `cross_record_violation`、零写入——这是拒绝定位，不是读不出状态；拒绝文字按成因分两句，表没有表头或表头没有「状态」列的，与行宽不等于表头宽的，各一句；`task-priority-analysis` 的完成判定对这类行仍按最后一个非空格读。行宽比表头窄而末格非空的行，定位格是末格，照改前写进末格；两仓活表没有这种行。

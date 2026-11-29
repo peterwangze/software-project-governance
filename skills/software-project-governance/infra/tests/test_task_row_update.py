@@ -211,10 +211,15 @@ class BaselineTests(_WriterFixture):
         self.assertEqual(tru.detect_row_state(flipped), "review")
 
     def test_wordform_vocabulary_matches_live_table(self):
-        """The ordered marker chain reads the live word-forms: the compound
-        '🔄 M-0 ✅' row is dev (not completed); '✅ 完成 …' is completed."""
+        """The one reader's rules on the live word-forms (REL-108 S23 v2):
+        a compound cell whose LEADING token is 🔄 is dev — the leading
+        token is the row's current state, the ✅ later in the narrative is
+        a milestone; '✅ 完成 …' is completed (leading ✅)."""
         self.assertEqual(tru.detect_row_state(_ROW_FEAT051_DEV), "dev")
         self.assertEqual(tru.detect_row_state(_ROW_FEAT049), "completed")
+        compound = ("| **P1** | FIX-001 | x | — | 0.86.0 | d | "
+                    "🔄 M-0 ✅ (2026-09-19)——双半面产出 |")
+        self.assertEqual(tru.detect_row_state(compound), "dev")
 
     def test_composition_root_assembly_and_r2_cleanliness(self):
         """The dotted path a composition root declares ('task_row_update.main',
@@ -373,11 +378,13 @@ class AnchorAndSchemaTests(_WriterFixture):
         self.assertFalse(self.ledger.exists())
 
     def test_synonym_form_refuses_ambiguous_splice(self):
-        """A residual second word-form (parenthetical echo) makes the
-        post-splice re-check ambiguous — the write refuses rather than
-        producing a row the next reader cannot parse."""
+        """A residual word-form that still decides the re-read makes the
+        post-splice check ambiguous — the write refuses rather than
+        producing a row the next reader cannot parse (v2: the target's
+        canonical form already sits in the narrative, so only the anchor is
+        added and the leading 🔄 keeps deciding dev)."""
         echo = _ROW_FEAT051_DEV.replace(
-            "🔄 M-0 ✅", "🔄 进行中（备用：进行中）")
+            "🔄 M-0 ✅", "🔄 M-0（review）")
         self.write_table(_table(echo))
         result = self.flip()
         self.assertEqual(result.code, "schema_violation")
@@ -386,7 +393,8 @@ class AnchorAndSchemaTests(_WriterFixture):
 
     def test_compound_dev_form_flips_via_anchored_span(self):
         """The live compound word-form ('🔄 M-0 ✅ …', no canonical '🔄 进行中'
-        on the row) flips by swapping exactly the matched span."""
+        on the row) flips by swapping the deciding token's span — the leading
+        🔄 (one character), leaving the milestone narrative intact."""
         self.write_table(_table(_ROW_FEAT051_DEV))
         result = self.flip()
         self.assertEqual(result.code, "ok", result.detail)

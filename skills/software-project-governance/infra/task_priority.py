@@ -244,8 +244,8 @@ def is_task_reference(value: str, known_task_ids=frozenset()) -> bool:
 # Status parsing
 # ─────────────────────────────────────────────────────────────────────────────
 #
-# The plan-tracker ``状态`` cell is the LAST data column of the 7-col priority
-# table. Real cells observed in the live data:
+# The plan-tracker ``状态`` cell is the status column of a task table. Real
+# cells observed in the live data:
 #   "✅ 完成 (2026-06-30)"
 #   "✅ 已交付"
 #   "✅ 已发布 (2026-07-25)——origin/master=..."
@@ -256,12 +256,20 @@ def is_task_reference(value: str, known_task_ids=frozenset()) -> bool:
 #   "🔴 ..." (blocked)
 #   "⏸ SPLIT_TO FIX-199/FIX-200 (2026-07-13)"
 #
-# Rule (per FIX-226 spec): ✅ = completed; ANY other status = active (i.e. the
-# task is not done, so it counts as a blocker for dependents and as a
-# candidate for unblocked/recommended). We match on the leading ✅ emoji
-# specifically, NOT a substring scan of the whole cell — because the cell may
-# contain ✅ inside a parenthetical (e.g. "FIX-155✅" appears in the DEPENDENCY
-# column, not status; but defensive). The status cell is leading-emoji driven.
+# REL-108 S23 v2 — the one reader (six ordered rules, first hit wins):
+#   ① ops anchor + the word chain's first hit is ``committed`` → committed
+#   ② the cell's LEADING token (after stripping) decides the row's CURRENT
+#      state: a marker (✅⛔🔄⏳📋🚧🔴🛑⏸) or a chain word-form (BLOCKED,
+#      进行中, 已提交, committed, approved, 已审查, review, 待审查, 审查中,
+#      triaged). A ✅ later in the narrative marks a milestone and never
+#      overrides the leading token (「🔄 M-0 ✅ …」 is dev; 「审查中（✅ …）」
+#      is review);
+#   ③ a cell containing ✅ → completed (reached only when the leading token
+#      is neither a status marker nor a status word-form — 「🔧 ✅ 完成（…）」
+#      stays completed);
+#   ④ any of the six active markers elsewhere → its mapped state;
+#   ⑤ any other word-chain hit → that state;
+#   ⑥ nothing → None (no marker; the caller fails closed).
 _COMPLETED_EMOJI = "✅"
 # Active (non-completed) markers — informational only; the rule is "not ✅ →
 # active". Listed here so the docstring / format output can label sub-states.
@@ -275,26 +283,30 @@ _ACTIVE_STATUS_HINTS = {
 }
 
 
-# FIX-393 — writer-terminal recognition (0.89.0).
+# FIX-393 — writer-terminal recognition (0.89.0). REL-108 S23 — ONE reader.
+#
+# The writer's own copy of the chain (``task_row_update._STATE_MARKER_CHAIN``)
+# is deleted; on S23's synchronization face the chain stays here, in
+# task_priority, as :func:`read_task_state`'s data, and the byte-mirror sync
+# guard retired with the copy. ``archive_parsing.py:326`` still carries an
+# INDEPENDENT copy (that module deliberately imports no peer); a byte
+# comparison guard pins the two, and converging them is a separate ticket.
+# The governed writer's ``detect_row_state`` and every completion predicate
+# below read a status cell through :func:`read_task_state`; the public name
+# ``_WRITER_STATE_MARKER_CHAIN`` stays on THIS object (the workflow public
+# export face).
 #
 # task_row_update.py (0.86.0 M0 batch-1) is the ONLY sanctioned write path
 # for plan-tracker task rows, and contracts.TASK_TRANSITIONS makes
 # ``committed`` the ONLY terminal state (empty legal-transition tuple).
-# A row flipped by the writer carries its status token from the writer's
-# ordered, mutually-exclusive marker chain AND the ops receipt anchor
-# 〔op-<32hex>〕 (task_row_update DoD 9 machine provenance). That
-# combination — NOT the display prefix text — is the authoritative terminal
-# signal: the live 0.88.0 delivered batch (「committed 已 lock 待派发
+# A row flipped by the writer carries its status token from this chain AND the
+# ops receipt anchor 〔op-<32hex>〕 (task_row_update DoD 9 machine provenance).
+# That combination — NOT the display prefix text — is the authoritative
+# terminal signal: the live 0.88.0 delivered batch (「committed 已 lock 待派发
 # …〔op-…〕」 / 「committed 已发布 …〔op-…〕」) carries no ✅ and no
 # completion word, so the pre-FIX-393 ✅-only rule re-recommended delivered
 # tickets (FEAT-060/REL-086/REL-087) and mis-blocked their dependents
 # (FEAT-061/064/063/385).
-#
-# Local mirror discipline (same pattern as _TASK_FAMILY_PREFIXES being a
-# local copy of the archive.py allow-list): this module stays pure-stdlib
-# with no peer coupling, so the writer's chain is mirrored verbatim below;
-# a sync guard pins the mirror to ``task_row_update._STATE_MARKER_CHAIN``
-# byte-for-byte (tests/test_fix393_writer_terminal_states.py).
 _WRITER_STATE_MARKER_CHAIN = (
     ("completed", re.compile(r"✅\s*完成")),
     ("blocked", re.compile(r"⛔|BLOCKED")),
@@ -309,14 +321,31 @@ _WRITER_STATE_MARKER_CHAIN = (
 # narrative brackets AFTER the anchor (FEAT-061's trailing 〔R0 …〕 group).
 _WRITER_OP_ANCHOR_RE = re.compile(r"〔op-[0-9a-f]{32}〕")
 
+# REL-108 S23 v2, fence three: ONE marker table; the six active markers are
+# derived from it (same items, same order as before). The leading token's
+# mapping (rule ②) uses the full table; rule ④ uses the derived six.
+_STATUS_MARKER_STATES = (
+    ("✅", "completed"),
+    ("⛔", "blocked"),
+    ("🔄", "dev"),
+    ("⏳", "triaged"),
+    ("📋", "triaged"),
+    ("🚧", "dev"),
+    ("🔴", "blocked"),
+    ("🛑", "blocked"),
+    ("⏸", "blocked"),
+)
+_ACTIVE_MARKER_STATES = tuple(
+    (marker, state) for marker, state in _STATUS_MARKER_STATES
+    if marker in ("⏳", "📋", "🚧", "🔴", "🛑", "⏸"))
+
 
 def _writer_chain_state(status_cell: str):
-    """First hit of the writer's ordered marker chain over a status cell.
+    """First hit of the ordered marker chain over a status cell.
 
-    Mirrors ``task_row_update.detect_row_state``'s chain discipline (first
-    hit wins; the fixed order disambiguates compound cells — e.g. the live
-    「committed 审查中 …」 is ``committed``, not ``review``). Returns the
-    state name, or None when nothing matches (unknown → never guessed).
+    First hit wins; the fixed order disambiguates compound cells (e.g. the
+    live 「committed 审查中 …」 is ``committed``, not ``review``). Returns
+    the state name, or None when nothing matches (unknown → never guessed).
     """
     for state, pattern in _WRITER_STATE_MARKER_CHAIN:
         if pattern.search(status_cell):
@@ -324,16 +353,81 @@ def _writer_chain_state(status_cell: str):
     return None
 
 
+def read_task_state_with_span(status_cell: str):
+    """The ONE status reader, returning ``(state, span)``.
+
+    ``state`` is one of the seven states or None; ``span`` is the
+    ``(start, end)`` character range in ``status_cell`` of the token that
+    DECIDED the reading (left-closed, right-open), or None when state is
+    None. The writer splices exactly that span, so reading and splicing
+    share one definition (REL-108 S23 v2 / DR23-05).
+
+    Rules, first hit wins:
+      ① ops anchor + the word chain's first hit is ``committed`` →
+         committed; span = the committed chain match.
+      ② the LEADING token (after stripping) is a status marker (✅⛔🔄⏳📋🚧🔴
+         🛑⏸) or a status word-form (BLOCKED, 进行中, 已提交, committed,
+         approved, 已审查, review, 待审查, 审查中, triaged) → its state;
+         span = that character / the leading chain match. The leading token
+         is the row's CURRENT state; a later ✅ is a milestone.
+      ③ a cell containing ✅ → completed; span = the ✅ character.
+      ④ one of the six active markers elsewhere → its mapped state; span =
+         that character (table order wins when several are present).
+      ⑤ any other word-chain hit → that state; span = the chain match.
+      ⑥ nothing → (None, None).
+    """
+    s = str(status_cell or "")
+    stripped = s.strip()
+    if not stripped:
+        return None, None
+    lead = len(s) - len(s.lstrip())
+    first_chain = None
+    for state, pattern in _WRITER_STATE_MARKER_CHAIN:
+        match = pattern.search(s)
+        if match is not None:
+            first_chain = (state, match)
+            break
+    # ①
+    if (_WRITER_OP_ANCHOR_RE.search(s) and first_chain is not None
+            and first_chain[0] == "committed"):
+        return "committed", first_chain[1].span()
+    # ②
+    for marker, mapped in _STATUS_MARKER_STATES:
+        if stripped[0] == marker:
+            return mapped, (lead, lead + 1)
+    for state, pattern in _WRITER_STATE_MARKER_CHAIN:
+        match = pattern.match(stripped)
+        if match is not None:
+            return state, (lead + match.start(), lead + match.end())
+    # ③
+    index = s.find("✅")
+    if index >= 0:
+        return "completed", (index, index + 1)
+    # ④
+    for marker, state in _ACTIVE_MARKER_STATES:
+        index = s.find(marker)
+        if index >= 0:
+            return state, (index, index + len(marker))
+    # ⑤
+    if first_chain is not None:
+        return first_chain[0], first_chain[1].span()
+    # ⑥
+    return None, None
+
+
+def read_task_state(status_cell: str):
+    """The ONE state reader: ``read_task_state_with_span(status_cell)[0]``."""
+    return read_task_state_with_span(status_cell)[0]
+
+
 def _status_is_writer_committed(status_cell: str) -> bool:
     """True when the cell is a writer-committed TERMINAL row (FIX-393).
 
-    Terminal ⟺ the writer chain first-hit is ``committed`` (the
-    contracts.TASK_TRANSITIONS terminal state) AND the ops receipt anchor
-    〔op-<32hex>〕 is present. The anchor is the writer's machine
-    provenance mark: a cell that merely displays the word 「committed」
-    without it was not written by the governed writer (the B-1 hand-edit
-    class) and is never guessed terminal — display-prefix text is not an
-    authoritative status source.
+    Terminal ⟺ REL-108 S23 rule ①: the ops receipt anchor 〔op-<32hex>〕 is
+    present AND the word chain's first hit is ``committed``. The anchor is
+    the writer's machine provenance mark: a cell that merely displays the
+    word 「committed」 without it was not written by the governed writer (the
+    B-1 hand-edit class) and is never guessed terminal.
     """
     s = str(status_cell or "")
     if not _WRITER_OP_ANCHOR_RE.search(s):
@@ -344,17 +438,14 @@ def _status_is_writer_committed(status_cell: str) -> bool:
 def _status_is_completed(status_cell: str) -> bool:
     """Return True if the status cell indicates the task is completed.
 
-    Completed = the cell contains the ✅ emoji (every hand-written-era
-    variant: ✅ 完成 / ✅ 已交付 / ✅ 已发布 / ✅ 代码完成 / ✅ ACCEPTED /
-    etc.) OR the cell is a writer-committed terminal row
-    (:func:`_status_is_writer_committed` — FIX-393: the governed writer's
-    committed token + ops receipt anchor, e.g. the live 0.88.0
-    「committed 已 lock 待派发 …〔op-…〕」 batch, which carries no ✅).
-    Any other cell is treated as active (pending / blocked / in-progress /
-    paused / stopped / a display-prefix committed WITHOUT the anchor), which
-    means the task still blocks its dependents.
+    Completed ⟺ REL-108 S23 v2: the reading is ``completed`` (rule ②'s
+    leading ✅ or rule ③'s contained ✅), or rule ①. Completion is NOT
+    decided by the state NAME: an unanchored handwritten ``committed``
+    reads ``committed`` but is not complete (FIX-393), and a leading
+    non-✅ marker/word keeps the row in flight even when the narrative
+    carries a ✅ (FIX-226's milestone reading).
     """
-    return (_COMPLETED_EMOJI in status_cell
+    return (read_task_state(status_cell) == "completed"
             or _status_is_writer_committed(status_cell))
 
 
@@ -549,13 +640,42 @@ def _version_tuple(version_str: str) -> tuple:
 _SEPARATOR_RE = re.compile(r"^\|[\s\-:|\t]+\|$")
 
 
+def split_row_raw(line: str):
+    """Split one table row into ``(prefix, raw_cells, suffix, trailing_pipe)``.
+
+    The parse-source row convention with BYTES preserved, and the SAME
+    convention on both sides and on rejoin (CR1-01):
+
+      - ``prefix`` is everything before the first pipe (indentation only in
+        a real table line);
+      - the last pipe is a CELL BOUNDARY when non-whitespace follows it —
+        ``| a | b`` has two cells (``b`` is the last cell, the row simply
+        has no trailing pipe); when only whitespace follows, that whitespace
+        is ``suffix`` and ``trailing_pipe`` is True (a trailing ``\\r`` stays
+        there — the line ending travels with the line);
+      - cells between pipes are returned UNTRIMMED so a writer can splice
+        one cell and keep every other byte.
+    :func:`_split_row` is the trimmed cells-only view of this function.
+    """
+    if "|" not in line:
+        return line, [], "", False
+    start = line.find("|")
+    end = line.rfind("|")
+    prefix = line[:start]
+    if start == end:
+        return prefix, [line[start + 1:]], "", False
+    cells = line[start + 1:end].split("|")
+    tail = line[end + 1:]
+    if tail.strip():
+        # No trailing pipe: the content after the last `|` is the last cell.
+        cells.append(tail)
+        return prefix, cells, "", False
+    return prefix, cells, tail, True
+
+
 def _split_row(line: str) -> list:
     """Split a markdown table row into trimmed data cells (no leading/trailing empty)."""
-    parts = [p.strip() for p in line.split("|")]
-    # parts[0] and parts[-1] are empty (the text outside the leading/trailing |).
-    if len(parts) >= 2 and parts[0] == "" and parts[-1] == "":
-        return parts[1:-1]
-    return parts
+    return [p.strip() for p in split_row_raw(line)[1]]
 
 
 def _strip_markdown(s: str) -> str:
@@ -1058,8 +1178,8 @@ def _resolve_row_demand_sources(tasks: list, governance_dir) -> tuple:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def parse_task_dependencies(plan_tracker_text_or_path) -> list:
-    """Parse plan-tracker markdown text into a list of :class:`TaskDep`.
+def _iter_task_table_rows(plan_tracker_text_or_path):
+    """Yield ``(line_index, cells, col_index, header_width)`` per task-table row.
 
     Accepts either the raw markdown **text** (str/bytes) or a path-like. When
     given a path, the text is read as UTF-8 (this is the ONLY file I/O in the
@@ -1112,17 +1232,14 @@ def parse_task_dependencies(plan_tracker_text_or_path) -> list:
             str-form path (auto-detected by :func:`_looks_like_str_path`).
 
     Returns:
-        List of :class:`TaskDep` in document order (de-duplicated by task_id).
+        Generator of the accepted data rows, in document order (duplicates
+        included — :func:`parse_task_dependencies` de-duplicates by task id;
+        the writer's ambiguity check needs every candidate row). This is the
+        ONE table-recognition state machine: the parser and the writer's row
+        location both consume it (REL-108 §K2 / S23).
     """
     text = _coerce_text(plan_tracker_text_or_path)
     lines = text.split("\n")
-    tasks: list = []
-    seen_ids: set = set()
-    # REL-108 §K2 rule one: dependency identity needs the WHOLE row set (a
-    # self-invented prefix is a task when it has a row), so the accepted
-    # rows are re-read after the scan. Kept as raw cells — the second pass
-    # reuses the same parser, no second semantic source.
-    parsed_rows: list = []
 
     # State machine: we are "in a priority table" between a recognized header
     # row and the next heading / blank-non-table boundary.
@@ -1136,7 +1253,7 @@ def parse_task_dependencies(plan_tracker_text_or_path) -> list:
     # are never mis-detected.
     after_heading = False
 
-    for line in lines:
+    for line_index, line in enumerate(lines):
         stripped = line.strip()
 
         # Any heading ends a table and arms the headerless recognition for
@@ -1225,6 +1342,33 @@ def parse_task_dependencies(plan_tracker_text_or_path) -> list:
         if not in_table:
             continue
 
+        yield line_index, cells, col_index, header_width
+
+
+def parse_task_dependencies(plan_tracker_text_or_path) -> list:
+    """Parse plan-tracker markdown text into a list of :class:`TaskDep`.
+
+    Runs the ONE table-recognition state machine
+    (:func:`_iter_task_table_rows`) and builds one :class:`TaskDep` per
+    accepted data row, de-duplicated by task id (first occurrence wins).
+
+    Args:
+        plan_tracker_text_or_path: markdown text (str/bytes) or a path to the
+            plan-tracker.md file. A path may be a Path-like object or a
+            str-form path (auto-detected by :func:`_looks_like_str_path`).
+
+    Returns:
+        List of :class:`TaskDep` in document order (de-duplicated by task_id).
+    """
+    rows = list(_iter_task_table_rows(plan_tracker_text_or_path))
+    tasks: list = []
+    seen_ids: set = set()
+    # REL-108 §K2 rule one: dependency identity needs the WHOLE row set (a
+    # self-invented prefix is a task when it has a row), so the accepted
+    # rows are re-read after the scan. Kept as raw cells — the second pass
+    # reuses the same parser, no second semantic source.
+    parsed_rows: list = []
+    for _line_index, cells, col_index, header_width in rows:
         task = _parse_task_row(cells, col_index, header_width,
                                known_task_ids=frozenset())
         if task is None:
@@ -1253,6 +1397,93 @@ def parse_task_dependencies(plan_tracker_text_or_path) -> list:
             tasks.append(task)
 
     return tasks
+
+
+def _row_status_index(cells: list, col_index: dict, header_width: int = 0):
+    """Status-cell index of one row — the single parse-source location.
+
+    REL-108 S23 v2 fence four:
+
+      - a table WITH a header: when the row width equals the header width,
+        the status cell is the header-DECLARED 状态 column, even when that
+        cell is empty (empty reads None; the writer writes that cell back,
+        never a neighbour);
+      - otherwise (no header, or a width mismatch caused by an unescaped
+        pipe in a middle cell / a duplicated leading priority cell): the
+        last NON-empty cell (the historic compact convention, invariant to
+        prose pipes and trailing empty cells);
+      - no data cell at all → None.
+    """
+    if (header_width and "status" in col_index
+            and len(cells) == header_width):
+        index = col_index["status"]
+        return index if index < len(cells) else None
+    for index in range(len(cells) - 1, -1, -1):
+        if cells[index].strip():
+            return index
+    return None
+
+
+def _row_status_columns(cells: list, col_index: dict, header_width: int):
+    """``(status_index, declared)`` — declared=True only for the header case.
+
+    ``declared`` distinguishes fence four's authoritative column (row width
+    equals header width) from the last-non-empty fallback; the writer refuses
+    a fallback that leaves empty cells behind when it is not the declared
+    column (an over-split row whose true status cell is unknowable).
+    """
+    declared_index = col_index.get("status")
+    if (header_width and declared_index is not None
+            and len(cells) == header_width):
+        return ((declared_index if declared_index < len(cells) else None),
+                True)
+    return _row_status_index(cells, col_index, header_width), False
+
+
+def task_row_layout(text: str) -> dict:
+    """``{0-based line index: layout}`` for every task-table data row.
+
+    The ONE parse-source location surface (REL-108 S23 v2 fence four): the
+    writer's ``locate``/rejoin and the parsers consume the same table
+    recognition state machine and the same split (``text.split("\\n")`` +
+    :func:`_split_row`), so line numbers, column numbers and cells are
+    identical on both sides. ``layout`` carries:
+
+      - ``status``: status-cell index in :func:`_split_row` cells (None when
+        the row has no data cell);
+      - ``declared``: True when the status index is the header-declared 状态
+        column (row width equals header width); False for the last-non-empty
+        fallback (headerless tables, over-split / duplicated-priority rows);
+      - ``declared_status``: the header-declared 状态 column (None when the
+        table declares none) — the writer's cross-check for a fallback;
+      - ``id_first``: True only for a recognized ID-first (0.54-era) task
+        table (the header declares ID/任务ID at column 0);
+      - ``id_column``: the header-declared ID column, or None (headerless).
+    """
+    layout = {}
+    for line_index, cells, col_index, header_width in \
+            _iter_task_table_rows(text):
+        status_index, declared = _row_status_columns(
+            cells, col_index, header_width)
+        layout[line_index] = {
+            "status": status_index,
+            "declared": declared,
+            "declared_status": col_index.get("status"),
+            "id_first": col_index.get("id") == 0,
+            "id_column": col_index.get("id"),
+        }
+    return layout
+
+
+def task_row_status_columns(text: str) -> dict:
+    """``{0-based line index: status cell index}`` for every task-table row.
+
+    Thin index-only view of :func:`task_row_layout` (kept for callers that
+    only need the column); the writer uses the full layout so it can honour
+    the declared/fallback distinction.
+    """
+    return {line_index: layout["status"]
+            for line_index, layout in task_row_layout(text).items()}
 
 
 _STR_PATH_SUFFIXES = (".md", ".txt")
@@ -1395,6 +1626,7 @@ def _scan_demand_source(cells: list) -> str:
 
 
 def _parse_id_first_task_row(cells: list, col_index: dict,
+                             header_width: int = 0,
                              known_task_ids=frozenset()):
     """Parse one ID-first (0.54-era) task-table row via header semantics.
 
@@ -1450,7 +1682,9 @@ def _parse_id_first_task_row(cells: list, col_index: dict,
                 priority = _parse_priority(c)
                 break
 
-    status = _strip_markdown(_cell_at("status"))
+    status_index = _row_status_index(cells, col_index, header_width)
+    status = (_strip_markdown(cells[status_index])
+              if status_index is not None else "")
     task_family, cross_entity = _parse_dependency_cell(
         _cell_at("deps"), known_task_ids)
     target_version = _strip_markdown(_cell_at("version"))
@@ -1515,7 +1749,8 @@ def _parse_task_row(cells: list, col_index: dict, header_width: int = 0,
     # column 0 WITH a semantic 状态 column) parses strictly by header
     # semantics — the compact relative offsets below do not apply to it.
     if col_index.get("id") == 0 and "status" in col_index:
-        return _parse_id_first_task_row(cells, col_index, known_task_ids)
+        return _parse_id_first_task_row(cells, col_index, header_width,
+                                        known_task_ids)
 
     n = len(cells)
 
@@ -1547,15 +1782,13 @@ def _parse_task_row(cells: list, col_index: dict, header_width: int = 0,
     if id_idx + 3 < n:
         target_version = _strip_markdown(cells[id_idx + 3])
 
-    # Status: last NON-empty cell. A trailing ``| |`` on the duplicated-
-    # priority rows yields an empty tail; skipping empties recovers the real
-    # status. Prose pipes in 闭环路径 only inflate the MIDDLE cells, so the
-    # true status remains the last non-empty cell regardless.
-    status = ""
-    for c in reversed(cells):
-        if c.strip():
-            status = c
-            break
+    # Status: the single parse source's status column — the header-declared
+    # 状态 column when the row width equals the header width (empty counts),
+    # else the last NON-empty cell (headerless / over-split / duplicated-
+    # priority rows; a trailing ``| |`` yields an empty tail, and prose pipes
+    # in 闭环路径 only inflate MIDDLE cells).
+    status_index = _row_status_index(cells, col_index, header_width)
+    status = cells[status_index] if status_index is not None else ""
 
     # FEAT-077 / ADR-021 §2.2.2 (2) — 行内〔需求源〕标注（FIX-480: shared
     # helper, one marker vocabulary for both header shapes）.

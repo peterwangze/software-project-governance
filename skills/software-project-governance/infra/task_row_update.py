@@ -161,6 +161,7 @@ from contracts import (  # L0 — consumed read-only, frozen at revision m0-r1  
 )
 
 __all__ = [
+    "ANCHOR_ACTION",
     "DEFAULT_SCHEMA_VERSION",
     "REFRESH_ACTION",
     "SCHEMA_VERSION_WINDOW",
@@ -173,6 +174,7 @@ __all__ = [
     "canonical_input_fingerprint",
     "build_candidate_row",
     "detect_row_state",
+    "execute_anchor",
     "execute_refresh",
     "execute_update",
     "find_stale_progress_phrases",
@@ -182,6 +184,22 @@ __all__ = [
     "refresh_candidate_row",
     "revision_of",
 ]
+
+
+def __getattr__(name):
+    """Lazy alias for the retired writer chain copy (REL-108 S23).
+
+    The chain DATA now lives only in ``task_priority._WRITER_STATE_MARKER_CHAIN``.
+    The historical name is still read by ``workflow_context_bindings`` (the
+    workflow public export face), so it resolves to that one object on
+    demand — deferred here so this module adds no module-level import
+    (FEAT-134 cold-start budget) and holds no second copy.
+    """
+    if name == "_STATE_MARKER_CHAIN":
+        from task_priority import _WRITER_STATE_MARKER_CHAIN
+        return _WRITER_STATE_MARKER_CHAIN
+    raise AttributeError(
+        "module {0!r} has no attribute {1!r}".format(__name__, name))
 
 WRITER_ID = "task_row_update/0.86.0-batch1"
 """Writer identity stamped on every receipt (machine-provenance anchor)."""
@@ -385,37 +403,49 @@ match ``✅ committed`` (no 完成 glyph), so legacy bare-token rows keep
 reading ``committed`` and the marked form reads the same state.
 """
 
+ANCHOR_ACTION = "anchor"
+"""Receipt ``action`` for a REL-108 S23 back-anchor write (not a flip)."""
+
+ANCHOR_DECLARED_FROM = "handwritten"
+"""Receipt ``declared_from`` for a back-anchored hand-written status cell."""
+
+_HANDWRITTEN_REMEDY = (
+    "a handwritten row with no machine-readable marker is declared with "
+    "`task-row-update --task {0} --anchor --state <state> --basis <依据>` "
+    "(REL-108 S23); a row that already reads a state updates through --to")
+
+_ANCHOR_REMEDY = (
+    " (remedy: this cell is an unanchored hand-written committed — "
+    "re-anchor it with `task-row-update --task {0} --anchor --basis "
+    "<basis>`; --state may be omitted (committed is recorded), and "
+    "committed is terminal, so there is no --to step to take)")
+
 # Detection is an *ordered, mutually-exclusive* chain over the status cell
 # only (never the whole row — narrative cells legitimately contain words like
-# "review"), anchored on the highest-specificity markers observed in the live
-# table.  First hit wins; a cell matching nothing resolves to "unknown" and
-# the write refuses fail-closed (schema_violation) instead of guessing.
-# Every canonical marker in STATE_CANONICAL_MARKERS is detectable by its own
-# state's pattern — the flip's post-splice re-check re-runs this chain on the
-# candidate row, so a word-form the chain cannot see back must not exist.
-_STATE_MARKER_CHAIN: Tuple[Tuple[str, "re.Pattern[str]"], ...] = (
-    ("completed", re.compile(r"✅\s*完成")),
-    ("blocked", re.compile(r"⛔|BLOCKED")),
-    ("dev", re.compile(r"🔄|进行中")),
-    ("committed", re.compile(r"\bcommitted\b|已提交")),
-    ("approved", re.compile(r"\bapproved\b|已审查")),
-    ("review", re.compile(r"\breview\b|待审查|审查中")),
-    ("triaged", re.compile(r"\btriaged\b|已\s*triage")),
-)
+# "review"). REL-108 S23: the chain DATA now lives only in
+# ``task_priority._WRITER_STATE_MARKER_CHAIN``; this module reads a cell
+# through ``task_priority.read_task_state`` (function-local import — the
+# cold-start import budget is pinned). The post-splice re-check still needs
+# the span the detection matched, so the chain object itself is imported
+# where that splice runs.
 
 _TABLE_SEPARATOR_ROW = re.compile(r"^\s*\|?[\s:|-]+\|?\s*$")
 _RECORD_FAMILY_ID_COLUMN = 2
-"""Record-family schema v1: the task id lives in visual column 2.
+_ID_FIRST_ID_COLUMN = 1
+"""Visual ID columns of the two supported row shapes.
+
+Record-family schema v1 puts the id in visual column 2 (``split("|")`` index
+2 — the leading empty element occupies index 0). REL-108 S23 also anchors the
+0.54-era ID-first task row, whose id is visual column 1; both shapes are the
+ones ``task_priority.parse_task_dependencies`` reads.
 
 Anchoring by the ID *column* — never by a free-text token scan — is the
 mechanical form of the B-1 lesson: narrative and reference cells routinely
 mention the same id (``TRIAGE-FEAT-049``, dependency lists like
 ``；FEAT-049``), and a whole-row match would let a *different* row's
-reference hijack the flip.  Index 2 (not 1) because a pipe-table row starts
-with ``|``, so ``split("|")`` yields a leading empty element: ``['',
-' **P1** ', ' FEAT-049 ', …]``.  A row whose id sits elsewhere is simply
-not anchored (cross_record_violation with that fact disclosed — extending
-the family to other layouts is a deliberate schema change, not a fallback
+reference hijack the flip. A row whose id sits elsewhere is simply not
+anchored (cross_record_violation with that fact disclosed — extending the
+family to other layouts is a deliberate schema change, not a fallback
 guess).
 """
 
@@ -504,55 +534,127 @@ def _status_cell(cells: List[str]) -> Optional[Tuple[int, str]]:
     return None
 
 
-def detect_row_state(line: str) -> Optional[str]:
-    """Detect the governed task state of one table row (schema v1 chain).
+def _status_cell_index(cells: List[str],
+                       status_column: Optional[int] = None) -> Optional[int]:
+    """Index of the status cell — the located column when known, else the
+    parse source's no-column fallback: the last NON-empty cell.
 
-    Scans **only the status cell** (last non-empty pipe-delimited cell) so
-    narrative text elsewhere in the row can never impersonate a state.  The
-    marker chain is mutually exclusive by construction — first hit wins; a
-    cell that matches nothing yields ``None`` (unknown) and callers refuse
-    fail-closed rather than guessing.  Separator/header rows report ``None``.
+    ``cells`` are the raw cells of the parse-source split
+    (:func:`task_priority.split_row_raw` / ``_split_row``), so a column index
+    from :func:`task_priority.task_row_layout` is used directly. A located
+    column is authoritative even when the cell is empty (declared column);
+    with no column the read must equal the parse source's fallback reading —
+    otherwise a replay would report a fake two-sides mismatch (CR1-03/22).
+    """
+    if status_column is not None and 0 <= status_column < len(cells):
+        return status_column
+    for index in range(len(cells) - 1, -1, -1):
+        if cells[index].strip():
+            return index
+    return None
+
+
+def _raw_cells(line: str):
+    """The parse-source raw split: ``(prefix, cells, suffix, trailing_pipe)``."""
+    from task_priority import split_row_raw
+    return split_row_raw(line)
+
+
+def _join_row(parts, cells: List[str]) -> str:
+    """Rejoin from the parse-source split, preserving the trailing-pipe shape.
+
+    A row that had no trailing pipe stays without one — the writer's
+    contract changes the status cell only; the presence of the row's final
+    pipe is a byte outside the status cell (CR1-01).
+    """
+    prefix, _old_cells, suffix, trailing_pipe = parts
+    return (prefix + "|" + "|".join(cells)
+            + ("|" if trailing_pipe else "") + suffix)
+
+
+def detect_row_state(line: str, *,
+                     status_column: Optional[int] = None) -> Optional[str]:
+    """Detect the governed task state of one table row.
+
+    Scans **only the status cell** — the cell located by the single parse
+    source (``status_column``: an index into the row's raw cells, from
+    :func:`_locate_row_with_column` / ``task_priority.task_row_layout``) or,
+    when the caller has no table context, the parse source's no-column
+    fallback — the last NON-empty cell (same reading as the parser).
+    Narrative text elsewhere in the row can never impersonate a state. The
+    verdict is ``task_priority.read_task_state`` — the ONE state reader
+    (REL-108 S23): anchored committed, the leading token, ✅, the active
+    markers, the ordered word-form chain, or None (unknown).
+    Separator/header rows report None.
     """
     stripped = line.strip()
     if not stripped.startswith("|") or _TABLE_SEPARATOR_ROW.match(stripped):
         return None
-    cells = stripped.split("|")
-    located = _status_cell(cells)
-    if located is None:
+    cells = _raw_cells(line)[1]
+    index = _status_cell_index(cells, status_column)
+    if index is None:
         return None
-    cell_text = located[1]
-    for state, pattern in _STATE_MARKER_CHAIN:
-        if pattern.search(cell_text):
-            return state
-    return None
+    from task_priority import read_task_state
+    return read_task_state(cells[index].strip())
+
+
+def _locate_task_row_hits(text: str, task_id: str):
+    """All parse-source task rows whose ID cell equals ``task_id``.
+
+    The location source is the ONE table-recognition state machine
+    (``task_priority.task_row_layout``): a row is a candidate only when it
+    is a data row of a RECOGNIZED task table. The ID cell is the header-
+    declared ID column for header-driven tables; an ID-first row shape
+    (ID at cell 0) is anchored only inside a recognized ID-first table; the
+    headerless/compact seven-column shape keeps its second-cell (index 1)
+    fallback. A first-column ID row outside such a table is not a candidate
+    at all — never a last-cell fallback.
+    """
+    from task_priority import task_row_layout
+    layout = task_row_layout(text)
+    lines = text.split("\n")
+    hits: List[Tuple[int, str]] = []
+    for index in sorted(layout):
+        info = layout[index]
+        line = lines[index]
+        cells = _raw_cells(line)[1]
+        id_column = 0 if info["id_first"] else 1
+        if len(cells) <= id_column:
+            continue
+        if cells[id_column].strip().strip("*") == task_id:
+            hits.append((index, line.rstrip("\r\n")))
+    # Seven-column fallback (kept verbatim from the record-family v1
+    # convention): a BARE storage fixture — no recognized table around it —
+    # is still located by its compact 7-cell shape. This fallback is only
+    # for the compact shape; a first-column-ID row never uses it (fence
+    # four: the ID-first shape anchors only inside a recognized ID-first
+    # table).
+    for index, line in enumerate(lines):
+        if index in layout:
+            continue
+        stripped = line.strip()
+        if not stripped.startswith("|") or _TABLE_SEPARATOR_ROW.match(stripped):
+            continue
+        cells = _raw_cells(line)[1]
+        if len(cells) != 7:
+            continue
+        if cells[1].strip().strip("*") == task_id:
+            hits.append((index, line.rstrip("\r\n")))
+    return hits
 
 
 def locate_task_row(text: str, task_id: str) -> Tuple[int, str]:
     """Anchor the unique task row by its ID column — B-1 made mechanical.
 
-    A row is a candidate iff its ID cell (schema v1: cell index 1, stripped
-    of ``**`` bold markers) equals ``task_id`` exactly and the row carries a
-    parseable status cell.  Returns ``(0-based line index, line text with
-    its original line ending stripped)``.  Zero matches or **more than one**
-    match raise ``ValueError``: an unresolvable or ambiguous anchor is a
-    cross-record violation (the writer refuses to guess which row the caller
-    meant — that guess is exactly what the hand-edit incidents were).
+    A row is a candidate iff it is a data row of a recognized task table and
+    its ID cell equals ``task_id`` exactly.  Returns ``(0-based line index,
+    line text with its original line ending stripped)``.  Zero matches or
+    **more than one** match raise ``ValueError``: an unresolvable or
+    ambiguous anchor is a cross-record violation (the writer refuses to
+    guess which row the caller meant — that guess is exactly what the
+    hand-edit incidents were).
     """
-    hits: List[Tuple[int, str]] = []
-    for index, line in enumerate(text.splitlines()):
-        if "|" not in line:
-            continue
-        stripped = line.strip()
-        if stripped.startswith("|") and not _TABLE_SEPARATOR_ROW.match(stripped):
-            cells = stripped.split("|")
-            if len(cells) > _RECORD_FAMILY_ID_COLUMN:
-                id_cell = cells[_RECORD_FAMILY_ID_COLUMN].strip().strip("*")
-                # Anchoring is ID-column equality ONLY; whether the row's
-                # status cell parses is the execute path's concern (a legacy
-                # word-form reports schema_violation there, which is more
-                # precise than pretending the row does not exist).
-                if id_cell == task_id:
-                    hits.append((index, line.rstrip("\r\n")))
+    hits = _locate_task_row_hits(text, task_id)
     if not hits:
         raise ValueError(
             "locate_task_row: no task row anchored for task_id={0!r} "
@@ -567,6 +669,80 @@ def locate_task_row(text: str, task_id: str) -> Tuple[int, str]:
                 task_id, len(hits), [h[0] for h in hits]))
     index, line = hits[0]
     return index, line.rstrip("\r\n")
+
+
+def _undeclared_status_refusal(task_id: str, column: int) -> str:
+    """The refusal text for a no-declared-column write location."""
+    return (
+        "this row's table declares no status column (no header row, or a "
+        "header without 状态), so the last non-empty cell (index {1}) is "
+        "followed by an empty cell — refusing to guess which cell is the "
+        "status cell (cross_record_violation); declare it (add the template "
+        "header row above a headerless table, or a 状态 column to the "
+        "existing header) and re-run task-row-update --task {0} --anchor "
+        "--state <state> --basis <basis>, or write the status marker into "
+        "the last cell by hand and re-run with --to".format(task_id, column))
+
+
+def _width_mismatch_refusal(task_id: str, column: int, row_width: int) -> str:
+    """The refusal text for a row that does not match its header's width."""
+    return (
+        "this row has {2} cells and so does not match its table header, "
+        "which declares the status column; the last non-empty cell (index "
+        "{1}) is followed by an empty cell and nothing is written "
+        "(cross_record_violation); bring the row back to the header's "
+        "width — delete an empty cell after the last pipe, escape a pipe "
+        "inside a cell, or add the missing cells — then re-run the same "
+        "command, e.g. task-row-update --task {0} --anchor --state "
+        "<state> --basis <basis>; do not write the status marker into the "
+        "trailing empty cell by hand: the reader would take that cell as "
+        "the status and the header's status cell would keep its text".format(
+            task_id, column, row_width))
+
+
+def _locate_row_with_column(text: str, task_id: str):
+    """``locate_task_row`` plus the status column of the single parse source.
+
+    Returns ``(0-based line index, row text, status column or None)``. The
+    column index is in the parse source's raw-cell convention (the one
+    :func:`_status_cell_index`, :func:`build_candidate_row` and the splice
+    code use), so it is passed to the reader and splicer unchanged. The
+    column comes from ``task_priority.task_row_layout`` — the same
+    table/header state machine that parses the row — so an ID-first row's
+    状态 cell is spliced and read in place, not its 备注 cell.
+
+    CR1-03/05/06: for a row WITHOUT a declared column (headerless table,
+    bare fixture, or a width mismatch against the header) the located cell
+    is the last NON-empty one; a WRITE may only land there when it is also
+    the last cell. Otherwise the writer refuses to locate (``--anchor`` and
+    ``--to`` alike, zero writes); matching the header's status column by
+    index is not enough, because the extra cell may sit before the status
+    cell as well as after it; a row that matches its header may have its
+    declared status column mid-row.
+    """
+    index, line = locate_task_row(text, task_id)
+    from task_priority import task_row_layout
+    info = task_row_layout(text).get(index)
+    cells = _raw_cells(line)[1]
+    if info is None:
+        # Bare storage fixture (no recognized table): no declared column —
+        # the headerless rule keeps the last non-empty cell.
+        column = None
+        for candidate in range(len(cells) - 1, -1, -1):
+            if cells[candidate].strip():
+                column = candidate
+                break
+        if column is not None and column < len(cells) - 1:
+            raise ValueError(_undeclared_status_refusal(task_id, column))
+        return index, line, column
+    column = info["status"]
+    if column is None:
+        return index, line, None
+    if not info["declared"] and column < len(cells) - 1:
+        if info["declared_status"] is None:
+            raise ValueError(_undeclared_status_refusal(task_id, column))
+        raise ValueError(_width_mismatch_refusal(task_id, column, len(cells)))
+    return index, line, column
 
 
 def _cell_parts(raw: str) -> Tuple[str, str, str]:
@@ -685,6 +861,7 @@ def build_candidate_row(
     from_state: str,
     to_state: str,
     operation_id: str,
+    status_column: Optional[int] = None,
 ) -> str:
     """COMPUTE step: the flipped row (marker swap + provenance suffix).
 
@@ -703,16 +880,20 @@ def build_candidate_row(
 
       1. the canonical ``from_state`` marker is swapped verbatim when present
          (the dominant live word-forms, e.g. ``🔄 进行中`` → ``review``);
-      2. otherwise the exact span the detection chain matched (a synonym
-         form such as the compound ``🔄 M-0 ✅ …``) is swapped, leaving the
-         surrounding narrative intact;
-      3. the candidate row is then re-checked through the SAME detection
+      2. otherwise, when the ``to_state`` canonical form is ALREADY in the
+         cell, only the anchor is added — the written word is never doubled
+         (``✅ committed（5f89a09）`` flips to committed without a second
+         ``committed``);
+      3. otherwise the exact span the ONE reader returned
+         (:func:`task_priority.read_task_state_with_span`) is swapped,
+         leaving the surrounding narrative intact;
+      4. the candidate row is then re-checked through the SAME detection
          chain: it must resolve to ``to_state`` — any residual ``from_state``
          word-form (a second marker, a parenthetical echo) is an ambiguous
          splice and refuses fail-closed rather than writing a row the next
          reader cannot parse.
     """
-    current = detect_row_state(line)
+    current = detect_row_state(line, status_column=status_column)
     if current is None:
         raise ValueError(
             "build_candidate_row: status cell of the anchored row does not "
@@ -722,25 +903,31 @@ def build_candidate_row(
         raise ValueError(
             "build_candidate_row: row state {0!r} != requested from_state "
             "{1!r} (state-level CAS failure)".format(current, from_state))
-    cells = line.split("|")
-    located = _status_cell(cells)
-    if located is None:  # pragma: no cover - detect_row_state found a cell
+    parts = _raw_cells(line)
+    cells = parts[1]
+    cell_index = _status_cell_index(cells, status_column)
+    if cell_index is None:  # pragma: no cover - detect_row_state found a cell
         raise ValueError("build_candidate_row: status cell vanished")
-    cell_index = located[0]
     _lead, core, _trail = _cell_parts(cells[cell_index])
     replacement = STATE_CANONICAL_MARKERS[to_state]
     canonical = STATE_CANONICAL_MARKERS[from_state]
     if canonical in core:
         new_core = core.replace(canonical, replacement, 1)
+    elif replacement in core:
+        # CR0-07: the target's canonical form is already in the cell (e.g.
+        # 「✅ committed（5f89a09）」 read as completed via ✅) — only the
+        # anchor is added; the word is never doubled.
+        new_core = core
     else:
-        # Synonym form: swap exactly the span the chain matched.
-        pattern = dict(_STATE_MARKER_CHAIN)[from_state]
-        match = pattern.search(core)
-        if match is None:  # pragma: no cover - detection just matched it
+        # Same-source splice: the ONE reader returns the span of the token
+        # that decided the reading; the writer splices exactly that span.
+        from task_priority import read_task_state_with_span
+        _state, span = read_task_state_with_span(core)
+        if span is None:  # pragma: no cover - detection just matched it
             raise ValueError(
                 "build_candidate_row: detected marker for {0!r} vanished "
                 "before the splice (schema_violation)".format(from_state))
-        new_core = core[:match.start()] + replacement + core[match.end():]
+        new_core = core[:span[0]] + replacement + core[span[1]:]
     # FIX-394: refresh the stale progress suffix as the new token lands —
     # a terminal flip leaves NO mid-flight wording behind; a non-terminal
     # flip keeps the row's own phase wording.  Runs BEFORE the post-splice
@@ -749,10 +936,19 @@ def build_candidate_row(
     candidate_cells = list(cells)
     lead, _core, trail = _cell_parts(cells[cell_index])
     candidate_cells[cell_index] = lead + new_core + trail
-    candidate_line = "|".join(candidate_cells)
-    # Post-splice re-check through the SAME chain: the candidate must read
+    # Machine provenance BEFORE the re-check: the anchor is part of the row
+    # that will be written, and rule (1) needs it — an anchored
+    # 「✅ committed」 reads ``committed`` while the same cell without the
+    # anchor reads ``completed`` (rule 2).  The re-check must judge the
+    # final candidate, not a prefix of it.
+    lead, core, trail = _cell_parts(candidate_cells[cell_index])
+    base = STATUS_CELL_OP_SUFFIX_PATTERN.sub("", core).rstrip()
+    candidate_cells[cell_index] = (
+        lead + base + " 〔" + operation_id + "〕" + trail)
+    candidate_line = _join_row(parts, candidate_cells)
+    # Post-splice re-check through the SAME reader: the candidate must read
     # unambiguously as the target state (residual from-forms refuse).
-    reread = detect_row_state(candidate_line)
+    reread = detect_row_state(candidate_line, status_column=status_column)
     if reread != to_state:
         raise ValueError(
             "build_candidate_row: post-splice re-check read {0!r}, expected "
@@ -761,14 +957,7 @@ def build_candidate_row(
             "cannot parse (schema_violation: reconcile by hand or extend "
             "the vocabulary deliberately)".format(reread, to_state,
                                                   from_state))
-    # Machine provenance: one op suffix per row, idempotent per operation.
-    # Spliced between the content and the original trailing padding — the
-    # padding bytes themselves never move.
-    lead, core, trail = _cell_parts(candidate_cells[cell_index])
-    base = STATUS_CELL_OP_SUFFIX_PATTERN.sub("", core).rstrip()
-    candidate_cells[cell_index] = (
-        lead + base + " 〔" + operation_id + "〕" + trail)
-    return "|".join(candidate_cells)
+    return candidate_line
 
 
 # ── Ledger (operation receipts — the structural-join anchor) ────────────────
@@ -1006,28 +1195,280 @@ def _read_file_text(target: Path) -> str:
 # ── The five-step write flow (arch round-2 §1) ──────────────────────────────
 
 
-def _require_row_exit(target, task_id, to_state, project_root, locks=None):
-    """Tie a terminal governance row to its own project and original exit receipt."""
-    if to_state not in {"completed", "committed"}:
-        return
-    # Bare tables are storage fixtures. A real governance directory on the
-    # target path identifies its owner even for direct library calls.
+def _project_owner(target, project_root):
+    """Resolve and validate the governance project that owns ``target``.
+
+    Bare tables (no ``.governance`` ancestor and no explicit root) return
+    None — storage fixtures keep the skip licence. An explicit/root-owned
+    project must contain the target and match the discovered owner.
+    """
     owner = next((parent.parent for parent in target.absolute().parents
                   if parent.name == ".governance"), None)
     project = project_root or owner
     if project is None:
-        return
+        return None
     project = Path(project).resolve()
     if (not target.resolve().is_relative_to(project)
             or (owner is not None and owner.resolve() != project)):
         raise ValueError("target table is outside its governance project root")
-    from checks.loop_receipts import require_task_exit
-    from loop_workflow import runtime_path
+    return project
 
+
+def _runtime_lock(project, locks):
+    """Take the flow-unit runtime's write lock into ``locks`` when present.
+
+    Lock ORDER (the same order every writer uses): the runtime file lock is
+    taken BEFORE the target lock, never after — a concurrent loop command
+    and a row write can never deadlock on the pair.
+    """
+    from loop_workflow import runtime_path
     runtime = runtime_path(project)
-    if locks is not None and runtime.is_file():
+    if runtime.is_file():
         locks.enter_context(_write_lock(runtime))
+
+
+def _require_row_exit(target, task_id, to_state, project_root, locks=None):
+    """Tie a terminal governance row to its own project and original exit receipt."""
+    if to_state not in {"completed", "committed"}:
+        return
+    project = _project_owner(target, project_root)
+    if project is None:
+        return
+    from checks.loop_receipts import require_task_exit
+    if locks is not None:
+        _runtime_lock(project, locks)
     require_task_exit(project, task_id)
+
+
+def _locked_replay(*, target, ledger_path, operation_id, fingerprint,
+                   expected_revision, locks):
+    """Target lock → in-lock re-read → receipt replay → content CAS.
+
+    Returns ``(text, observed, result)``: ``result`` is None to proceed,
+    otherwise it is the WriterResult the caller returns unchanged (lock
+    contention, unreadable target, replay, operation-id conflict, revision
+    conflict). The caller's runtime lock (when one applies) is already held
+    OUTSIDE this helper — the writers' documented lock order.
+    """
+    try:
+        locks.enter_context(_write_lock(target))
+    except LockContention as exc:
+        return "", 0, WriterResult(
+            operation_id=operation_id, code="lock_contention",
+            detail=str(exc))
+    except (OSError, ValueError) as exc:
+        return "", 0, _validation_result(
+            operation_id, "cross_record_violation", str(exc))
+    # Step 3 re-reads the world UNDER the lock (the caller's pre-lock read
+    # was advisory; this one is the truth the write is judged against).
+    try:
+        text = _read_file_text(target)
+    except (OSError, UnicodeDecodeError) as exc:
+        return "", 0, WriterResult(
+            operation_id=operation_id, code="manual_intervention",
+            detail="target unreadable under lock ({0}): {1}".format(
+                type(exc).__name__, exc))
+    observed = revision_of(text)
+    receipts = _read_receipts(ledger_path)
+    stored = next(
+        (r for r in receipts if r.get("operation_id") == operation_id),
+        None)
+    stored_fp = stored.get("input_fingerprint") if stored else None
+    try:
+        decision = decide_operation_replay(stored_fp, fingerprint)
+    except ValueError as exc:
+        return "", 0, _validation_result(
+            operation_id, "schema_violation", str(exc))
+    if decision == "replay":
+        # Same id + same payload → return the ORIGINAL result; the world is
+        # not touched a second time. A degenerate stored face degrades to a
+        # manual refusal instead of tripping the frozen constructor.
+        prior = _replayable_result_face(stored)
+        if prior is None:
+            return "", 0, WriterResult(
+                operation_id=operation_id, code="manual_intervention",
+                detail="stored receipt for operation {0} is degenerate "
+                       "(missing or invalid writer_result face) — "
+                       "adjudicate the ledger by hand; nothing was "
+                       "re-executed or written".format(operation_id))
+        return "", 0, WriterResult(
+            operation_id=operation_id,
+            code=RESULT_OK,
+            new_revision=prior["new_revision"],
+            observed_revision=prior.get("observed_revision"),
+            execution=prior["execution"],
+            detail="replay of operation {0} (original result returned, "
+                   "nothing re-executed)".format(operation_id),
+        )
+    if decision == "conflict":
+        return "", 0, WriterResult(
+            operation_id=operation_id, code="operation_id_conflict",
+            observed_revision=observed,
+            detail="operation id {0} already recorded with a different "
+                   "input fingerprint — mint a new operation id; a "
+                   "stored result is never reused for a different "
+                   "payload".format(operation_id),
+        )
+    if expected_revision is not None and observed != expected_revision:
+        return "", 0, WriterResult(
+            operation_id=operation_id, code="revision_conflict",
+            observed_revision=observed,
+            detail="content-level CAS: expected_revision {0} != "
+                   "observed {1} — re-judge against the current file "
+                   "(arch round-2 §1: a CAS conflict never auto-rebases)"
+                   .format(expected_revision, observed))
+    return text, observed, None
+
+
+def _classify_anchor_cell(core, state):
+    """(a)/(b) class judgment of one status cell for ``--anchor`` (pure).
+
+    Returns ``(effective_state, body)``: ``body`` is the declared canonical
+    form for class (a) (no marker), the untouched written word for class
+    (b) (unanchored ``committed``). Every other cell is refused — it needs
+    no anchor (a ✅/active-marker cell updates through ``--to``).
+    """
+    from task_priority import read_task_state
+    current = read_task_state(core)
+    if current is None:
+        if state is None:
+            raise ValueError(
+                "the status cell carries no machine-readable marker — "
+                "--anchor must declare a state: `--anchor --state <one of "
+                "{0}> --basis <依据>` (REL-108 S23)".format(
+                    "/".join(TASK_STATES)))
+        return state, STATE_CANONICAL_MARKERS[state]
+    if current == "committed":
+        if _OP_ANCHOR_RE.search(core):
+            raise ValueError(
+                "the row already carries an ops receipt anchor "
+                "〔op-<32hex>〕 — it was writer-written; no --anchor "
+                "needed (use --to for a state change)")
+        if state not in (None, "committed"):
+            raise ValueError(
+                "the status cell already reads 'committed'; --anchor only "
+                "adds the missing anchor and never changes the written "
+                "word — omit --state or pass committed, not {0!r}"
+                .format(state))
+        return "committed", core.rstrip()
+    raise ValueError(
+        "the status cell already reads {0!r} — --anchor is only for "
+        "handwritten cells with no marker or with an unanchored "
+        "committed word; this row needs no --anchor{1}".format(
+            current,
+            " (a ✅ cell is decided by the completion rule and "
+            "updates through --to)" if "✅" in core else ""))
+
+
+def _commit_row_and_receipt(
+    *,
+    target: Path,
+    text: str,
+    row_index: int,
+    row_line: str,
+    candidate_row: str,
+    receipt: Dict[str, Any],
+    ledger_path: Path,
+    operation_id: str,
+    task_id: str,
+    expected_state: str,
+    extra_check=None,
+):
+    """Splice, atomic write, receipt append, write-after re-read — shared.
+
+    The three write functions differ only in how they COMPUTE the candidate
+    and which receipt extras they record; the commit half is identical.
+    Rejoin uses the parse source's line split (``text.split("\\n")``): a
+    trailing ``\\r`` stays with the line, so CRLF files keep their bytes.
+    ``extra_check`` (the refresh path's alignment invariants) receives the
+    re-read row and column and returns an error detail or None.
+
+    Returns ``(result, new_revision)``; a non-None result is the
+    WriterResult the caller returns unchanged.
+    """
+    lines = text.split("\n")
+    original = lines[row_index]
+    ending = "\r" if original.endswith("\r") else ""
+    content = original[:-1] if ending else original
+    if content != row_line:
+        return WriterResult(
+            operation_id=operation_id, code="manual_intervention",
+            detail="the anchored row changed between location and commit "
+                   "(revision {0}) — adjudicate; nothing was written"
+                   .format(revision_of(text))), 0
+    lines[row_index] = candidate_row + ending
+    new_text = "\n".join(lines)
+    new_revision = revision_of(new_text)
+    _sweep_stale_temps(target)
+    try:
+        _atomic_write(target, new_text)
+    except OSError as exc:
+        return WriterResult(
+            operation_id=operation_id, code="manual_intervention",
+            detail="atomic replace failed, target untouched ({0}): {1}"
+                   .format(type(exc).__name__, exc)), 0
+    # Receipt under the same lock: replace + ledger-append serialize as one
+    # composite action against every writer of this target.
+    receipt = dict(receipt)
+    receipt["revision_after"] = new_revision
+    receipt["row_after_sha256"] = hashlib.sha256(
+        candidate_row.encode("utf-8")).hexdigest()
+    writer_result = dict(receipt.get("writer_result") or {})
+    writer_result["new_revision"] = new_revision
+    receipt["writer_result"] = writer_result
+    try:
+        _append_receipt(ledger_path, receipt)
+    except OSError as exc:
+        # Effect committed, receipt lost — the honest gap (RECOVERY).
+        return WriterResult(
+            operation_id=operation_id, code="manual_intervention",
+            execution="succeeded",
+            detail="row committed (revision {0}) but receipt append "
+                   "failed ({1}: {2}) — effect_present_without_receipt; "
+                   "adjudicate before further writes".format(
+                       new_revision, type(exc).__name__, exc)), new_revision
+    # Write-after re-read self-check with the SAME parsing schema.
+    try:
+        reread = _read_file_text(target)
+    except (OSError, UnicodeDecodeError) as exc:
+        return WriterResult(
+            operation_id=operation_id, code="manual_intervention",
+            execution="succeeded",
+            detail="committed (revision {0}) but post-write re-read "
+                   "failed ({1}: {2}) — adjudicate".format(
+                       new_revision, type(exc).__name__, exc)), new_revision
+    if reread != new_text:
+        return WriterResult(
+            operation_id=operation_id, code="manual_intervention",
+            execution="succeeded",
+            detail="post-write self-check mismatch after committing "
+                   "revision {0}: on-disk content differs from the "
+                   "committed candidate — concurrent writer suspected; "
+                   "adjudicate".format(new_revision)), new_revision
+    try:
+        _, reread_row, reread_column = _locate_row_with_column(
+            reread, task_id)
+        reread_state = detect_row_state(
+            reread_row, status_column=reread_column)
+    except ValueError:
+        reread_state, reread_row, reread_column = None, "", None
+    if reread_state != expected_state:
+        return WriterResult(
+            operation_id=operation_id, code="manual_intervention",
+            execution="succeeded",
+            detail="post-write self-check after committing revision "
+                   "{0}: re-read row state {1!r} != target {2!r} — "
+                   "adjudicate".format(new_revision, reread_state,
+                                       expected_state)), new_revision
+    if extra_check is not None:
+        problem = extra_check(reread_row, reread_column)
+        if problem:
+            return WriterResult(
+                operation_id=operation_id, code="manual_intervention",
+                execution="succeeded",
+                detail="post-write self-check after committing revision "
+                       "{0}: {1}".format(new_revision, problem)), new_revision
+    return None, new_revision
 
 
 def execute_update(
@@ -1116,8 +1557,11 @@ def execute_update(
     try:
         require_task_transition(from_state, to_state)
     except ValueError as exc:
+        detail = str(exc)
+        if from_state == "committed":
+            detail += _ANCHOR_REMEDY.format(task_id)
         return _validation_result(
-            operation_id, "illegal_transition", str(exc))
+            operation_id, "illegal_transition", detail)
     if not SCHEMA_VERSION_WINDOW.supports(schema_version):
         return _validation_result(
             operation_id, "schema_version_unsupported",
@@ -1166,93 +1610,30 @@ def execute_update(
     with contextlib.ExitStack() as locks:
         try:
             _require_row_exit(target, task_id, to_state, project_root, locks)
-            locks.enter_context(_write_lock(target))
         except LockContention as exc:
             return WriterResult(operation_id=operation_id, code="lock_contention", detail=str(exc))
         except (OSError, ValueError) as exc:
             return _validation_result(operation_id, "cross_record_violation", str(exc))
-        # Step 3 re-reads the world UNDER the lock (the pre-lock read above
-        # was advisory; this one is the truth the write is judged against).
-        try:
-            text = _read_file_text(target)
-        except (OSError, UnicodeDecodeError) as exc:
-            return WriterResult(
-                operation_id=operation_id, code="manual_intervention",
-                detail="target unreadable under lock ({0}): {1}".format(
-                    type(exc).__name__, exc))
-        observed = revision_of(text)
-
-        # P2-3 (review-FEAT-051-CODE-R0): replay adjudication happens UNDER
-        # the lock, matching the documented step order ("re-read + re-validate
-        # under the lock").  A concurrent retrier that lost the lock race
-        # now finds the winner's receipt on record and replays the original
-        # result — instead of the out-of-lock version's misleading
-        # effect_present_without_receipt conflict for a receipt that was in
-        # fact on record.
-        receipts = _read_receipts(ledger_path)
-        stored = next(
-            (r for r in receipts if r.get("operation_id") == operation_id),
-            None)
-        stored_fp = stored.get("input_fingerprint") if stored else None
-        try:
-            decision = decide_operation_replay(stored_fp, fingerprint)
-        except ValueError as exc:
-            return _validation_result(operation_id, "schema_violation",
-                                      str(exc))
-
-        if decision == "replay":
-            # Same id + same payload → return the ORIGINAL result (round-2
-            # §1); the world is not touched a second time.  P2-2: a
-            # degenerate stored face (hand-edited / legacy / torn receipt)
-            # degrades to a manual refusal instead of tripping the frozen
-            # WriterResult constructor on an unlawful payload.
-            prior = _replayable_result_face(stored)
-            if prior is None:
-                return WriterResult(
-                    operation_id=operation_id, code="manual_intervention",
-                    detail="stored receipt for operation {0} is degenerate "
-                           "(missing or invalid writer_result face) — "
-                           "adjudicate the ledger by hand; nothing was "
-                           "re-executed or written".format(operation_id))
-            return WriterResult(
-                operation_id=operation_id,
-                code=RESULT_OK,
-                new_revision=prior["new_revision"],
-                observed_revision=prior.get("observed_revision"),
-                execution=prior["execution"],
-                detail="replay of operation {0} (original result returned, "
-                       "nothing re-executed)".format(operation_id),
-            )
-        if decision == "conflict":
-            return WriterResult(
-                operation_id=operation_id, code="operation_id_conflict",
-                observed_revision=observed,
-                detail="operation id {0} already recorded with a different "
-                       "input fingerprint — mint a new operation id; a "
-                       "stored result is never reused for a different "
-                       "payload".format(operation_id),
-            )
-
-        if expected_revision is not None and observed != expected_revision:
-            return WriterResult(
-                operation_id=operation_id, code="revision_conflict",
-                observed_revision=observed,
-                detail="content-level CAS: expected_revision {0} != "
-                       "observed {1} — re-judge against the current file "
-                       "(arch round-2 §1: a CAS conflict never auto-rebases)"
-                       .format(expected_revision, observed))
+        text, observed, failure = _locked_replay(
+            target=target, ledger_path=ledger_path,
+            operation_id=operation_id, fingerprint=fingerprint,
+            expected_revision=expected_revision, locks=locks)
+        if failure is not None:
+            return failure
 
         try:
-            row_index, row_line = locate_task_row(text, task_id)
+            row_index, row_line, row_column = _locate_row_with_column(
+                text, task_id)
         except ValueError as exc:
             return _validation_result(
                 operation_id, "cross_record_violation", str(exc))
-        current = detect_row_state(row_line)
+        current = detect_row_state(row_line, status_column=row_column)
         if current is None:
             return _validation_result(
                 operation_id, "schema_violation",
                 "anchored row's status cell matches no known state marker "
-                "(record-family v1; legacy rows need manual triage)")
+                "(record-family v1; legacy rows need manual triage); "
+                + _HANDWRITTEN_REMEDY.format(task_id))
         if current != from_state:
             detail = ("state-level CAS: row is {0!r}, request expects "
                       "{1!r}".format(current, from_state))
@@ -1263,6 +1644,8 @@ def execute_update(
                     "reconciliation required: verify the row against the "
                     "request fingerprint, then adjudicate; never "
                     "auto-re-execute)")
+            if current == "committed":
+                detail += _ANCHOR_REMEDY.format(task_id)
             return WriterResult(
                 operation_id=operation_id, code="revision_conflict",
                 observed_revision=observed, detail=detail)
@@ -1271,27 +1654,15 @@ def execute_update(
         try:
             candidate_row = build_candidate_row(
                 row_line, from_state=from_state, to_state=to_state,
-                operation_id=operation_id)
+                operation_id=operation_id, status_column=row_column)
         except ValueError as exc:
             return _validation_result(operation_id, "schema_violation",
                                       str(exc))
-        lines = text.splitlines(keepends=True)
-        original_ending = row_line_ending(lines[row_index])
-        lines[row_index] = candidate_row + original_ending
-        new_text = "".join(lines)
-        new_revision = revision_of(new_text)
-
-        _sweep_stale_temps(target)
-        try:
-            _atomic_write(target, new_text)
-        except OSError as exc:
-            return WriterResult(
-                operation_id=operation_id, code="manual_intervention",
-                detail="atomic replace failed, target untouched ({0}): {1}"
-                       .format(type(exc).__name__, exc))
-
-        # Receipt under the same lock: replace + ledger-append serialize as
-        # one composite action against every writer of this target.
+        cells = _raw_cells(row_line)[1]
+        cell_index = _status_cell_index(cells, row_column)
+        status_cell_before = (
+            _cell_parts(cells[cell_index])[1]
+            if cell_index is not None else "")
         timestamp = now_fn().isoformat()
         receipt = {
             "record_kind": RECEIPT_RECORD_KIND,
@@ -1305,11 +1676,9 @@ def execute_update(
             "timestamp": timestamp,
             "target_file": str(target),
             "revision_before": observed,
-            "revision_after": new_revision,
+            "status_cell_before": status_cell_before,
             "row_before_sha256": hashlib.sha256(
                 row_line.encode("utf-8")).hexdigest(),
-            "row_after_sha256": hashlib.sha256(
-                candidate_row.encode("utf-8")).hexdigest(),
             "input_fingerprint": fingerprint,
             "evidence_refs": [
                 {"kind": ref.kind, "value": ref.value,
@@ -1318,59 +1687,19 @@ def execute_update(
             ],
             "writer_result": {
                 "code": RESULT_OK,
-                "new_revision": new_revision,
                 "observed_revision": None,
                 "execution": "succeeded",
             },
             "enforcement": "WARN",
         }
-        try:
-            _append_receipt(ledger_path, receipt)
-        except OSError as exc:
-            # Effect committed, receipt lost — the honest gap (RECOVERY).
-            # The frozen WriterResult law bars new_revision on an error
-            # code, so the committed revision is disclosed in prose and the
-            # caller adjudicates effect-based (never auto-re-executed).
-            return WriterResult(
-                operation_id=operation_id, code="manual_intervention",
-                execution="succeeded",
-                detail="row committed (revision {0}) but receipt append "
-                       "failed ({1}: {2}) — effect_present_without_receipt; "
-                       "adjudicate before further writes".format(
-                           new_revision, type(exc).__name__, exc))
-
-        # Step 5: write-after re-read self-check with the SAME parsing
-        # schema (never a second definition), then release + report.
-        try:
-            reread = _read_file_text(target)
-        except (OSError, UnicodeDecodeError) as exc:
-            return WriterResult(
-                operation_id=operation_id, code="manual_intervention",
-                execution="succeeded",
-                detail="committed (revision {0}) but post-write re-read "
-                       "failed ({1}: {2}) — adjudicate".format(
-                           new_revision, type(exc).__name__, exc))
-        if reread != new_text:
-            return WriterResult(
-                operation_id=operation_id, code="manual_intervention",
-                execution="succeeded",
-                detail="post-write self-check mismatch after committing "
-                       "revision {0}: on-disk content differs from the "
-                       "committed candidate — concurrent writer suspected; "
-                       "adjudicate".format(new_revision))
-        try:
-            _, reread_row = locate_task_row(reread, task_id)
-            reread_state = detect_row_state(reread_row)
-        except ValueError:
-            reread_state = None
-        if reread_state != to_state:
-            return WriterResult(
-                operation_id=operation_id, code="manual_intervention",
-                execution="succeeded",
-                detail="post-write self-check after committing revision "
-                       "{0}: re-read row state {1!r} != target {2!r} — "
-                       "adjudicate".format(new_revision, reread_state,
-                                           to_state))
+        failure, new_revision = _commit_row_and_receipt(
+            target=target, text=text, row_index=row_index,
+            row_line=row_line, candidate_row=candidate_row,
+            receipt=receipt, ledger_path=ledger_path,
+            operation_id=operation_id, task_id=task_id,
+            expected_state=to_state)
+        if failure is not None:
+            return failure
 
         return WriterResult(
             operation_id=operation_id, code=RESULT_OK,
@@ -1380,7 +1709,283 @@ def execute_update(
         )
 
 
-def refresh_candidate_row(line: str, *, operation_id: str) -> str:
+def _require_anchor_machine_facts(*, target: Path, task_id: str,
+                                  state: str,
+                                  project_root: Optional[Path]) -> None:
+    """Declaring completed/committed needs REL-108 §K2 rule two machine facts.
+
+    The SAME gate as a plain ``--to completed|committed`` flip
+    (:func:`_require_row_exit` → ``checks.loop_receipts.require_task_exit``:
+    registered units, every unit's last gate decision is a certified exit,
+    no unfinished children) — plus the one extra case the design names: a
+    task with NO flow unit whose completion an archive reader proves. That
+    archive face is ``change_triage._archive_completed_ids`` (the union of
+    the two archive readers), NOT ``completed_task_ids``: the latter's
+    branch (c) lets the unfinished hot-table row veto archive completion,
+    and the row being anchored IS that row — taking it would make this case
+    unreachable (DR23-04). A task with neither fact is refused and pointed
+    at the S9b closure path; an archive verdict never relaxes the unit gate.
+    Bare storage fixtures (no governance owner) keep the skip licence.
+    """
+    if state not in {"completed", "committed"}:
+        return
+    project = _project_owner(target, project_root)
+    if project is None:
+        return
+    from loop_workflow import _payload, runtime_path
+    units = [unit for unit in _payload(runtime_path(project)).get(
+                 "flow_units", [])
+             if unit.get("task_id") == task_id]
+    if units:
+        from checks.loop_receipts import require_task_exit
+        try:
+            require_task_exit(project, task_id)
+        except ValueError as exc:
+            raise ValueError(
+                "{0} (REL-108 S9b: close the unit's gate chain through a "
+                "certified exit, then retry the declaration)".format(exc))
+        return
+    from change_triage import _archive_completed_ids
+    if task_id not in _archive_completed_ids(project / ".governance"):
+        raise ValueError(
+            "{0}: declaring {1} needs machine facts — no flow unit owns this "
+            "ticket and neither archive reader proves it completed (REL-108 "
+            "§K2 rule two); close the work unit through the S9b path "
+            "(`loop start --unit {0} --tier inner --goal <goal> "
+            "--acceptance <criterion>` → certified gate exit) and retry"
+            .format(task_id, state))
+
+
+def _anchor_receipt(*, schema_version: int, operation_id: str, task_id: str,
+                    basis: str, current: Optional[str], effective: str,
+                    timestamp: str, target: Path, observed: int,
+                    status_cell_before: str, row_line: str,
+                    fingerprint: str,
+                    evidence_refs: Tuple[EvidenceRef, ...]) -> Dict[str, Any]:
+    """The --anchor receipt face (the commit helper fills the commit facts)."""
+    return {
+        "record_kind": RECEIPT_RECORD_KIND,
+        "schema_version": schema_version,
+        "writer": WRITER_ID,
+        "operation_id": operation_id,
+        "task_id": task_id,
+        "action": ANCHOR_ACTION,
+        "declared_from": ANCHOR_DECLARED_FROM,
+        "basis": basis,
+        "from_state": current or "unknown",
+        "to_state": effective,
+        "reason": basis,
+        "timestamp": timestamp,
+        "target_file": str(target),
+        "revision_before": observed,
+        "status_cell_before": status_cell_before,
+        "row_before_sha256": hashlib.sha256(
+            row_line.encode("utf-8")).hexdigest(),
+        "input_fingerprint": fingerprint,
+        "evidence_refs": [
+            {"kind": ref.kind, "value": ref.value,
+             "validation": ref.validation}
+            for ref in evidence_refs
+        ],
+        "writer_result": {
+            "code": RESULT_OK,
+            "observed_revision": None,
+            "execution": "succeeded",
+        },
+        "enforcement": "WARN",
+    }
+
+
+def execute_anchor(
+    *,
+    target: Path,
+    task_id: str,
+    basis: str,
+    state: Optional[str] = None,
+    evidence_refs: Tuple[EvidenceRef, ...] = (),
+    operation_id: Optional[str] = None,
+    expected_revision: Optional[int] = None,
+    schema_version: int = DEFAULT_SCHEMA_VERSION,
+    ledger: Optional[Path] = None,
+    project_root: Optional[Path] = None,
+    now_fn=None,
+) -> WriterResult:
+    """REL-108 S23 back-anchor: make a hand-written status cell machine-readable.
+
+    Two and only two cell classes are eligible:
+
+      (a) NO marker at all (``read_task_state`` → None): ``state`` is
+          required and the status cell is rewritten to that state's
+          canonical marker form plus the ops receipt anchor. Every other
+          cell keeps its bytes.
+      (b) a cell that reads ``committed`` but carries NO ops anchor (the
+          B-1 hand-edit class S8c's remedy points at): only the anchor is
+          added — the written word is never changed, so ``state`` may only
+          be omitted or ``committed``.
+
+    Cells that already read a state are refused (no anchor needed): a ✅
+    cell is decided by rule ② and updates through ``--to``; an active
+    marker cell is mapped by rule ④ and likewise needs no anchor. The
+    ops receipt records ``declared_from: handwritten`` and the caller's
+    ``basis``; declaring ``completed``/``committed`` additionally requires
+    the §K2 rule two machine facts (:func:`_require_anchor_machine_facts`).
+    """
+    if now_fn is None:
+        def now_fn():
+            return datetime.now(timezone.utc)
+
+    ledger_path = ledger if ledger is not None else _ledger_path_for(target)
+    if operation_id is not None:
+        try:
+            require_operation_id("operation_id", operation_id)
+        except ValueError as exc:
+            return WriterResult(
+                operation_id=new_operation_id(),
+                code="schema_violation",
+                detail="malformed operation id refused (pass --operation-id "
+                       "as 'op-' + 32 hex, or omit it to mint one): {0}"
+                       .format(exc))
+    task_id = task_id.strip()
+    if not task_id:
+        return _validation_result(
+            operation_id, "schema_violation", "task_id must be non-empty")
+    basis = (basis or "").strip()
+    if not basis:
+        return _validation_result(
+            operation_id, "schema_violation",
+            "basis must be non-empty — the receipt records the declaration "
+            "basis (--basis)")
+    if state is not None and state not in TASK_STATES:
+        return _validation_result(
+            operation_id, "schema_violation",
+            "state {0!r} not in TASK_STATES {1}".format(state, TASK_STATES))
+    if not SCHEMA_VERSION_WINDOW.supports(schema_version):
+        return _validation_result(
+            operation_id, "schema_version_unsupported",
+            "schema version {0} outside supported window {1}-{2}".format(
+                schema_version, SCHEMA_VERSION_WINDOW.minimum,
+                SCHEMA_VERSION_WINDOW.current))
+    if operation_id is None:
+        operation_id = new_operation_id()
+    fingerprint = canonical_input_fingerprint(
+        operation_id=operation_id,
+        task_id=task_id,
+        from_state=ANCHOR_DECLARED_FROM,
+        to_state=state or "committed",
+        reason=basis,
+        evidence_refs=evidence_refs,
+        schema_version=schema_version,
+        action=ANCHOR_ACTION,
+    )
+
+    try:
+        text = _read_file_text(target)
+    except FileNotFoundError:
+        return _validation_result(
+            operation_id, "cross_record_violation",
+            "target file not found: {0}".format(target))
+    except (OSError, UnicodeDecodeError) as exc:
+        return WriterResult(
+            operation_id=operation_id, code="manual_intervention",
+            detail="target unreadable ({0}): {1}".format(
+                type(exc).__name__, exc))
+
+    with contextlib.ExitStack() as locks:
+        try:
+            project = _project_owner(target, project_root)
+            # DR23-R1-08: the runtime lock is taken only for declarations of
+            # completed/committed (state=None means the (b) class, whose
+            # effective state is committed) — the SAME condition as
+            # _require_row_exit; lock order is runtime then target.
+            if project is not None and state in (None, "completed",
+                                                 "committed"):
+                _runtime_lock(project, locks)
+        except LockContention as exc:
+            return WriterResult(
+                operation_id=operation_id, code="lock_contention",
+                detail=str(exc))
+        except (OSError, ValueError) as exc:
+            return _validation_result(
+                operation_id, "cross_record_violation", str(exc))
+        text, observed, failure = _locked_replay(
+            target=target, ledger_path=ledger_path,
+            operation_id=operation_id, fingerprint=fingerprint,
+            expected_revision=expected_revision, locks=locks)
+        if failure is not None:
+            return failure
+
+        try:
+            row_index, row_line, row_column = _locate_row_with_column(
+                text, task_id)
+        except ValueError as exc:
+            return _validation_result(
+                operation_id, "cross_record_violation", str(exc))
+        parts = _raw_cells(row_line)
+        cells = parts[1]
+        cell_index = _status_cell_index(cells, row_column)
+        if cell_index is None:  # pragma: no cover - locate found a cell
+            return _validation_result(
+                operation_id, "schema_violation",
+                "anchored row's status cell vanished (schema_violation)")
+        lead, core, trail = _cell_parts(cells[cell_index])
+        from task_priority import read_task_state
+        current = read_task_state(core)
+        try:
+            effective, body = _classify_anchor_cell(core, state)
+        except ValueError as exc:
+            return _validation_result(
+                operation_id, "schema_violation", str(exc))
+        # The §K2 rule two gate runs INSIDE the runtime write lock (taken
+        # above), with no window between the check and the write.
+        try:
+            _require_anchor_machine_facts(
+                target=target, task_id=task_id, state=effective,
+                project_root=project_root)
+        except (OSError, ValueError) as exc:
+            return _validation_result(
+                operation_id, "cross_record_violation", str(exc))
+
+        body = STATUS_CELL_OP_SUFFIX_PATTERN.sub("", body).rstrip()
+        candidate_cells = list(cells)
+        candidate_cells[cell_index] = (
+            lead + body + " 〔" + operation_id + "〕" + trail)
+        candidate_row = _join_row(parts, candidate_cells)
+        reread = detect_row_state(candidate_row, status_column=row_column)
+        if reread != effective:
+            return _validation_result(
+                operation_id, "schema_violation",
+                "anchor post-check read {0!r}, expected {1!r} — refusing to "
+                "write a row the next reader cannot parse "
+                "(schema_violation)".format(reread, effective))
+
+        timestamp = now_fn().isoformat()
+        receipt = _anchor_receipt(
+            schema_version=schema_version, operation_id=operation_id,
+            task_id=task_id, basis=basis, current=current,
+            effective=effective, timestamp=timestamp, target=target,
+            observed=observed, status_cell_before=core,
+            row_line=row_line, fingerprint=fingerprint,
+            evidence_refs=evidence_refs)
+        failure, new_revision = _commit_row_and_receipt(
+            target=target, text=text, row_index=row_index,
+            row_line=row_line, candidate_row=candidate_row,
+            receipt=receipt, ledger_path=ledger_path,
+            operation_id=operation_id, task_id=task_id,
+            expected_state=effective)
+        if failure is not None:
+            return failure
+
+        return WriterResult(
+            operation_id=operation_id, code=RESULT_OK,
+            new_revision=new_revision, execution="succeeded",
+            detail="row {0}: anchored a handwritten status cell as {1} "
+                   "(declared_from handwritten; receipt {2})".format(
+                       task_id, effective, operation_id))
+
+
+def refresh_candidate_row(line: str, *, operation_id: str,
+                          status_column: Optional[int] = None,
+                          task_id: Optional[str] = None) -> str:
     """FIX-394 alignment COMPUTE step: refresh one committed terminal row.
 
     The one-shot alignment surface for rows that are ALREADY at the writer
@@ -1411,7 +2016,7 @@ def refresh_candidate_row(line: str, *, operation_id: str) -> str:
     byte-for-byte by construction (the same splice discipline as
     :func:`build_candidate_row`).
     """
-    current = detect_row_state(line)
+    current = detect_row_state(line, status_column=status_column)
     if current is None:
         raise ValueError(
             "refresh_candidate_row: status cell of the anchored row does "
@@ -1423,11 +2028,11 @@ def refresh_candidate_row(line: str, *, operation_id: str) -> str:
             "'committed' — non-terminal rows change state through the "
             "governed flip path, never through the alignment surface "
             "(schema_violation)".format(current))
-    cells = line.split("|")
-    located = _status_cell(cells)
-    if located is None:  # pragma: no cover - detect_row_state found a cell
+    parts = _raw_cells(line)
+    cells = parts[1]
+    cell_index = _status_cell_index(cells, status_column)
+    if cell_index is None:  # pragma: no cover - detect_row_state found a cell
         raise ValueError("refresh_candidate_row: status cell vanished")
-    cell_index = located[0]
     _lead, core, _trail = _cell_parts(cells[cell_index])
     anchors = list(_OP_ANCHOR_RE.finditer(core))
     if not anchors:
@@ -1435,7 +2040,8 @@ def refresh_candidate_row(line: str, *, operation_id: str) -> str:
             "refresh_candidate_row: the committed row carries no ops "
             "receipt anchor 〔op-<32hex>〕 — a cell the governed writer "
             "never wrote is never re-anchored (B-1 hand-edit class; "
-            "schema_violation: reconcile by hand)")
+            "schema_violation: reconcile by hand)"
+            + (_ANCHOR_REMEDY.format(task_id) if task_id else ""))
     if len(anchors) > 1:
         raise ValueError(
             "refresh_candidate_row: ambiguous — {0} ops anchors on one "
@@ -1455,10 +2061,10 @@ def refresh_candidate_row(line: str, *, operation_id: str) -> str:
     candidate_cells = list(cells)
     lead, _core, trail = _cell_parts(cells[cell_index])
     candidate_cells[cell_index] = lead + refreshed_core + trail
-    candidate = "|".join(candidate_cells)
+    candidate = _join_row(parts, candidate_cells)
     # FIX-393 collaboration guard: the refreshed row must STILL satisfy
     # the writer-terminal criterion the three parsers key on.
-    reread = detect_row_state(candidate)
+    reread = detect_row_state(candidate, status_column=status_column)
     if reread != "committed":
         raise ValueError(
             "refresh_candidate_row: post-refresh re-check read {0!r}, "
@@ -1563,74 +2169,21 @@ def execute_refresh(
             detail="target unreadable ({0}): {1}".format(
                 type(exc).__name__, exc))
 
-    try:
-        lock = _write_lock(target)
-    except LockContention as exc:
-        return WriterResult(
-            operation_id=operation_id, code="lock_contention",
-            detail=str(exc))
-    with lock:
-        try:
-            text = _read_file_text(target)
-        except (OSError, UnicodeDecodeError) as exc:
-            return WriterResult(
-                operation_id=operation_id, code="manual_intervention",
-                detail="target unreadable under lock ({0}): {1}".format(
-                    type(exc).__name__, exc))
-        observed = revision_of(text)
-
-        receipts = _read_receipts(ledger_path)
-        stored = next(
-            (r for r in receipts if r.get("operation_id") == operation_id),
-            None)
-        stored_fp = stored.get("input_fingerprint") if stored else None
-        try:
-            decision = decide_operation_replay(stored_fp, fingerprint)
-        except ValueError as exc:
-            return _validation_result(operation_id, "schema_violation",
-                                      str(exc))
-        if decision == "replay":
-            prior = _replayable_result_face(stored)
-            if prior is None:
-                return WriterResult(
-                    operation_id=operation_id, code="manual_intervention",
-                    detail="stored receipt for operation {0} is degenerate "
-                           "(missing or invalid writer_result face) — "
-                           "adjudicate the ledger by hand; nothing was "
-                           "re-executed or written".format(operation_id))
-            return WriterResult(
-                operation_id=operation_id,
-                code=RESULT_OK,
-                new_revision=prior["new_revision"],
-                observed_revision=prior.get("observed_revision"),
-                execution=prior["execution"],
-                detail="replay of operation {0} (original result returned, "
-                       "nothing re-executed)".format(operation_id),
-            )
-        if decision == "conflict":
-            return WriterResult(
-                operation_id=operation_id, code="operation_id_conflict",
-                observed_revision=observed,
-                detail="operation id {0} already recorded with a different "
-                       "input fingerprint — mint a new operation id; a "
-                       "stored result is never reused for a different "
-                       "payload".format(operation_id),
-            )
-
-        if expected_revision is not None and observed != expected_revision:
-            return WriterResult(
-                operation_id=operation_id, code="revision_conflict",
-                observed_revision=observed,
-                detail="content-level CAS: expected_revision {0} != "
-                       "observed {1} — re-judge against the current file"
-                       .format(expected_revision, observed))
+    with contextlib.ExitStack() as locks:
+        text, observed, failure = _locked_replay(
+            target=target, ledger_path=ledger_path,
+            operation_id=operation_id, fingerprint=fingerprint,
+            expected_revision=expected_revision, locks=locks)
+        if failure is not None:
+            return failure
 
         try:
-            row_index, row_line = locate_task_row(text, task_id)
+            row_index, row_line, row_column = _locate_row_with_column(
+                text, task_id)
         except ValueError as exc:
             return _validation_result(
                 operation_id, "cross_record_violation", str(exc))
-        current = detect_row_state(row_line)
+        current = detect_row_state(row_line, status_column=row_column)
         if current is None:
             return _validation_result(
                 operation_id, "schema_violation",
@@ -1644,8 +2197,8 @@ def execute_refresh(
                 "non-terminal rows change state through the governed flip "
                 "path".format(current))
         try:
-            cells = row_line.split("|")
-            cell_index = _status_cell(cells)[0]
+            cells = _raw_cells(row_line)[1]
+            cell_index = _status_cell_index(cells, row_column)
             cell_core = _cell_parts(cells[cell_index])[1]
         except (IndexError, TypeError):  # pragma: no cover - detected above
             return _validation_result(
@@ -1664,7 +2217,7 @@ def execute_refresh(
                 "the committed row carries no ops receipt anchor "
                 "〔op-<32hex>〕 — a cell the governed writer never wrote "
                 "is never re-anchored (B-1 hand-edit class; "
-                "schema_violation)")
+                "schema_violation)" + _ANCHOR_REMEDY.format(task_id))
         if anchor_count > 1:
             return _validation_result(
                 operation_id, "schema_violation",
@@ -1687,24 +2240,34 @@ def execute_refresh(
             )
         try:
             candidate_row = refresh_candidate_row(
-                row_line, operation_id=operation_id)
+                row_line, operation_id=operation_id,
+                status_column=row_column, task_id=task_id)
         except ValueError as exc:
             return _validation_result(operation_id, "schema_violation",
                                       str(exc))
-        lines = text.splitlines(keepends=True)
-        original_ending = row_line_ending(lines[row_index])
-        lines[row_index] = candidate_row + original_ending
-        new_text = "".join(lines)
-        new_revision = revision_of(new_text)
 
-        _sweep_stale_temps(target)
-        try:
-            _atomic_write(target, new_text)
-        except OSError as exc:
-            return WriterResult(
-                operation_id=operation_id, code="manual_intervention",
-                detail="atomic replace failed, target untouched ({0}): {1}"
-                       .format(type(exc).__name__, exc))
+        def _refresh_extra_check(reread_row, reread_column):
+            """FIX-394/FIX-422 invariants the refreshed row must still meet."""
+            try:
+                reread_cells = _raw_cells(reread_row)[1]
+                reread_core = _cell_parts(
+                    reread_cells[_status_cell_index(
+                        reread_cells, reread_column)])[1]
+                reread_stale = find_stale_progress_phrases(
+                    reread_core, target_state="committed")
+                reread_marker_missing = committed_completion_marker_missing(
+                    reread_core)
+                reread_anchor_count = len(
+                    _OP_ANCHOR_RE.findall(reread_core))
+            except (IndexError, TypeError):
+                return "refreshed row's status cell vanished"
+            if (reread_stale or reread_marker_missing
+                    or reread_anchor_count != 1):
+                return ("refreshed row invariants violated (stale {0}, "
+                        "marker missing {1}, anchors {2}) — adjudicate"
+                        .format(reread_stale, reread_marker_missing,
+                                reread_anchor_count))
+            return None
 
         timestamp = now_fn().isoformat()
         receipt = {
@@ -1722,11 +2285,9 @@ def execute_refresh(
             "timestamp": timestamp,
             "target_file": str(target),
             "revision_before": observed,
-            "revision_after": new_revision,
+            "status_cell_before": cell_core,
             "row_before_sha256": hashlib.sha256(
                 row_line.encode("utf-8")).hexdigest(),
-            "row_after_sha256": hashlib.sha256(
-                candidate_row.encode("utf-8")).hexdigest(),
             "input_fingerprint": fingerprint,
             "evidence_refs": [
                 {"kind": ref.kind, "value": ref.value,
@@ -1735,68 +2296,20 @@ def execute_refresh(
             ],
             "writer_result": {
                 "code": RESULT_OK,
-                "new_revision": new_revision,
                 "observed_revision": None,
                 "execution": "succeeded",
             },
             "enforcement": "WARN",
         }
-        try:
-            _append_receipt(ledger_path, receipt)
-        except OSError as exc:
-            return WriterResult(
-                operation_id=operation_id, code="manual_intervention",
-                execution="succeeded",
-                detail="row committed (revision {0}) but receipt append "
-                       "failed ({1}: {2}) — effect_present_without_receipt; "
-                       "adjudicate before further writes".format(
-                           new_revision, type(exc).__name__, exc))
-
-        # Write-after re-read self-check: same parsing schema, plus the
-        # alignment-specific invariants (still terminal, still exactly one
-        # anchor, no stale wording survived).
-        try:
-            reread = _read_file_text(target)
-        except (OSError, UnicodeDecodeError) as exc:
-            return WriterResult(
-                operation_id=operation_id, code="manual_intervention",
-                execution="succeeded",
-                detail="committed (revision {0}) but post-write re-read "
-                       "failed ({1}: {2}) — adjudicate".format(
-                           new_revision, type(exc).__name__, exc))
-        if reread != new_text:
-            return WriterResult(
-                operation_id=operation_id, code="manual_intervention",
-                execution="succeeded",
-                detail="post-write self-check mismatch after committing "
-                       "revision {0}: on-disk content differs from the "
-                       "committed candidate — concurrent writer suspected; "
-                       "adjudicate".format(new_revision))
-        try:
-            _, reread_row = locate_task_row(reread, task_id)
-            reread_state = detect_row_state(reread_row)
-            reread_cells = reread_row.split("|")
-            reread_core = _cell_parts(
-                reread_cells[_status_cell(reread_cells)[0]])[1]
-            reread_stale = find_stale_progress_phrases(
-                reread_core, target_state="committed")
-            reread_marker_missing = committed_completion_marker_missing(
-                reread_core)
-            reread_anchor_count = len(_OP_ANCHOR_RE.findall(reread_core))
-        except ValueError:
-            reread_state, reread_stale = None, ()
-            reread_marker_missing, reread_anchor_count = False, 0
-        if (reread_state != "committed" or reread_stale
-                or reread_marker_missing or reread_anchor_count != 1):
-            return WriterResult(
-                operation_id=operation_id, code="manual_intervention",
-                execution="succeeded",
-                detail="post-write self-check after committing revision "
-                       "{0}: refreshed row invariants violated (state "
-                       "{1!r}, stale {2}, marker missing {3}, anchors "
-                       "{4}) — adjudicate".format(
-                           new_revision, reread_state, reread_stale,
-                           reread_marker_missing, reread_anchor_count))
+        failure, new_revision = _commit_row_and_receipt(
+            target=target, text=text, row_index=row_index,
+            row_line=row_line, candidate_row=candidate_row,
+            receipt=receipt, ledger_path=ledger_path,
+            operation_id=operation_id, task_id=task_id,
+            expected_state="committed",
+            extra_check=_refresh_extra_check)
+        if failure is not None:
+            return failure
 
         return WriterResult(
             operation_id=operation_id, code=RESULT_OK,
@@ -1870,13 +2383,13 @@ def inspect_target(
         return report
     report["observed_revision"] = revision_of(text)
     try:
-        _, row_line = locate_task_row(text, task_id)
+        _, row_line, row_column = _locate_row_with_column(text, task_id)
     except ValueError as exc:
         report.update(refused(str(exc), code="cross_record_violation",
                               remedy=_INSPECT_REMEDY))
         return report
     report["found"] = True
-    report["state"] = detect_row_state(row_line)
+    report["state"] = detect_row_state(row_line, status_column=row_column)
     report["row_sha256"] = hashlib.sha256(
         row_line.encode("utf-8")).hexdigest()
     report["receipts_on_record"] = sum(
@@ -2050,30 +2563,47 @@ def _dry_run(
         except ValueError as exc:
             refusal = {"code": "illegal_transition", "detail": str(exc)}
     if refusal is None:
+        # The machine-facts gate runs BEFORE the row read (DR23-R1-04's 丙
+        # expectation): a row without units/archive proof is refused
+        # cross_record_violation even when its status cell is fine.
         try:
             _require_row_exit(target, task_id, to_state, project_root)
-            row_index, row_line = locate_task_row(text, task_id)
-            current = detect_row_state(row_line)
-            if current is None:
-                refusal = {"code": "schema_violation",
-                           "detail": "status cell matches no known state "
-                                     "marker (record-family v1)"}
-            elif current != from_state:
-                refusal = {"code": "revision_conflict",
-                           "detail": "state-level CAS: row is {0!r}, "
-                                     "request expects {1!r}".format(
-                                         current, from_state)}
-            else:
+        except (OSError, ValueError) as exc:
+            refusal = {"code": "cross_record_violation", "detail": str(exc)}
+    if refusal is None:
+        try:
+            row_index, row_line, row_column = _locate_row_with_column(
+                text, task_id)
+        except ValueError as exc:
+            refusal = {"code": "cross_record_violation", "detail": str(exc)}
+    if refusal is None:
+        current = detect_row_state(row_line, status_column=row_column)
+        if current is None:
+            refusal = {"code": "schema_violation",
+                       "detail": "status cell matches no known state "
+                                 "marker (record-family v1); "
+                                 + _HANDWRITTEN_REMEDY.format(task_id)}
+        elif current != from_state:
+            refusal = {"code": "revision_conflict",
+                       "detail": "state-level CAS: row is {0!r}, "
+                                 "request expects {1!r}".format(
+                                     current, from_state)}
+        else:
+            try:
                 candidate = build_candidate_row(
                     row_line, from_state=from_state, to_state=to_state,
-                    operation_id=operation_id)
+                    operation_id=operation_id, status_column=row_column)
+            except ValueError as exc:
+                # A splice the reader refuses is a schema violation — NOT a
+                # cross-record one (DR23-R1-04: unit-registered + splice
+                # failure reads schema_violation).
+                refusal = {"code": "schema_violation", "detail": str(exc)}
+            else:
                 payload["preview"] = {
                     "row_index_0based": row_index,
                     "row_before": row_line,
                     "row_after": candidate,
                 }
-        except (OSError, ValueError) as exc:
-            refusal = {"code": "cross_record_violation", "detail": str(exc)}
     payload["would_execute"] = refusal is None
     if refusal is not None:
         payload["refusal"] = refusal
@@ -2144,8 +2674,9 @@ def _dry_run_refresh(
                                  payload["observed_revision"])}
     if refusal is None:
         try:
-            row_index, row_line = locate_task_row(text, task_id)
-            current = detect_row_state(row_line)
+            row_index, row_line, row_column = _locate_row_with_column(
+                text, task_id)
+            current = detect_row_state(row_line, status_column=row_column)
             if current is None:
                 refusal = {"code": "schema_violation",
                            "detail": "status cell matches no known state "
@@ -2157,16 +2688,17 @@ def _dry_run_refresh(
                                      "surface only refreshes terminal "
                                      "rows".format(current)}
             else:
-                cells = row_line.split("|")
+                cells = _raw_cells(row_line)[1]
                 cell_core = _cell_parts(
-                    cells[_status_cell(cells)[0]])[1]
+                    cells[_status_cell_index(cells, row_column)])[1]
                 anchor_count = len(_OP_ANCHOR_RE.findall(cell_core))
                 if anchor_count == 0:
                     refusal = {"code": "schema_violation",
                                "detail": "the committed row carries no "
                                          "ops receipt anchor 〔op-<32hex>〕 "
                                          "(B-1 hand-edit class; never "
-                                         "re-anchored)"}
+                                         "re-anchored)"
+                                         + _ANCHOR_REMEDY.format(task_id)}
                 elif anchor_count > 1:
                     refusal = {"code": "schema_violation",
                                "detail": "ambiguous — {0} ops anchors on "
@@ -2179,7 +2711,8 @@ def _dry_run_refresh(
                         cell_core)
                     if stale or marker_missing:
                         candidate = refresh_candidate_row(
-                            row_line, operation_id=operation_id)
+                            row_line, operation_id=operation_id,
+                            status_column=row_column, task_id=task_id)
                     else:
                         # Already aligned: the execute path is an honest
                         # no-op (no re-anchor, no write, no receipt) — the
@@ -2270,6 +2803,23 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                              "Refuses non-terminal or unanchored rows; "
                              "--from/--to do not apply (terminal rows "
                              "have no outgoing legal transition)")
+    parser.add_argument("--basis", default=None,
+                        help="Why the handwritten state is declared (required "
+                             "with --anchor; recorded on the receipt)")
+    parser.add_argument("--anchor", action="store_true",
+                        help="REL-108 S23 back-anchor: declare a handwritten "
+                             "status cell that has NO marker (with --state) "
+                             "or add the missing ops anchor to a cell that "
+                             "reads committed (state omitted or committed). "
+                             "Refuses cells that already read a state. "
+                             "Example: task-row-update --task FIX-123 "
+                             "--anchor --state dev --basis '存量手写行补锚'")
+    parser.add_argument("--state", dest="anchor_state", default=None,
+                        choices=list(TASK_STATES),
+                        help="State to declare for a no-marker cell under "
+                             "--anchor (bound to contracts.TASK_STATES); "
+                             "completed/committed additionally require the "
+                             "§K2 rule two machine facts")
     parser.add_argument("--dry-run", action="store_true",
                         help="Full pre-flight, zero writes, zero locks; "
                              "prints the candidate row (progressive rollout: "
@@ -2314,6 +2864,80 @@ def _result_refusal(message, *, cause_key, remedy):
     return payload
 
 
+def _run_anchor_mode(args: argparse.Namespace,
+                     parser: argparse.ArgumentParser,
+                     target: Path, ledger: Optional[Path],
+                     refs: Tuple[EvidenceRef, ...],
+                     project: Optional[Path]) -> int:
+    """REL-108 S23 ``--anchor`` dispatch (the executor's anchor segment).
+
+    It is not a transition (no --from/--to/--reason); everything else
+    (operation id, schema version, CAS, ledger, replay) behaves like the
+    flip path. The refusal face stays the writer's own (mode: result).
+    """
+    if args.inspect or args.refresh_suffix:
+        parser.error(
+            "--anchor is its own mode: it does not combine with "
+            "--inspect/--refresh-suffix")
+    if (args.from_state is not None or args.to_state is not None
+            or args.reason is not None):
+        parser.error(
+            "--anchor declares a handwritten status cell: "
+            "--from/--to/--reason do not apply; pass --state and "
+            "--basis")
+    if args.dry_run:
+        parser.error(
+            "--anchor has no --dry-run face in this version; run the "
+            "declaration directly (it is replay-safe through "
+            "--operation-id)")
+    basis = getattr(args, "basis", None)
+    if basis is None:
+        parser.error(
+            "--basis is required for --anchor (the receipt records the "
+            "declaration basis)")
+    if args.operation_id is not None:
+        try:
+            require_operation_id("operation_id", args.operation_id)
+        except ValueError as exc:
+            _emit(_result_refusal(
+                "malformed operation id refused (pass --operation-id "
+                "as 'op-' + 32 hex, or omit it to mint one): {0}".format(
+                    exc),
+                cause_key="operation_id_invalid",
+                remedy="按 `cause` 修正 `--operation-id` 的写法后重试"),
+                args.json)
+            return ExitCode.VALIDATION
+    anchor_state = getattr(args, "anchor_state", None)
+    result = execute_anchor(
+        target=target, task_id=args.task, basis=basis,
+        state=anchor_state, evidence_refs=refs,
+        operation_id=args.operation_id,
+        expected_revision=args.expected_revision,
+        schema_version=args.schema_version, ledger=ledger,
+        project_root=project)
+    replayed = (result.detail or "").startswith("replay of operation")
+    result_face = {
+        "operation_id": result.operation_id,
+        "code": result.code,
+        "action": ANCHOR_ACTION,
+        "declared_from": ANCHOR_DECLARED_FROM,
+        "new_revision": result.new_revision,
+        "observed_revision": result.observed_revision,
+        "execution": result.execution,
+        "detail": result.detail,
+    }
+    if result.code == RESULT_OK and not replayed:
+        result_face["authority_ledger"] = mirror_authority_ledger(
+            target, task_id=args.task, action=ANCHOR_ACTION,
+            from_state=ANCHOR_DECLARED_FROM,
+            to_state=anchor_state or "committed",
+            reason=basis, operation_id=result.operation_id)
+    _emit({"mode": "result", "result": result_face}, args.json)
+    if result.code == RESULT_OK:
+        return ExitCode.REPLAY if replayed else ExitCode.OK
+    return _disposition_exit_code(result.code)
+
+
 def _execute(args: argparse.Namespace,
              parser: argparse.ArgumentParser) -> int:
     """Shared executor behind ``main`` and the engine dispatch face.
@@ -2349,6 +2973,11 @@ def _execute(args: argparse.Namespace,
                                 ledger=ledger)
         _emit({"mode": "inspect", **report}, args.json)
         return ExitCode.OK if report.get("found") else ExitCode.VALIDATION
+
+    # REL-108 S23 back-anchor surface: declare a hand-written cell (no
+    # marker) or add the missing ops anchor to an unanchored committed cell.
+    if getattr(args, "anchor", False):
+        return _run_anchor_mode(args, parser, target, ledger, refs, project)
 
     # FIX-394 alignment surface: terminal-row suffix refresh.  --from/--to
     # do not apply (committed has no outgoing legal transition) — a usage-

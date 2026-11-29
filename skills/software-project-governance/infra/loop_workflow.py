@@ -20,6 +20,13 @@ UNIT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}\Z")
 TASK_ID = re.compile(r"[A-Z]+-\d+\Z")
 REVIEW_ID = re.compile(r"REVIEW-([A-Za-z0-9][A-Za-z0-9_.-]*)-R(\d+)(?:-([A-Z0-9-]+))?\Z")
 TIERS = ("setup", "inner", "middle", "outer")
+_OPEN_UNIT_STATUSES = ("active", "dormant")
+#: What the record-only road is, said where a review refuses to bind a gate
+#: (REL-108 S6 row 1: the remedy must not read like "the review is bound now").
+_RECORD_ONLY_CONSEQUENCE = (
+    "--record-only (without --gate) registers an independent receipt only: "
+    "it binds no gate, consumes no gate attempt, and registers a RECHECK "
+    "obligation only when the verdict is NEEDS_CHANGE")
 
 
 def runtime_path(root):
@@ -543,16 +550,150 @@ def step(root, unit_id, phase):
         return transition.unit
 
 
+def _binding_candidate(unit):
+    return {"unit": unit["flow_unit_id"], "status": unit["runtime_status"],
+            "gate": unit["gate_state"]["gate_id"]}
+
+
+def _signable_roles(gate):
+    """Registry reviewer roles whose entries cover ``gate`` (REL-108 S6)."""
+    registry, issues = loop_engine.load_loop_registry()
+    if issues or not isinstance(registry, dict):
+        return []
+    return sorted(role for role, gates in (registry.get("reviewer_gates") or {}).items()
+                  if gate in (gates or ()))
+
+
+def _unit_listing(units):
+    return ", ".join("{0} ({1})".format(u["flow_unit_id"], u["runtime_status"])
+                     for u in units)
+
+
+def _open_binding_candidates(units, task, unit_id, gate, allowed_gates):
+    """The one binding filter (REL-108 S6): open units matching the whole scope."""
+    return [u for u in units if u["task_id"] == task
+            and (not unit_id or u["flow_unit_id"] == unit_id)
+            and (not gate or u["gate_state"]["gate_id"] == gate)
+            and (allowed_gates is None or u["gate_state"]["gate_id"] in allowed_gates)
+            and u["runtime_status"] in _OPEN_UNIT_STATUSES]
+
+
+def _binding_refusal(state, task, unit_id, gate, allowed_gates, candidates):
+    """Locate the object that failed the review binding, for the caller to act on.
+
+    REL-108 S6: the units the old filter dropped silently are classified and
+    named. ``details.cause_key`` subdivides the cause (it is never an error
+    code); ``details.candidates`` carries the units considered as
+    ``unit``/``status``/``gate``. Priority: reviewer scope, task-is-a-unit,
+    no open unit, no unit, ambiguous, scope mismatch (the sixth design row).
+    """
+    from cli_diagnostics import Refusal
+    units = state["flow_units"]
+    task_units = [u for u in units if u["task_id"] == task]
+    open_units = [u for u in task_units if u["runtime_status"] in _OPEN_UNIT_STATUSES]
+    open_scoped = [u for u in open_units
+                   if (not unit_id or u["flow_unit_id"] == unit_id)
+                   and (not gate or u["gate_state"]["gate_id"] == gate)]
+    message = f"{task}: expected one matching open work unit, found {len(candidates)}"
+
+    def refusal(cause_key, cause, remedy, considered, **extra_details):
+        details = {"cause_key": cause_key, "task": task,
+                   "candidates": [_binding_candidate(u) for u in considered]}
+        details.update(extra_details)
+        return Refusal("loop_binding", message, cause=cause, remedy=remedy,
+                       details=details)
+
+    if allowed_gates is not None and open_scoped and not candidates:
+        gates = sorted({u["gate_state"]["gate_id"] for u in open_scoped})
+        roles = sorted({role for g in gates for role in _signable_roles(g)})
+        cause = "gate {0} for {1} is outside this reviewer's signable gates ({2})".format(
+            ", ".join(gates), _unit_listing(open_scoped),
+            ", ".join(sorted(allowed_gates)) or "none")
+        if roles:
+            remedy = ("gate {0} must be signed by a registry role that may sign it "
+                      "<one of: {1}>; re-run with --reviewer set to the role that "
+                      "actually signs; or {2}".format(
+                          ", ".join(gates),
+                          ", ".join('"{0}"'.format(role) for role in roles),
+                          _RECORD_ONLY_CONSEQUENCE))
+        else:
+            remedy = "No registered reviewer role can sign {0}; {1}".format(
+                ", ".join(gates), _RECORD_ONLY_CONSEQUENCE)
+        return refusal("reviewer_gate_not_allowed", cause, remedy, open_scoped,
+                       signable_roles=roles)
+    if not task_units:
+        named = next((u for u in units if u["flow_unit_id"] == task), None)
+        if named is not None:
+            cause = "{0} is a work unit id, not a task id; its task is {1}".format(
+                task, named["task_id"])
+            remedy = ("Pass the task id with --task {0}, or add --unit {1} to a "
+                      "request that names that task".format(named["task_id"], task))
+            return refusal("unit_not_found", cause, remedy, [named])
+        cause = "task {0} has no work unit in the loop runtime".format(task)
+        remedy = ("Declare one with: loop start --unit <id> --task {0} --tier inner "
+                  "--goal <goal> --acceptance <criterion>; or {1}".format(
+                      task, _RECORD_ONLY_CONSEQUENCE))
+        return refusal("unit_not_found", cause, remedy, [])
+    if not any(u["runtime_status"] in _OPEN_UNIT_STATUSES for u in task_units):
+        blocked = [u for u in task_units if u["runtime_status"] == "blocked"]
+        completed = [u for u in task_units if u["runtime_status"] == "completed"]
+        steps = []
+        if completed:
+            steps.append("for a completed unit: {0}".format(_RECORD_ONLY_CONSEQUENCE))
+        if blocked:
+            steps.append("a blocked unit is resolved first, one unit per run: "
+                         "loop resume --unit <one of: {0}> --evidence "
+                         "<project-relative resolution evidence file> --actor "
+                         "<actor>".format(
+                             ", ".join(u["flow_unit_id"] for u in blocked)))
+        if not steps:
+            steps.append("declare a new unit with: loop start --unit <id> --task {0} "
+                         "--tier inner --goal <goal> --acceptance <criterion>".format(task))
+        cause = "task {0} has no open work unit: {1}".format(
+            task, _unit_listing(task_units))
+        return refusal("unit_not_found", cause, "; or ".join(steps), task_units)
+    if len(candidates) > 1:
+        cause = "task {0} has {1} open units for this scope: {2}".format(
+            task, len(candidates), _unit_listing(candidates))
+        remedy = "Re-run with --unit <one of: {0}>".format(
+            ", ".join(u["flow_unit_id"] for u in candidates))
+        return refusal("unit_ambiguous", cause, remedy, candidates)
+    named_unit = next((u for u in open_units if u["flow_unit_id"] == unit_id), None)
+    gate_units = [u for u in open_units
+                  if gate and u["gate_state"]["gate_id"] == gate]
+    excluded, remedies = [], []
+    if unit_id and named_unit is None:
+        excluded.append("unit {0} is not an open unit of task {1}".format(
+            unit_id, task))
+        remedies.append("Re-run with --unit <one of: {0}> or drop --unit".format(
+            ", ".join(u["flow_unit_id"] for u in open_units)))
+    if gate and not gate_units:
+        excluded.append("no open unit of task {0} sits at gate {1}".format(
+            task, gate))
+        remedies.append("Re-run with --gate <one of: {0}> or drop --gate".format(
+            ", ".join(sorted({u["gate_state"]["gate_id"] for u in open_units}))))
+    if (named_unit is not None and gate_units
+            and named_unit["gate_state"]["gate_id"] != gate):
+        excluded.append(
+            "unit {0} is open at gate {1}, not gate {2}; open at gate {2}: "
+            "{3}".format(unit_id, named_unit["gate_state"]["gate_id"], gate,
+                         ", ".join(u["flow_unit_id"] for u in gate_units)))
+        remedies.append("Re-run with --unit <one of: {0}> or drop --gate".format(
+            ", ".join(u["flow_unit_id"] for u in gate_units)))
+    cause = ("task {0} has open units, but the requested scope excludes every "
+             "one: {1}; open: {2}".format(
+                 task, "; ".join(excluded), _unit_listing(open_units)))
+    remedy = "{0}; or {1}".format("; ".join(remedies), _RECORD_ONLY_CONSEQUENCE)
+    return refusal("unit_scope_mismatch", cause, remedy, open_units)
+
+
 def review_binding(root, task, unit_id=None, gate=None, *, allowed_gates=None):
     """Select a real unit and capture its iteration before recording a review."""
     state = _payload(runtime_path(root))
-    candidates = [u for u in state["flow_units"] if u["task_id"] == task
-                  and (not unit_id or u["flow_unit_id"] == unit_id)
-                  and (not gate or u["gate_state"]["gate_id"] == gate)
-                  and (allowed_gates is None or u["gate_state"]["gate_id"] in allowed_gates)
-                  and u["runtime_status"] in ("active", "dormant")]
+    candidates = _open_binding_candidates(
+        state["flow_units"], task, unit_id, gate, allowed_gates)
     if len(candidates) != 1:
-        raise ValueError(f"{task}: expected one matching open work unit, found {len(candidates)}")
+        raise _binding_refusal(state, task, unit_id, gate, allowed_gates, candidates)
     path = runtime_path(root)
     with loop_event_log._cross_process_lock(path):
         unit = _admit(path, _unit(_payload(path), candidates[0]["flow_unit_id"]))

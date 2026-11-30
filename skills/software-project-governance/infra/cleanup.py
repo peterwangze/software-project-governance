@@ -596,6 +596,7 @@ def _project_evidence_if_deleting(
 
 def _refuse_project_directory(evidence: List[str]) -> NoReturn:
     """Print the refusal envelope to stderr and exit (FIX-585)."""
+    sys.stdout.flush()
     print(
         "[CLEANUP-ERR-004] Real cleanup refused: the target root is a "
         "project directory, not an exclusive plugin install root.\n"
@@ -625,6 +626,9 @@ def run_cleanup(
     2. Classify into P0 / P1 / P2.
     3. Print (or JSON-emit) the report.
     4. If not dry-run, delete files in the requested categories.
+
+    For a nonempty deletion list in a project directory, a real text run prints
+    the refusal envelope and exits 4, and JSON mode only adds project_evidence to the report.
 
     Returns the report dict.
     """

@@ -488,6 +488,17 @@ def _run_refusal_case(root: Path, **kwargs):
     return report, code, out.getvalue(), err.getvalue()
 
 
+def _evidence_listing(iterdir):
+    """Replace directory listing only while the project evidence is collected."""
+    scan = cleanup.project_directory_evidence
+
+    def collect(*args, **kwargs):
+        with mock.patch.object(Path, "iterdir", iterdir):
+            return scan(*args, **kwargs)
+
+    return mock.patch.object(cleanup, "project_directory_evidence", collect)
+
+
 def _add_user_skill(root: Path) -> None:
     skill = root / "skills" / "user-skill"
     skill.mkdir(parents=True)
@@ -626,6 +637,80 @@ class TestProjectDirectoryRefusal(unittest.TestCase):
         self.assertEqual(before_files, _file_snapshot(root))
         return stderr
 
+    def test_listing_error_is_evidence_and_refuses_real_cleanup(self):
+        for unreadable in (".", "skills"):
+            with self.subTest(unreadable=unreadable), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                _build_non_exclusive_fixture(root)
+                expected = ["X " + unreadable]
+                if unreadable == "skills":
+                    (root / ".git").mkdir()
+                    (root / "user-directory").mkdir()
+                    expected += ["M1 .git", "F1 user-directory"]
+
+                iterdir = Path.iterdir
+
+                def fail_listing(path):
+                    if path == root / unreadable:
+                        raise OSError("fixture directory unavailable")
+                    return iterdir(path)
+
+                before_dirs = _dir_snapshot(root)
+                before_files = {rel: (root / rel).read_bytes() for rel in _file_snapshot(root)}
+                with _evidence_listing(fail_listing):
+                    _, code, stdout, _ = _run_refusal_case(root, json_output=True)
+                    self.assertIsNone(code)
+                    self.assertEqual(json.loads(stdout)["project_evidence"], expected)
+                    _, code, _, stderr = _run_refusal_case(root, dry_run=False)
+                self.assertEqual(code, 4)
+                self.assertEqual(stderr, _refusal_envelope(expected))
+                self.assertEqual(_dir_snapshot(root), before_dirs)
+                self.assertEqual({rel: (root / rel).read_bytes() for rel in _file_snapshot(root)}, before_files)
+
+    def test_multiple_evidence_groups_and_paths_are_sorted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _build_non_exclusive_fixture(root)
+            for name in (".git", ".governance", "z-user", "a-user", "skills/z-local", "skills/a-local", "agents"):
+                (root / name).mkdir()
+            # A declared file makes agents a known, non-owned scope in this
+            # manifest so its failed listing can coexist with real F2 evidence.
+            agent = root / "agents" / "sample.md"
+            agent.write_text("# fixture\n", encoding="utf-8")
+            manifest = root / _MANIFEST_REL
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            data["product"]["entries"] = [e for e in data["product"]["entries"] if e["path"] != "agents/"]
+            manifest.write_text(json.dumps(data), encoding="utf-8")
+            iterdir = Path.iterdir
+
+            def unordered_listing(path):
+                if path == root / "agents":
+                    raise OSError("fixture directory unavailable")
+                return iter(sorted(iterdir(path), key=lambda entry: entry.name, reverse=True))
+
+            with _evidence_listing(unordered_listing):
+                _, code, stdout, _ = _run_refusal_case(root, json_output=True)
+            self.assertIsNone(code)
+            self.assertEqual(json.loads(stdout)["project_evidence"], [
+                "X agents", "M1 .git", "M2 .governance", "F1 a-user", "F1 z-user",
+                "F2 skills/a-local", "F2 skills/z-local",
+            ])
+
+    def test_merged_output_lists_files_before_refusal(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _build_non_exclusive_fixture(root)
+            (root / ".git").mkdir()
+            proc = subprocess.run(
+                [sys.executable, "-I", "-X", "utf8", str(_INFRA_DIR / "cleanup.py")],
+                cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=30,
+            )
+            self.assertEqual(proc.returncode, 4, proc.stdout)
+            lines = proc.stdout.decode("utf-8").splitlines()
+            header = "━━━ P0 — Must remove (1 file(s))"
+            refusal = _refusal_envelope(["M1 .git"]).splitlines()[0]
+            self.assertLess(lines.index(header), lines.index(refusal))
+
     def test_m1_dot_git_is_evidence(self):
         for as_file in (False, True):
             with self.subTest(git_is_file=as_file), \
@@ -761,12 +846,14 @@ class TestProjectDirectoryRefusal(unittest.TestCase):
             evidence = ["M1 .git", "M2 .governance", "F2 skills/user-skill"]
             before_dirs = _dir_snapshot(root)
             before_files = _file_snapshot(root)
-            report, code, _stdout, stderr = _run_refusal_case(
+            report, code, stdout, stderr = _run_refusal_case(
                 root, dry_run=False
             )
             self.assertIsNone(report)
             self.assertEqual(4, code)
             self.assertEqual(_refusal_envelope(evidence), stderr)
+            self.assertIn("━━━ P0 — Must remove (2 file(s))", stdout.splitlines())
+            self.assertIn("  - skills/software-project-governance/stray/old.txt", stdout.splitlines())
             self.assertEqual(before_dirs, _dir_snapshot(root))
             self.assertEqual(before_files, _file_snapshot(root))
             self.assertTrue(

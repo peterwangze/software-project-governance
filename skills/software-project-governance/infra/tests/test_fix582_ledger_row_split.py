@@ -541,3 +541,134 @@ class WriterRowValidationTests(unittest.TestCase):
                         if tuple(part.value for part in node.elts) == fields:
                             definitions.append(path.relative_to(INFRA).as_posix())
             self.assertEqual(["governance_store.py"], definitions)
+
+
+class WriteGuardLedgerRowsTests(unittest.TestCase):
+    def inspect(self, governance_dir):
+        from unittest.mock import patch
+        import verify_workflow as workflow
+
+        with patch.object(workflow, "GOVERNANCE_DIR", governance_dir), patch.object(
+                workflow, "SAMPLE_PATH", governance_dir / "plan-tracker.md"):
+            return workflow.check_governance_write_shapes(persist_state=False)
+
+    def test_hot_rows_only_all_families_and_real_closing_border(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gov = Path(tmp)
+            (gov / "archive").mkdir()
+            (gov / "archive" / "evidence-log.md").write_text(EXAMPLE_B, encoding="utf8")
+            self.assertEqual({"status": "SKIPPED", "issues": []}, self.inspect(gov)["ledger_rows"])
+            tail = '| OTHER-9 | pre `one | two` | x { |'
+            (gov / "evidence-log.md").write_text("\n".join((
+                "heading", "| SHORT | consistent |", "  | EVD-7 | 证据 { | x | y |",
+                EXAMPLE_A, tail)), encoding="utf8")
+            # This approved template contains a real 11-column placeholder decision row.
+            template = INFRA.parent / "core/templates/decision-log.md"
+            (gov / "decision-log.md").write_bytes(template.read_bytes() + "\n| DEC-42 | a [ | z |\n".encode())
+            before = {p: p.read_bytes() for p in gov.rglob("*") if p.is_file()}
+            result = self.inspect(gov)["ledger_rows"]
+            self.assertEqual(before, {p: p.read_bytes() for p in gov.rglob("*") if p.is_file()})
+            self.assertEqual("PASS", result["status"])
+            issues = result["issues"]
+            self.assertEqual(["EVD-7", "EVD-1", "OTHER-9", "DEC-42"], [v["task_id"] for v in issues])
+            self.assertEqual([3, 4, 5], [v["line"] for v in issues[:3]])
+            self.assertEqual(".governance/decision-log.md", issues[-1]["file"])
+            for issue in issues:
+                self.assertEqual("ledger_row_split_disagreement", issue["type"])
+                self.assertNotIn("存量", issue["detail"])
+                self.assertIn("原行不改", issue["expected"])
+                self.assertNotRegex(issue["expected"], r"\d+\s*格")
+            self.assertIn("读回折格", issues[0]["detail"])
+            self.assertIn("U+007B", issues[0]["detail"])
+            self.assertIn("格数相同", issues[1]["detail"])
+            self.assertIn("文字不同", issues[1]["detail"])
+            self.assertIn("行尾边框竖线", issues[2]["detail"])
+            self.assertIn("x { |", issues[2]["detail"])
+            self.assertNotIn("跨格", issues[2]["detail"])
+
+    def test_unreadable_sources_do_not_hide_the_other_ledger(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gov = Path(tmp)
+            (gov / "decision-log.md").write_bytes(b"\xff")
+            result = self.inspect(gov)
+            self.assertEqual(["ledger_rows_unreadable"], [i["type"] for i in result["ledger_rows"]["issues"]])
+            self.assertEqual("PASS", result["ledger_rows"]["status"])
+            (gov / "decision-log.md").write_text("| DEC-8 | x { |", encoding="utf8")
+            (gov / "evidence-log.md").write_bytes(b"\xff")
+            result = self.inspect(gov)
+            self.assertEqual("FAIL", result["evidence_log"]["status"])
+            self.assertEqual(["ledger_rows_unreadable", "ledger_row_split_disagreement"],
+                             [i["type"] for i in result["ledger_rows"]["issues"]])
+
+    def test_mixed_readback_states_do_not_blame_an_earlier_closed_character(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gov = Path(tmp)
+            row = '| DEC-8 | paired [a|b] | tail { |'
+            (gov / "decision-log.md").write_text(row, encoding="utf8")
+            detail = self.inspect(gov)["ledger_rows"]["issues"][0]["detail"]
+            self.assertIn("U+005B", detail)
+            self.assertIn("U+007B", detail)
+            self.assertIn("tail { |", detail)
+            self.assertNotIn("决策内容", detail)
+
+    def test_guard_uses_the_scanner_only_in_its_lazy_face(self):
+        tree = ast.parse((INFRA / "governance_write_shapes.py").read_text(encoding="utf8"))
+        imports = [n for n in ast.walk(tree) if (isinstance(n, ast.ImportFrom) and n.module == "governance_readers")
+                   or (isinstance(n, ast.Import) and any(a.name == "governance_readers" for a in n.names))]
+        face = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_ledger_rows_face")
+        self.assertEqual(1, len(imports))
+        self.assertIn(imports[0], list(ast.walk(face)))
+
+    def test_public_cli_reports_disclosures_on_pass_and_keeps_other_failures(self):
+        import subprocess
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gov = root / ".governance"
+            gov.mkdir()
+            text = EXAMPLE_A + "\n" + EXAMPLE_B + "\n| EVD-9 | a { | tail |\n"
+            ledger = gov / "evidence-log.md"
+            ledger.write_bytes(text.encode())
+            command = [sys.executable, "-I", "-B", "-X", "utf8", str(INFRA / "verify_workflow.py"),
+                       "--project-root", str(root), "governance-write-guard"]
+            for rc in (0, 1):
+                if rc:
+                    (gov / "execution-packets.json").write_bytes(b"{broken")
+                result = subprocess.run(command, capture_output=True)
+                stdout = result.stdout.decode("utf8")
+                self.assertEqual(rc, result.returncode, (stdout, result.stderr))
+                self.assertIn("台账行两种读法不一致 3 条", stdout)
+                self.assertIn("L2 EVD-1", stdout)
+                result_line = next(line for line in stdout.splitlines() if line.startswith("Result:"))
+                self.assertIn("FAIL" if rc else "0 FAIL issue(s)", result_line)
+                self.assertEqual(text.encode(), ledger.read_bytes())
+
+    def test_readback_explains_the_opener_that_hid_a_separator_without_a_final_border(self):
+        import tempfile
+
+        rows = [
+            "| DEC-802 | release { | unfinished description | final basis",
+            "| DEC-803 | release {a|b} | final basis",
+            "| DEC-804 | release { | unfinished description | final basis |",
+            "| DEC-805 | release {a|b} | final basis {",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            ledger = Path(tmp) / "decision-log.md"
+            ledger.write_text("\n".join(rows), encoding="utf8")
+            issues = self.inspect(ledger.parent)["ledger_rows"]["issues"]
+            open_span, paired, open_border, later_opener = [issue["detail"] for issue in issues]
+            self.assertIn("未闭合", open_span)
+            self.assertIn("U+007B", open_span)
+            self.assertNotIn("成对", open_span)
+            self.assertNotIn("行尾边框竖线并入末格", open_span)
+            self.assertIn("成对", paired)
+            self.assertIn("未闭合", open_border)
+            self.assertIn("行尾边框", open_border)
+            self.assertIn("成对", later_opener)

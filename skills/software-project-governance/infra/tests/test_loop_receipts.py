@@ -25,10 +25,88 @@ class NativeReceiptTests(unittest.TestCase):
         self.gov = self.root / ".governance"
         self.gov.mkdir()
 
-    def start(self, unit):
-        loop_workflow.start(self.root, unit_id=unit, goal="Verify ledger", acceptance="Rows total seven",
-                            tier="inner", gate=None, check_command=[sys.executable, "-c", "print(3+4)"],
-                            expect_output="7")
+    def start(self, unit, **kwargs):
+        return loop_workflow.start(self.root, unit_id=unit, goal="Verify ledger", acceptance="Rows total seven",
+                                   tier="inner", check_command=[sys.executable, "-c", "print(3+4)"],
+                                   expect_output="7", **kwargs)
+
+    def test_dormant_original_without_any_certified_exit_refuses_both_writers(self):
+        from task_row_update import execute_update
+
+        tracker = self.gov / "plan-tracker.md"
+        row = "| P1 | FIX-901 | Export | — | 1.2.0 | deliver | approved |\n"
+        tracker.write_text(row, encoding="utf-8")
+        self.start("release")
+        original = self.start("FIX-901", dependencies=["release"])
+        self.assertEqual(("dormant", []), (original["runtime_status"], original.get("gate_history", [])))
+        args = dict(target=tracker, task_id="FIX-901", from_state="approved",
+                    to_state="completed", reason="Receive the delivery")
+        spec = closure_chain.parse_chain_spec(closure_chain.STANDARD_TICKET_CLOSURE)
+
+        refusal = execute_update(**args)
+        self.assertEqual("cross_record_violation", refusal.code)
+        self.assertIn("no work unit has a certified exit", refusal.detail)
+        with self.assertRaisesRegex(ValueError, "no work unit has a certified exit"):
+            closure_chain.run_chain(spec, task="FIX-901", root=self.root, inputs={})
+        self.assertFalse(closure_chain.default_event_log_path(self.root).exists())
+        self.assertEqual(row, tracker.read_text(encoding="utf-8"))
+
+    def test_dormant_original_accepts_its_tasks_verified_delivery_unit(self):
+        from task_row_update import detect_row_state
+
+        self.start("release")
+        self.start("FIX-901", dependencies=["release"])
+        self.start("delivery", task="FIX-901", parent="release")
+        loop_workflow.verify_command(self.root, "delivery")
+        tracker = self.gov / "plan-tracker.md"
+        tracker.write_text("| P1 | FIX-901 | Export | — | 1.2.0 | deliver | approved |\n", encoding="utf-8")
+        (self.gov / "evidence-log.md").write_text("# Evidence log\n", encoding="utf-8")
+        (self.gov / "agent-locks.json").write_text('{"active_tasks": {}, "file_locks": {}}', encoding="utf-8")
+        spec = closure_chain.parse_chain_spec(closure_chain.STANDARD_TICKET_CLOSURE)
+        result = closure_chain.run_chain(spec, task="FIX-901", root=self.root, inputs={
+            "evd_type": "产品代码",
+            "evd_description": "目标对齐：已验证的交付子单元满足本次导出的验收条件，标准闭合链可以接收该单元的凭证并记录交付。",
+            "evd_basis": "事实依据：命令输出与契约指定的总数一致。", "evd_artifacts": "export.txt",
+        })
+        self.assertEqual("ready", result["status"], result)
+        self.assertEqual("completed", detect_row_state(tracker.read_text(encoding="utf-8").strip()))
+
+    def test_certified_unit_cannot_cover_an_active_or_blocked_unit_of_the_same_task(self):
+        from review_record import write_review_record
+
+        self.start("delivery", task="FIX-901")
+        loop_workflow.verify_command(self.root, "delivery")
+        loop_workflow.start(self.root, unit_id="unfinished", task="FIX-901", tier="setup", gate="G1",
+                            goal="Authorize the work", acceptance="Sponsor approves the scope")
+        with self.assertRaisesRegex(ValueError, "unfinished has no certified exit"):
+            require_task_exit(self.root, "FIX-901")
+        report = self.root / "review.md"
+        report.write_text("Sponsor approval is missing. **NEEDS_CHANGE**", encoding="utf-8")
+        review = write_review_record(task_id="FIX-901", unit_id="unfinished", gate_id="G1", round_n=0,
+                                     reviewer="independent-reviewer", result="NEEDS_CHANGE",
+                                     report_path=report.name, require_loop=True, root=self.root)
+        self.assertEqual("escalate", review["wiring"]["decision"])
+        with self.assertRaisesRegex(ValueError, "unfinished has no certified exit"):
+            require_task_exit(self.root, "FIX-901")
+
+    def test_reopened_child_still_blocks_its_own_task_and_its_parent_task(self):
+        from loop_alignment import _reopen
+
+        self.start("release")
+        self.start("delivery", parent="release", task="FIX-901")
+        self.start("other-delivery", task="FIX-901")
+        for unit in ("delivery", "release", "other-delivery"):
+            loop_workflow.verify_command(self.root, unit)
+
+        path = loop_workflow.runtime_path(self.root)
+        state = loop_workflow._payload(path)
+        child = loop_workflow._unit(state, "delivery")
+        _reopen(child, child["gate_history"][-1]["evidence_ref"])
+        path.write_text(json.dumps(state), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "delivery has no certified exit"):
+            require_task_exit(self.root, "FIX-901")
+        with self.assertRaisesRegex(ValueError, "unresolved work units delivery"):
+            require_task_exit(self.root, "release")
 
     def test_standard_close_refuses_open_unit_without_starting_journal(self):
         self.start("FIX-901")

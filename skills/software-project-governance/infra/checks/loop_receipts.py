@@ -119,7 +119,8 @@ def receipt_issues(root):
 
 
 def require_task_exit(root, task):
-    """Authorize closing a registered task only after all its units have verifiable exits."""
+    """Require a verified exit and account for every started unit owned by the task."""
+    from loop_revalidation import exit_issue, owner_for
     from loop_workflow import _unfinished
 
     path = runtime_path(root)
@@ -128,13 +129,19 @@ def require_task_exit(root, task):
     if not units:
         raise ValueError(f"{task}: no registered work unit owns this ticket; "
                          f"use loop start --unit {task} to register its goal and acceptance")
+    if not any(unit["runtime_status"] == "completed" for unit in units):
+        raise ValueError(f"{task}: no work unit has a certified exit")
     for unit in units:
         history = unit.get("gate_history", [])
-        if unit["runtime_status"] != "completed" or not history or history[-1]["decision"] != "exit":
-            raise ValueError(f"{task}: work unit {unit['flow_unit_id']} has no certified exit")
-        verify_attempt(root, unit, history[-1], len(history) - 1)
-        from loop_revalidation import exit_issue, owner_for
-        if issue := exit_issue(root, unit, owner_for(state, unit)):
-            raise ValueError(f"{task}: {issue}")
+        if unit["runtime_status"] == "dormant" and not history:
+            # Unmet admission dependencies can keep an unused unit dormant.
+            # Its children still have to be accounted for before closing the ticket.
+            unit = {**unit, "dependencies": []}
+        else:
+            if unit["runtime_status"] != "completed" or not history or history[-1]["decision"] != "exit":
+                raise ValueError(f"{task}: work unit {unit['flow_unit_id']} has no certified exit")
+            verify_attempt(root, unit, history[-1], len(history) - 1)
+            if issue := exit_issue(root, unit, owner_for(state, unit)):
+                raise ValueError(f"{task}: {issue}")
         if waiting := _unfinished(root, state, unit, children=True):
             raise ValueError(f"{task}: unresolved work units {', '.join(waiting)}")

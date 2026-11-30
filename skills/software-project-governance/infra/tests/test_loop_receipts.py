@@ -1,6 +1,7 @@
 """Verify work-unit evidence, release partitioning and the standard closure entry."""
 
 import json
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -170,6 +171,33 @@ class NativeReceiptTests(unittest.TestCase):
             self.assertEqual(0, run.returncode, (run.stdout, run.stderr))
         self.assertEqual("completed", detect_row_state(tracker.read_text(encoding="utf-8").strip()))
         self.assertEqual(row, (foreign / ".governance" / "plan-tracker.md").read_text(encoding="utf-8"))
+
+    def test_missing_registration_remedies_offer_the_same_executable_command(self):
+        task = "FIX-901"
+        tracker = self.gov / "plan-tracker.md"
+        tracker.write_text(f"| P1 | {task} | Export | — | current | deliver | 待定 |\n", encoding="utf-8")
+        with self.assertRaises(ValueError) as refusal:
+            require_task_exit(self.root, task)
+        cli = [sys.executable, str(INFRA / "verify_workflow.py"), "--project-root", str(self.root)]
+        anchor = subprocess.run([*cli, "task-row-update", "--task", task, "--anchor", "--state", "completed",
+                                 "--basis", "Check the registered work", "--dry-run", "--json"], capture_output=True)
+        anchor_refusal = json.loads(anchor.stdout)["refusal"]
+        self.assertEqual("cross_record_violation", anchor_refusal["code"])
+
+        commands = []
+        for detail in (str(refusal.exception), anchor_refusal["detail"]):
+            match = re.search(r"\bloop start\b[^\n`]*?(?= to register\b|`|$)", detail)
+            self.assertIsNotNone(match, detail)
+            commands.append(match.group())
+        self.assertEqual(commands[0], commands[1])
+
+        values = {"<goal>": "Export the table", "<criterion>": "Rows total seven"}
+        args = [values.get(arg, arg) for arg in commands[0].split()]
+        result = subprocess.run([*cli, *args], capture_output=True)
+        self.assertEqual(0, result.returncode, (result.stdout, result.stderr))
+        unit = json.loads(result.stdout)
+        self.assertEqual((task, "inner", values["<goal>"], values["<criterion>"]),
+                         (unit["flow_unit_id"], unit["entry_tier"], unit["goal"], unit["acceptance"]))
 
     def test_unregistered_ticket_cannot_borrow_another_unit_exit(self):
         self.start("FIX-901")

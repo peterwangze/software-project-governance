@@ -128,7 +128,8 @@ def require_task_exit(root, task):
     units = [unit for unit in state["flow_units"] if unit["task_id"] == task]
     if not units:
         raise ValueError(f"{task}: no registered work unit owns this ticket; "
-                         f"use loop start --unit {task} to register its goal and acceptance")
+                         f"use loop start --unit {task} --tier inner --goal <goal> --acceptance <criterion> "
+                         "to register its goal and acceptance")
     if not any(unit["runtime_status"] == "completed" for unit in units):
         raise ValueError(f"{task}: no work unit has a certified exit")
     for unit in units:

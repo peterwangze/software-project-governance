@@ -209,6 +209,7 @@
 
 ### TOOL-016：Projection sync guard
 
+- 夹具中每个技能和角色文件由哪项检查看护，见[夹具文件清单](../../../project/e2e-test-project/README.md#fixture-plugin-files)。
 - **文件**：`infra/verify_workflow.py`
 - **子命令**：`check-projection-sync [--fail-on-issues]`
 - **输入**：source `skills/**`、`commands/**`、`agents/**`；target fixture `project/e2e-test-project`；`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、core manifest 和 target plan-tracker 版本声明
@@ -490,6 +491,7 @@
 
 ### TOOL-048：Artifact Projection Generator
 
+- 运行写入命令前，可从[夹具文件清单](../../../project/e2e-test-project/README.md#fixture-plugin-files)核对哪些文件会被刷新。
 - **事实源**：`skills/software-project-governance/SKILL.md` frontmatter version
 - **检查**：`release-projection`，默认只读
 - **写入**：`release-projection --write`，预生成并全量校验后原子替换；失败按 rollback journal 恢复

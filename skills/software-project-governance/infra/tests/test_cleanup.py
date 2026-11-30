@@ -8,6 +8,7 @@ import contextlib
 import io
 import json
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -294,6 +295,94 @@ class TestCleanupDirectoryScope(unittest.TestCase):
                 sorted(real_report["directories_to_delete"]), sorted(removed)
             )
             self.assertEqual(_EXPECTED_DIRS, real_report["directories_to_delete"])
+
+    def test_directory_cleanup_uses_the_manifest_scope(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _build_non_exclusive_fixture(root)
+            manifest_path = root / _MANIFEST_REL
+            manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+            manifest["cleanup_scope"]["directories"] = ["skills"]
+            manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+            report, _ = self._run(root, dry_run=False)
+
+            stray = "skills/software-project-governance/stray"
+            self.assertEqual([stray], report["directories_to_delete"])
+            self.assertFalse((root / stray).exists())
+            self.assertTrue((root / "lib/pack/empty-a/empty-b").is_dir())
+
+    def test_scheduled_child_symlink_keeps_its_parent(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "root"
+            _build_non_exclusive_fixture(root)
+            stray = "skills/software-project-governance/stray"
+            link = root / stray / "linked-file"
+            target = Path(tmp) / "outside.txt"
+            target.write_text("outside the installation", encoding="utf-8")
+            try:
+                link.symlink_to(target)
+            except (NotImplementedError, OSError) as exc:
+                self.skipTest(f"file symlinks unavailable on this host: {exc}")
+
+            report, _ = self._run(root, dry_run=True)
+
+            self.assertIn(f"{stray}/linked-file", report["files_to_delete"])
+            self.assertNotIn(stray, report["directories_to_delete"])
+
+    def test_real_cleanup_skips_directories_reported_as_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _build_non_exclusive_fixture(root)
+            lib = root / "lib"
+            stray = root / "skills/software-project-governance/stray"
+            residue = stray / "old.txt"
+            before = _dir_snapshot(lib)
+            real_is_symlink = Path.is_symlink
+
+            def reported_as_link(path):
+                return path in (lib, residue) or real_is_symlink(path)
+
+            with mock.patch.object(Path, "is_symlink", reported_as_link):
+                report, _ = self._run(root, dry_run=False)
+
+            self.assertFalse(residue.exists())
+            self.assertTrue(stray.is_dir())
+            self.assertEqual([], report["directories_to_delete"])
+            self.assertEqual(before, _dir_snapshot(lib))
+            self.assertEqual("user data\n", (lib / "keep.txt").read_text(encoding="utf-8"))
+
+    def test_failed_file_deletion_keeps_parent_out_of_removed_count(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _build_non_exclusive_fixture(root)
+            residue = root / "skills/software-project-governance/stray/old.txt"
+            original_mode = residue.stat().st_mode
+            residue.chmod(stat.S_IREAD)
+            try:
+                with contextlib.ExitStack() as stack:
+                    if sys.platform != "win32":
+                        # POSIX allows unlinking read-only files in writable directories.
+                        real_unlink = Path.unlink
+
+                        def unlink(path, *args, **kwargs):
+                            if path == residue:
+                                raise PermissionError("read-only fixture")
+                            return real_unlink(path, *args, **kwargs)
+
+                        stack.enter_context(mock.patch.object(Path, "unlink", unlink))
+                    stderr = stack.enter_context(contextlib.redirect_stderr(io.StringIO()))
+                    report, stdout = self._run(root, dry_run=False)
+
+                self.assertIn("ERROR deleting", stderr.getvalue())
+                self.assertEqual(_EXPECTED_DIRS, report["directories_to_delete"])
+                self.assertTrue(residue.is_file())
+                self.assertTrue(residue.parent.is_dir())
+                self.assertFalse((root / "lib/pack").exists())
+                self.assertIn("  Removed 3 empty director(y/ies)", stdout.splitlines())
+            finally:
+                if residue.exists():
+                    residue.chmod(original_mode)
 
     def test_empty_delete_list_reports_no_directories(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -283,3 +283,79 @@ python "<插件安装根>/skills/software-project-governance/infra/verify_workfl
 ### 边界
 
 治理目录缺失时仍提示从用户项目根运行，或使用 `--project-root <项目根>`。目录项已经存在但不可用时，按原拒绝说明检查并恢复原目录项。`JSON_ACTIVE` 项目以 JSON 决策记录为权威，按既有途径恢复权威记录及其 Markdown 投影。Markdown 投影缺失时，`decision-append` 仍使用有效的 JSON 权威记录。
+
+## 台账行写入校验与读回切分同源（FIX-582）
+
+### 范围
+
+`evidence-append` 校验证据行的 10 格，`decision-append` 校验决定行的 5 格。Markdown 决策账本和 `JSON_ACTIVE` 决策权威都执行同一项写前校验。写入器和原有读回函数共用 `infra/governance_readers.py` 的 `scan_ledger_row`。`governance-write-guard` 增加 `ledger_rows` 检查面。
+
+### 行为
+
+过去写入时只按反引号代码跨度区分格内与分格竖线。历史证据 EVD-2461 按这种读法有 10 格，但第 5 格的未闭合字符让读回只得到 5 格。升级后，两种读法必须得到期望格数，并且每格的文字都相同。即使格数相等，文字落入不同格也会拒绝。
+
+新行不符时，实写与 `--dry-run` 均退出 2，返回 `schema_violation`。`cause` 和 `remedy` 说明成因与改法。`details` 给出两组格数，能定位的字符在 `cells` 中列出格序、列名、格内偏移、码位和上下文。目标台账和操作收据不写入；首次实写预检可能留下空锁目录。配平的 JSON、方括号、代码跨度以及全角标点仍可使用。末格落单的开字符也可能把右侧边框读进末格。
+
+### 操作者复验
+
+从插件包根目录打开 PowerShell 7.3 或更新版本。下例在系统临时目录建立一个新项目，指定证据类型、目标对齐说明及原件位置。第一次写入应退出 2，定位第 5 格 `basis` 中的 `{`（U+007B），文件摘要比较为 `True`。第二次应退出 2，`border_swallowed` 和摘要比较均为 `True`。补全 JSON 后应退出 0，返回 `ok`；新行两种读法的结果为 `10 10 True`。
+
+```powershell
+$skillDir = (Resolve-Path 'skills/software-project-governance').Path
+$cli = Join-Path $skillDir 'infra/verify_workflow.py'
+$project = Join-Path ([IO.Path]::GetTempPath()) ('ledger-check-' + [guid]::NewGuid())
+$gov = New-Item -ItemType Directory -Path (Join-Path $project '.governance')
+$ledger = Join-Path $gov.FullName 'evidence-log.md'
+Copy-Item (Join-Path $skillDir 'core/templates/evidence-log.md') $ledger
+$entry = @('--task','FIX-1','--type','治理记录','--artifacts','见本行',
+           '--description','目标对齐：在独立临时项目中用同一条证据核对写入与读回的格数，并验证拒绝时原台账的文件摘要保持一致。用户影响：获得=自动生效；感知=写入提示；体验变化=正向；迁移指南=见本节。')
+$good = '事实依据：读数（{"import_count":177}）'
+$before = (Get-FileHash $ledger).Hash
+$result = python -X utf8 $cli --project-root $project evidence-append @entry --basis '事实依据：读数（{"import_count":177'
+$LASTEXITCODE
+($result | ConvertFrom-Json).details.cells | Select-Object index,column,char,codepoint,offset
+(Get-FileHash $ledger).Hash -eq $before
+
+$result = python -X utf8 $cli --project-root $project evidence-append @entry --basis $good --conclusion 'x {'
+$LASTEXITCODE
+($result | ConvertFrom-Json).details.border_swallowed
+(Get-FileHash $ledger).Hash -eq $before
+
+$result = python -X utf8 $cli --project-root $project evidence-append @entry --basis $good
+$LASTEXITCODE
+($result | ConvertFrom-Json).code
+$rowId = ($result | ConvertFrom-Json).row_id
+$line = (Select-String -LiteralPath $ledger -SimpleMatch "| $rowId |").Line
+python -X utf8 -c 'import sys; sys.path.insert(0,sys.argv[1]); from governance_readers import scan_ledger_row; s=scan_ledger_row(sys.argv[2]); print(len(s.code_span_cells),len(s.readback_cells),s.consistent)' (Join-Path $skillDir 'infra') $line
+```
+
+在同一个临时项目中核对决定账。下面的写入应退出 2，定位第 4 格「决策内容」的 U+007B。
+
+```powershell
+Copy-Item (Join-Path $skillDir 'core/templates/decision-log.md') $gov.FullName
+$result = python -X utf8 $cli --project-root $project decision-append --decider QA --content '发布 {' --basis '临时复验'
+$LASTEXITCODE
+($result | ConvertFrom-Json).details.cells | Select-Object index,column,char,codepoint
+```
+
+另建一个临时项目，模拟升级前已存在的错格证据。Check 5 给出 `10 cells by separator count read as 5`，守卫指向同一物理行，披露 1 条。这个单独样例的两条命令均退出 0，证据文件摘要比较为 `True`。
+
+```powershell
+$history = Join-Path $project 'history-sample'
+$histGov = New-Item -ItemType Directory -Path (Join-Path $history '.governance')
+$histLog = Join-Path $histGov.FullName 'evidence-log.md'
+Set-Content -Encoding utf8 (Join-Path $histGov.FullName 'plan-tracker.md') @('# Plan','## 项目配置')
+Set-Content -Encoding utf8 $histLog '| EVD-1 | FIX-1 | 治理记录 | 临时历史样例 | 读数 { | 见本行 | QA | 2026-01-01 | — | 记录 |'
+$before = (Get-FileHash $histLog).Hash
+python -X utf8 $cli --project-root $history check-governance | Select-String 'Check 5:|EVD-1: row folds' | Select-Object -ExpandProperty Line
+$LASTEXITCODE
+python -X utf8 $cli --project-root $history governance-write-guard | Select-String 'EVD-1:|Result:' | Select-Object -ExpandProperty Line
+$LASTEXITCODE
+(Get-FileHash $histLog).Hash -eq $before
+```
+
+### 边界
+
+- Check 5 对热 `evidence-log.md` 的 `EVD-` 行给出 `evidence_format` 告警。守卫检查热 `evidence-log.md` 和 `decision-log.md` 中去掉行首空白后以竖线开头的行，每轮披露两种读法的实际差异。两项均不扫描归档卷。该披露本身不阻断；其他检查或既有违规仍按原规则决定总结果和退出码。
+- DEC-450 要求保留原行，补正时追加后续行。`review-record` 和 `change-triage` 自行写入的证据行不经过本次写前校验；这些历史或新增热行仍可在上述读面得到披露。
+- 半角引号或括号内的竖线如果在反引号代码跨度外，仍可能被分成两格。可将**完整、已配平**的整段放进反引号，或使用全角 `｜`。给落单括号加反引号不能补全配对；反斜杠也不转义分格竖线。

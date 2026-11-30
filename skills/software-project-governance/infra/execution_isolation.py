@@ -79,6 +79,15 @@ snapshot-root prefix gate is exactly the containment test, and the
 snapshot copy additionally asserts resolved containment
 (``is_relative_to``) as defense-in-depth.
 
+Directory rule observations (FIX-607): the per-segment case-sensitivity
+probe is memoized per directory for the life of a read burst.  Every
+mutating operation clears the memo on its first line and the state lock
+clears it again on exit, so a grant is always judged on observations
+taken inside that operation, while back-to-back read-only judgments
+(judge_write, isolation_status) probe each directory once per burst
+instead of once per path segment per call.  Only rules a directory
+revealed about itself are kept; an absent directory still inherits afresh.
+
 Rollback (execution-packet rollback_plan): ``GOVERNANCE_ISOLATION=off``
 (or ``GOVERNANCE_ISOLATION_DISABLED=1``) disables the concurrency gate —
 ``begin_write`` degrades to a pass-through (legacy soft-lock behavior,
@@ -294,13 +303,50 @@ def _directory_case_sensitive(parent, inherited):
     return inherited
 
 
+_DIRECTORY_RULES = {}                                  # absolute directory -> the rule it revealed (bool)
+_DIRECTORY_RULES_LIMIT = 1024                          # entries; a full table is cleared, then re-observed
+_DIRECTORY_RULES_EPOCH = [0]                          # bumped at every observation boundary, not by a full-table clear: a probe begun before a boundary never writes back after it
+_UNOBSERVED = object()                                 # stand-in for the inherited value: it said nothing
+
+
+def _forget_directory_rules():
+    """Observation boundary (FIX-607): no observation outlives a state mutation."""
+    _DIRECTORY_RULES_EPOCH[0] += 1
+    _DIRECTORY_RULES.clear()
+
+
+def _directory_rule(parent, inherited):
+    """Memoized _directory_case_sensitive (FIX-607).  Only a rule the directory revealed
+    about itself is kept: inherited answers depend on the caller's chain and on later
+    events.  A relative path is anchored on the current directory; no non-bool is kept.
+    """
+    key = os.fspath(parent)
+    if not parent.is_absolute():
+        try:
+            key = os.path.abspath(key)
+        except OSError:
+            return _directory_case_sensitive(parent, inherited)
+    epoch = _DIRECTORY_RULES_EPOCH[0]
+    rule = _DIRECTORY_RULES.get(key)
+    if rule is None:
+        rule = _directory_case_sensitive(parent, inherited=_UNOBSERVED)
+        if rule is _UNOBSERVED:
+            return inherited
+        if isinstance(rule, bool):
+            if len(_DIRECTORY_RULES) >= _DIRECTORY_RULES_LIMIT:
+                _DIRECTORY_RULES.clear()
+            if epoch == _DIRECTORY_RULES_EPOCH[0]:
+                _DIRECTORY_RULES[key] = rule
+    return rule
+
+
 def _domain_key(governance_dir, domain):
     """Canonical directory-entry identity, stable across atomic file replacement."""
     parent = Path(governance_dir).parent
     sensitive = os.name != "nt"
     parts = []
     for name in domain.split("/"):
-        sensitive = _directory_case_sensitive(parent, sensitive)
+        sensitive = _directory_rule(parent, sensitive)
         if not sensitive:
             folded = os.path.normcase(name) if os.name == "nt" else name.lower()
         else:
@@ -555,6 +601,7 @@ class _StateLock:
             if self.path.exists() and self.path.read_text(encoding="ascii") == self._marker:
                 self.path.unlink(missing_ok=True)
         finally:
+            _forget_directory_rules()
             self._guard.__exit__(*exc_info)
 
 
@@ -855,6 +902,7 @@ def begin_write(task_id, files, *, writer="", session_id=None, purpose="",
     lease refusal TRIGGERS the reclaim (piece ④) before returning.
     The rollback switch turns this into a pass-through.
     """
+    _forget_directory_rules()
     if isolation_disabled():
         domains = [d for d in (_domain(f) for f in (files or [])) if d]
         return {"task_id": str(task_id or ""), "granted": domains,
@@ -989,6 +1037,7 @@ def end_write(task_id, files, *, governance_dir, state_path=None,
               now=None, timeout_seconds=10.0, writer="", session_id=None) -> dict:
     """Release the write slots held by ``task_id`` (fail-closed on a
     non-holder; idempotent no-op for already-free domains)."""
+    _forget_directory_rules()
     if isolation_disabled():
         return {"task_id": str(task_id or ""), "released": [],
                 "gate_disabled": True}
@@ -1055,6 +1104,7 @@ def create_review_snapshot(task_id, files, *, review_round=0,
     first).  Immutability (piece ③): copies + manifest are chmod
     read-only and the write gate refuses writes under the snapshot root.
     """
+    _forget_directory_rules()
     task = _require_task(task_id)
     if task is None:
         return _error(CODE_SCHEMA_VIOLATION,
@@ -1257,6 +1307,7 @@ def release_review(task_id, *, governance_dir, state_path=None, now=None, snapsh
 
 def _finish_review(task_id, snapshot_id, governance_dir, state_path, now, timeout_seconds,
                    worker, recovery_reason):
+    _forget_directory_rules()
     task = _require_task(task_id)
     if task is None:
         return _error(CODE_SCHEMA_VIOLATION, "task_id must match PREFIX-NNN")
@@ -1442,6 +1493,7 @@ def reclaim_expired_leases(*, governance_dir, locks_path=None,
     missing locks file is an empty-world no-op.  Old-format lock files
     parse unchanged (backward-compatibility hard gate).
     """
+    _forget_directory_rules()
     moment = _now(now)
     spath = _state_path(governance_dir, state_path)
     try:

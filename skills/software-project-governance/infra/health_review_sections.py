@@ -82,18 +82,25 @@ def section_20_agent_activation(check_agent_activation):
     issue_count = 0
     print("\n┌─ Check 20: Agent Activation (Analyst/Architect) ─────┐")
     aa_result = check_agent_activation()
-    print(f"│  P0 cross-layer product tasks: {aa_result['total_p0_cross_layer']}")
-    print(f"│  Analyst activated: {aa_result['analyst_activated']}")
-    if aa_result["analyst_bypassed"] > 0:
+    if aa_result.get("applicable", True):
+        # R2 Q14: the counts are only printed when the face could verify them;
+        # a 不适用 run must not show unverified zeros next to its reason.
+        print(f"│  P0 cross-layer product tasks: {aa_result['total_p0_cross_layer']}")
+        print(f"│  Analyst activated: {aa_result['analyst_activated']}")
+    if not aa_result.get("applicable", True):
+        # REL-108 S25 §5 / CR0-01: render the data face's reason. An
+        # unreadable face (empty table, missing column, missing evidence log)
+        # is 不适用 — never the old unqualified PASS line.
+        print(f"│  [INFO] {aa_result['reason']}")
+    elif aa_result["analyst_bypassed"] > 0:
         issue_count += aa_result["analyst_bypassed"]
         print(f"│  [FAIL] {aa_result['analyst_bypassed']} task(s) with impact analysis but no Analyst:")
         for tid in aa_result["bypassed_tasks"]:
             print(f"│    - {tid}")
+        if aa_result.get("reason"):
+            print(f"│  {aa_result['reason']}")
     else:
-        if aa_result["total_p0_cross_layer"] > 0:
-            print(f"│  [PASS] All P0 cross-layer tasks have Analyst involvement.")
-        else:
-            print(f"│  [PASS] No P0 cross-layer product tasks to check.")
+        print(f"│  [PASS] {aa_result['reason']}")
     print("└──────────────────────────────────────────────────────┘")
     return issue_count
 

@@ -116,24 +116,30 @@ class GovernanceDataSource:
         one TaskDep model (no second semantic source; the pre-fix
         profile-column channel mis-located the status cell on the 20-col
         shape and reported ``Completed tasks: 0`` — the python_game false
-        PASS). Completion keeps BOTH historical wordings: the ✅ semantics
-        (``TaskDep.is_completed``) and the exact ``已完成`` cell (the
-        lightweight/profile-column channel's word, kept so trackers using
-        the bare word stay counted).
+        PASS). Completion keeps BOTH historical wordings by construction of
+        the ONE row predicate (``task_priority.task_row_is_completed``): the
+        ✅ semantics and the exact ``已完成`` cell (the lightweight/profile-column
+        channel's word, kept so trackers using the bare word stay counted).
 
         REL-108 S8b: a parse failure is recorded, not hidden — see
         :meth:`_parse_hot_task_rows`.
         """
         completed = []
+        # REL-108 S25: the completion judgement is the ONE row predicate
+        # (task_priority.task_row_is_completed) — the pre-S25 two-clause form
+        # is not restated here (AD-2). R1 (CR0-05) also routes the archived
+        # rows through it: a comparison with the 「已完成」 literal outside the
+        # predicate's definition is now a guard failure.
+        from task_priority import task_row_is_completed  # noqa: WPS433
         if self.sample_path.is_file():
             tasks, _error = self._parse_hot_task_rows()
             for dep in tasks:
-                if dep.is_completed() or dep.status.strip() == "已完成":
+                if task_row_is_completed(dep.status):
                     completed.append(
                         {"id": dep.task_id, "status": dep.status,
                          "source": "hot"})
         for entry in self._scan_archive_files(self.archive_tasks_dir, self._extract_task_ids):
-            if entry.get("status") == "已完成":
+            if task_row_is_completed(str(entry.get("status") or "")):
                 completed.append({**entry, "source": "archive"})
         return completed
 

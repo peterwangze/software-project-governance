@@ -256,68 +256,84 @@ def check_gate_consistency(*, current_governance_dir, archive_reader, check_evid
 
 
 def check_protocol_compliance(
-    *, governance_dir, plan_path, date_shape, governance_table_cells, status_is_terminal_cell,
+    *, governance_dir, plan_path, date_shape, governance_table_cells,
+    status_is_terminal_cell, read_task_rows,
 ):
     """Check protocol compliance: DRI assignment, evidence format, conditional pass tracking.
 
     This is the external validation counterpart to M8 agent self-check.
     It independently detects structural protocol violations from governance records.
+
+    REL-108 S25: the DRI face reads the task rows through the ONE cell entry
+    point (by header name). The pre-S25 read scanned only the
+    ``## 样例跟踪表`` section, required >= 11 split segments and read the owner
+    at segment 7 — on the current seven-column template no row qualified and
+    the face printed "All active tasks have unique DRI." without reading a row.
+    The face now discloses: no row read, or no 负责人 column declared, is
+    不适用 (``dri_applicable=False`` + ``dri_reason``) instead of PASS.
     """
     issues = {
         "dri_violations": [],       # Tasks without unique DRI
         "evidence_format": [],      # Evidence entries with missing required fields
         "conditional_pass": [],     # passed-with-conditions without corrective tasks
+        "dri_applicable": True,
+        "dri_reason": "",
+        "task_rows_read": 0,
     }
 
     plan_content = plan_path.read_text(encoding="utf-8")
 
     # ── DRI Check: tasks with missing/multi-valued/ambiguous Owner ──
-    task_rows = []
-    in_table = False
-    for line in plan_content.split("\n"):
-        line = line.strip()
-        if "## 样例跟踪表" in line:
-            in_table = True
-            continue
-        if in_table and line.startswith("## "):
-            break
-        if in_table and line.startswith("|") and not "---" in line:
-            parts = [p.strip() for p in line.split("|")]
-            # Skip header row
-            if parts[1] == "ID" or not re.match(r"[A-Z]+-\d+", parts[1]):
-                continue
-            task_rows.append(parts)
-
+    scan = read_task_rows(plan_content)
+    issues["task_rows_read"] = scan.table_rows_read
+    owner_rows = [row for row in scan.rows if row.has("负责人")]
     dri_violations = []
-    for parts in task_rows:
-        if len(parts) < 11:
-            continue
-        task_id = parts[1]
-        status = parts[10] if len(parts) > 10 else ""
-        owner = parts[7] if len(parts) > 7 else ""
+    if not scan.rows:
+        issues["dri_applicable"] = False
+        issues["dri_reason"] = "不适用：没有读到任务行（表头：{0}）{1}".format(
+            scan.header_text(),
+            "（{0}）".format("，".join(scan.notes())) if scan.notes() else "")
+    elif not owner_rows:
+        issues["dri_applicable"] = False
+        issues["dri_reason"] = (
+            "不适用：现行任务表没有负责人列"
+            "（责任人记录在工作单元的执行角色上，M7.5）{0}".format(
+                "（{0}）".format("，".join(scan.notes()))
+                if scan.notes() else ""))
+    else:
+        clauses = scan.notes()
+        if len(owner_rows) < len(scan.rows):
+            clauses.append("另有 {0} 行没有负责人格、未检查".format(len(scan.rows) - len(owner_rows)))
+        if clauses:
+            issues["dri_reason"] = "读到 {0} 行（{1}）".format(
+                scan.table_rows_read, "，".join(clauses))
+        for row in owner_rows:
+            task_id = row.task_id
+            status = row.cell("状态") if row.has("状态") else ""
+            owner = row.cell("负责人").strip()
 
-        # Only check active tasks — FIX-479: shared terminal predicate
-        # (_status_is_terminal_cell; emoji-prefixed terminal shapes like
-        # 「✅ 已完成」 are terminal too, same source as Check 9)
-        if status_is_terminal_cell(status):
-            continue
+            # Only check active tasks — FIX-479: shared terminal predicate
+            # (_status_is_terminal_cell; emoji-prefixed terminal shapes like
+            # 「✅ 已完成」 are terminal too, same source as Check 9)
+            if status_is_terminal_cell(status):
+                continue
 
-        # Check for DRI violations
-        violations = []
-        if not owner or owner == "":
-            violations.append("Owner is empty")
-        elif any(sep in owner for sep in ("+", "/", "、", "&", ",")):
-            violations.append(f"Owner is multi-valued: '{owner}'")
-        elif owner in ("待定", "多人", "TBD", "N/A", "未分配"):
-            violations.append(f"Owner is ambiguous: '{owner}'")
+            # Check for DRI violations
+            violations = []
+            if not owner or owner == "":
+                violations.append("Owner is empty")
+            elif any(sep in owner for sep in ("+", "/", "、", "&", ",")):
+                violations.append(f"Owner is multi-valued: '{owner}'")
+            elif owner in ("待定", "多人", "TBD", "N/A", "未分配"):
+                violations.append(f"Owner is ambiguous: '{owner}'")
 
-        if violations:
-            dri_violations.append({
-                "task_id": task_id,
-                "status": status,
-                "owner": owner,
-                "violations": violations,
-            })
+            if violations:
+                dri_violations.append({
+                    "task_id": task_id,
+                    "status": status,
+                    "owner": owner,
+                    "violations": violations,
+                })
 
     issues["dri_violations"] = dri_violations
 
@@ -481,17 +497,35 @@ def parse_tier_definitions(plan_path):
     return tiers
 
 
-def check_tier_audit_completeness(read_tiers, read_status, read_evidence_ids):
+def check_tier_audit_completeness(read_tiers, read_status, read_evidence_ids,
+                                  *, is_completed, unread_rows=0):
     """Check that each completed Tier has a corresponding TIER-X-Y-AUDIT evidence entry.
 
     Per DEC-052 execution discipline rule #3: every completed Tier MUST have an audit.
     Audit evidence uses task ID format: TIER-<layer>-<tier>-AUDIT (e.g., TIER-0-C-AUDIT).
+
+    REL-108 S25: a tier's tasks are complete when the ONE row completion
+    predicate (``is_completed`` — the injected ``task_priority.task_row_is_completed``)
+    fires on the status cell. The pre-S25 test compared the cell literally to
+    「已完成」, so a writer-produced 「✅ 完成〔op-…〕」 row read as unfinished and
+    a genuinely unaudited completed Tier was never reported. 「已终止」 and
+    「已撤回（历史版本未复证）」 stay incomplete (the terminal-cell predicate is
+    deliberately NOT used here: it accepts 已终止, and DEC-052's rule is about
+    completed Tiers).
+
+    The result discloses ``applicable`` / ``reason`` / ``task_rows_read``. No
+    Tier definitions means the check did not run — 不适用 (CR0-06: the machine
+    reading must not say "checked, clean"); an empty status map means no row
+    was read, so no tier can be judged — also 不适用. Each incomplete tier
+    carries ``pending_tasks`` (the data-side pending list the print face
+    renders, CR0-05).
 
     Returns: dict with tier details and issue lists.
     """
     tiers = read_tiers()
     status_map = read_status()
     evidence_task_ids = read_evidence_ids()
+    notes = ["未读 {0} 行".format(unread_rows)] if unread_rows else []
 
     completed_without_audit = []
     completed_with_audit = []
@@ -504,15 +538,17 @@ def check_tier_audit_completeness(read_tiers, read_status, read_evidence_ids):
 
         # Check status of each task in this tier
         task_statuses = {}
+        pending_tasks = {}
         all_completed = True
         completed_count = 0
         for tid in task_ids:
             status = status_map.get(tid, "未找到")
             task_statuses[tid] = status
-            if status == "已完成":
+            if is_completed(status):
                 completed_count += 1
             else:
                 all_completed = False
+                pending_tasks[tid] = status
 
         # Check for TIER audit evidence
         audit_evidence_id = f"TIER-{tier_id}-AUDIT"
@@ -523,6 +559,7 @@ def check_tier_audit_completeness(read_tiers, read_status, read_evidence_ids):
             "task_count": len(task_ids),
             "completed_count": completed_count,
             "task_statuses": task_statuses,
+            "pending_tasks": pending_tasks,
             "all_completed": all_completed,
             "has_audit": has_audit,
             "audit_evidence_id": audit_evidence_id,
@@ -536,9 +573,30 @@ def check_tier_audit_completeness(read_tiers, read_status, read_evidence_ids):
         elif not all_completed:
             incomplete_tiers.append(detail)
 
-    return {
+    result = {
         "completed_without_audit": completed_without_audit,
         "completed_with_audit": completed_with_audit,
         "incomplete_tiers": incomplete_tiers,
         "all_details": all_details,
+        "applicable": True,
+        "reason": "",
+        "task_rows_read": len(status_map),
     }
+
+    def _with_notes(sentence):
+        if not notes:
+            return sentence
+        return "{0}（{1}）".format(sentence, "，".join(notes))
+
+    if not all_details:
+        result["applicable"] = False
+        result["reason"] = _with_notes("不适用：没有 Tier 定义")
+    elif not status_map:
+        result["applicable"] = False
+        result["reason"] = _with_notes(
+            "不适用：任务表没有读到任务行（Tier 任务的状态无法判断）")
+    else:
+        result["reason"] = _with_notes(
+            "{0} Tier(s) checked ({1} task rows read)".format(
+                len(all_details), len(status_map)))
+    return result

@@ -335,6 +335,8 @@ def check_agent_activation():
     return run(
         evidence_path=paths.EVIDENCE_PATH, plan_path=paths.SAMPLE_PATH,
         split_governance_table_row=governance_checks._split_governance_table_row, expand_task_ids=governance_checks.expand_task_ids,
+        read_task_rows=governance_checks._task_row_reader(),
+        is_completed=governance_checks._task_row_is_completed(),
     )
 
 

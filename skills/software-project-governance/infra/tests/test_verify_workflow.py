@@ -9465,8 +9465,8 @@ class AgentActivationColumnLayoutTests(unittest.TestCase):
             "# 计划跟踪",
             "",
             "## 任务跟踪",
-            _TASK_COLS,
-            _TASK_SEP,
+            _PRIORITY_TASK_COLS,
+            _PRIORITY_TASK_SEP,
             _task_with_priority("TASK-001", priority="P0", status="已完成"),
         ])
         sp.write_text(plan, encoding="utf-8")
@@ -14843,13 +14843,19 @@ def _evidence_row_generic(evd_id, task_id, category="开发", evd_type="实现",
 
 
 def _task_with_priority(tid, priority="P1", status="已完成"):
-    """Build a task row with priority at parts[11] and status at parts[10].
+    """Build one current seven-column template row (REL-108 S25 fixture).
 
-    Column layout matching check_agent_activation() column indices:
-    | 任务ID | c2 | c3 | c4 | c5 | c6 | c7 | c8 | c9 | 状态 | 优先级 |
-    parts:   1     2    3    4    5    6    7    8    9    10      11
+    Check 20 reads 优先级 / 状态 by the table's own header names
+    (``task_priority.read_task_rows``). The old ``_TASK_COLS`` shape declares
+    no 优先级 column, so a table built with it is 不适用 under S25; these
+    fixtures pair this row with ``_PRIORITY_TASK_COLS``.
     """
-    return f"| {tid} | x | x | x | x | x | x | x | x | {status} | {priority} |"
+    return (f"| {priority} | {tid} | fixture task | — | 0.102.1 | fixture "
+            f"| {status} |")
+
+
+_PRIORITY_TASK_COLS = "| 优先级 | ID | 事项 | 依赖 | 目标版本 | 验收要求 | 状态 |"
+_PRIORITY_TASK_SEP = "| --- | --- | --- | --- | --- | --- | --- |"
 
 
 class GateAutoJudgmentEvidenceQualityTests(unittest.TestCase):
@@ -15505,8 +15511,8 @@ class AgentActivationTests(unittest.TestCase):
                 "# 计划跟踪",
                 "",
                 "## 任务跟踪",
-                _TASK_COLS,
-                _TASK_SEP,
+                _PRIORITY_TASK_COLS,
+                _PRIORITY_TASK_SEP,
                 _task_with_priority("TASK-001", priority="P0", status="已完成"),
             ])
             # Two evidence entries: impact analysis + implementation,
@@ -15549,8 +15555,8 @@ class AgentActivationTests(unittest.TestCase):
                 "# 计划跟踪",
                 "",
                 "## 任务跟踪",
-                _TASK_COLS,
-                _TASK_SEP,
+                _PRIORITY_TASK_COLS,
+                _PRIORITY_TASK_SEP,
                 _task_with_priority("TASK-001", priority="P0", status="已完成"),
             ])
             # Two evidence entries across two layers: skills/ and agents/
@@ -15590,8 +15596,8 @@ class AgentActivationTests(unittest.TestCase):
                 "# 计划跟踪",
                 "",
                 "## 任务跟踪",
-                _TASK_COLS,
-                _TASK_SEP,
+                _PRIORITY_TASK_COLS,
+                _PRIORITY_TASK_SEP,
                 _task_with_priority("TASK-001", priority="P1", status="已完成"),
             ])
             # FIX-372: migrated to the LIVE column layout (_evidence_row_live).

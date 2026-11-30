@@ -175,7 +175,7 @@ def check_commit_task_references(limit=20, *, product_root):
         "without_task_id": len(issues),
     }
 
-def check_task_deadline(*, plan_path, status_is_terminal_cell):
+def check_task_deadline(*, plan_path, status_is_terminal_cell, read_task_rows):
     """Check for non-completed tasks whose planned completion date has passed.
 
     Per AUDIT-048: plan-tracker has "计划完成" column for each task,
@@ -183,44 +183,78 @@ def check_task_deadline(*, plan_path, status_is_terminal_cell):
     nothing detects or escalates it. This is the same pattern as risk escalation
     (AUDIT-045) — deadline fields exist but are not enforced.
 
-    Returns: dict with overdue tasks list and summary stats.
+    REL-108 S25: the rows and their 状态 / 计划完成 cells are read through the
+    ONE cell entry point (by header name) — the pre-S25 read required >= 15
+    split segments and read 计划完成 at segment 13, so the current seven-column
+    template produced "Total active tasks checked: 0" and a PASS. A table
+    without either required column is 不适用 (``applicable=False``) with the
+    missing column named (CR0-12: 状态 and 计划完成 are separate branches);
+    an empty 计划完成 column is its own reason. When not applicable the Total
+    is 0 and the row count lives in the reason (S25 §5).
+
+    Returns: dict with overdue tasks list, summary stats and the disclosure
+    fields (``applicable`` / ``reason`` / ``task_rows_read``).
     """
     content = plan_path.read_text(encoding="utf-8")
     today = date.today()
     overdue = []
-    all_active = 0
 
-    for line in content.split("\n"):
-        line = line.strip()
-        if not line.startswith("| ") or "---" in line:
+    scan = read_task_rows(content)
+    result = {
+        "overdue": overdue,
+        "total_active": 0,
+        "overdue_count": 0,
+        "applicable": True,
+        "reason": "",
+        "task_rows_read": scan.table_rows_read,
+    }
+    notes = scan.notes()
+
+    def _not_applicable(sentence):
+        result["applicable"] = False
+        result["total_active"] = 0
+        row_clause = "读到 {0} 行".format(scan.table_rows_read)
+        if notes:
+            row_clause += "，" + "，".join(notes)
+        result["reason"] = "{0}（{1}）".format(sentence, row_clause)
+        return result
+
+    if not scan.rows:
+        return _not_applicable(
+            "不适用：没有读到任务行（表头：{0}）".format(scan.header_text()))
+    if not any(row.has("状态") for row in scan.rows):
+        return _not_applicable("不适用：现行任务表没有状态列")
+    judged = []
+    no_status_rows = 0
+    no_plan_rows = 0
+    for row in scan.rows:
+        if not row.has("状态"):
+            no_status_rows += 1
             continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 15:
+        if status_is_terminal_cell(row.cell("状态")):
             continue
-
-        task_id_match = re.match(r"([A-Z]+-\d+)", parts[1])
-        if not task_id_match:
+        if not row.has("计划完成"):
+            no_plan_rows += 1
             continue
+        judged.append((row, row.cell("计划完成").strip()))
+    if no_status_rows:
+        notes.append("另有 {0} 行没有状态格、未检查".format(no_status_rows))
+    if not any(row.has("计划完成") for row in scan.rows):
+        return _not_applicable(
+            "不适用：现行任务表没有计划完成列"
+            "（期限今天记在风险行与工作单元的执行记录里，任务表没有计划日期字段）")
+    if no_plan_rows:
+        notes.append("另有 {0} 行没有计划完成格、未检查".format(no_plan_rows))
+    active_rows = [(row, value) for row, value in judged if value]
+    if not active_rows:
+        return _not_applicable(
+            "不适用：计划完成列存在但所有活跃行的值为空（none）")
 
-        task_id = task_id_match.group(1)
-        status = parts[10] if len(parts) > 10 else ""
-        priority = parts[11] if len(parts) > 11 else ""
-        # Column mapping: 0=empty,1=ID,...,12=计划开始,13=计划完成,14=实际完成
-        plan_complete_str = parts[13] if len(parts) > 13 else ""
-
-        # Only check non-terminal tasks — FIX-479: shared terminal
-        # predicate (_status_is_terminal_cell, same source as the DRI
-        # face in check_protocol_compliance) normalizes emoji-prefixed
-        # terminal shapes (「✅ 已完成」/「✅ committed」/「✅ 完成」/
-        # 「⏳ ✅ committed」); the overdue semantics for genuinely active
-        # rows (passed deadline → WARN) are unchanged.
-        if status_is_terminal_cell(status):
-            continue
-
-        all_active += 1
-
-        if not plan_complete_str or plan_complete_str == "":
-            continue
+    result["total_active"] = len(judged)
+    for row, plan_complete_str in active_rows:
+        task_id = row.task_id
+        status = row.cell("状态")
+        priority = row.cell("优先级") if row.has("优先级") else ""
 
         try:
             plan_complete = datetime.strptime(plan_complete_str, "%Y-%m-%d").date()
@@ -239,11 +273,20 @@ def check_task_deadline(*, plan_path, status_is_terminal_cell):
     priority_order = {"P0": 0, "P1": 1, "P2": 2, "P3": 3}
     overdue.sort(key=lambda t: (priority_order.get(t["priority"], 99), -t["days_overdue"]))
 
-    return {
-        "overdue": overdue,
-        "total_active": all_active,
-        "overdue_count": len(overdue),
-    }
+    result["overdue_count"] = len(overdue)
+    # R2 CR1-02 / Q10: the applicable reason carries the same disclosure as
+    # the not-applicable one — unread rows, plus task rows that have an id but
+    # no 状态 cell (skipped by the loop above, never silently dropped).
+    suffix = ("（{0}）".format("，".join(notes)) if notes else "")
+    if overdue:
+        result["reason"] = ("{0} active task(s) with plan-complete date passed"
+                            " ({1} task rows read){2}".format(
+                                len(overdue), scan.table_rows_read, suffix))
+    else:
+        result["reason"] = ("No active tasks with passed plan-complete dates"
+                            " ({0} task rows read){1}".format(
+                                scan.table_rows_read, suffix))
+    return result
 
 def check_commit_scope(limit=20, *, product_root):
     """Check recent commits for scope discipline violations:

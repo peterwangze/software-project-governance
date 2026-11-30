@@ -79,20 +79,88 @@ NAMED_REVIEWER_ROLES = [
 ]
 
 
-def check_agent_activation(*, evidence_path, plan_path, split_governance_table_row, expand_task_ids):
+def _with_notes(sentence, notes):
+    """Append the disclosure clauses (unread / skipped rows) to a sentence."""
+    if not notes:
+        return sentence
+    return "{0}（{1}）".format(sentence, "，".join(notes))
+
+
+def _p0_completed_rows(scan, is_completed):
+    """P0 tasks whose row completion predicate fires, or a disclosure reason.
+
+    Returns ``(p0_tasks, reason, skipped)``. A non-empty ``reason`` means
+    不适用 — no row read, or a required column absent — and ``p0_tasks`` is
+    empty; the caller discloses it instead of reporting PASS (S25 §5). A row
+    of the same scan that lacks 优先级 or 状态 (a headerless window row, or a
+    table without the column) is skipped per row — the pre-R1 code called
+    ``.strip()`` on the NO_COLUMN sentinel and raised (CR0-03); its count is
+    disclosed.
+    """
+    if not scan.rows:
+        return {}, _with_notes(
+            "不适用：没有读到任务行（表头：{0}）".format(scan.header_text()),
+            scan.notes()), 0
+    missing = [name for name in ("优先级", "状态")
+               if not any(row.has(name) for row in scan.rows)]
+    if missing:
+        return {}, _with_notes(
+            "不适用：任务表没有{0}列".format("、".join(missing)),
+            scan.notes()), 0
+    p0_tasks = {}
+    skipped = 0
+    for row in scan.rows:
+        if not (row.has("优先级") and row.has("状态")):
+            skipped += 1
+            continue
+        if row.cell("优先级") != "P0":
+            continue
+        if is_completed(row.cell("状态")):
+            p0_tasks[row.task_id] = True
+    return p0_tasks, "", skipped
+
+
+def _activation_reason(result, read_note):
+    """The pass/fail sentence of an applicable Check 20 run (row count named)."""
+    if result["total_p0_cross_layer"] == 0:
+        return "No P0 cross-layer product tasks ({0} task rows read{1})".format(
+            result["task_rows_read"], read_note)
+    if result["analyst_bypassed"] == 0:
+        return ("All {0} P0 cross-layer task(s) have Analyst involvement"
+                " ({1} task rows read{2})".format(
+                    result["total_p0_cross_layer"], result["task_rows_read"],
+                    read_note))
+    return ("{0} P0 cross-layer task(s) with impact analysis but no Analyst"
+            " ({1} task rows read{2})".format(
+                result["analyst_bypassed"], result["task_rows_read"],
+                read_note))
+
+
+def check_agent_activation(*, evidence_path, plan_path, split_governance_table_row,
+                           expand_task_ids, read_task_rows, is_completed):
     """SYSGAP-036: Check 20 — Analyst/Architect activation for P0 cross-layer tasks.
 
     For P0 tasks involving >= 2 architecture layers of product code change,
     verify that Analyst/Architect agents were activated for impact analysis.
 
     Detection:
-    - P0 tasks: parsed from plan-tracker tracking tables (priority column index 11)
+    - P0 tasks: read through the ONE cell entry point (REL-108 S25) — the
+      task table's own 优先级 / 状态 columns address the cells, never a
+      positional segment/slice count (the pre-S25 read required >= 11 split
+      segments and read priority at segment 11/3, so the current seven-column
+      template produced "P0 cross-layer product tasks: 0" without reading a
+      row). A row counts when its priority cell is P0 and the row completion
+      predicate fires on the status cell.
     - Product code: evidence file locations in skills/, agents/, infra/, etc.
     - Cross-layer: >= 2 distinct top-level directories in evidence locations
     - Analyst involvement: evidence author contains "Analyst" or description
       contains "Analyst:" marker
 
-    Returns dict with total_p0_cross_layer, analyst_activated, analyst_bypassed, pass.
+    Disclosure (S25 §5): ``applicable`` / ``reason`` / ``task_rows_read``; no
+    row read or a required column absent is 不适用 — never a PASS.
+
+    Returns dict with total_p0_cross_layer, analyst_activated, analyst_bypassed,
+    pass, applicable, reason, task_rows_read.
     """
     PRODUCT_CODE_PATTERNS = [
         "skills/", "agents/", "infra/", "commands/",
@@ -117,39 +185,36 @@ def check_agent_activation(*, evidence_path, plan_path, split_governance_table_r
         "analyst_bypassed": 0,
         "bypassed_tasks": [],
         "pass": True,
+        "applicable": True,
+        "reason": "",
+        "task_rows_read": 0,
     }
 
-    # Parse P0 completed tasks from plan-tracker
+    # Read the task table through the ONE cell entry point (S25).
     content = plan_path.read_text(encoding="utf-8")
-    p0_tasks = {}  # task_id -> True
-
-    for line in content.split("\n"):
-        line_stripped = line.strip()
-        if not line_stripped.startswith("| ") or "---" in line_stripped:
-            continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 11:
-            continue
-        task_id_match = re.match(r"([A-Z]+-\d+)", parts[1])
-        if not task_id_match:
-            continue
-        task_id = task_id_match.group(1)
-        # Column indices: real format has 20 cols (priority at [11]), test format has 10 (priority at [3])
-        status = parts[10] if len(parts) > 10 else ""
-        if len(parts) >= 13:
-            priority = parts[11] if len(parts) > 11 else ""  # full 20-column format
-        elif len(parts) >= 5:
-            priority = parts[3] if len(parts) > 3 else ""    # simplified 10-column test format
-        else:
-            priority = ""
-        if priority == "P0" and status == "已完成":
-            p0_tasks[task_id] = True
-
+    scan = read_task_rows(content)
+    result["task_rows_read"] = scan.table_rows_read
+    p0_tasks, disclosure, skipped = _p0_completed_rows(scan, is_completed)
+    if disclosure:
+        result["applicable"] = False
+        result["pass"] = None
+        result["reason"] = disclosure
+        return result
+    read_notes = scan.notes(skipped)
+    read_note = "，" + "，".join(read_notes) if read_notes else ""
     if not p0_tasks:
+        result["reason"] = "No P0 completed tasks ({0} task rows read{1})".format(
+            result["task_rows_read"], read_note)
         return result
 
-    # Read evidence-log
+    # Read evidence-log. A missing log means the cross-layer face was never
+    # checked — disclose it, never claim "No P0 cross-layer product tasks"
+    # (CR0-12: that sentence talks about an unverified fact).
     if not evidence_path.is_file():
+        result["applicable"] = False
+        result["pass"] = None
+        result["reason"] = _with_notes("不适用：证据日志不存在",
+                                       scan.notes(skipped))
         return result
     evidence_content = evidence_path.read_text(encoding="utf-8")
 
@@ -265,6 +330,7 @@ def check_agent_activation(*, evidence_path, plan_path, split_governance_table_r
         # analysis — not counted as "bypassed" (analysis step entirely skipped)
 
     result["pass"] = result["analyst_bypassed"] == 0
+    result["reason"] = _activation_reason(result, read_note)
     return result
 
 

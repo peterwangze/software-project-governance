@@ -449,6 +449,36 @@ def _status_is_completed(status_cell: str) -> bool:
             or _status_is_writer_committed(status_cell))
 
 
+def task_row_is_completed(status_cell: str) -> bool:
+    """The ONE task-row completion predicate (REL-108 S25 / AD-2).
+
+    Three-way OR, first hit wins:
+
+      ① S23 rule ① — the ops receipt anchor 〔op-<32hex>〕 is present and the
+         marker chain's first hit is ``committed`` (:func:`_status_is_writer_committed`);
+      ② the reading is ``completed`` — S23 rules ②/③: the leading token is a
+         ✅ marker, or the cell contains a ✅ with no overriding leading
+         marker/word-form (:func:`_status_is_completed`);
+      ③ the raw status cell is exactly 「已完成」 — the legacy word the hot
+         table (:mod:`governance_archive_data`) and Check 20 compared
+         literally before this slice.
+
+    Completion is NOT decided by the state NAME: an unanchored handwritten
+    ``committed`` reads ``committed`` but is not complete (FIX-393), and a
+    leading non-✅ marker keeps the row in flight even when the narrative
+    carries a ✅ (FIX-226's milestone reading).
+
+    The hot-table completion judgement, ``completed_task_ids`` branch (a),
+    the dependency analysis row short-circuit, Check 20 and Check 6 all call
+    THIS function — no second handwritten row predicate (S25 acceptance).
+    The second completion family (``plan_status._status_is_completed_cell`` /
+    ``status_is_terminal_cell``) stays where FIX-479 put it; the two families
+    differ only on the classes named in design §4.
+    """
+    return (_status_is_completed(status_cell)
+            or str(status_cell or "").strip() == "已完成")
+
+
 def status_is_unanchored_committed(status_cell: str) -> bool:
     """True when the cell reads as a writer ``committed`` row WITHOUT its anchor.
 
@@ -1178,7 +1208,7 @@ def _resolve_row_demand_sources(tasks: list, governance_dir) -> tuple:
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def _iter_task_table_rows(plan_tracker_text_or_path):
+def _iter_task_table_rows(plan_tracker_text_or_path, *, on_header=None):
     """Yield ``(line_index, cells, col_index, header_width)`` per task-table row.
 
     Accepts either the raw markdown **text** (str/bytes) or a path-like. When
@@ -1230,6 +1260,10 @@ def _iter_task_table_rows(plan_tracker_text_or_path):
         plan_tracker_text_or_path: markdown text (str/bytes) or a path to the
             plan-tracker.md file. A path may be a Path-like object or a
             str-form path (auto-detected by :func:`_looks_like_str_path`).
+        on_header: optional observer called with the raw header cells of each
+            recognized header-driven table (REL-108 S25: the cell entry point
+            reports the headers it saw so an empty table can disclose them).
+            Headerless tables (FIX-251) fire no callback.
 
     Returns:
         Generator of the accepted data rows, in document order (duplicates
@@ -1304,6 +1338,8 @@ def _iter_task_table_rows(plan_tracker_text_or_path):
             col_index = _build_column_index(cells)
             header_width = len(cells)
             after_heading = False
+            if on_header is not None:
+                on_header(cells)
             continue
 
         # Header detection, shape 2 (FIX-480 upgrade path): the 0.54-era
@@ -1321,6 +1357,8 @@ def _iter_task_table_rows(plan_tracker_text_or_path):
             col_index = _build_column_index(cells)
             header_width = len(cells)
             after_heading = False
+            if on_header is not None:
+                on_header(cells)
             continue
 
         # Headerless task table (FIX-251): a row that DIRECTLY follows a
@@ -1484,6 +1522,269 @@ def task_row_status_columns(text: str) -> dict:
     """
     return {line_index: layout["status"]
             for line_index, layout in task_row_layout(text).items()}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# REL-108 S25 — the ONE cell entry point (by header name, never by position)
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# Four readers (Check 5's DRI face, Check 9, Check 20, and Check 6's status
+# map) used to read the active table by old column counts — task id at the
+# first split segment, "at least 11 or 15 segments" gates — and on the current
+# seven-column template they read no row while still printing PASS (E50).
+# They all read through :func:`read_task_rows` now: purity, one table range
+# (the same state machine as :func:`parse_task_dependencies`), one row split
+# (:func:`_split_row`). The table's own header names decide the columns; a
+# table that declares none is read by content for the two values the
+# recognition can prove (task id and priority).
+
+_PRIORITY_VALUE_RE = re.compile(r"^P[0-3]$")
+# REL-108 S25 R1 (CR0-09): the ID column's value must be task-id shaped — a
+# prefix that starts with a letter and may carry digits (R5-001), a dash and
+# a numeric tail. Placeholders (待定, —) and an annotated whole string
+# (FIX-589（步一）) are NOT task ids: they are unread, never stripped or
+# guessed. This shape is a SUPERSET of the single source's ``_ID_CELL_RE``
+# (``^[A-Z]+-\d+$``), which cannot read a digit-bearing prefix — the
+# difference is pinned by a test and recorded for EV10; the single source is
+# deliberately NOT changed here.
+_TASK_ID_SHAPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*-[0-9]+$")
+# The one small alias table (R1). It lives here ONLY — a reader asks for the
+# canonical name and never restates a header label.
+_HEADER_ALIASES = {
+    "ID": ("ID", "任务ID"),
+    "负责人": ("负责人", "Owner (DRI)"),   # the 0.54.1 template's own label
+}
+_CANONICAL_HEADER = {
+    alias: canonical
+    for canonical, aliases in _HEADER_ALIASES.items()
+    for alias in aliases
+}
+
+
+def _strip_paired_markdown(cell: str) -> str:
+    """Strip surrounding whitespace and PAIRED markdown markers.
+
+    R1's header-cell rule: compare the header text (and serve the priority
+    cell) after stripping leading/trailing whitespace and paired ``**`` /
+    ``__`` / ``*`` / ``_`` / backtick markers. Full-width/half-width is NOT
+    normalized and case is NOT folded.
+    """
+    text = str(cell or "").strip()
+    changed = True
+    while changed:
+        changed = False
+        for marker in ("**", "__", "`", "*", "_"):
+            if (len(text) >= 2 * len(marker)
+                    and text.startswith(marker) and text.endswith(marker)):
+                text = text[len(marker):-len(marker)].strip()
+                changed = True
+                break
+    return text
+
+
+class _NoColumn:
+    """Sentinel: the table declares no such column (distinct from empty)."""
+
+    __slots__ = ()
+
+    def __repr__(self):
+        return "NO_COLUMN"
+
+
+NO_COLUMN = _NoColumn()
+
+
+@dataclass(frozen=True)
+class TaskRowCells:
+    """One task-table data row with its cells read by header name (S25).
+
+    ``cells`` maps each header cell text (markdown stripped) to the row's
+    trimmed cell text. A name the table does not declare is ABSENT from the
+    mapping and :meth:`cell` answers :data:`NO_COLUMN`, so a reader can tell
+    "no such column" (disclose 不适用) from "column present, cell empty".
+
+    Headerless rows (FIX-251 window table) carry only what content
+    recognition proves: 优先级 (the first cell whose value is P0–P3) and 状态
+    (the shared status-cell location — :func:`_row_status_index`'s
+    last-non-empty convention, never a second split).
+    """
+
+    task_id: str
+    cells: dict
+    line_index: int = 0
+    headerless: bool = False
+
+    def cell(self, name: str):
+        return self.cells.get(name, NO_COLUMN)
+
+    def has(self, name: str) -> bool:
+        return name in self.cells
+
+
+@dataclass(frozen=True)
+class TaskTableScan:
+    """The entry point's answer.
+
+    Attributes:
+        rows: accepted rows in document order, de-duplicated by task id
+            (first occurrence wins — same as :func:`parse_task_dependencies`).
+        headers: the header cell tuples of every recognized header-driven
+            table, in document order (de-duplicated). Empty when no header
+            was recognized; an empty table still reports its header so a
+            reader can disclose what it saw.
+        unread_rows: accepted table rows whose task id could not be
+            determined (not read; the count is disclosed).
+    """
+
+    rows: tuple = ()
+    headers: tuple = ()
+    unread_rows: int = 0
+
+    @property
+    def table_rows_read(self) -> int:
+        return len(self.rows)
+
+    def notes(self, skipped: int = 0) -> list:
+        """Disclosure clauses: unread task rows, plus a caller-counted skip."""
+        clauses = []
+        if self.unread_rows:
+            clauses.append("未读 {0} 行".format(self.unread_rows))
+        if skipped:
+            clauses.append("跳过 {0} 行".format(skipped))
+        return clauses
+
+    def header_text(self) -> str:
+        """The headers seen, rendered for a disclosure line."""
+        if not self.headers:
+            return "没有认得的任务表表头"
+        return "; ".join("| " + " | ".join(cells) + " |"
+                         for cells in self.headers)
+
+
+def _named_header_columns(header_cells: list) -> dict:
+    """``{canonical header name: 0-based cell index}`` for every column.
+
+    The generic by-name view of a header row (the dependency parser's
+    semantic map, :func:`_build_column_index`, stays the canonical-name
+    view). Cells are compared after :func:`_strip_paired_markdown`; the alias
+    table (R1) maps ``Owner (DRI)`` to 负责人 and ``任务ID`` to ID. First
+    occurrence wins, mirroring the semantic map.
+    """
+    columns = {}
+    for index, cell in enumerate(header_cells):
+        name = _strip_paired_markdown(cell)
+        name = _CANONICAL_HEADER.get(name, name)
+        if name and name not in columns:
+            columns[name] = index
+    return columns
+
+
+def _header_row_cells(line_index, cells, header_cells):
+    """One header-driven row: the ID column's value is the task id.
+
+    The declared ID column is authoritative — a task id whose prefix carries
+    a digit (``R5-001``) is readable here even though the in-repo bare-ID
+    regex misses it, and another task-id-shaped cell in the row (a dependency
+    cell that is exactly one id, an old-row ``EVD-xxx`` cell) is never taken
+    as the task id. The value must be task-id shaped (CR0-09): a placeholder
+    or an annotated whole string is unread (the caller counts it). The
+    priority cell is served normalized (CR0-04); every other cell is raw.
+    """
+    columns = _named_header_columns(header_cells)
+    id_index = columns.get("ID")
+    if id_index is None:
+        return None
+    task_id = (_strip_paired_markdown(cells[id_index])
+               if id_index < len(cells) else "")
+    if not _TASK_ID_SHAPE_RE.match(task_id):
+        return None
+    named = {}
+    for name, index in columns.items():
+        if name == "ID":
+            continue
+        value = cells[index] if index < len(cells) else ""
+        named[name] = (_strip_paired_markdown(value) if name == "优先级"
+                       else value)
+    return TaskRowCells(task_id=task_id, cells=named, line_index=line_index)
+
+
+def _headerless_row_cells(line_index, cells):
+    """One headerless row: id and priority by content (FIX-251 window table).
+
+    Task id: the first cell that is exactly task-id-shaped (the same
+    ``^[A-Z]+-\\d+$`` regex the single source's fallback detection uses).
+    Priority: the first cell whose value is P0–P3, served normalized
+    (``**P0**`` → ``P0``). Status: the shared status cell
+    (:func:`_row_status_index`, no header).
+    """
+    task_id = ""
+    for cell in cells:
+        candidate = _strip_markdown(cell)
+        if _ID_CELL_RE.match(candidate):
+            task_id = candidate
+            break
+    if not task_id:
+        return None
+    named = {}
+    for cell in cells:
+        value = _strip_paired_markdown(cell)
+        if _PRIORITY_VALUE_RE.match(value):
+            named["优先级"] = value
+            break
+    status_index = _row_status_index(cells, {}, 0)
+    if status_index is not None:
+        named["状态"] = cells[status_index]
+    return TaskRowCells(task_id=task_id, cells=named, line_index=line_index,
+                        headerless=True)
+
+
+def read_task_rows(plan_tracker_text_or_path) -> TaskTableScan:
+    """Read every task-table row, its cells addressed by the table header.
+
+    REL-108 S25's ONE cell entry point. Pure: the input is the plan-tracker
+    text (a path-like is also accepted, matching the module's other parse
+    entry points). The table range and the row split are the single parse
+    source's (:func:`_iter_task_table_rows` / :func:`_split_row`) — there is
+    no second recognition and no second split.
+
+    Row shapes are NOT enumerated by column count: the header's own names
+    locate the columns, so the archived four header forms and the current
+    seven-column template all resolve (the ten-column/ID-second and the
+    seven-column-with-闭环路径 forms included). Each row is keyed by ITS OWN
+    table's header (CR0-02: the deduplicated ``headers`` list is disclosure
+    only — a document that repeats a header must not key a table by the most
+    recently APPENDED one). A row whose task id cannot be determined is not
+    read and is counted in ``unread_rows``; duplicate task ids keep the
+    first occurrence.
+    """
+    headers = []
+    current_header = [()]
+
+    def _observe(header_cells):
+        current_header[0] = header_cells
+        names = tuple(_strip_paired_markdown(cell) for cell in header_cells)
+        if names not in headers:
+            headers.append(names)
+
+    rows = []
+    seen_ids = set()
+    unread_rows = 0
+    for line_index, cells, _col_index, header_width in \
+            _iter_task_table_rows(plan_tracker_text_or_path,
+                                  on_header=_observe):
+        if header_width:
+            row = _header_row_cells(line_index, cells, current_header[0])
+        else:
+            row = _headerless_row_cells(line_index, cells)
+        if row is None:
+            unread_rows += 1
+            continue
+        if row.task_id in seen_ids:
+            continue
+        seen_ids.add(row.task_id)
+        rows.append(row)
+    return TaskTableScan(rows=tuple(rows), headers=tuple(headers),
+                         unread_rows=unread_rows)
 
 
 _STR_PATH_SUFFIXES = (".md", ".txt")

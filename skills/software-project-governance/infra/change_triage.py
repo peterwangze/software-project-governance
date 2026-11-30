@@ -120,6 +120,7 @@ from task_priority import (
     demand_source_distribution,
     format_report,
     parse_task_dependencies,
+    task_row_is_completed,
 )
 
 
@@ -352,14 +353,14 @@ def _would_create_cycle(task_id: str, depends_on: list, report) -> bool:
 def _live_completion_rows(plan_tracker_text: str) -> dict:
     """``{task_id: (completed, status_cell)}`` for the live task-table rows.
 
-    The completion predicate is the SAME one both faces use: ``is_completed``
-    (✅ or the FIX-393 anchored committed form) or the status cell being
-    exactly 「已完成」.
+    The completion predicate is the ONE row predicate both faces use
+    (:func:`task_priority.task_row_is_completed`, REL-108 S25 / AD-2) — never
+    a second handwritten ``is_completed() or … == "已完成"``.
     """
     rows = {}
     for task in task_priority.parse_task_dependencies(plan_tracker_text):
         rows[task.task_id] = (
-            task.is_completed() or task.status.strip() == "已完成",
+            task_row_is_completed(task.status),
             task.status,
         )
     return rows
@@ -584,10 +585,10 @@ def run_dependency_analysis(plan_tracker_text: str, depends_on: list,
                 archive_resolved.append(dep)  # archived/in-unit proved done
             else:
                 unknown_deps.append(dep)  # fail-closed (FIX-171 conservative)
-        elif (dep in proven_done or task.is_completed()
-                or task.status.strip() == "已完成"):
-            # The SAME completion predicate as the conflict face: the row
-            # predicate (✅ / anchored committed / exactly 「已完成」), every
+        elif (dep in proven_done
+              or task_row_is_completed(task.status)):
+            # The SAME completion predicate as the conflict face (REL-108
+            # S25: one function, task_priority.task_row_is_completed), every
             # unit closed, or an archive claim no unfinished row vetoes. The
             # row test stays first so a direct caller with no injected set
             # keeps the historical row-predicate behavior.

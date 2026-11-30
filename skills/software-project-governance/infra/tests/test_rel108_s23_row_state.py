@@ -225,6 +225,16 @@ def _constructed():
         (DESCLOSE_FORM2, "dev"),                                    # 脱敏形态样例
         (DESCLOSE_CONSTRUCTED, "dev"),                              # 带 BLOCKED 的构造样例
         ("审查中（✅ 代码完成）", "review"),                          # 格首词形
+        # REL-108 S25 additions: the four classes the two completion
+        # families judge differently (design §4). States are the ONE
+        # reader's verdict; only list entries were added (no assertion
+        # changed).
+        ("已终止", None),
+        ("✅ 已完成但测试未完成", "completed"),
+        ("完成（待审查）", "review"),
+        ("⏳ ✅ committed", "triaged"),
+        # R2 Q12: the design table names this cell; measured state triaged.
+        ("⏳ 部分已完成", "triaged"),
     ]
 
 

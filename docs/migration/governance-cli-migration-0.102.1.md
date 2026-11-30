@@ -231,3 +231,29 @@ python "<插件安装根>/skills/software-project-governance/infra/verify_workfl
 ### 边界
 
 升级前登记、仍为 pending 的 locks-amend 操作不能用原命令续上——以同一 `operation-id` 重提得到 `operation_id_conflict`（拒绝，不丢数据）。这类条目留在账本里即可，不要手工改账；是否重提、以什么参数重提，按当时 `agent-locks.json` 的读数定。按 `replay_source` 分流的调用方不受影响；按 `replayed` 的字面判断首执的脚本要改读 `replay_source`。
+
+## 任务行写入守卫比对写入器收据（FIX-581）
+
+### 范围
+
+`governance-write-guard` 对账 `.governance/plan-tracker.md` 中状态格末尾带机器锚 `〔op-…〕` 的任务行。任务状态族（`task_status`）默认使用 WARN，升级不会自动启用 BLOCK。`task-row-update` 继续使用原有收据格式。守卫与写入器共用 `infra/task_row_update.py` 的 `row_operation_id` 和 `row_sha256`。
+
+### 行为
+
+先前只要锚还在，手改标题或验收格就不会触发告警。现在，守卫用锚的操作号在 `.governance/plan-tracker.md.ops.jsonl` 中查找写入器收据，再将整行的 UTF-8 SHA-256 与收据的 `row_after_sha256` 比较。摘要有差异时报「写后摘要不等」。该操作号无对应收据时报「收据缺失」。如果整本台账缺失或不可读，先恢复台账再复跑。
+
+两种告警都会留下 `open` 违规。受控直写非状态格的来由仍按 DEC-449 记入证据行或决定记录。当 `task-row-update` 经合法迁移、刷新或补锚写下覆盖当前整行的新收据后，复跑守卫会把原违规转为 `consumed`。无锚变更和锚后另有叙述的行仍走原有无凭证提示。
+
+### 操作者复验
+
+1. 在独立临时项目中准备一条经写入器转入 `review` 的任务行及其收据。下述子命令均接在 `python "<插件安装根>/skills/software-project-governance/infra/verify_workflow.py" --project-root "<临时项目>"` 之后。保留默认 WARN，连续运行两次 `governance-write-guard`，建立并确认基线。
+2. 只改该行的验收格并复跑守卫。孤立样例仍输出 `Result: PASS`，告警显示「写后摘要不等」和完整旧锚，`.governance/.write-guard-violations.json` 多一条 `open`。执行 `task-row-update --task <任务号> --from review --to approved --reason "迁移复验"` 后复跑，原违规变为 `consumed`。
+3. 在临时任务表中，给已建立基线的一条无锚行手补一个台账中不存在的 `〔op-<32位小写十六进制>〕`，再跑守卫，可看到该操作号和「收据缺失」。
+
+### 边界
+
+- 守卫只比较两次运行之间的变更。基线建立前已发生的漂移不追溯。若当前基线早于受控直写，升级后首轮可能告警。按 S4 将首轮两种新告警逐条对照当期决定记录，若有行无法归因，暂停集成核验并查明来源。可在升级前用旧版守卫跑一轮更新基线。
+- 若对应收据缺少有效的 64 位十六进制 `row_after_sha256`，守卫跳过摘要比对。守卫按操作号取收据，不另验 `task_id` 或收据真伪。启用 BLOCK 前，在目标项目普查「有锚而无对应收据」及「收据缺少有效写后摘要」，两项都应为零，并确认终态行有可行的恢复路径。`--break-grant` 只在限时窗口内把阻断降为 WARN，违规仍待处理。
+- 对已带锚且后缀没有错位的 `committed` 行，手改非状态格后，这条记录没有一条写入器命令能一步重盖。在隔离样例中，保留 `committed` 状态词，先手动撤去末尾锚，再执行 `task-row-update --task <任务号> --anchor --basis "<恢复依据>"`。撤锚的来由应记入证据行或决定记录。
+- 补锚须满足 K2 规则二。有同票单元时，至少一个须有可复验的认证出口，所有已开工单元均须通过出口及其前置、子单元核验。只有状态为 `dormant` 且没有门历史的单元可略过自身尚未满足的准入依赖，其子单元仍须核验。没有同票单元时，须有归档读取器证明该票已经完成。
+- 两个开启 `task_status` BLOCK 的临时项目实测中，认证齐全的一例补锚退出 0，收据从一条增至两条。新操作号与行锚一致，新摘要覆盖整行，守卫复跑退出 0，原违规为 `consumed`。另一例在同票已有认证出口后又启动一个尚未认证的活跃单元，补锚退出 3，返回 `cross_record_violation`。从手动撤锚后到写入器拒绝返回，任务表和收据文件逐字节相同，收据仍为一条。守卫复跑退出 1，原违规因撤锚转为 `superseded`，同票新增的无锚违规仍为 `open`。

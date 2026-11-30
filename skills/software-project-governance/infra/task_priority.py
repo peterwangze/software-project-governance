@@ -1364,27 +1364,31 @@ def _resolve_row_demand_sources(tasks: list, governance_dir, records) -> tuple:
     return resolved, lag_warnings
 
 
+def read_project_priority_report(tracker_text, governance_dir, *, collapsed_premises=()):
+    """Build the registered project report and marker-lag warnings from already-read Markdown."""
+    records, units, source_warnings = load_registered_dependency_sources(governance_dir)
+    resolved, lag_warnings = _resolve_row_demand_sources(
+        _parse_task_dependencies_text(tracker_text), governance_dir, records)
+    report = compute_registered_task_report(
+        resolved, records, units, source_warnings=source_warnings,
+        archive_completed_ids=read_archive_index_completed_ids(governance_dir),
+        collapsed_premises=collapsed_premises)
+    return report, lag_warnings
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Public API: parse
 # ─────────────────────────────────────────────────────────────────────────────
 
 
 def _iter_task_table_rows(plan_tracker_text_or_path, *, on_header=None):
-    """Yield ``(line_index, cells, col_index, header_width)`` per task-table row.
+    """Yield task table rows from the public parser's text or path input."""
+    yield from _iter_task_table_rows_text(
+        _coerce_text(plan_tracker_text_or_path), on_header=on_header)
 
-    Accepts either the raw markdown **text** (str/bytes) or a path-like. When
-    given a path, the text is read as UTF-8 (this is the ONLY file I/O in the
-    module and it exists purely as a convenience for the common case; the CLI
-    entry in verify_workflow.py passes text directly so the compute path stays
-    I/O-free and trivially testable).
 
-    **str path/text disambiguation (FIX-252 O1):** a ``str`` is ambiguous — it
-    may be document text OR a str-form path. If the str *looks like a path*
-    (names an existing file, has a drive prefix, or ends in ``.md``/``.txt``
-    with a path separator — see :func:`_looks_like_str_path`) it is read from
-    disk; a path-like str naming a non-existent file raises
-    :class:`ValueError` (never a silent ``total 0``). Ordinary markdown text
-    stays on the text channel.
+def _iter_task_table_rows_text(text: str, *, on_header=None):
+    """Yield (line_index, cells, col_index, header_width) from Markdown text.
 
     Scans every priority task table in the document — both the header-driven
     ``| 优先级 | ID | ... |`` tables (``### 优先级一览`` and ``### 已归档版本
@@ -1418,9 +1422,7 @@ def _iter_task_table_rows(plan_tracker_text_or_path, *, on_header=None):
       - Separator rows and non-table lines are skipped.
 
     Args:
-        plan_tracker_text_or_path: markdown text (str/bytes) or a path to the
-            plan-tracker.md file. A path may be a Path-like object or a
-            str-form path (auto-detected by :func:`_looks_like_str_path`).
+        text: already-read Markdown from the plan tracker.
         on_header: optional observer called with the raw header cells of each
             recognized header-driven table (REL-108 S25: the cell entry point
             reports the headers it saw so an empty table can disclose them).
@@ -1433,7 +1435,6 @@ def _iter_task_table_rows(plan_tracker_text_or_path, *, on_header=None):
         ONE table-recognition state machine: the parser and the writer's row
         location both consume it (REL-108 §K2 / S23).
     """
-    text = _coerce_text(plan_tracker_text_or_path)
     lines = text.split("\n")
 
     # State machine: we are "in a priority table" between a recognized header
@@ -1557,7 +1558,12 @@ def parse_task_dependencies(plan_tracker_text_or_path) -> list:
     Returns:
         List of :class:`TaskDep` in document order (de-duplicated by task_id).
     """
-    rows = list(_iter_task_table_rows(plan_tracker_text_or_path))
+    return _parse_task_dependencies_text(_coerce_text(plan_tracker_text_or_path))
+
+
+def _parse_task_dependencies_text(text: str) -> list:
+    """Parse known Markdown without trying to resolve it as a filesystem path."""
+    rows = list(_iter_task_table_rows_text(text))
     tasks: list = []
     seen_ids: set = set()
     # REL-108 §K2 rule one: dependency identity needs the WHOLE row set (a
@@ -1978,11 +1984,8 @@ def _looks_like_str_path(value: str) -> bool:
         separator (``\\`` or ``/``) — covers absolute, relative and nested
         str-form paths.
 
-    Plain document text is NOT mis-detected: everyday markdown prose frequently
-    contains ``/`` (URLs, dates, inline code) but does not *end* in ``.md``/``.txt``
-    nor carry a drive prefix, and it almost never names a real file. The rare
-    text-string that happens to end in ``.md`` is accepted as a path
-    (documented ambiguity — prefer path interpretation).
+    An ATX Markdown heading is text unless the whole string names an
+    existing path. Other strings keep the existing path guesses.
     """
     try:
         if Path(value).exists():
@@ -1990,6 +1993,8 @@ def _looks_like_str_path(value: str) -> bool:
     except (OSError, ValueError, OverflowError):
         # Over-long / invalid path string (e.g. a huge prose blob) — not a path.
         pass
+    if re.match(r"^ {0,3}#{1,6}[ \t]", value):
+        return False
     if re.match(r"^[A-Za-z]:[\\/]", value):
         return True
     lowered = value.lower()
@@ -3444,10 +3449,6 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
             print(warning)
     else:
         try:
-            records, units, source_warnings = load_registered_dependency_sources(governance_dir)
-            resolved_tasks, revision_lag_warnings = (
-                _resolve_row_demand_sources(
-                    parse_task_dependencies(tracker_text), governance_dir, records))
             # FIX-463: collapsed-premise verdict, injected as DATA (the
             # purity contract holds — files are read here, the analysis
             # functions stay pure). Lazy import: premise_tracker is not on
@@ -3471,11 +3472,8 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
                         for dec_id in _status["collapsed"]
                         if (detail := _status["detail"].get(dec_id))
                         is not None)
-            report = compute_registered_task_report(
-                resolved_tasks, records, units, source_warnings=source_warnings,
-                archive_completed_ids=read_archive_index_completed_ids(
-                    governance_dir),
-                collapsed_premises=collapsed_premises)
+            report, revision_lag_warnings = read_project_priority_report(
+                tracker_text, governance_dir, collapsed_premises=collapsed_premises)
             report_text = format_report(report)
         except Exception as exc:  # parse failure surface — entry stays thin
             print(f"task-priority-analysis: parse error: {exc}", file=sys.stderr)
@@ -3530,6 +3528,7 @@ __all__ = [
     "compute_unblocked_tasks",
     "compute_registered_task_report",
     "load_registered_dependency_sources",
+    "read_project_priority_report",
     "format_report",
     "resolve_demand_source",
     "demand_source_distribution",

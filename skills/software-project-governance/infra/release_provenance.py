@@ -39,27 +39,18 @@ def _provenance_rows_from_report(report):
 
 def _provenance_rows_for_governance(tracker_path=None, governance_dir=None, *, read_governance_dir=None,
                                     plan_path=None, provenance_rows_from_report=_provenance_rows_from_report):
-    """Live provenance rows: parse → demand-source resolve → report → rows.
+    """Read live provenance rows through the shared project priority report."""
+    from task_priority import read_project_priority_report
 
-    The same orchestration run_cli_analysis uses (L2514-2520): parse the
-    plan-tracker, resolve demand sources against the triage records +
-    revision streams, then compute the bucketed report.
-    """
-    import task_priority as tpa
     gov = Path(governance_dir) if governance_dir else read_governance_dir
     if gov is None:
         gov = default_host_root() / ".governance"
     path = Path(tracker_path) if tracker_path else (plan_path if plan_path is not None else gov / "plan-tracker.md")
-    if not path.is_file():
-        return []
     try:
-        resolved, _lag_warnings = tpa._resolve_row_demand_sources(
-            tpa.parse_task_dependencies(path), gov)
-        report = tpa.compute_unblocked_tasks(
-            resolved,
-            archive_completed_ids=tpa.read_archive_index_completed_ids(gov))
-    except Exception:
+        tracker_text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
         return []
+    report, _ = read_project_priority_report(tracker_text, gov)
     return provenance_rows_from_report(report)
 
 

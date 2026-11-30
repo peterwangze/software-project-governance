@@ -128,6 +128,15 @@ _SOURCE_BLOCKER_FIELD_RE = re.compile(
     rf"^ {{0,3}}(?:{_REPORT_LIST_MARKER})?(?P<cell>\|[ \t]*)?"
     r"(?P<key>unresolved_block(?:er)?s)(?:[ \t]*[=:：][ \t]*(?P<value>[^|\r\n]*))?"
     r"[ \t]*(?(cell)\|[ \t]*)\r?$", re.MULTILINE | re.IGNORECASE)
+# FIX-559 (REL-108 S5): table row whose FIRST cell is the key —
+# ``| unresolved_blockers | 2 |``, ``| unresolved_blockers | 2 | note |`` or
+# ``| unresolved_blockers |``. Never a zero fact: the read side sees a
+# value-less key, so the write side reports the row whatever follows the
+# key — one judgment on both sides.
+_SOURCE_BLOCKER_TABLE_ROW_RE = re.compile(
+    rf"^ {{0,3}}(?:{_REPORT_LIST_MARKER})?\|[ \t]*"
+    r"(?P<key>unresolved_block(?:er)?s)[ \t]*(?=\|)(?P<rest>[^\r\n]*?\|[ \t]*)\r?$",
+    re.MULTILINE | re.IGNORECASE)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _GIT_OID = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
 # FEAT-094 ③: conflict-check exemptions — BLOCKED is the T2 round≥3
@@ -225,28 +234,239 @@ def _report_verdict_tokens(text):
     return tokens
 
 
-def _conflicting_blocker_fields(text):
+def _conflicting_blocker_fields(text, *, pre_whitelist=False):
     """Check standalone fields, list items and single-cell report rows.
 
     Human-authored Markdown also uses colon-delimited metadata. Normalize
     that spelling before applying the same count rules as the machine record.
+    FIX-559: key-first table rows are never zero facts (reported in both
+    directions); ``pre_whitelist=True`` keeps the 0.102.0 rules for records
+    dated before the whitelist took effect.
+    R7: with the whitelist (``pre_whitelist=False``) a paired Markdown mark
+    is a closed unit — the field text ends before its closing mark, so the
+    rest of the line is narrative, not a value tail. ``pre_whitelist=True``
+    keeps the pre-whitelist whole-line reading.
+    R8 (CR0-01): in the whitelist branch a bare-key mention line is blanked
+    whatever else the report declares — the same line set registration
+    uses (``_registration_blocker_conflicts`` blanks unconditionally too),
+    so registration and the pre-commit re-read share one field extraction.
+    A report whose only key is a bare mention has no declaration: the
+    registration-side "missing" judgment refuses it, not this function.
+    ``pre_whitelist=True`` does not blank (pre-R8 reading).
     """
-    from checks.review_domain import _parse_unresolved_blockers_fields
+    from checks.review_domain import (
+        _blocker_evidence_provably_zero, _parse_unresolved_blockers_fields)
 
     prose = _REPORT_EXAMPLES_RE.sub("\n", text.lstrip("\ufeff"))
-    prose = re.sub(r"(\*\*|__|`)([^\n]+?)\1", r"\2", prose)
+    if pre_whitelist:
+        prose = _BLOCKER_PAIRED_MARK_RE.sub(r"\2", prose)
+    else:
+        prose = "\n".join(
+            "" if _blocker_mention_only_line(line)
+            else _blocker_field_narrative_trimmed(line)
+            for line in prose.splitlines())
+        prose = _BLOCKER_PAIRED_MARK_RE.sub(r"\2", prose)
     fields = [f"{match['key']}={match['value'] or ''}"
               for match in _SOURCE_BLOCKER_FIELD_RE.finditer(prose)]
-    if not fields:
+    table_rows = [] if pre_whitelist else [
+        f"{match['key']} {match['rest']}"
+        for match in _SOURCE_BLOCKER_TABLE_ROW_RE.finditer(prose)]
+    if not fields and not table_rows:
         return []  # Older free-form reports can omit the structured field.
+    if table_rows:
+        return table_rows + fields
     try:
-        facts = _parse_unresolved_blockers_fields(fields)
+        facts = _parse_unresolved_blockers_fields(
+            fields, pre_whitelist=pre_whitelist)
     except ValueError:  # Python limits conversion of arbitrarily long decimal counts.
         return fields
     if (facts["status"] in ("valid", "missing") and facts["value"] in (0, None)
             and not any(facts["legacy_values"]) and not facts["legacy_invalid_tokens"]):
         return []
+    if (facts["status"] == "invalid"
+            and not any(facts["legacy_values"])
+            and not facts["legacy_invalid_tokens"]
+            and _blocker_evidence_provably_zero(
+                facts, pre_whitelist=pre_whitelist)):
+        return []  # Annotated but provably zero — one judgment with the read side.
     return fields
+
+
+# FIX-559 (REL-108 S5): registration-only declaration judgment (A §3.4).
+# The pre-commit re-read keeps calling ``_conflicting_blocker_fields`` with a
+# date-selected ``pre_whitelist``; this function is called by the registration
+# path only. It first applies the R0 field/table-row/whitelist judgment, then
+# the three declaration judgments a whole-line scan cannot make: no
+# declaration at all, a nonzero count after the key (table cell, label, or
+# inline quote), and a declaration whose token to the line end (or through
+# its closing mark) is invalid and not provably zero, or valid nonzero.
+_BLOCKER_KEY_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])unresolved_block(?:er)?s(?![A-Za-z0-9_])",
+    re.IGNORECASE)
+_BLOCKER_NONZERO_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])unresolved_block(?:er)?s[\s`*_]*[=:：|][\s`*_]*(\d+)",
+    re.IGNORECASE)
+_BLOCKER_MARK_RUNS = ("**", "__", "`")
+# CR0-06: one source for the paired-mark literals used on the write side.
+_BLOCKER_MARK_PATTERN = "|".join(re.escape(mark) for mark in _BLOCKER_MARK_RUNS)
+_BLOCKER_PAIRED_MARK_RE = re.compile(
+    r"(" + _BLOCKER_MARK_PATTERN + r")([^\n]+?)\1")
+_BLOCKER_MARK_STRIP = " \t" + "".join(_BLOCKER_MARK_RUNS)
+_BLOCKER_DECLARATION_REMEDIES = {
+    "missing": (
+        "this verdict needs one declared zero on a line of its own — "
+        "`unresolved_blockers=0`, optionally followed by separators and "
+        "`P0`–`P3` count items with P0/P1 counts 0; mentioning the key in "
+        "prose does not count as a declaration"),
+    "nonzero": (
+        "the line(s) above state a nonzero count after the key — if this "
+        "round has unresolved blockers the verdict cannot be "
+        "APPROVED_WITH_NOTES; when quoting an earlier round's count, drop "
+        "the key or move the spelling into a fenced example; lines with "
+        "other problems are reported after this is fixed"),
+    "trailing": (
+        "the line(s) above carry text after the zero that the whitelist "
+        "does not recognize — keep the declaration on its own line as "
+        "`unresolved_blockers=0` (optionally followed by separators and "
+        "`P0`–`P3` count items with P0/P1 counts 0) and drop the trailing "
+        "text, or wrap the mention in backticks"),
+}
+
+
+def _blocker_mention_only_line(line):
+    """True for a whole line that is a bare key with no operator (a mention).
+
+    A bare key is not a declaration; leaving it in the field extraction would
+    turn a report that declares correctly elsewhere into a CONFLICT (the
+    parser reads ``key`` as ``key=``). Table-cell forms are declarations and
+    stay for the regular judgment.
+    """
+    stripped = _BLOCKER_PAIRED_MARK_RE.sub(r"\2", line)
+    match = _SOURCE_BLOCKER_FIELD_RE.match(stripped)
+    return bool(match and match["value"] is None and match["cell"] is None)
+
+
+def _blocker_mark_wrap(line, start, end):
+    """Return ``(mark, closing_start)`` when the key sits inside a mark.
+
+    R7: the closing mark itself is the boundary; callers take the token to
+    the character before it (the mark is not part of the declaration).
+    """
+    for mark in _BLOCKER_MARK_RUNS:
+        if line[:start].endswith(mark):
+            close = line.find(mark, end)
+            if close >= 0:
+                return mark, close
+    return None, None
+
+
+def _blocker_field_narrative_trimmed(line):
+    """R7: end a wrapped field at its closing mark (whitelist mode).
+
+    A paired mark is a closed unit: the field is the text from the key to
+    the closing mark, and the rest of the line is narrative, not a value
+    tail. A mark around the key alone (no operator before the closing mark)
+    is left intact, so a value after the mark is still judged (R6 boundary).
+    R8 (CR0-02): if the text after the closing mark contains another key,
+    do not truncate — the whole line stays in the field extraction
+    (fail-closed; dropping it would hide the second occurrence).
+    """
+    match = _BLOCKER_KEY_SPAN_RE.search(line)
+    if not match:
+        return line
+    start, end = match.start(), match.end()
+    mark, close = _blocker_mark_wrap(line, start, end)
+    if mark is None:
+        return line
+    if _BLOCKER_KEY_SPAN_RE.search(line[close + len(mark):]):
+        return line
+    prefix = line[:start - len(mark)]
+    if not re.fullmatch(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)])?[ \t]*", prefix):
+        return line
+    if not re.match(r"[ \t]*[=:：]", line[end:close]):
+        return line
+    return prefix + line[start:close]
+
+
+def _blocker_declaration(line, start, end):
+    """Return ``(is_declaration, token_or_None)`` for one key occurrence.
+
+    R7: the token runs from the key to the line end, or to the closing mark
+    (not including the mark). ``None`` marks a key-only wrapped declaration
+    whose operator follows the closing mark — the regular field extraction
+    already judged it (it strips paired marks before parsing).
+    """
+    rest = line[end:]
+    mark, close = _blocker_mark_wrap(line, start, end)
+    if re.match(r"[ \t]*[=:：]", rest):
+        if close is not None:
+            return True, line[start:close]
+        return True, line[start:]
+    if close is not None and re.match(
+            r"[ \t]*[=:：]", line[close + len(mark):]):
+        return True, None
+    # A key that alone fills one table cell is a declaration form.
+    left = line.rfind("|", 0, start)
+    right = line.find("|", end)
+    if left >= 0 and right >= 0:
+        before = line[left + 1:start].strip(_BLOCKER_MARK_STRIP)
+        after = line[end:right].strip(_BLOCKER_MARK_STRIP)
+        if not before and not after:
+            return True, line[start:]
+    return False, None
+
+
+def _registration_blocker_conflicts(text):
+    """FIX-559: registration-only declaration judgment (A §3.4 last clause).
+
+    Returns ``None`` when the report may register; otherwise a dict —
+    ``{"kind": "fields", "fields": [...]}`` for the R0 field/table-row
+    judgment (the caller keeps its existing message), or
+    ``{"kind": "declaration", "reason": "missing"|"nonzero"|"trailing",
+    "lines": [...]}`` for the three declaration judgments. Never used by the
+    pre-commit re-read or the read side.
+    """
+    from checks.review_domain import (
+        _blocker_evidence_provably_zero, _parse_unresolved_blockers_fields)
+
+    prose = _REPORT_EXAMPLES_RE.sub("\n", text.lstrip("\ufeff"))
+    cleaned = "\n".join(
+        "" if _blocker_mention_only_line(line) else line
+        for line in prose.splitlines())
+    fields = _conflicting_blocker_fields(cleaned)
+    if fields:
+        return {"kind": "fields", "fields": fields}
+    declared = []
+    nonzero = []
+    trailing = []
+    for line in cleaned.splitlines():
+        for match in _BLOCKER_KEY_SPAN_RE.finditer(line):
+            start, end = match.start(), match.end()
+            span = _BLOCKER_NONZERO_SPAN_RE.match(line, start)
+            if span and span.group(1).lstrip("0０"):
+                nonzero.append(line.strip())
+            is_declaration, token = _blocker_declaration(line, start, end)
+            if not is_declaration:
+                continue
+            declared.append(line.strip())
+            if token is None:
+                continue
+            facts = _parse_unresolved_blockers_fields([token])
+            if (facts.get("status") == "valid"
+                    and facts.get("value") not in (0, None)):
+                trailing.append(line.strip())
+            elif (facts.get("status") == "invalid"
+                  and not _blocker_evidence_provably_zero(facts)):
+                trailing.append(line.strip())
+    if nonzero:
+        return {"kind": "declaration", "reason": "nonzero",
+                "lines": sorted(set(nonzero))}
+    if trailing:
+        return {"kind": "declaration", "reason": "trailing",
+                "lines": sorted(set(trailing))}
+    if not declared:
+        return {"kind": "declaration", "reason": "missing", "lines": []}
+    return None
 
 
 def _git_output(repo_root, *argv, input_bytes=None):
@@ -1227,13 +1447,36 @@ def write_review_record(
                 conflict={"report_verdicts": sorted(report_verdicts),
                           "claimed": result_norm})
     if result_norm == "APPROVED_WITH_NOTES":
-        fields = _conflicting_blocker_fields(report_text)
-        if fields:
+        blocker_conflict = _registration_blocker_conflicts(report_text)
+        if blocker_conflict:
+            if blocker_conflict.get("kind") == "fields":
+                fields = blocker_conflict["fields"]
+                return refused(
+                    "CONFLICT: report {0} declares {1}; {2} requires zero "
+                    "unresolved blockers".format(report_path, fields, result_norm),
+                    code="conflict_report_vs_record",
+                    conflict={"report_fields": fields, "claimed": result_norm})
+            lines = blocker_conflict.get("lines") or []
+            reason = blocker_conflict.get("reason")
+            if reason == "missing":
+                detail = "no unresolved_blockers declaration"
+            elif reason == "nonzero":
+                detail = "a nonzero unresolved_blockers count"
+            else:
+                detail = ("an unresolved_blockers declaration outside the "
+                          "whitelist")
+            offending = (" Offending line(s): {0}.".format("；".join(lines))
+                         if lines else "")
             return refused(
-                "CONFLICT: report {0} declares {1}; {2} requires zero "
-                "unresolved blockers".format(report_path, fields, result_norm),
+                "CONFLICT: report {0} has {1}; {2} requires one declared "
+                "unresolved_blockers=0 token (whitelist spelling: "
+                "unresolved_blockers=0, optionally followed by separators and "
+                "P0–P3 count items with P0/P1 counts 0).{3}".format(
+                    report_path, detail, result_norm, offending),
                 code="conflict_report_vs_record",
-                conflict={"report_fields": fields, "claimed": result_norm})
+                remedy=_BLOCKER_DECLARATION_REMEDIES[reason],
+                conflict={"report_lines": lines, "reason": reason,
+                          "claimed": result_norm})
     evidence_dir.mkdir(parents=True, exist_ok=True)
 
     # ── FEAT-094 steps 3+4 — the atomic ledger core (登记发现 event +

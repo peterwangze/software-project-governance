@@ -316,12 +316,12 @@ Related Code / Rules: {相关文件、规则、测试}
 
 ## Review 结论的 Coordinator 处理流程
 
-每个 Reviewer 的 Output 均为 `Conclusion: APPROVED | APPROVED_WITH_NOTES | NEEDS_CHANGE | BLOCKED`，并输出独立结构字段 `unresolved_blockers={non-negative integer}`。`APPROVED_WITH_NOTES` 必须保留具体备注，且只有 `unresolved_blockers=0` 时才能通过；字段缺失、非零、非法或重复矛盾必须 fail-closed，自然语言中偶然出现的 `blocking` 不构成结构事实。`NEEDS_CHANGES` 仅是兼容输入，不得作为新的输出。未知或格式错误结论必须 fail-closed。Coordinator 收到后 MUST 按下表驱动任务到终态，对应 `behavior-protocol.md` M7.4 step 4.6 闭环状态机：
+每个 Reviewer 的 Output 均为 `Conclusion: APPROVED | APPROVED_WITH_NOTES | NEEDS_CHANGE | BLOCKED`，并输出独立结构字段 `unresolved_blockers={non-negative integer}`。`APPROVED_WITH_NOTES` 必须保留具体备注，且只有 `unresolved_blockers=0` 时才能通过（该字段为 0，或带注解但可证明为零——判定见 step 4.6 的 (C4)）；字段缺失、非零、非法或重复矛盾必须 fail-closed，自然语言中偶然出现的 `blocking` 不构成结构事实。`NEEDS_CHANGES` 仅是兼容输入，不得作为新的输出。未知或格式错误结论必须 fail-closed。Coordinator 收到后 MUST 按下表驱动任务到终态，对应 `behavior-protocol.md` M7.4 step 4.6 闭环状态机：
 
 | Reviewer 结论 | Coordinator MUST 动作 |
 |--------------|----------------------|
 | APPROVED | 写 REVIEW-{task_id}-R{n} 证据（含 round 号）；任务可标记已完成 |
-| APPROVED_WITH_NOTES | 仅在审查输出与 REVIEW-{task_id}-R{n} 证据均含 `unresolved_blockers=0` 且无矛盾时，写证据及非阻塞备注并标记完成；否则 fail-closed |
+| APPROVED_WITH_NOTES | 仅在审查输出与 REVIEW-{task_id}-R{n} 证据均含 `unresolved_blockers=0` 且无矛盾时（该字段为 0，或带注解但可证明为零——判定见 step 4.6 的 (C4)），写证据及非阻塞备注并标记完成；否则 fail-closed |
 | NEEDS_CHANGE | 写 REVIEW-{task_id}-R{n} 证据；退回 Developer 修复；修复后 MUST 重 spawn 同一 Reviewer 复审（round+1）；查 M7.4 step 4.6 熔断（最大 3 轮） |
 | BLOCKED | 写证据；走 escalation（既有规则）；不得标记已完成 |
 

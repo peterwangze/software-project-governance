@@ -542,7 +542,10 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
         self.assertNotIn(mock.call(self.root, "rev-parse", "--verify", "--quiet", "HEAD"), git.call_args_list)
 
     def test_approved_with_notes_writes_blocker_token(self):
-        # Legacy source reports with no field can still be recorded.
+        # AWN now requires one declared zero in the source report (FIX-559).
+        (self.root / "report.md").write_text(
+            "**APPROVED_WITH_NOTES**\n\nunresolved_blockers=0\n",
+            encoding="utf-8")
         summary = self._write(result="APPROVED_WITH_NOTES")
         self.assertFalse(summary.get("error"))
         ev = (self.root / ".governance" / "evidence-log.md").read_text(encoding="utf-8")
@@ -552,8 +555,9 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
     def test_notes_accept_zero_and_ignore_markdown_examples(self):
         report = self.root / "report.md"
         report.write_text(
-            "**APPROVED_WITH_NOTES**\n\nThe guide illustrates `unresolved_blockers=8`.\n"
-            "> unresolved_blockers=7\n    unresolved_blockers=6\n"
+            "**APPROVED_WITH_NOTES**\n\nThe guide illustrates `unresolved_blockers` inline.\n"
+            "> the previous round's counts are quoted without the key\n"
+            "    an indented guide line without the key\n"
             "````markdown\n```\nunresolved_blockers=5\n```\n````\n"
             "- ~~~text\n  unresolved_blockers=4\n  ~~~\n"
             "1. ```yaml\n   unresolved_blockers=2\n   ```\n"

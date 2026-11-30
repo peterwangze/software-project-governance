@@ -84,6 +84,7 @@ def _delivery_diff(root, base, commit):
 
 def _record(root, task, review_id, event, changed=()):
     from review_record import _MODE_FIELD_RE, _conflicting_blocker_fields, _report_verdict_tokens
+    from checks.review_domain import _predates_blocker_whitelist
 
     match = re.fullmatch(r"REVIEW-([A-Za-z0-9][A-Za-z0-9_.-]*)-R(0|[1-9][0-9]*)(?:-([A-Z0-9]+(?:-[A-Z0-9]+)*))?", review_id)
     if not match or match[1] != task or not event:
@@ -92,6 +93,9 @@ def _record(root, task, review_id, event, changed=()):
     record = root / ".governance" / name
     record_rel, data = _original(root, record)
     text = data.decode("utf-8-sig")
+    dates = re.findall(r"^- date: ([^\r\n]+)", text, re.MULTILINE)
+    pre_whitelist = (len(dates) == 1
+                     and _predates_blocker_whitelist(dates[0].strip()))
 
     def field(key):
         values = re.findall(r"^- " + key + r": ([^\r\n]+)", text, re.MULTILINE)
@@ -114,8 +118,18 @@ def _record(root, task, review_id, event, changed=()):
         raise ValueError(f"{review_id}: report SHA-256 mismatch")
     report_text = report_bytes.decode("utf-8", errors="replace")
     tokens = _report_verdict_tokens(report_text)
+    blocker_conflict = []
+    if verdict == "APPROVED_WITH_NOTES":
+        blocker_conflict = _conflicting_blocker_fields(
+            report_text, pre_whitelist=pre_whitelist)
+        if blocker_conflict and pre_whitelist:
+            # FIX-559 (R9, CR1-01): a record registered between the merge
+            # and the effective date is dated pre-whitelist but was judged
+            # by the whitelist at registration. The old reading conflicts;
+            # the whitelist reading decides (this only ever loosens).
+            blocker_conflict = _conflicting_blocker_fields(report_text)
     if ((tokens and verdict not in {"BLOCKED", "ABORTED", "UNKNOWN"} and verdict not in tokens)
-            or (verdict == "APPROVED_WITH_NOTES" and _conflicting_blocker_fields(report_text))):
+            or blocker_conflict):
         raise ValueError(f"{review_id}: report contradicts its recorded verdict")
     pairs = re.findall(r"^- snapshot_bind: (.+)=([^=\s]+)\s*$", text, re.MULTILINE)
     pins = dict(pairs)

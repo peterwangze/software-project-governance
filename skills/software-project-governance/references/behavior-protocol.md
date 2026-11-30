@@ -473,14 +473,14 @@ Agent 从项目 profile 推断模式。用户可随时通过说"仅在关键决�
 4. **交付物审查（在 commit 之前 — MANDATORY，两种触发任一成立时）** — (a) 完成的任务修改了任何治理关键文件（SKILL.md、stage-gates.md、audit-framework.md、verify_workflow.py、lifecycle.md、profiles.md、onboarding.md、interaction-boundary.md、agent-failure-modes.md、skills/main-workflow/SKILL.md、infra/TOOLS.md、hooks/pre-commit、hooks/post-commit、hooks/commit-msg、governance-init.md，以及主技能目录（skills/software-project-governance/）下 references/ 与 core/ 的全部文件、插件根下 agents/ 的角色文件与 agent-presets/ 的 persona 模板）；或 (b) 任务是 P0 级别，且这次交付含**用户看得见、用得上的成品**——成品是这次改动里属于产品的部分：产品代码（测试与夹具除外）与承载设计决策、设计的产品文档；只改治理记录、测试与夹具、构建与 CI 配置、调研与评审记录，或不改变行为的重构，不算成品。(a) 或 (b) 成立 → **MUST** 使用 AskUserQuestion 向用户展示交付物以供审查。**AskUserQuestion 就是此步骤的输出。** 问题正文包含所做工作的简要摘要并请用户确认；(b) 成立时另写明成品是什么、在哪里看、怎么用。选项："确认——继续 commit" / "修改——需要改动" / "拒绝——回滚"。**审查在 commit 之前：commit 是通过审查的奖励，而非跳过审查的触发器。** 跳过本审查 = M5 使用不足违规（Failure Mode 11）。P0 任务 MUST 在步骤 1 的证据说明里写明 (b) 的判定及依据（`成品:可见——<路径>` 或 `成品:不可见——<原因>`，多个路径用「、」分隔，写在证据说明开头，其后用「；」接既有字段）。用户已就同类交付明确答复过的，按 M5.6 第 6 条沿用，不再问。提问无应答按 M5.6 处置——走第 2 条：继续提交属于 M5.3 列明的非关键决策（自然边界的 commit 时机），按现行 record_assumption 记录后继续提交，并标注「暂行、可推翻」；这次提交及包含它的后续提交在用户答复前 MUST NOT 推送。(a)、(b) 都不成立 → 进入步骤 5。
 4.5 **审查触达检查**——
    IF 任务修改了产品代码 AND 任务类型在路由表中有"后置审查 Agent"列且非空 →
-     **产品代码任务执行完成后，在获得后置审查 Agent 的 `APPROVED`，或带 `unresolved_blockers=0` 可机读事实且无矛盾的 `APPROVED_WITH_NOTES` 结论之前，任务状态 MUST 标记为"待审查"而非"已完成"。
-     只有审查结论为 `APPROVED`，或带 `unresolved_blockers=0` 可机读事实且无矛盾的 `APPROVED_WITH_NOTES` 后，任务才能标记为"已完成"。** 这是结构性约束——禁止跳过审查直接标记完成。
+     **产品代码任务执行完成后，在获得后置审查 Agent 的 `APPROVED`，或带 `unresolved_blockers=0` 可机读事实且无矛盾的 `APPROVED_WITH_NOTES` 结论之前（该字段为 0，或带注解但可证明为零——判定见 step 4.6 的 (C4)），任务状态 MUST 标记为"待审查"而非"已完成"。
+     只有审查结论为 `APPROVED`，或带 `unresolved_blockers=0` 可机读事实且无矛盾的 `APPROVED_WITH_NOTES` 后（该字段为 0，或带注解但可证明为零——判定见 step 4.6 的 (C4)），任务才能标记为"已完成"。** 这是结构性约束——禁止跳过审查直接标记完成。
      MUST 确认已 spawn 后置审查 Agent 并获得审查结论（APPROVED/APPROVED_WITH_NOTES/NEEDS_CHANGE/BLOCKED）
      审查结论 MUST 写入 evidence-log（REVIEW-{task_id} 类型）
      审查状态 MUST 同步更新到 plan-tracker 任务跟踪表的"审查状态"列：
        - 执行完成、未审查 → "未审查"（阻塞提交）
        - 已 spawn Reviewer → "审查中"
-       - 审查 APPROVED，或带 `unresolved_blockers=0` 可机读事实且无矛盾的 APPROVED_WITH_NOTES → "已审查"（方可标记任务"已完成"）
+       - 审查 APPROVED，或带 `unresolved_blockers=0` 可机读事实且无矛盾的 APPROVED_WITH_NOTES（该字段为 0，或带注解但可证明为零——判定见 step 4.6 的 (C4)）→ "已审查"（方可标记任务"已完成"）
        - 审查 NEEDS_CHANGE/BLOCKED → "审查拒绝"（需返工）
    IF 后置审查 Agent 列为空（如审查类任务自身）→ 审查状态可填"不需审查"，跳过
 4.5b **spawn 守卫（DIFF-GATED）** ——

@@ -20168,7 +20168,8 @@ class ReviewRecordReviewerKeyTests(unittest.TestCase):
         self.gov = self.root / ".governance"
         self.gov.mkdir(parents=True)
         self.report = self.root / "report.md"
-        self.report.write_text("# report\n", encoding="utf-8")
+        self.report.write_text("# report\n\nunresolved_blockers=0\n",
+                               encoding="utf-8")
 
     def _write(self, **overrides):
         import review_record

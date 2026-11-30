@@ -1859,17 +1859,44 @@ def _legacy_blocker_keys(fields):
 #     shape ``unresolved_blockers=0，P0=0/P1×1/P2×3/P3×5`` (structural token
 #     says 0, detail says P1 nonzero — FIX-254 evidence row) is NOT provably
 #     empty and must stay FAIL (「真实 nonzero 恒 FAIL」).
-_PROVABLY_ZERO_TOKEN_RE = re.compile(
+#     FIX-559 (REL-108 S5): kept as the PRE-WHITELIST judgment — only evidence
+#     dated before ``BLOCKER_WHITELIST_EFFECTIVE_DATE`` keeps it (§3.3).
+_LEGACY_PROVABLY_ZERO_TOKEN_RE = re.compile(
     r"^unresolved_blockers=0(?!\s*[0-9A-Za-z])"
     r"(?!.*P[01]\s*[=×xX]\s*[1-9])"
 )
 
+# FIX-559 (REL-108 S5): WHITELIST — a prose-attached zero is provably zero
+# only when ``unresolved_blockers=0`` is followed by nothing but separators
+# (ASCII and full-width comma, semicolon, slash, space, brackets, and the
+# closing Markdown markers backtick / ``**`` / ``__``) and ``P0``-``P3``
+# count items written exactly as ``P<n>`` + ``=``/``x``/``X`` variants +
+# ASCII digits without a leading zero. Any ``P0``/``P1`` count of 1-9
+# (spaces tolerated) and any other character (``P1: 1``, free prose,
+# ``0.5``) is NOT provably zero. P2/P3 counts are non-blocking.
+#: The day the whitelist took effect: the day AFTER the merge (set at
+#: dispatch). Evidence dated before it keeps the 0.102.0 judgment
+#: (``pre_whitelist=True``): a rule change must not turn chains that are
+#: green today red.
+BLOCKER_WHITELIST_EFFECTIVE_DATE = date(2026, 12, 1)
+_PROVABLY_ZERO_SEPARATOR = r"(?:[\s,;，；/／()（）]|`|\*\*|__)"
+_PROVABLY_ZERO_COUNT_ITEM = r"P[0-3][=×xX](?:0|[1-9][0-9]*)"
+_PROVABLY_ZERO_TOKEN_RE = re.compile(
+    r"^unresolved_blockers=0"
+    r"(?!.*P[01]\s*[=×xX]\s*[1-9])"
+    r"(?:" + _PROVABLY_ZERO_SEPARATOR + r"+" + _PROVABLY_ZERO_COUNT_ITEM + r")*"
+    r"(?:" + _PROVABLY_ZERO_SEPARATOR + r"*)$"
+)
 
-def _blocker_evidence_provably_zero(blocker_evidence):
+
+def _blocker_evidence_provably_zero(blocker_evidence, *, pre_whitelist=False):
     """FIX-291: True when an ``invalid`` blocker parse is provably zero.
 
     Every parsed canonical value must be 0 AND every invalid token must be a
-    prose-attached zero (:data:`_PROVABLY_ZERO_TOKEN_RE`). Anything else
+    prose-attached zero — the whitelist shape
+    (:data:`_PROVABLY_ZERO_TOKEN_RE`), or, with ``pre_whitelist=True``, the
+    pre-whitelist shape (:data:`_LEGACY_PROVABLY_ZERO_TOKEN_RE`) for evidence
+    dated before ``BLOCKER_WHITELIST_EFFECTIVE_DATE``. Anything else
     (nonzero value, ambiguous/non-numeric value, missing entirely) → False —
     the caller keeps the fail-closed FAIL.
     """
@@ -1883,18 +1910,57 @@ def _blocker_evidence_provably_zero(blocker_evidence):
     invalid_tokens = blocker_evidence.get("invalid_tokens") or []
     if not invalid_tokens:
         return False
+    pattern = (_LEGACY_PROVABLY_ZERO_TOKEN_RE if pre_whitelist
+               else _PROVABLY_ZERO_TOKEN_RE)
     return all(
-        bool(_PROVABLY_ZERO_TOKEN_RE.match(str(tok))) for tok in invalid_tokens
+        bool(pattern.match(str(tok))) for tok in invalid_tokens
     )
 
 
-def _parse_unresolved_blockers_fields(fields):
+def _predates_blocker_whitelist(evidence_date):
+    """FIX-559: True for evidence dated before the whitelist took effect.
+
+    Such evidence keeps the 0.102.0 judgment — the rule change must not turn
+    chains that are green today red. Undated or unparseable evidence is
+    judged by the whitelist (fail-closed). Accepts a ``date`` — the review
+    sequence's rounds already hold parsed dates — or a ``YYYY-MM-DD`` string
+    (evidence-row and report dates).
+    """
+    if isinstance(evidence_date, str):
+        evidence_date = _sources.parse_date(evidence_date)
+    try:
+        return (evidence_date is not None
+                and evidence_date < BLOCKER_WHITELIST_EFFECTIVE_DATE)
+    except TypeError:
+        return False  # Not a comparable date: judged by the whitelist.
+
+
+def _blocker_token_with_equals(token):
+    """FIX-559: whitelist mode reads ``key: 0`` / ``key：0`` as ``key=0``.
+
+    The colon and the whitespace after it are replaced with one ``=`` (no
+    space after it), so a colon declaration is judged by the canonical
+    equals spelling regardless of spacing before or after the colon
+    (A §3.2). Only called when ``pre_whitelist`` is false — dated
+    pre-whitelist evidence keeps the 0.102.0 reading, where a colon is not
+    a separator.
+    """
+    return re.sub(
+        r"^(unresolved_block(?:er)?s)[ \t]*[:：][ \t]*",
+        r"\1=", token, count=1, flags=re.IGNORECASE)
+
+
+def _parse_unresolved_blockers_fields(fields, *, pre_whitelist=False):
     """Parse structured ``unresolved_blockers=<count>`` tokens.
 
     Each item is treated as an independent table column or report line.  The
     parser deliberately does not infer blocker state from prose such as
     ``blocking finding``.  Duplicate equal values are accepted; malformed
     tokens or differing duplicate values are fail-closed.
+
+    ``pre_whitelist=True`` restores the 0.102.0 value rule exactly (no
+    whitespace-tail rule); the default applies the FIX-559 whitelist, where a
+    bare zero followed by a non-whitelist annotation becomes an invalid token.
 
     FIX-278 G2 (L-B): legacy ``unresolved_blocks=`` keys are annotated in the
     result as ``legacy_keys`` + parsed ``legacy_values`` +
@@ -1909,9 +1975,15 @@ def _parse_unresolved_blockers_fields(fields):
         field = str(raw_field or "")
         for key_match in _UNRESOLVED_BLOCKERS_KEY_RE.finditer(field):
             tail = field[key_match.end():]
-            value_match = re.match(r"\s*=\s*([^\s,;|`*]+)", tail)
+            token = field[key_match.start():].strip()
+            if not pre_whitelist:
+                token = _blocker_token_with_equals(token)
+            value_match = re.match(
+                r"\s*[=:：]\s*([^\s,;|`*]+)" if not pre_whitelist
+                else r"\s*=\s*([^\s,;|`*]+)",
+                tail)
             if not value_match:
-                invalid_tokens.append(field[key_match.start():].strip())
+                invalid_tokens.append(token)
                 continue
             raw_value = value_match.group(1)
             if not re.fullmatch(r"\d+", raw_value):
@@ -1920,7 +1992,17 @@ def _parse_unresolved_blockers_fields(fields):
                 # the first whitespace, so a spaced detail count
                 # (``=0，P0 = 2``) would otherwise escape the provably-zero
                 # proof window. Same convention as the no-value branch above.
-                invalid_tokens.append(field[key_match.start():].strip())
+                invalid_tokens.append(token)
+                continue
+            if (not pre_whitelist and int(raw_value) == 0
+                    and tail[value_match.end():].strip()
+                    and not _PROVABLY_ZERO_TOKEN_RE.match(token)):
+                # FIX-559 (REL-108 S5): a bare zero followed by a spaced
+                # annotation used to parse as the bare zero — the value
+                # capture stops at the first whitespace, so ``=0 P1×1`` read
+                # as a clean 0. Keep it valid ONLY when the whole token is
+                # provably zero under the whitelist.
+                invalid_tokens.append(token)
                 continue
             values.append(int(raw_value))
 
@@ -2852,7 +2934,9 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
                     and not legacy_nonzero and not legacy_unparsed
                     and (blocker_status == "missing"
                          or _blocker_evidence_provably_zero(
-                             blocker_evidence))):
+                             blocker_evidence,
+                             pre_whitelist=_predates_blocker_whitelist(
+                                 rounds[max_round].get("date"))))):
                 # FIX-357: disclose the closure source (archive vs live row).
                 cause = _terminal_exemption_cause_clause(
                     task_id, closed, completed)
@@ -3206,7 +3290,9 @@ def _collect_live_review_sequences():
                     "id": cid,
                     "task_ref": task_id,
                     "conclusion": conclusion or "UNKNOWN",
-                    "blocker_evidence": _parse_unresolved_blockers_fields(parts[3:]),
+                    "blocker_evidence": _parse_unresolved_blockers_fields(
+                        parts[3:],
+                        pre_whitelist=_predates_blocker_whitelist(row_date)),
                     "date": row_date,
                     # FIX-413: row channel (hot evidence-log vs cold
                     # archived) — consumed by the V1 cold-only dateless

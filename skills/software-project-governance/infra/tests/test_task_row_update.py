@@ -145,6 +145,72 @@ class _WriterFixture(unittest.TestCase):
         )
 
 
+class AnchorPreviewTests(_WriterFixture):
+    def anchor(self, *args):
+        return self.run_cli("--file", str(self.target), "--task", "FEAT-051",
+                            "--anchor", "--basis", "reviewed original cell", *args)[:2]
+
+    def sample_row(self, core):
+        return "| P1 | FEAT-051 | Old  note | evidence | 0.1 | keep metadata |  " + core + "  |"
+
+    def snapshot(self):
+        return {p.relative_to(self.tmpdir): p.read_bytes() if p.is_file() else None
+                for p in self.tmpdir.rglob("*")}
+
+    def test_preview_confirm_replay_and_conflict(self):
+        core = "🚧 · review"
+        self.write_table(_table(self.sample_row(core), eol="\r\n"))
+        original = self.snapshot()
+        for args in ((), ("--anchor-for", "blocked"), ("--anchor-for", "committed")):
+            with self.subTest(args=args):
+                code, payload = self.anchor("--state", "dev", *args, "--dry-run")
+                self.assertNotEqual(0, code)
+                self.assertFalse(payload["would_execute"])
+                self.assertEqual(original, self.snapshot())
+        args = ("--state", "dev", "--anchor-for", "review")
+        code, dry = self.anchor(*args, "--dry-run")
+        self.assertEqual(0, code)
+        self.assertTrue(dry["would_execute"])
+        self.assertEqual(core, dry["preview"]["status_cell_before"])
+        self.assertEqual(original, self.snapshot())
+        op = dry["preview_result"]["operation_id"]
+        confirmed = (*args, "--operation-id", op, "--expected-revision", str(dry["observed_revision"]))
+        code, written = self.anchor(*confirmed)
+        self.assertEqual(0, code)
+        self.assertEqual("succeeded", written["result"]["execution"])
+        self.assertEqual(original[Path(self.target.name)].replace(
+            core.encode(), ("🔄 进行中 〔" + op + "〕").encode()), self.target.read_bytes())
+        receipt = json.loads(self.ledger.read_bytes())
+        self.assertEqual((core, "dev", "dev"), (receipt["status_cell_before"],
+                                               receipt["from_state"], receipt["to_state"]))
+        snapshot = self.snapshot()
+        code, replay = self.anchor(*confirmed, "--dry-run")
+        self.assertEqual(0, code)
+        self.assertFalse(replay["would_execute"])
+        self.assertEqual(written["result"]["new_revision"], replay["preview_result"]["new_revision"])
+        self.assertEqual(0, self.anchor(*confirmed)[0])
+        for changes in (("--state", "dev"), ("--state", "dev", "--anchor-for", "blocked")):
+            code, conflict = self.anchor(*changes, "--operation-id", op, "--dry-run")
+            self.assertEqual("operation_id_conflict", conflict["refusal"]["code"])
+        self.assertEqual(snapshot, self.snapshot())
+
+    def test_preview_both_original_classes_and_stale_revision(self):
+        for core, state in (("手写说明", ("--state", "dev")), ("committed 老备注", ())):
+            with self.subTest(core=core):
+                self.write_table(_table(self.sample_row(core)))
+                before = self.snapshot()
+                code, dry = self.anchor(*state, "--dry-run")
+                self.assertEqual(0, code)
+                self.assertEqual(core, dry["preview"]["status_cell_before"])
+                self.assertEqual(before, self.snapshot())
+                self.assertNotEqual(0, self.anchor(*state, "--anchor-for", "review", "--dry-run")[0])
+                self.target.write_bytes(b"\n" + self.target.read_bytes())
+                code, bad = self.anchor(*state, "--expected-revision", str(dry["observed_revision"]),
+                                        "--operation-id", dry["preview_result"]["operation_id"], "--dry-run")
+                self.assertEqual("revision_conflict", bad["refusal"]["code"])
+                self.assertFalse(self.ledger.exists())
+
+
 class BaselineTests(_WriterFixture):
     """Happy path + receipt/ledger/provenance contracts."""
 

@@ -153,6 +153,7 @@ from contracts import (  # L0 — consumed read-only, frozen at revision m0-r1  
     RESULT_OK,
     SchemaVersionWindow,
     TASK_STATES,
+    TASK_TRANSITIONS,
     WriterRequest,
     WriterResult,
     decide_operation_replay,
@@ -526,6 +527,7 @@ def canonical_input_fingerprint(
     evidence_refs: Tuple[EvidenceRef, ...],
     schema_version: int,
     action: Optional[str] = None,
+    anchor_for: Optional[str] = None,
 ) -> str:
     """SHA-256 of the writer's canonical normalized input (contract face 1).
 
@@ -552,6 +554,8 @@ def canonical_input_fingerprint(
     }
     if action is not None:
         payload["action"] = action
+    if anchor_for is not None:
+        payload["anchor_for"] = anchor_for
     canonical = json.dumps(
         payload,
         ensure_ascii=False,
@@ -894,6 +898,10 @@ def _refresh_progress_prefix(
     return refreshed + core[anchor.start():], removed
 
 
+class _PostSpliceMismatch(ValueError):
+    """The completed splice reads as a different state from its legal target."""
+
+
 def build_candidate_row(
     line: str,
     *,
@@ -989,7 +997,7 @@ def build_candidate_row(
     # unambiguously as the target state (residual from-forms refuse).
     reread = detect_row_state(candidate_line, status_column=status_column)
     if reread != to_state:
-        raise ValueError(
+        raise _PostSpliceMismatch(
             "build_candidate_row: post-splice re-check read {0!r}, expected "
             "{1!r} — ambiguous splice (a residual {2!r} word-form remains in "
             "the status cell); refusing to write a row the next reader "
@@ -1307,6 +1315,13 @@ def _locked_replay(*, target, ledger_path, operation_id, fingerprint,
             operation_id=operation_id, code="manual_intervention",
             detail="target unreadable under lock ({0}): {1}".format(
                 type(exc).__name__, exc))
+    return _check_replay_and_revision(text, ledger_path, operation_id,
+                                      fingerprint, expected_revision)
+
+
+def _check_replay_and_revision(text, ledger_path, operation_id, fingerprint,
+                               expected_revision):
+    """Read the original receipt before judging CAS against this snapshot."""
     observed = revision_of(text)
     receipts = _read_receipts(ledger_path)
     stored = next(
@@ -1359,16 +1374,11 @@ def _locked_replay(*, target, ledger_path, operation_id, fingerprint,
     return text, observed, None
 
 
-def _classify_anchor_cell(core, state):
-    """(a)/(b) class judgment of one status cell for ``--anchor`` (pure).
-
-    Returns ``(effective_state, body)``: ``body`` is the declared canonical
-    form for class (a) (no marker), the untouched written word for class
-    (b) (unanchored ``committed``). Every other cell is refused — it needs
-    no anchor (a ✅/active-marker cell updates through ``--to``).
-    """
-    from task_priority import read_task_state
-    current = read_task_state(core)
+def _classify_anchor_cell(core, current, state, anchor_for, row_line, row_column,
+                          operation_id):
+    """Return the effective state, replacement body and witnessed failing edges."""
+    if (current is None or current == "committed") and anchor_for is not None:
+        raise ValueError("--anchor-for only applies to a readable row with a failing splice")
     if current is None:
         if state is None:
             raise ValueError(
@@ -1376,7 +1386,7 @@ def _classify_anchor_cell(core, state):
                 "--anchor must declare a state: `--anchor --state <one of "
                 "{0}> --basis <依据>` (REL-108 S23)".format(
                     "/".join(TASK_STATES)))
-        return state, STATE_CANONICAL_MARKERS[state]
+        return state, STATE_CANONICAL_MARKERS[state], {}
     if current == "committed":
         if _OP_ANCHOR_RE.search(core):
             raise ValueError(
@@ -1389,14 +1399,28 @@ def _classify_anchor_cell(core, state):
                 "adds the missing anchor and never changes the written "
                 "word — omit --state or pass committed, not {0!r}"
                 .format(state))
-        return "committed", core.rstrip()
-    raise ValueError(
-        "the status cell already reads {0!r} — --anchor is only for "
-        "handwritten cells with no marker or with an unanchored "
-        "committed word; this row needs no --anchor{1}".format(
-            current,
-            " (a ✅ cell is decided by the completion rule and "
-            "updates through --to)" if "✅" in core else ""))
+        return "committed", core.rstrip(), {}
+
+    successors = TASK_TRANSITIONS[current]
+    if anchor_for is not None and anchor_for not in successors:
+        raise ValueError(f"--anchor-for {anchor_for!r} is not a legal successor of {current!r}")
+    failed = {}
+    for successor in sorted(successors):
+        try:
+            build_candidate_row(row_line, from_state=current, to_state=successor,
+                                operation_id=operation_id, status_column=row_column)
+        except _PostSpliceMismatch as exc:
+            failed[successor] = str(exc)
+    if not failed or (anchor_for is not None and anchor_for not in failed):
+        raise ValueError(f"the status cell already reads {current!r}; no --anchor needed "
+                         "for a normally spliceable edge (use --to)")
+    if state != current:
+        raise ValueError(f"--anchor must preserve the current state: pass --state {current}")
+    if anchor_for is None and len(failed) != len(successors):
+        working = sorted(set(successors) - failed.keys())
+        raise ValueError(f"ordinary --to works for {', '.join(working)}; "
+                         f"name the blocked edge with --anchor-for {', '.join(failed)}")
+    return current, STATE_CANONICAL_MARKERS[current], failed
 
 
 def _commit_row_and_receipt(
@@ -1748,21 +1772,15 @@ def execute_update(
 
 def _require_anchor_machine_facts(*, target: Path, task_id: str,
                                   state: str,
-                                  project_root: Optional[Path]) -> None:
+                                  project_root: Optional[Path],
+                                  independent_archive: bool = False) -> None:
     """Declaring completed/committed needs REL-108 §K2 rule two machine facts.
 
-    The SAME gate as a plain ``--to completed|committed`` flip
-    (:func:`_require_row_exit` → ``checks.loop_receipts.require_task_exit``:
-    registered units, every unit's last gate decision is a certified exit,
-    no unfinished children) — plus the one extra case the design names: a
-    task with NO flow unit whose completion an archive reader proves. That
-    archive face is ``change_triage._archive_completed_ids`` (the union of
-    the two archive readers), NOT ``completed_task_ids``: the latter's
-    branch (c) lets the unfinished hot-table row veto archive completion,
-    and the row being anchored IS that row — taking it would make this case
-    unreachable (DR23-04). A task with neither fact is refused and pointed
-    at the S9b closure path; an archive verdict never relaxes the unit gate.
-    Bare storage fixtures (no governance owner) keep the skip licence.
+    Registered units use the ordinary certified-exit gate. Without units, the
+    original two handwritten classes retain their legacy completion reader.
+    A readable cell being repaired needs an independent archive fact, since
+    the hot table can already report that very row as completed. Bare storage
+    fixtures without a governance owner retain the existing exemption.
     """
     if state not in {"completed", "committed"}:
         return
@@ -1782,8 +1800,19 @@ def _require_anchor_machine_facts(*, target: Path, task_id: str,
                 "{0} (REL-108 S9b: close the unit's gate chain through a "
                 "certified exit, then retry the declaration)".format(exc))
         return
-    from change_triage import _archive_completed_ids
-    if task_id not in _archive_completed_ids(project / ".governance"):
+    governance = project / ".governance"
+    if independent_archive:
+        # A readable completed cell can appear in the hot source itself.
+        from task_priority import read_archive_index_completed_ids
+        if task_id in read_archive_index_completed_ids(governance):
+            return
+        from governance_archive_data import GovernanceDataSource
+        proven = any(entry["id"] == task_id and entry["source"] == "archive"
+                     for entry in GovernanceDataSource(governance).get_all_completed_task_entries())
+    else:
+        from change_triage import _archive_completed_ids
+        proven = task_id in _archive_completed_ids(governance)
+    if not proven:
         raise ValueError(
             "{0}: declaring {1} needs machine facts — no flow unit owns this "
             "ticket and neither archive reader proves it completed (REL-108 "
@@ -1845,27 +1874,19 @@ def execute_anchor(
     ledger: Optional[Path] = None,
     project_root: Optional[Path] = None,
     now_fn=None,
+    anchor_for: Optional[str] = None,
 ) -> WriterResult:
-    """REL-108 S23 back-anchor: make a hand-written status cell machine-readable.
+    """Back-anchor a handwritten cell or repair a witnessed same-state splice."""
+    return _anchor_operation(
+        target=target, task_id=task_id, basis=basis, state=state, anchor_for=anchor_for,
+        evidence_refs=evidence_refs, operation_id=operation_id, expected_revision=expected_revision,
+        schema_version=schema_version, ledger=ledger, project_root=project_root, now_fn=now_fn)
 
-    Two and only two cell classes are eligible:
 
-      (a) NO marker at all (``read_task_state`` → None): ``state`` is
-          required and the status cell is rewritten to that state's
-          canonical marker form plus the ops receipt anchor. Every other
-          cell keeps its bytes.
-      (b) a cell that reads ``committed`` but carries NO ops anchor (the
-          B-1 hand-edit class S8c's remedy points at): only the anchor is
-          added — the written word is never changed, so ``state`` may only
-          be omitted or ``committed``.
-
-    Cells that already read a state are refused (no anchor needed): a ✅
-    cell is decided by rule ② and updates through ``--to``; an active
-    marker cell is mapped by rule ④ and likewise needs no anchor. The
-    ops receipt records ``declared_from: handwritten`` and the caller's
-    ``basis``; declaring ``completed``/``committed`` additionally requires
-    the §K2 rule two machine facts (:func:`_require_anchor_machine_facts`).
-    """
+def _anchor_operation(*, target, task_id, basis, state, anchor_for, evidence_refs,
+                      operation_id, expected_revision, schema_version, ledger,
+                      project_root, now_fn=None, dry_run=False):
+    """Validate a single anchor request; only a real execution takes write locks."""
     if now_fn is None:
         def now_fn():
             return datetime.now(timezone.utc)
@@ -1911,7 +1932,7 @@ def execute_anchor(
         reason=basis,
         evidence_refs=evidence_refs,
         schema_version=schema_version,
-        action=ANCHOR_ACTION,
+        action=ANCHOR_ACTION, anchor_for=anchor_for,
     )
 
     try:
@@ -1933,8 +1954,7 @@ def execute_anchor(
             # completed/committed (state=None means the (b) class, whose
             # effective state is committed) — the SAME condition as
             # _require_row_exit; lock order is runtime then target.
-            if project is not None and state in (None, "completed",
-                                                 "committed"):
+            if not dry_run and project is not None and state in (None, "completed", "committed"):
                 _runtime_lock(project, locks)
         except LockContention as exc:
             return WriterResult(
@@ -1943,10 +1963,14 @@ def execute_anchor(
         except (OSError, ValueError) as exc:
             return _validation_result(
                 operation_id, "cross_record_violation", str(exc))
-        text, observed, failure = _locked_replay(
-            target=target, ledger_path=ledger_path,
-            operation_id=operation_id, fingerprint=fingerprint,
-            expected_revision=expected_revision, locks=locks)
+        if dry_run:
+            text, observed, failure = _check_replay_and_revision(
+                text, ledger_path, operation_id, fingerprint, expected_revision)
+        else:
+            text, observed, failure = _locked_replay(
+                target=target, ledger_path=ledger_path,
+                operation_id=operation_id, fingerprint=fingerprint,
+                expected_revision=expected_revision, locks=locks)
         if failure is not None:
             return failure
 
@@ -1967,16 +1991,16 @@ def execute_anchor(
         from task_priority import read_task_state
         current = read_task_state(core)
         try:
-            effective, body = _classify_anchor_cell(core, state)
+            effective, body, failed = _classify_anchor_cell(
+                core, current, state, anchor_for, row_line, row_column, operation_id)
         except ValueError as exc:
             return _validation_result(
                 operation_id, "schema_violation", str(exc))
-        # The §K2 rule two gate runs INSIDE the runtime write lock (taken
-        # above), with no window between the check and the write.
+        # Real terminal declarations check the facts inside the runtime write lock.
         try:
             _require_anchor_machine_facts(
                 target=target, task_id=task_id, state=effective,
-                project_root=project_root)
+                project_root=project_root, independent_archive=bool(failed))
         except (OSError, ValueError) as exc:
             return _validation_result(
                 operation_id, "cross_record_violation", str(exc))
@@ -1994,6 +2018,18 @@ def execute_anchor(
                 "write a row the next reader cannot parse "
                 "(schema_violation)".format(reread, effective))
 
+        if dry_run:
+            preview = {"row_index_0based": row_index, "row_before": row_line,
+                       "row_after": candidate_row, "status_cell_before": core,
+                       "effective_state": effective}
+            if failed:
+                preview["failed_splices"] = failed
+            if anchor_for is not None:
+                preview["anchor_for"] = anchor_for
+            return {"would_execute": True, "observed_revision": observed, "preview": preview,
+                    "preview_result": {"operation_id": operation_id, "code": RESULT_OK,
+                                       "dry_run": True}}
+
         timestamp = now_fn().isoformat()
         receipt = _anchor_receipt(
             schema_version=schema_version, operation_id=operation_id,
@@ -2002,6 +2038,8 @@ def execute_anchor(
             observed=observed, status_cell_before=core,
             row_line=row_line, fingerprint=fingerprint,
             evidence_refs=evidence_refs)
+        if anchor_for is not None:
+            receipt["anchor_for"] = anchor_for
         failure, new_revision = _commit_row_and_receipt(
             target=target, text=text, row_index=row_index,
             row_line=row_line, candidate_row=candidate_row,
@@ -2518,6 +2556,15 @@ def _emit(payload: Dict[str, Any], as_json: bool) -> None:
         if preview.get("row_after") is not None:
             print("  row_before: {0}".format(preview.get("row_before")))
             print("  row_after:  {0}".format(preview.get("row_after")))
+        if "status_cell_before" in preview:
+            print("  status_cell_before: {0}".format(preview["status_cell_before"]))
+            print("  effective_state: {0}".format(preview["effective_state"]))
+            print("  operation_id: {0}".format(payload["preview_result"]["operation_id"]))
+            print("  observed_revision: {0}".format(payload["observed_revision"]))
+            if preview.get("failed_splices"):
+                print("  failed_splices: {0}".format(preview["failed_splices"]))
+        elif (payload.get("preview_result") or {}).get("replayed"):
+            print("  replay: {0}".format(payload["preview_result"]["detail"]))
         if payload.get("refusal"):
             print("  refusal: {0}".format(payload["refusal"]))
         return
@@ -2845,12 +2892,15 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
                              "status cell that has NO marker (with --state) "
                              "or add the missing ops anchor to a cell that "
                              "reads committed (state omitted or committed). "
-                             "Refuses cells that already read a state. "
+                             "Repair a readable cell only for a witnessed failing splice. "
                              "Example: task-row-update --task FIX-123 "
                              "--anchor --state dev --basis '存量手写行补锚'")
+    parser.add_argument("--anchor-for", choices=list(TASK_STATES),
+                        help="Under --anchor, name a legal successor whose ordinary "
+                             "splice fails; the current state is preserved")
     parser.add_argument("--state", dest="anchor_state", default=None,
                         choices=list(TASK_STATES),
-                        help="State to declare for a no-marker cell under "
+                        help="State to declare or preserve in a repaired cell under "
                              "--anchor (bound to contracts.TASK_STATES); "
                              "completed/committed additionally require the "
                              "§K2 rule two machine facts")
@@ -2919,11 +2969,6 @@ def _run_anchor_mode(args: argparse.Namespace,
             "--anchor declares a handwritten status cell: "
             "--from/--to/--reason do not apply; pass --state and "
             "--basis")
-    if args.dry_run:
-        parser.error(
-            "--anchor has no --dry-run face in this version; run the "
-            "declaration directly (it is replay-safe through "
-            "--operation-id)")
     basis = getattr(args, "basis", None)
     if basis is None:
         parser.error(
@@ -2942,13 +2987,33 @@ def _run_anchor_mode(args: argparse.Namespace,
                 args.json)
             return ExitCode.VALIDATION
     anchor_state = getattr(args, "anchor_state", None)
-    result = execute_anchor(
+    options = dict(
         target=target, task_id=args.task, basis=basis,
+        anchor_for=getattr(args, "anchor_for", None),
         state=anchor_state, evidence_refs=refs,
         operation_id=args.operation_id,
         expected_revision=args.expected_revision,
         schema_version=args.schema_version, ledger=ledger,
         project_root=project)
+    if args.dry_run:
+        outcome = _anchor_operation(**options, dry_run=True)
+        preview = {"mode": "dry-run", "writes_performed": 0, "lock_acquired": False}
+        if isinstance(outcome, WriterResult):
+            preview["would_execute"] = False
+            result_face = {"operation_id": outcome.operation_id, "code": outcome.code,
+                           "detail": outcome.detail, "observed_revision": outcome.observed_revision}
+            if outcome.code != RESULT_OK:
+                preview["refusal"] = result_face
+                _emit(preview, args.json)
+                return _disposition_exit_code(outcome.code)
+            result_face.update(dry_run=True, replayed=True, new_revision=outcome.new_revision,
+                               execution=outcome.execution)
+            preview["preview_result"] = result_face
+        else:
+            preview.update(outcome)
+        _emit(preview, args.json)
+        return ExitCode.OK
+    result = execute_anchor(**options)
     replayed = (result.detail or "").startswith("replay of operation")
     result_face = {
         "operation_id": result.operation_id,
@@ -3001,6 +3066,10 @@ def _execute(args: argparse.Namespace,
             remedy="按 `cause` 修正 `--refs` 的写法后重试")
         _emit(payload, args.json)
         return ExitCode.VALIDATION
+
+    if getattr(args, "anchor_for", None) is not None and (
+            not getattr(args, "anchor", False) or args.inspect):
+        parser.error("--anchor-for requires --anchor and does not apply to --inspect")
 
     if args.inspect:
         report = inspect_target(target=target, task_id=args.task,

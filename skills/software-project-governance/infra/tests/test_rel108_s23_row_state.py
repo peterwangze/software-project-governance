@@ -17,6 +17,8 @@ Run:
 """
 
 import contextlib
+import io
+import json
 import re
 import sys
 import tempfile
@@ -1024,6 +1026,53 @@ class ArchiveAnchorFactsTests(_TempTracker):
             ledger=self.ledger, project_root=self.root)
         self.assertEqual("ok", result.code, result.detail)
         self.assertIn("✅ 完成 〔", self.tracker.read_text(encoding="utf-8"))
+
+    def test_splice_repair_needs_independent_completion_and_rechecks_withdrawal(self):
+        task = "FIX-9531"
+        core = "✅ 完成 · BLOCKED"
+        self.write(_row(core, task))
+        request = dict(target=self.tracker, task_id=task, state="completed",
+                       basis="witnessed failed committed edge", operation_id=ANCHOR)
+        baseline = self.tracker.read_bytes()
+        self.assertEqual("cross_record_violation", tru.execute_anchor(**request).code)
+        self.assertEqual(baseline, self.tracker.read_bytes())
+        self.assertFalse(self.ledger.exists())
+        self.archive_index(task)
+        index = self.gov / "archive/index.md"
+        args = ["--anchor", "--state", "completed", "--basis", request["basis"],
+                "--task", task, "--file", str(self.tracker), "--operation-id", ANCHOR, "--dry-run"]
+        with contextlib.redirect_stdout(io.StringIO()) as saved:
+            self.assertEqual(0, tru.main(args))
+        dry = json.loads(saved.getvalue())
+        rev = dry["observed_revision"]
+        index.unlink()
+        self.assertEqual("cross_record_violation",
+                         tru.execute_anchor(**request, expected_revision=rev).code)
+        self.assertEqual(baseline, self.tracker.read_bytes())
+        self.assertFalse(self.ledger.exists())
+        self.archive_index("FIX-9539")
+        folder = self.gov / "archive/tasks"
+        folder.mkdir()
+        archive = folder / "tasks-v0.102.1.md"
+        archive.write_text("| FIX-9531 | topic | P2 | a | a | a | a | a | a | 已完成 |\n",
+                           encoding="utf8")
+        self.assertEqual("ok", tru.execute_anchor(**request, expected_revision=rev).code)
+        self.assertEqual(core, self.receipts()[0]["status_cell_before"])
+        archive.unlink()
+        self.assertEqual("ok", tru.execute_anchor(**request, expected_revision=rev).code)
+        self.assertEqual(1, len(self.receipts()))
+
+    def test_bad_splice_uses_existing_unit_even_when_archive_agrees(self):
+        task = "FIX-9549"
+        self.start(task)
+        self.archive_index(task)
+        self.write(_row("✅ 完成 · ⛔", task))
+        request = dict(target=self.tracker, task_id=task, state="completed", basis="signed G6")
+        self.assertEqual("cross_record_violation", tru.execute_anchor(**request).code)
+        loop_workflow.verify_command(self.root, task)
+        self.assertEqual("ok", tru.execute_anchor(**request).code)
+        self.assertEqual("ok", tru.execute_update(target=self.tracker, task_id=task,
+                         from_state="completed", to_state="committed", reason="normal closure").code)
 
     def test_no_unit_without_archive_refused_with_executable_s9b(self):
         self.write(_row("待定", "FIX-9531"))

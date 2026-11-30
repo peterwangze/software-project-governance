@@ -1047,12 +1047,14 @@ class SameVerdictGuardTests(unittest.TestCase):
         self.assertEqual(mismatches, [])
 
     def test_p3_pin_entry_vs_single_source(self):
-        """P3 pin (EV10): the entry point reads P3, _parse_priority reads P9."""
-        text = seven_sample(rows=[
-            "| P3 | FIX-9951 | P3 样本 | — | 0.102.1 | 验收 | ⏳ 待执行 |"])
-        self.assertEqual(tp.read_task_rows(text).rows[0].cell("优先级"), "P3")
-        # EV10: _PRIORITY_RE only knows [012] — the single source reads P9.
-        self.assertEqual(tp._parse_priority("P3"), "P9")
+        """The seven-column reader preserves the declaration; normalization supports P3."""
+        for declared, expected in (("P3", "P3"), ("P4", "P9")):
+            with self.subTest(declared=declared):
+                text = seven_sample(rows=[
+                    f"| {declared} | FIX-9951 | 优先级样本 | — | 0.102.1 | 验收 | ⏳ 待执行 |"])
+                cell = tp.read_task_rows(text).rows[0].cell("优先级")
+                self.assertEqual(cell, declared)
+                self.assertEqual(tp._parse_priority(cell), expected)
 
     # The divergent set of the S23 frozen list: the design §4 classes (the
     # named cells) plus the frozen cells that fall into the same classes

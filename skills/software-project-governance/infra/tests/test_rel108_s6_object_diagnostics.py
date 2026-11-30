@@ -401,6 +401,32 @@ class ScopeMismatchDiagnosticTests(_ObjectDiagnosticsFixture):
             remedy)
         self.assertIn(loop_workflow._RECORD_ONLY_CONSEQUENCE, remedy)
 
+    def test_unknown_unit_suggests_only_units_at_the_requested_open_gate(self):
+        self.start_unit(UNIT)
+        self.start_unit(SECOND_UNIT, tier="middle", gate="G7")
+        payload, details = self.assert_diagnostic(
+            self.review_record("--unit", "no-such-unit", "--gate", "G6"),
+            "unit_scope_mismatch")
+        self.assert_candidates(details, [(UNIT, "active", "G6"), (SECOND_UNIT, "active", "G7")])
+        self.assertIn("unit no-such-unit is not an open unit of task " + TASK, payload["cause"])
+        remedy = payload["remedy"]
+        self.assertIn("Re-run with --unit <one of: {0}> or drop --unit".format(UNIT), remedy)
+        self.assertNotIn(SECOND_UNIT, remedy)
+        self.assertNotIn("Re-run with --gate", remedy)
+
+    def test_unknown_gate_suggests_only_the_open_gate_of_the_requested_unit(self):
+        self.start_unit(UNIT)
+        self.start_unit(SECOND_UNIT, tier="middle", gate="G7")
+        payload, details = self.assert_diagnostic(
+            self.review_record("--unit", UNIT, "--gate", "G9"),
+            "unit_scope_mismatch")
+        self.assert_candidates(details, [(UNIT, "active", "G6"), (SECOND_UNIT, "active", "G7")])
+        self.assertIn("no open unit of task {0} sits at gate G9".format(TASK), payload["cause"])
+        remedy = payload["remedy"]
+        self.assertIn("Re-run with --gate <one of: G6> or drop --gate", remedy)
+        self.assertNotIn("G7", remedy)
+        self.assertNotIn("Re-run with --unit", remedy)
+
     def test_both_parameters_excluding_give_both_sentences(self):
         self.start_unit()
         payload, details = self.assert_diagnostic(

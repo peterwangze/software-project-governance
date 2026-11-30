@@ -665,13 +665,16 @@ def _binding_refusal(state, task, unit_id, gate, allowed_gates, candidates):
     if unit_id and named_unit is None:
         excluded.append("unit {0} is not an open unit of task {1}".format(
             unit_id, task))
+        unit_choices = gate_units or open_units
         remedies.append("Re-run with --unit <one of: {0}> or drop --unit".format(
-            ", ".join(u["flow_unit_id"] for u in open_units)))
+            ", ".join(u["flow_unit_id"] for u in unit_choices)))
     if gate and not gate_units:
         excluded.append("no open unit of task {0} sits at gate {1}".format(
             task, gate))
+        gate_choices = ([named_unit["gate_state"]["gate_id"]] if named_unit is not None
+                        else sorted({u["gate_state"]["gate_id"] for u in open_units}))
         remedies.append("Re-run with --gate <one of: {0}> or drop --gate".format(
-            ", ".join(sorted({u["gate_state"]["gate_id"] for u in open_units}))))
+            ", ".join(gate_choices)))
     if (named_unit is not None and gate_units
             and named_unit["gate_state"]["gate_id"] != gate):
         excluded.append(

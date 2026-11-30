@@ -50,7 +50,6 @@ CODE_REVIEWER = "Code Reviewer Noether"
 TEST_REVIEWER = "Test Reviewer Reed"
 EVIDENCE_REF = "EVD-REL108-S6"
 CANDIDATE_KEYS = {"unit", "status", "gate"}
-RECHECK_LIMIT = "only when the verdict is NEEDS_CHANGE"
 
 
 def _run_cli(args, cwd):
@@ -186,8 +185,9 @@ class ReviewerGateDiagnosticTests(_ObjectDiagnosticsFixture):
         for role in details.get("signable_roles") or []:
             self.assertIn('"{0}"'.format(role), remedy)
         self.assertIn("must be signed by a registry role", remedy)
+        self.assertIn("re-run with --reviewer set to the role that actually signs", remedy)
         self.assertIn("--record-only", remedy)
-        self.assertIn(RECHECK_LIMIT, remedy)
+        self.assertIn(loop_workflow._RECORD_ONLY_CONSEQUENCE, remedy)
         self.assertIn("G6", payload["cause"])
 
     def test_two_open_units_with_unsignable_gate_keep_the_reviewer_scope(self):
@@ -200,7 +200,7 @@ class ReviewerGateDiagnosticTests(_ObjectDiagnosticsFixture):
             (UNIT, "active", "G6"),
             (SECOND_UNIT, "active", "G6"),
         ])
-        self.assertIn(RECHECK_LIMIT, payload["remedy"])
+        self.assertIn(loop_workflow._RECORD_ONLY_CONSEQUENCE, payload["remedy"])
 
     def test_completed_unit_with_unsignable_gate_reports_the_ended_unit(self):
         self.start_unit()
@@ -211,7 +211,7 @@ class ReviewerGateDiagnosticTests(_ObjectDiagnosticsFixture):
             "unit_not_found")
         self.assert_candidates(details, [(UNIT, "completed", "G6")])
         self.assertIn("no open work unit", payload["cause"])
-        self.assertIn(RECHECK_LIMIT, payload["remedy"])
+        self.assertIn(loop_workflow._RECORD_ONLY_CONSEQUENCE, payload["remedy"])
 
 
 class TaskIsAUnitDiagnosticTests(_ObjectDiagnosticsFixture):
@@ -235,8 +235,11 @@ class EndedUnitDiagnosticTests(_ObjectDiagnosticsFixture):
             self.review_record("--unit", UNIT, "--gate", "G6"),
             "unit_not_found")
         self.assert_candidates(details, [(UNIT, "completed", "G6")])
+        self.assertEqual(
+            payload["cause"],
+            "task {0} has no open work unit: {1} (completed)".format(TASK, UNIT))
         self.assertIn("--record-only", payload["remedy"])
-        self.assertIn(RECHECK_LIMIT, payload["remedy"])
+        self.assertIn(loop_workflow._RECORD_ONLY_CONSEQUENCE, payload["remedy"])
 
     def test_blocked_unit_points_at_resolution_first(self):
         self.start_unit()
@@ -283,7 +286,7 @@ class EndedUnitDiagnosticTests(_ObjectDiagnosticsFixture):
             (SECOND_UNIT, "blocked", "G6"),
         ])
         self.assertIn("for a completed unit: --record-only", payload["remedy"])
-        self.assertIn(RECHECK_LIMIT, payload["remedy"])
+        self.assertIn(loop_workflow._RECORD_ONLY_CONSEQUENCE, payload["remedy"])
         self.assertIn(
             "loop resume --unit <one of: {0}>".format(SECOND_UNIT),
             payload["remedy"])
@@ -307,7 +310,7 @@ class NoUnitDiagnosticTests(_ObjectDiagnosticsFixture):
         self.assertIn("loop start", payload["remedy"])
         self.assertIn(TASK, payload["remedy"])
         self.assertIn("--record-only", payload["remedy"])
-        self.assertIn(RECHECK_LIMIT, payload["remedy"])
+        self.assertIn(loop_workflow._RECORD_ONLY_CONSEQUENCE, payload["remedy"])
         self.assertIn(TASK, payload["cause"])
 
 
@@ -321,6 +324,10 @@ class AmbiguousUnitDiagnosticTests(_ObjectDiagnosticsFixture):
             (UNIT, "active", "G6"),
             (SECOND_UNIT, "active", "G6"),
         ])
+        self.assertEqual(
+            payload["cause"],
+            "task {0} has 2 open units for this scope: {1} (active), {2} (active)"
+            .format(TASK, UNIT, SECOND_UNIT))
         self.assertIn("--unit", payload["remedy"])
         self.assertIn(UNIT, payload["remedy"])
         self.assertIn(SECOND_UNIT, payload["remedy"])
@@ -340,7 +347,21 @@ class ScopeMismatchDiagnosticTests(_ObjectDiagnosticsFixture):
         self.assertIn(
             "Re-run with --gate <one of: G6> or drop --gate", payload["remedy"])
         self.assertIn("--record-only", payload["remedy"])
-        self.assertIn(RECHECK_LIMIT, payload["remedy"])
+        self.assertIn(loop_workflow._RECORD_ONLY_CONSEQUENCE, payload["remedy"])
+
+    def test_open_unit_with_no_unit_at_the_requested_gate_names_only_the_gate(self):
+        self.start_unit(UNIT)
+        payload, details = self.assert_diagnostic(
+            self.review_record("--unit", UNIT, "--gate", "G7"),
+            "unit_scope_mismatch")
+        self.assert_candidates(details, [(UNIT, "active", "G6")])
+        cause = payload["cause"]
+        self.assertIn("sits at gate G7", cause)
+        self.assertNotIn("is open at gate", cause)
+        remedy = payload["remedy"]
+        self.assertIn("Re-run with --gate <one of: G6>", remedy)
+        self.assertNotIn("Re-run with --unit", remedy)
+        self.assertIn(loop_workflow._RECORD_ONLY_CONSEQUENCE, remedy)
 
     def test_named_unit_that_is_not_open_names_the_unit(self):
         self.start_unit(UNIT)
@@ -358,6 +379,7 @@ class ScopeMismatchDiagnosticTests(_ObjectDiagnosticsFixture):
             "Re-run with --unit <one of: {0}> or drop --unit".format(UNIT),
             payload["remedy"])
         self.assertNotIn("drop --gate", payload["remedy"])
+        self.assertIn(loop_workflow._RECORD_ONLY_CONSEQUENCE, payload["remedy"])
 
     def test_unit_at_another_gate_names_the_gate_that_holds_units(self):
         self.start_unit(UNIT)
@@ -377,7 +399,7 @@ class ScopeMismatchDiagnosticTests(_ObjectDiagnosticsFixture):
         self.assertIn(
             "Re-run with --unit <one of: {0}> or drop --gate".format(SECOND_UNIT),
             remedy)
-        self.assertIn(RECHECK_LIMIT, remedy)
+        self.assertIn(loop_workflow._RECORD_ONLY_CONSEQUENCE, remedy)
 
     def test_both_parameters_excluding_give_both_sentences(self):
         self.start_unit()
@@ -392,6 +414,7 @@ class ScopeMismatchDiagnosticTests(_ObjectDiagnosticsFixture):
         self.assertIn(
             "Re-run with --unit <one of: {0}> or drop --unit".format(UNIT), remedy)
         self.assertIn("Re-run with --gate <one of: G6> or drop --gate", remedy)
+        self.assertIn(loop_workflow._RECORD_ONLY_CONSEQUENCE, remedy)
 
 
 if __name__ == "__main__":

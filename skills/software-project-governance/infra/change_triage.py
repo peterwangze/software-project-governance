@@ -116,7 +116,6 @@ from cli_diagnostics import (COMMAND_REMEDIES, refused, refused_exc,
                              with_command_remedy)
 import task_priority
 from task_priority import (
-    compute_unblocked_tasks,
     demand_source_distribution,
     format_report,
     parse_task_dependencies,
@@ -322,6 +321,8 @@ def _report_to_json(report) -> dict:
         "cycles": [list(c) for c in report.cycles],
         "cycle_warning": report.cycle_warning,
         "demand_source_distribution": demand_source_distribution(report),
+        "no_dependency_source": report.no_dependency_source,
+        "dependency_warnings": list(report.dependency_warnings),
     }
 
 
@@ -336,8 +337,9 @@ def _would_create_cycle(task_id: str, depends_on: list, report) -> bool:
     graph = dict(report.dependency_graph or {})
     if task_id not in graph:
         return False
-    # Replace the existing edges of task_id with the new dependency edges.
-    graph[task_id] = tuple(dep for dep in depends_on if dep != task_id)
+    # The graph is indexed by task; keep the original declaration for unit checks and receipts.
+    targets = tuple(report.dependency_aliases.get(dep, dep) for dep in depends_on)
+    graph[task_id] = targets
 
     def _reaches(start: str, target: str, seen) -> bool:
         if start == target:
@@ -347,7 +349,7 @@ def _would_create_cycle(task_id: str, depends_on: list, report) -> bool:
         seen.add(start)
         return any(_reaches(dep, target, seen) for dep in graph.get(start, ()))
 
-    return any(_reaches(dep, task_id, set()) for dep in depends_on)
+    return any(_reaches(dep, task_id, set()) for dep in targets)
 
 
 def _live_completion_rows(plan_tracker_text: str) -> dict:
@@ -511,7 +513,8 @@ def run_dependency_analysis(plan_tracker_text: str, depends_on: list,
                             unit_status=None,
                             contradicted_ids=None,
                             unregistered_prefix_deps=None,
-                            cross_entity_refs=None) -> dict:
+                            cross_entity_refs=None, *, report_tasks=None,
+                            records=(), flow_units=(), source_warnings=()) -> dict:
     """Step a — run task-priority-analysis and snapshot its full output.
 
     Args:
@@ -544,6 +547,9 @@ def run_dependency_analysis(plan_tracker_text: str, depends_on: list,
         unregistered_prefix_deps / cross_entity_refs: the two hint faces from
             :func:`classify_dep_refs`, passed through to the output/record —
             hints never change the intake result.
+        report_tasks / records / flow_units / source_warnings: the project
+            inputs observed before this intake. They feed the global report;
+            checks of the new declaration use their own completion facts.
 
     Returns:
         dict with ``unblocked`` / ``blocked`` / ``blocked_by`` /
@@ -553,9 +559,10 @@ def run_dependency_analysis(plan_tracker_text: str, depends_on: list,
         ``new_task_cycle`` and the ``snapshot`` (``tool``,
         ``module_version``, ``report_json``, ``report_text``). Never raises.
     """
-    tasks = parse_task_dependencies(plan_tracker_text)
-    report = compute_unblocked_tasks(
-        tasks, archive_completed_ids=archive_completed_ids)
+    tasks = parse_task_dependencies(plan_tracker_text) if report_tasks is None else report_tasks
+    report = task_priority.compute_registered_task_report(
+        tasks, records, flow_units, archive_completed_ids=archive_completed_ids,
+        source_warnings=source_warnings)
     status_map = {t.task_id: t for t in tasks}
     # FIX-341: second resolution layer — hot table first, then the injected
     # archive-completed set, then fail-closed (FIX-171 conservative default).
@@ -1065,8 +1072,29 @@ def analyze_side_effects(files, reason="", acceptance="", declared=""):
     }
 
 
-def load_triage_records(governance_dir) -> list:
+def prepare_intake_report_record(record, warnings, *, filename=None):
+    """Keep usable conflict paths without discarding an intake record's other facts."""
+    if "files" not in record:
+        return record
+    paths = record["files"]
+    if isinstance(paths, list):
+        usable = [path for path in paths if isinstance(path, str)]
+        if len(usable) == len(paths):
+            return record
+        issue = "含非字符串路径，已忽略无效成员"
+    else:
+        usable = []
+        issue = "不是路径列表，已忽略该字段"
+    source = filename or Path(str(record.get("_record_path") or record.get("task_id") or "受理记录")).name
+    warnings.append(f"[WARN] {source} 的 files {issue}")
+    return {**record, "files": usable}
+
+
+def load_triage_records(governance_dir, *, warnings=None) -> list:
     """Load all existing triage records under ``<governance_dir>/change-triage``.
+
+    An optional warnings list receives dependency-source diagnostics for the
+    priority snapshot, while the conflict check reuses the same records.
 
     Returns:
         list of record dicts; malformed JSON files are skipped (Check 32
@@ -1077,16 +1105,23 @@ def load_triage_records(governance_dir) -> list:
     """
     records = []
     rec_dir = Path(governance_dir) / TRIAGE_SUBDIR
-    if not rec_dir.is_dir():
+    try:
+        paths = sorted(path for path in rec_dir.iterdir() if path.suffix == ".json")
+    except OSError as exc:
+        if warnings is not None:
+            warnings.append(f"[WARN] change-triage 依赖来源不可读：{exc}")
         return records
-    for path in sorted(rec_dir.glob("*.json")):
+    for path in paths:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            if not isinstance(payload, dict) or not isinstance(payload.get("task_id"), str):
+                raise ValueError("缺少任务标识")
+        except (OSError, ValueError, RecursionError) as exc:
+            if warnings is not None:
+                warnings.append(f"[WARN] {path.name} 受理记录不可读：{exc}")
             continue
-        if isinstance(payload, dict):
-            payload["_record_path"] = str(path)
-            records.append(payload)
+        payload["_record_path"] = str(path)
+        records.append(payload)
     return records
 
 
@@ -2129,10 +2164,28 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
     # the contradictions face tells both outputs WHY a task stays in flight.
     completion = completed_task_ids(
         plan_tracker_text, governance_dir, flow_units=flow_units)
+    source_warnings = []
+    records = existing_records
+    if records is None:
+        records = load_triage_records(governance_dir, warnings=source_warnings)
+    records = [prepare_intake_report_record(record, source_warnings) for record in records]
+    # A first native preview may validly return an empty unit list before the
+    # project's runtime exists. The report still discloses this missing source.
+    if native_intake and not flow_units:
+        runtime = Path(governance_dir) / "flow-unit-runtime.json"
+        if not runtime.is_file():
+            try:
+                with runtime.open("rb"):
+                    pass  # Existence probe only; never replace the verified unit list.
+            except OSError as exc:
+                source_warnings.append(f"[WARN] flow-unit-runtime.json 依赖来源不可读：{exc}")
+    archive_done = task_priority.read_archive_index_completed_ids(governance_dir)
+    report_tasks, _ = task_priority._resolve_row_demand_sources(
+        record_tasks, governance_dir, records)
     dependency = run_dependency_analysis(
         plan_tracker_text, depends_on, task_id=task_id,
-        archive_completed_ids=task_priority.read_archive_index_completed_ids(
-            governance_dir),
+        report_tasks=report_tasks, records=records, flow_units=flow_units or (),
+        source_warnings=source_warnings, archive_completed_ids=archive_done,
         proven_completed_ids=completion,
         unit_completed_ids=units_completed_task_ids(flow_units),
         unit_status={unit.get("flow_unit_id"): unit.get("runtime_status")
@@ -2150,9 +2203,6 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
         return refused("dependency analysis failed — new task {0} would "
                          "create a dependency cycle".format(task_id))
 
-    records = existing_records
-    if records is None:
-        records = load_triage_records(governance_dir)
     conflicts = check_conflicts(
         files, records, completion,
         in_flight_notes=_in_flight_notes(plan_tracker_text, governance_dir))

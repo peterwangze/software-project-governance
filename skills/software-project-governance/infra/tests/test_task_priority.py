@@ -591,46 +591,43 @@ class TestHeaderlessRecentWindowTable(unittest.TestCase):
 
     def test_window_fields_are_correct(self):
         tasks = {t.task_id: t for t in parse_task_dependencies(_SAMPLE_RECENT_WINDOW_TABLE)}
+        # The window identifies tasks and their statuses but declares no dependency or version column.
         t244 = tasks["FIX-244"]
         self.assertEqual(t244.priority, "P2")
-        self.assertEqual(t244.dependencies, ("FIX-242", "FIX-243"))
-        self.assertEqual(t244.target_version, "未规划版本")
+        self.assertEqual(t244.dependencies, ())
+        self.assertEqual(t244.target_version, "")
         self.assertTrue(t244.is_completed())
 
         t245 = tasks["FIX-245"]
         self.assertEqual(t245.priority, "P2")
-        self.assertEqual(t245.dependencies, ("FIX-187", "FIX-244"))
+        self.assertEqual(t245.dependencies, ())
         self.assertTrue(t245.is_completed())
 
         t246 = tasks["FIX-246"]
         self.assertEqual(t246.priority, "P2")
-        self.assertEqual(t246.dependencies, ("FIX-242", "FIX-244", "FIX-245"))
+        self.assertEqual(t246.dependencies, ())
         self.assertTrue(t246.is_completed())
 
         rel = tasks["REL-067"]
         self.assertEqual(rel.priority, "P1")
-        # ✅ glued to the dependency IDs is a dep-state hint — stripped, IDs kept.
-        self.assertEqual(rel.dependencies,
-                         ("FIX-242", "FIX-243", "FIX-244", "FIX-245", "FIX-246"))
-        self.assertEqual(rel.target_version, "0.74.0")
+        self.assertEqual(rel.dependencies, ())
+        self.assertEqual(rel.target_version, "")
         self.assertTrue(rel.is_completed())
 
         t247 = tasks["FIX-247"]
         self.assertEqual(t247.priority, "P2")
-        self.assertEqual(t247.dependencies, ("FIX-237", "FIX-238"))
+        self.assertEqual(t247.dependencies, ())
         self.assertTrue(t247.is_completed())
 
         t248 = tasks["FIX-248"]
         self.assertEqual(t248.priority, "P2")
-        self.assertEqual(t248.dependencies, ("FIX-247",))
+        self.assertEqual(t248.dependencies, ())
         self.assertTrue(t248.is_completed())
 
         t249 = tasks["FIX-249"]
         self.assertEqual(t249.priority, "P2")
-        # REVIEW-FIX-247-CODE-R0 is a single cross-entity record — its inner
-        # FIX-247 is NOT extracted (negative lookbehind blocks [-A-Z] before the
-        # ID), so it contributes NO task dep and NO extractable ref token.
-        self.assertEqual(t249.dependencies, ("FIX-247",))
+        # With no declared dependency column, references in other cells stay descriptive.
+        self.assertEqual(t249.dependencies, ())
         self.assertEqual(t249.cross_entity_refs, ())
         self.assertTrue(t249.is_completed())
 
@@ -1068,7 +1065,8 @@ class TestTerminalWordStatusFilter(unittest.TestCase):
     The emoji marker set (⛔/⏸/🔴/🚧/🛑/📋) does not cover terminal statuses
     that occur in live plan-tracker data: 🔄-led rows whose wording records a
     completion (the live REL-073 row — previously listed as Top pick) and
-    bare text terminal prefixes (已终止/已撤回/已取消/已失效/已完成). Rule: a
+    bare text terminal prefixes (已终止/已撤回/已取消/已失效). S25 classifies
+    the exact legacy cell 已完成 as completed, satisfying its dependents. A
     not-completed status cell is terminal when it starts with a text terminal
     prefix OR contains the completion word 「完成」 — except ⏳-led cells
     (explicit pending marker wins). 「🔄 进行中」 carries no completion word
@@ -1095,7 +1093,8 @@ class TestTerminalWordStatusFilter(unittest.TestCase):
 
     def test_terminal_wording_rows_land_in_non_executable_bucket(self):
         self.assertEqual(
-            self.excluded_ids, {"FIX-881", "FIX-882", "FIX-883", "FIX-884"})
+            self.excluded_ids, {"FIX-881", "FIX-882", "FIX-883"})
+        self.assertEqual([task.task_id for task in self.report.completed], ["FIX-884"])
 
     def test_active_in_progress_control_stays_eligible(self):
         # 🔄 is NOT wholesale terminal: a genuine in-progress row stays a
@@ -1107,18 +1106,15 @@ class TestTerminalWordStatusFilter(unittest.TestCase):
         self.assertEqual(self.unblocked_ids, {"FIX-885", "FIX-886"})
         self.assertEqual(self.recommended_ids, ["FIX-885", "FIX-886"])
 
-    def test_completed_still_requires_emoji_not_wording(self):
-        # 「已完成」 without ✅ is terminal-non-executable, NOT completed —
-        # blocking semantics are unchanged (completed still requires ✅).
-        t = TaskDep("FIX-884", "P1", "已完成", (), (), "0.1.0")
-        done = TaskDep("FIX-885", "P0", "✅ 代码完成", (), (), "0.1.0")
-        report = compute_unblocked_tasks([t, done])
-        self.assertEqual(
-            [x.task_id for x in report.non_executable], ["FIX-884"])
-        self.assertEqual([x.task_id for x in report.completed], ["FIX-885"])
-        # ✅-led wording (「✅ 代码完成」) is completed per the FIX-226 rule
-        # (contains ✅) — judged terminal via the completed bucket (stricter
-        # than non-executable: it unblocks dependents), codified here.
+    def test_exact_legacy_and_marked_completion_satisfy_dependents(self):
+        legacy = TaskDep("FIX-884", "P1", "已完成", (), (), "0.1.0")
+        marked = TaskDep("FIX-885", "P0", "✅ 代码完成", (), (), "0.1.0")
+        successor = TaskDep("FIX-886", "P2", "⏳", ("FIX-884", "FIX-885"), (), "0.1.0")
+        report = compute_unblocked_tasks([legacy, marked, successor])
+        self.assertEqual([task.task_id for task in report.completed], ["FIX-884", "FIX-885"])
+        self.assertEqual(report.non_executable, [])
+        self.assertEqual([task.task_id for task in report.unblocked], ["FIX-886"])
+        self.assertEqual([task.task_id for task in report.recommended_next], ["FIX-886"])
 
     def test_all_terminal_rows_yield_structured_reason_not_top_pick(self):
         # Router acceptance anchor: an all-terminal board has NO Top pick and

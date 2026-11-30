@@ -816,6 +816,7 @@ class TaskDep:
     cross_entity_refs: tuple = ()
     target_version: str = ""
     demand_source: str = DEMAND_SOURCE_LEGACY
+    dependency_cell: str | None = field(default=None, compare=False, repr=False)
 
     def is_completed(self) -> bool:
         """True if this task's status indicates completion (contains ✅)."""
@@ -959,6 +960,10 @@ class PriorityReport:
     # FIX-463: decisions whose declared premise collapsed (see class
     # docstring); injected as data by the CLI orchestration, default empty.
     collapsed_premises: tuple = ()  # tuple[dict]
+    no_dependency_source: int | None = None
+    dependency_warnings: tuple = ()
+    # Non-shadowed unit aliases used by the graph and prospective intake edges.
+    dependency_aliases: dict = field(default_factory=dict)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1151,14 +1156,173 @@ def _premise_events_mtime(governance_dir):
         return None
 
 
-def _resolve_row_demand_sources(tasks: list, governance_dir) -> tuple:
+def load_registered_dependency_sources(governance_dir):
+    """Read the intake and runtime inputs independently; retain usable records."""
+    from change_triage import prepare_intake_report_record
+
+    root = Path(governance_dir)
+    directory = root / "change-triage"
+    records, warnings, file_warnings = [], [], []
+    try:
+        paths = sorted(path for path in directory.iterdir() if path.suffix == ".json")
+    except OSError as exc:
+        paths = []
+        warnings.append(f"[WARN] change-triage 依赖来源不可读：{exc}")
+    for path in paths:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(record, dict) or not isinstance(record.get("task_id"), str):
+                raise ValueError("缺少任务标识")
+        except (OSError, ValueError, RecursionError) as exc:
+            warnings.append(f"[WARN] {path.name} 受理记录不可读：{exc}")
+            continue
+        records.append(prepare_intake_report_record(record, file_warnings, filename=path.name))
+    # Match native intake: file diagnostics follow read errors on this collection.
+    warnings.extend(file_warnings)
+
+    path = root / "flow-unit-runtime.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or not isinstance(payload.get("flow_units"), list):
+            raise ValueError("flow_units 必须是数组")
+        units = payload["flow_units"]
+    except (OSError, ValueError, RecursionError) as exc:
+        warnings.append(f"[WARN] {path.name} 依赖来源不可读：{exc}")
+        units = []
+    return records, units, warnings
+
+
+def _registered_dependency_values(payload, key, source, warnings):
+    if key not in payload:
+        return
+    values = payload[key]
+    if not isinstance(values, list):
+        warnings.append(f"[WARN] {source} 的 {key} 不是依赖列表")
+        return
+    valid = [v.strip() for v in values if isinstance(v, str) and v.strip()]
+    if len(valid) != len(values):
+        warnings.append(f"[WARN] {source} 的 {key} 有无法识别的依赖项")
+        if not valid:
+            return
+    return valid
+
+
+def _declared_report_dependencies(task, task_ids, owners):
+    """Preserve whole unit names alongside the existing task and evidence syntax."""
+    declared = task.dependencies
+    cross_refs = task.cross_entity_refs
+    # A named unit may contain a task-shaped substring; resolve the whole
+    # token before the ordinary task/cross-entity text parser sees it.
+    if task.dependency_cell:
+        # An entire list entry can name an as-yet unknown unit. Preserve
+        # prose, historical cross-entity references and empty markers.
+        entries = re.split(r"[,，、;；]+", task.dependency_cell)
+        named_units = set()
+        for entry in entries:
+            name = _strip_markdown(entry)
+            if (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}", name)
+                    and name.lower() not in {"none", "null"}
+                    and not _ID_CELL_RE.fullmatch(name)
+                    and name.split("-", 1)[0] not in _CROSS_ENTITY_PREFIXES):
+                named_units.add(name)
+        cell_parts = re.split(r"([\s,，、;；]+)", task.dependency_cell)
+        aliases = []
+        for index, part in enumerate(cell_parts):
+            name = _strip_markdown(part)
+            # A trailing status hint is descriptive, including on a registered unit.
+            marked = name.removesuffix("\ufe0f")
+            if marked[-1:] in _STATUS_CELL_MARKERS and marked[:-1] in owners:
+                name = marked[:-1]
+            if name not in task_ids and (name in owners or name in named_units):
+                aliases.append(name)
+                cell_parts[index] = ""
+        if aliases:
+            deps, cross_refs = _parse_dependency_cell("".join(cell_parts), task_ids)
+            declared = (*deps, *aliases)
+    return declared, cross_refs
+
+
+def compute_registered_task_report(tasks, records, flow_units, *, archive_completed_ids=(),
+                                   source_warnings=(), collapsed_premises=()):
+    """Analyze declared columns, intake records and units using only supplied data."""
+    warnings = list(source_warnings)
+    task_ids = {task.task_id for task in tasks}
+    archived = frozenset(archive_completed_ids or ())
+    owners = {}
+    unit_edges = {}
+    record_edges = {}
+
+    for record in records:
+        owner = record.get("task_id") if isinstance(record, dict) else None
+        if isinstance(owner, str) and owner in task_ids:
+            values = _registered_dependency_values(record, "depends_on", f"受理记录 {owner}", warnings)
+            if values is not None:
+                record_edges.setdefault(owner, []).extend(values)
+    readable_units = []
+    for unit in flow_units:
+        if not isinstance(unit, dict) or not isinstance(unit.get("flow_unit_id"), str):
+            warnings.append("[WARN] flow-unit-runtime.json 存在无法识别的单元")
+            continue
+        unit_id = unit["flow_unit_id"]
+        owner = unit.get("task_id")
+        owner = owner if isinstance(owner, str) and owner else None
+        if unit_id in owners:
+            warnings.append(f"[WARN] flow-unit-runtime.json 的单元编号重复：{unit_id}")
+            owners[unit_id] = None
+        else:
+            owners[unit_id] = owner
+        if owner in task_ids:
+            readable_units.append((unit_id, owner, unit))
+    aliases = {unit_id: owner for unit_id, owner in owners.items() if owner and unit_id not in task_ids}
+
+    def mapped(ref):
+        return aliases.get(ref, ref)
+
+    for unit_id, owner, unit in readable_units:
+        values = _registered_dependency_values(unit, "dependencies", f"单元 {unit_id}", warnings)
+        if values is None:
+            continue
+        edges = unit_edges.setdefault(owner, [])
+        for ref in values:
+            if ref == unit_id:
+                # This record establishes a unit self-edge even if a different hot task shares its ID.
+                edges.append(owner)
+            else:
+                target = mapped(ref)
+                # Different units of one task only order its own work.
+                if target != owner or owners.get(ref) != owner:
+                    edges.append(target)
+
+    resolved = []
+    missing = 0
+    for task in tasks:
+        owner = task.task_id
+        declared, cross_refs = _declared_report_dependencies(task, task_ids, owners)
+        intake = tuple(dict.fromkeys(map(mapped, record_edges.get(owner, ()))))
+        units = tuple(dict.fromkeys(unit_edges.get(owner, ())))
+        if owner in record_edges and owner in unit_edges and set(intake) != set(units):
+            warnings.append(f"[WARN] {owner} 受理前置 {sorted(intake)} 与单元前置 {sorted(units)} 不一致")
+        if task.dependency_cell is None and owner not in record_edges and owner not in unit_edges:
+            missing += 1
+        edges = tuple(dict.fromkeys((*map(mapped, declared), *intake, *units)))
+        for ref in edges:
+            if ref not in task_ids and ref not in archived:
+                warnings.append(f"[WARN] {owner} 的未知前置 {ref}，按未完成处理")
+        resolved.append(replace(task, dependencies=edges, cross_entity_refs=cross_refs))
+    report = compute_unblocked_tasks(resolved, archive_completed_ids=archived,
+                                     collapsed_premises=collapsed_premises)
+    return replace(report, no_dependency_source=missing, dependency_warnings=tuple(warnings),
+                   dependency_aliases=aliases)
+
+
+def _resolve_row_demand_sources(tasks: list, governance_dir, records) -> tuple:
     """Merge revision-event + triage-record authority into parsed rows.
 
     FEAT-077 / ADR-021 §2.2.2 (3)（R0 修订）: the authority merge (最新修订
     事件 > triage JSON > 行内〔标注〕 > legacy) is a PURE function
     (:func:`resolve_demand_source`); the LOADING is the documented I/O
-    exception owned by this CLI orchestration layer — it lazily calls
-    ``change_triage.load_triage_records`` + ``load_demand_revisions``
+    exception owned by this CLI orchestration layer — it shares the already-read
+    intake records and calls ``change_triage.load_demand_revisions``
     (function-local imports: the compute path stays pure-stdlib with no
     peer coupling; ``change_triage`` imports THIS module, so module-level
     imports would be circular). Degradation: unreadable inputs fail-open
@@ -1171,11 +1335,9 @@ def _resolve_row_demand_sources(tasks: list, governance_dir) -> tuple:
     WARN 提示同步行内，不 FAIL——事件流才是权威，ADR §2.2.1 R0 修订).
     """
     try:
-        from change_triage import load_demand_revisions, load_triage_records
-        records = load_triage_records(governance_dir)
+        from change_triage import load_demand_revisions
         events = load_demand_revisions(governance_dir)
-    except Exception:
-        records = []
+    except (OSError, ValueError):
         events = []
 
     tasks_with_valid_events = set()
@@ -1250,8 +1412,8 @@ def _iter_task_table_rows(plan_tracker_text_or_path, *, on_header=None):
         leading-``**P0**`` rows at live lines 174-176).
       - Headerless window table (FIX-251): a ``|`` row that DIRECTLY follows
         a heading and carries both a bare task ID cell and a status cell
-        enters a headerless task table whose column layout is inferred from
-        the canonical 7-col shape. Prose between the heading and the table
+        enters a headerless task table. Only identity, priority and status
+        can be recognized without a header; dependencies and version are absent. Prose between the heading and the table
         disarms this, so non-task tables (``需求跟踪矩阵`` etc.) are never
         misread.
       - Separator rows and non-table lines are skipped.
@@ -1367,9 +1529,7 @@ def _iter_task_table_rows(plan_tracker_text_or_path, *, on_header=None):
         # table WITHOUT a header row; without this branch its rows never enter
         # ``in_table`` and the window's task IDs stay invisible to dependency
         # analysis (change-triage reported them as unknown-dep, fail-closed).
-        # The column layout is inferred from the canonical 优先级|ID|依赖|目标版本|
-        # 状态 shape — the row parser is ID-anchored, so no header index map is
-        # needed.
+        # No dependency or version column is declared in a headerless window.
         if (not in_table and after_heading
                 and _is_headerless_task_row(cells)):
             in_table = True
@@ -1664,9 +1824,8 @@ class TaskTableScan:
 def _named_header_columns(header_cells: list) -> dict:
     """``{canonical header name: 0-based cell index}`` for every column.
 
-    The generic by-name view of a header row (the dependency parser's
-    semantic map, :func:`_build_column_index`, stays the canonical-name
-    view). Cells are compared after :func:`_strip_paired_markdown`; the alias
+    The generic by-name view of a header row (the dependency parser uses
+    this same map for its supported semantic keys). Cells are compared after :func:`_strip_paired_markdown`; the alias
     table (R1) maps ``Owner (DRI)`` to 负责人 and ``任务ID`` to ID. First
     occurrence wins, mirroring the semantic map.
     """
@@ -1896,21 +2055,9 @@ def _build_column_index(header_cells: list) -> dict:
     闭环路径, 负责人, 审查人, ...) are irrelevant to dependency analysis and
     ignored.
     """
-    idx = {}
-    for i, cell in enumerate(header_cells):
-        # Strip markdown emphasis just in case.
-        clean = _strip_markdown(cell)
-        if clean in ("ID", "任务ID") and "id" not in idx:
-            idx["id"] = i
-        elif clean == "优先级" and "priority" not in idx:
-            idx["priority"] = i
-        elif clean == "依赖" and "deps" not in idx:
-            idx["deps"] = i
-        elif clean == "目标版本" and "version" not in idx:
-            idx["version"] = i
-        elif clean == "状态" and "status" not in idx:
-            idx["status"] = i
-    return idx
+    columns = _named_header_columns(header_cells)
+    keys = {"优先级": "priority", "ID": "id", "依赖": "deps", "目标版本": "version", "状态": "status"}
+    return {keys[name]: index for name, index in columns.items() if name in keys}
 
 
 def _scan_demand_source(cells: list) -> str:
@@ -1998,6 +2145,7 @@ def _parse_id_first_task_row(cells: list, col_index: dict,
         cross_entity_refs=cross_entity,
         target_version=target_version,
         demand_source=_scan_demand_source(cells),
+        dependency_cell=_cell_at("deps") if "deps" in col_index else None,
     )
 
 
@@ -2008,29 +2156,10 @@ def _parse_task_row(cells: list, col_index: dict, header_width: int = 0,
     Returns None for rows that do not yield a valid task ID (e.g. stray
     non-table lines that slipped through, or rows where no cell is a bare ID).
 
-    **Robustness strategy — ID-anchored parsing.** The live plan-tracker has
-    two kinds of malformed rows that break naive header-index parsing:
-
-      1. Rows whose 闭环路径 (closure-path) cell contains unescaped ``|``
-         (e.g. ``| RISK-`` 行 inside FIX-176's prose). These over-split: a
-         7-column row yields 8+ cells, so a fixed ``cells[6]`` status index
-         lands inside the prose.
-      2. Rows with a duplicated leading priority cell (``| **P0** | **P0** |
-         FIX-222 | ... |`` — live lines 174-176). These shift every header
-         index by +1 and add a trailing empty cell.
-
-    Both are handled by anchoring on the **ID cell** (the first cell matching
-    ``^[A-Z]+-\\d+$``) and reading the other fields by RELATIVE offset from
-    that anchor — which is invariant to a duplicated leading cell — and by
-    reading the status from the LAST non-empty cell — which is invariant to
-    prose pipes in the middle. Specifically, with the ID at index ``k``:
-
-      - priority: cell at ``k-1`` (the cell immediately before the ID; this is
-        the ``**P0**`` cell in both the normal and duplicated-priority layouts)
-      - dependencies: cell at ``k+2`` (skip the 事项 description at ``k+1``)
-      - target version: cell at ``k+3``
-      - status: the last NON-empty cell (a trailing ``| |`` yields an empty
-        tail cell on the duplicated-priority rows; skipping empties fixes that)
+    Locate the task ID and priority, including duplicated leading priority cells.
+    Read dependencies and target version from declared header columns only.
+    Without a header those fields stay empty. Status uses the shared accessor
+    that tolerates extra pipes in closure prose and malformed row widths.
     """
     # Locate the ID cell index (first bare-ID cell). This anchor is invariant
     # to a duplicated leading priority cell.
@@ -2070,18 +2199,17 @@ def _parse_task_row(cells: list, col_index: dict, header_width: int = 0,
                 priority = _parse_priority(c)
                 break
 
-    # Dependencies: ID+2 (skip the 事项 description at ID+1). The dependency
-    # cell is pipe-free in practice (it uses commas), so a single cell holds
-    # the whole dependency list.
-    deps_cell = ""
-    if id_idx + 2 < n:
-        deps_cell = cells[id_idx + 2]
-    task_family, cross_entity = _parse_dependency_cell(deps_cell, known_task_ids)
+    # Read only named columns. A duplicated leading priority shifts every
+    # column together; an extra pipe later in a prose cell does not.
+    def declared_cell(name):
+        if name not in col_index:
+            return None
+        index = col_index[name] + id_idx - col_index["id"]
+        return cells[index] if 0 <= index < n else ""
 
-    # Target version: ID+3.
-    target_version = ""
-    if id_idx + 3 < n:
-        target_version = _strip_markdown(cells[id_idx + 3])
+    dependency_cell = declared_cell("deps")
+    task_family, cross_entity = _parse_dependency_cell(dependency_cell or "", known_task_ids)
+    target_version = _strip_markdown(declared_cell("version") or "")
 
     # Status: the single parse source's status column — the header-declared
     # 状态 column when the row width equals the header width (empty counts),
@@ -2103,6 +2231,7 @@ def _parse_task_row(cells: list, col_index: dict, header_width: int = 0,
         cross_entity_refs=cross_entity,
         target_version=target_version,
         demand_source=demand_source,
+        dependency_cell=dependency_cell,
     )
 
 
@@ -2662,7 +2791,7 @@ def compute_unblocked_tasks(tasks: list, archive_completed_ids=None,
     Returns:
         A :class:`PriorityReport`.
     """
-    status_map: dict = {t.task_id: t.is_completed() for t in tasks}
+    status_map: dict = {t.task_id: task_row_is_completed(t.status) for t in tasks}
     graph: dict = {t.task_id: tuple(t.dependencies) for t in tasks}
     cycles = _detect_cycles(graph)
     # FIX-341: second resolution layer for hot-miss dependency IDs. An empty
@@ -2675,7 +2804,7 @@ def compute_unblocked_tasks(tasks: list, archive_completed_ids=None,
     non_executable: list = []
 
     for t in tasks:
-        if t.is_completed():
+        if task_row_is_completed(t.status):
             completed.append(t)
             continue
         # Not completed: check task-family dependencies.
@@ -2823,6 +2952,10 @@ def format_report(report: PriorityReport) -> str:
         dist_line += (f" conflict:{len(report.demand_source_conflicts)}"
                       "（行内标注与 triage 记录矛盾——见下方披露横幅）")
     lines.append(dist_line)
+    if report.no_dependency_source is not None:
+        lines.append("依赖只含已登记的前置，出处叙述里的提及不算。"
+                     f"按已读取资料，没有结构化来源的任务行：{report.no_dependency_source}。")
+        lines.extend(report.dependency_warnings)
     lines.append("")
 
     # FIX-463: collapsed decision premises — a decision whose declared
@@ -3273,7 +3406,13 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
     needs_live_report = (bool(evidence_task) and not duplicate_reco) or strict
     state = None if (force or needs_live_report) else read_last_run_state(
         governance_dir)
-    reuse = should_reuse_cached_analysis(state, today, tracker_mtime)
+    triage_mtime = _triage_records_mtime(governance_dir)
+    try:
+        runtime_mtime = (Path(governance_dir) / "flow-unit-runtime.json").stat().st_mtime_ns
+    except OSError:
+        runtime_mtime = None
+    reuse = (should_reuse_cached_analysis(state, today, tracker_mtime)
+             and "runtime_mtime_ns" in state and state["runtime_mtime_ns"] == runtime_mtime)
     # FIX-341 cache guard: the report is a pure function of the plan-tracker
     # text AND the archive index, so a cached analysis written before an
     # index change must not be reused. Old caches (no recorded index mtime)
@@ -3290,7 +3429,7 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
         # exists — one extra full run, never a stale report (FIX-341
         # upgrade pattern).
         reuse = (state.get("triage_records_mtime")
-                 == _triage_records_mtime(governance_dir))
+                 == triage_mtime)
     if reuse:
         # FIX-463: the report is also a function of the premise events —
         # a cache written before a count/review event landed must not be
@@ -3310,9 +3449,10 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
             print(warning)
     else:
         try:
+            records, units, source_warnings = load_registered_dependency_sources(governance_dir)
             resolved_tasks, revision_lag_warnings = (
                 _resolve_row_demand_sources(
-                    parse_task_dependencies(tracker_text), governance_dir))
+                    parse_task_dependencies(tracker_text), governance_dir, records))
             # FIX-463: collapsed-premise verdict, injected as DATA (the
             # purity contract holds — files are read here, the analysis
             # functions stay pure). Lazy import: premise_tracker is not on
@@ -3336,8 +3476,8 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
                         for dec_id in _status["collapsed"]
                         if (detail := _status["detail"].get(dec_id))
                         is not None)
-            report = compute_unblocked_tasks(
-                resolved_tasks,
+            report = compute_registered_task_report(
+                resolved_tasks, records, units, source_warnings=source_warnings,
                 archive_completed_ids=read_archive_index_completed_ids(
                     governance_dir),
                 collapsed_premises=collapsed_premises)
@@ -3351,7 +3491,8 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
         write_last_run_state(governance_dir, {
             "date": today, "plan_tracker_mtime": tracker_mtime,
             "archive_index_mtime": _archive_index_mtime(governance_dir),
-            "triage_records_mtime": _triage_records_mtime(governance_dir),
+            "triage_records_mtime": triage_mtime,
+            "runtime_mtime_ns": runtime_mtime,
             "premise_events_mtime": _premise_events_mtime(governance_dir),
             "revision_lag_warnings": revision_lag_warnings,
             "report_text": report_text})
@@ -3392,6 +3533,8 @@ __all__ = [
     "DEMAND_SOURCE_CONFLICT",
     "parse_task_dependencies",
     "compute_unblocked_tasks",
+    "compute_registered_task_report",
+    "load_registered_dependency_sources",
     "format_report",
     "resolve_demand_source",
     "demand_source_distribution",

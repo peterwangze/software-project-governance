@@ -421,9 +421,23 @@ def _returns_payload(fn):
 
 
 _ROOT_REMEDY = "从用户项目根运行，或传 --project-root <项目根>"
+_MISSING_HOT_FILE_REMEDIES = {
+    LOCKS_FILE_NAME: (
+        "缺少 .governance/agent-locks.json。首次实际派工时由 agent-locks-acquire 创建锁表。"
+        "若此前已有锁记录，请先从可核对的备份恢复。"
+    ),
+    EVIDENCE_FILE_NAME: (
+        "缺少 .governance/evidence-log.md。已有证据记录请先从项目历史或备份恢复。"
+        "首次接入可按 /governance 初始化规程，从 core/templates/evidence-log.md 补齐此文件。"
+    ),
+    DECISION_FILE_NAME: (
+        "缺少 .governance/decision-log.md。已有决策记录请先从项目历史或备份恢复。"
+        "首次接入可按 /governance 初始化规程，从 core/templates/decision-log.md 补齐此文件。"
+    ),
+}
 
 
-def _root_hint(path: Path):
+def _root_hint(path: Path, *, check_missing=False):
     """Root-resolution note for a refusal about a governance hot file.
 
     REL-108 S11a: ``_read_bytes`` and ``_append_context`` receive only the
@@ -449,15 +463,28 @@ def _root_hint(path: Path):
             detail += "；当前目录是插件目录，不是项目根"
     except Exception:  # noqa: BLE001 — the hint never breaks the refusal
         pass
-    detail += f"；补救：{_ROOT_REMEDY}"
+    remedy = _ROOT_REMEDY
+    if check_missing and path.name in _MISSING_HOT_FILE_REMEDIES:
+        # An existing entry may be unreadable or a link with no usable target.
+        # Only an absent directory entry in an existing governance directory
+        # needs recovery or initialization instructions.
+        try:
+            if path.parent.is_dir():
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    remedy = _MISSING_HOT_FILE_REMEDIES[path.name]
+        except OSError:
+            pass
+    detail += f"；补救：{remedy}"
     return {
         "detail": detail,
         "details": {"root": root, "root_source": root_source},
-        "remedy": _ROOT_REMEDY,
+        "remedy": remedy,
     }
 
 
-def _apply_root_hint(payload, path):
+def _apply_root_hint(payload, path, *, check_missing=False):
     """Attach the root-resolution hint to a refusal payload, best effort.
 
     REL-108 S11a CR0-01/CR0-02: the hint must never break the refusal it
@@ -466,7 +493,7 @@ def _apply_root_hint(payload, path):
     back unchanged: no ``details``, no ``remedy``, the old ``detail``.
     """
     try:
-        hint = _root_hint(path)
+        hint = _root_hint(path, check_missing=check_missing)
     except Exception:  # noqa: BLE001 — the hint never breaks the refusal
         hint = None
     if hint is None:
@@ -485,7 +512,7 @@ def _read_bytes(path: Path) -> bytes:
             "code": "manual_intervention",
             "detail": f"cannot read {path}: {exc}",
         }
-        payload = _apply_root_hint(payload, path)
+        payload = _apply_root_hint(payload, path, check_missing=isinstance(exc, FileNotFoundError))
         _refuse(payload)
 
 
@@ -808,7 +835,7 @@ def _append_context(governance_dir, repo_root, file_name):
             "detail": f"{target} does not exist — governance hot files are "
                       f"created by governance init, never by an append",
         }
-        payload = _apply_root_hint(payload, target)
+        payload = _apply_root_hint(payload, target, check_missing=True)
         _refuse(payload)
     root = Path(repo_root) if repo_root is not None else Path.cwd()
     return governance_dir, target, root

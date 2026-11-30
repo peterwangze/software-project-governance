@@ -257,3 +257,29 @@ python "<插件安装根>/skills/software-project-governance/infra/verify_workfl
 - 对已带锚且后缀没有错位的 `committed` 行，手改非状态格后，这条记录没有一条写入器命令能一步重盖。在隔离样例中，保留 `committed` 状态词，先手动撤去末尾锚，再执行 `task-row-update --task <任务号> --anchor --basis "<恢复依据>"`。撤锚的来由应记入证据行或决定记录。
 - 补锚须满足 K2 规则二。有同票单元时，至少一个须有可复验的认证出口，所有已开工单元均须通过出口及其前置、子单元核验。只有状态为 `dormant` 且没有门历史的单元可略过自身尚未满足的准入依赖，其子单元仍须核验。没有同票单元时，须有归档读取器证明该票已经完成。
 - 两个开启 `task_status` BLOCK 的临时项目实测中，认证齐全的一例补锚退出 0，收据从一条增至两条。新操作号与行锚一致，新摘要覆盖整行，守卫复跑退出 0，原违规为 `consumed`。另一例在同票已有认证出口后又启动一个尚未认证的活跃单元，补锚退出 3，返回 `cross_record_violation`。从手动撤锚后到写入器拒绝返回，任务表和收据文件逐字节相同，收据仍为一条。守卫复跑退出 1，原违规因撤锚转为 `superseded`，同票新增的无锚违规仍为 `open`。
+
+## 缺失治理文件的恢复指引（FIX-614）
+
+### 范围
+
+当项目的 `.governance` 目录存在，而且指定热文件的目录项确实缺失时，`locks-release`、`evidence-append`、`decision-append` 分别说明缺少哪个文件和如何恢复。
+
+### 行为
+
+拒绝结果的 `remedy` 和 `detail` 末尾显示同一句补救说明。退出码仍为 `2`，`code` 仍为 `manual_intervention`，`disposition` 仍为 `manual`。根归因由 `details.root` 和 `details.root_source` 给出。
+
+### 操作者复验
+
+先查看 `details.root`，确认这是要操作的项目。已有治理记录时，先从可核对的项目历史或备份恢复原件，再重试原操作。首次建立文件时按下表处理。
+
+| 缺失文件 | 首次建立途径 |
+|---|---|
+| `.governance/agent-locks.json` | 治理目录存在且目标预检通过后，由首次实际派工的 `agent-locks-acquire` 创建锁表。 |
+| `.governance/evidence-log.md` | 按 `/governance` 初始化规程，从 `<plugin_home>/core/templates/evidence-log.md` 补齐。 |
+| `.governance/decision-log.md` | Markdown 为决策权威时，按同一规程从 `<plugin_home>/core/templates/decision-log.md` 补齐。 |
+
+在单独的临时项目中保留 `.governance` 目录，分别在缺少这三个文件时运行对应命令，核对 `remedy` 与 `detail` 末尾。按表完成首次建立后，实际派工的锁可用 `locks-release` 释放，两个 Markdown 台账可以用各自的追加命令带 `--dry-run` 验证。
+
+### 边界
+
+治理目录缺失时仍提示从用户项目根运行，或使用 `--project-root <项目根>`。目录项已经存在但不可用时，按原拒绝说明检查并恢复原目录项。`JSON_ACTIVE` 项目以 JSON 决策记录为权威，按既有途径恢复权威记录及其 Markdown 投影。Markdown 投影缺失时，`decision-append` 仍使用有效的 JSON 权威记录。

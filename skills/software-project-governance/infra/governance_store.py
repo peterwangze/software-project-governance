@@ -128,6 +128,7 @@ Zero injection surface: subprocess use is one argv-list ``git rev-parse
 commands.  Cells containing a raw ``|`` or a newline are REFUSED (they
 would change the column shape); the refusal message documents the two
 safe spellings (inline-code span, full-width ｜).
+New cells, their structured facts, lock reasons and added lock paths reject forbidden governance characters.
 """
 
 from __future__ import annotations
@@ -191,6 +192,16 @@ __all__ = [
     "locks_release",
     "main",
 ]
+
+
+def __getattr__(name):
+    """Keep explicit scanner imports compatible without loading them at startup."""
+    if name in ("FORBIDDEN_CHARACTERS", "find_forbidden_characters"):
+        import ledger_identifiers
+
+        return getattr(ledger_identifiers, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # ── constants ────────────────────────────────────────────────────────────────
 
@@ -884,14 +895,122 @@ def _validate_row_shape(row_text, *, expected_columns, mandatory):
     return cells
 
 
+def _refuse_forbidden_characters(where, value):
+    """Report up to twenty examples, retaining the full count for this source."""
+    from ledger_identifiers import FORBIDDEN_CHARACTERS, find_forbidden_characters
+
+    def strings(location, obj):
+        if isinstance(obj, str):
+            yield location, obj
+        elif isinstance(obj, list):
+            for index, item in enumerate(obj):
+                yield from strings(f"{location}[{index}]", item)
+        elif isinstance(obj, dict):
+            # Number fields so an unsafe key cannot reach the diagnostic path.
+            for index, (key, item) in enumerate(obj.items()):
+                field = f"{location}[{index}]"
+                yield from strings(field, key)
+                yield from strings(field, item)
+
+    count = 0
+    occurrences = []
+    for location, text in strings(where, value):
+        for match in find_forbidden_characters(text):
+            count += 1
+            if count > 20:
+                continue
+            pos = match.start()
+            cp = ord(match.group())
+            if count == 1:
+                if cp == 0xFEFF:
+                    cause = "byte_order_mark"
+                elif 0x202A <= cp <= 0x202E or 0x2066 <= cp <= 0x2069:
+                    cause = "bidi"
+                elif cp in (0x2028, 0x2029):
+                    cause = "line_separator"
+                else:
+                    cause = "control"
+            context = text[max(0, pos - 8):pos + 9]
+            occurrences.append({
+                "where": location,
+                "line": 1 + text.count("\n", 0, pos),
+                "col": pos - text.rfind("\n", 0, pos),
+                "codepoint": f"U+{cp:04X}",
+                "context": "".join(f"U+{ord(c):04X}" if ord(c) in FORBIDDEN_CHARACTERS else c
+                                   for c in context),
+            })
+    if count:
+        _refuse({"error": True, "code": "control_character", "disposition": "validation",
+                 "detail": f"{where} contains forbidden governance characters",
+                 "remedy": "路径用正斜杠；不要在内容里放转义序列",
+                 "details": {"cause_key": cause, "occurrence_count": count, "occurrences": occurrences}})
+
+
 def _cells_no_newline(where, cells):
+    _validate_input_cells(where, cells, cells)
+
+
+def _validate_input_cells(where, cells, raw_cells):
     for index, cell in enumerate(cells):
-        if "\n" in cell or "\r" in cell:
+        if "\n" in cell or "\r" in raw_cells[index]:
             _refuse({
                 "code": "schema_violation",
                 "detail": f"{where}[{index}]: newline in cell — a row is a "
                           f"single line; reword the payload",
             })
+    _refuse_forbidden_characters(where, raw_cells)
+    for index, cell in enumerate(raw_cells):
+        while cell:
+            span, decoded, _ = read_structured_fact(cell)
+            if span is None:
+                break
+            if decoded is not None:
+                _refuse_forbidden_characters(f"{where}[{index}].json", decoded)
+                cell = cell[span.stop:]
+            elif cell.startswith("{", span.start):
+                # A malformed object spans the entire remainder. Look past its opening brace.
+                cell = cell[span.start + 1:]
+            else:
+                break
+
+
+def _read_append_base(target, op_id, expected_revision, *, json_store=False):
+    original = _read_bytes(target)
+    if not original.strip():
+        if json_store:
+            detail = (f"{target} is empty — not a valid JSON store; refuse to append "
+                      "(create it via the migration activation first)")
+        else:
+            detail = (f"{target} is empty — not a valid governance hot file; refuse to append "
+                      "(create it via governance init first)")
+        _refuse({"code": "schema_violation", "detail": detail})
+    if expected_revision is not None and expected_revision != len(original):
+        _refuse(_error_result(
+            op_id, "revision_conflict",
+            f"expected revision {expected_revision} != observed "
+            f"{len(original)} — re-read the target and re-judge",
+            observed_revision=len(original)))
+    return original
+
+
+def _validate_before_append(target, op_id, expected_revision, prepare_cells, *, dry_run=False, json_store=False):
+    """Keep target errors ahead of input refusals without acquiring a writer lock."""
+    try:
+        return prepare_cells()
+    except StoreError as exc:
+        rejection = exc
+    # A target failure must keep its original exception chain as well as its code.
+    if dry_run:
+        _decode_utf8(target, _read_bytes(target))
+    else:
+        original = _read_append_base(target, op_id, expected_revision, json_store=json_store)
+        if json_store:
+            from decision_repository import load_json_store
+
+            load_json_store(target)
+        else:
+            _decode_utf8(target, original)
+    raise rejection
 
 
 def _post_write_append_check(target, original, row_text, op_id, marker,
@@ -1212,20 +1331,31 @@ def _evidence_artifacts(artifacts, refs):
     return refs_cell
 
 
-def _build_evidence_row(*, evd_id, task_id, evd_type, description, basis,
-                        artifacts, actor, date_str, gate, conclusion, refs,
-                        op_id):
+def _evidence_cells(*, evd_id, task_id, evd_type, description, basis,
+                    artifacts, actor, date_str, gate, conclusion, refs, op_id):
     marker = (f"（机器写入：governance-store evidence-append {op_id}；"
               f"schema v{SCHEMA_VERSION}）")
     basis_cell = f"事实依据：{basis} {marker}".strip()
     refs_cell = _evidence_artifacts(artifacts, refs)
-    cells = [evd_id, task_id, evd_type, description, basis_cell, refs_cell,
-             actor, date_str, gate, conclusion]
-    _cells_no_newline("evidence cell", cells)
+    return [evd_id, task_id, evd_type, description, basis_cell, refs_cell,
+            actor, date_str, gate, conclusion]
+
+
+def _render_evidence_row(cells):
     row_text = _render_row(cells)
     _validate_row_shape(row_text, expected_columns=EVIDENCE_COLUMNS,
                         mandatory=EVIDENCE_COLUMNS)
-    return row_text, cells
+    return row_text
+
+
+def _build_evidence_row(*, evd_id, task_id, evd_type, description, basis,
+                        artifacts, actor, date_str, gate, conclusion, refs,
+                        op_id):
+    cells = _evidence_cells(evd_id=evd_id, task_id=task_id, evd_type=evd_type, description=description,
+                            basis=basis, artifacts=artifacts, actor=actor, date_str=date_str, gate=gate,
+                            conclusion=conclusion, refs=refs, op_id=op_id)
+    _cells_no_newline("evidence cell", cells)
+    return _render_evidence_row(cells), cells
 
 
 def _validate_evidence_content(cells):
@@ -1331,28 +1461,35 @@ def _validate_user_impact_passage(description):
         })
 
 
-def _review_evidence(description, basis, root, task_id, review_records, review_base, review_commit,
-                     fingerprint):
-    from review_record import derive_review_facts
-
-    cells = [description, basis]
+def _locate_review_object(description, basis):
+    """Return the replaceable commands object or the strict input error for a new receipt."""
     inputs = []
-    for index, cell in enumerate(cells):
+    for index, cell in enumerate((description, basis)):
         span, supplied, error = read_structured_fact(cell)
         if span is None:
             continue
         if error:
-            _refuse({"code": "schema_violation", "detail": error})
+            return None, error
         if read_structured_fact(cell[span.stop:])[0] is not None:
-            _refuse({"code": "schema_violation", "detail": "multiple 结构化事实 fields are ambiguous"})
+            return None, "multiple 结构化事实 fields are ambiguous"
         inputs.append((index, span, supplied))
     if len(inputs) != 1:
-        _refuse({"code": "schema_violation",
-                 "detail": "--review-record requires one 结构化事实 JSON object containing commands"})
+        return None, "--review-record requires one 结构化事实 JSON object containing commands"
     index, span, supplied = inputs[0]
     if not isinstance(supplied, dict) or set(supplied) != {"commands"}:
-        _refuse({"code": "schema_violation", "detail": "only commands may be supplied with --review-record; "
-                 "the review and Git facts come from the referenced records"})
+        return None, ("only commands may be supplied with --review-record; "
+                      "the review and Git facts come from the referenced records")
+    return (index, span, supplied), None
+
+
+def _review_evidence(description, basis, root, task_id, review_records, review_base, review_commit,
+                     fingerprint, review_object):
+    from review_record import derive_review_facts
+
+    match, error = review_object
+    if error:
+        _refuse({"code": "schema_violation", "detail": error})
+    index, span, supplied = match
     try:
         facts = derive_review_facts(root, task_id, review_records, base=review_base, commit=review_commit)
     except (ValueError, OSError) as exc:
@@ -1364,6 +1501,7 @@ def _review_evidence(description, basis, root, task_id, review_records, review_b
     encoded = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
     # Keep arbitrary Git paths and shell commands inside a single Markdown cell.
     encoded = encoded.replace("|", r"\u007c").replace("`", r"\u0060")
+    cells = [description, basis]
     cells[index] = cells[index][:span.start] + encoded + cells[index][span.stop:]
     return cells
 
@@ -1450,22 +1588,44 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
         already_written = (not dry_run and operation_id and
                            (op_id in _load_ledger(governance_dir)["operations"]
                             or marker.encode() in _read_bytes(target)))
+        review_object = _locate_review_object(description, basis)
         if not already_written:
             description, basis = _review_evidence(description, basis, governance_dir.parent,
                                                   task_id, review_records, review_base,
-                                                  review_commit, fingerprint)
+                                                  review_commit, fingerprint, review_object)
             _validate_declared_evidence(description, basis)
     elif requires_impact_evidence(task_id, evd_type, _evidence_artifacts(artifacts, checked_refs)):
         _validate_declared_evidence(description, basis)
 
+    def input_cells(description, basis):
+        return _evidence_cells(evd_id="", task_id=task_id, evd_type=evd_type, description=description,
+                               basis=basis, artifacts=artifacts, actor=actor, date_str=date_str,
+                               gate=gate, conclusion=conclusion, refs=checked_refs, op_id=op_id)
+
+    def prepare_cells():
+        if review_records:
+            source = [request["description"], request["basis"]]
+            raw_cells = input_cells(*source)
+            layout_cells = raw_cells
+            match, _ = review_object
+            if match is not None:
+                index, span, _ = match
+                # Only JSON formatting inside this exact replacement span disappears from the row.
+                text = source[index]
+                source[index] = text[:span.start] + "{}" + text[span.stop:]
+                layout_cells = input_cells(*source)
+            _validate_input_cells("evidence cell", layout_cells, raw_cells)
+            if already_written:
+                return None  # Only replay or fingerprint-checked recovery is possible under the lock.
+        cells = input_cells(description, basis)
+        _cells_no_newline("evidence cell", cells)
+        return cells
+
+    cells = _validate_before_append(target, op_id, expected_revision, prepare_cells, dry_run=dry_run)
+
     def build(text):
-        row, _cells = _build_evidence_row(
-            evd_id=_next_row_id(governance_dir, text, EVD_ROW_PREFIX),
-            task_id=task_id,
-            evd_type=evd_type, description=description, basis=basis,
-            artifacts=artifacts, actor=actor, date_str=date_str, gate=gate,
-            conclusion=conclusion, refs=checked_refs, op_id=op_id)
-        return row
+        cells[0] = _next_row_id(governance_dir, text, EVD_ROW_PREFIX)
+        return _render_evidence_row(cells)
 
     if dry_run:
         return _dry_run_append(
@@ -1474,25 +1634,7 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
             fingerprint=fingerprint, checked_refs=checked_refs)
 
     with _TargetLock(target, timeout_seconds):
-        original = _read_bytes(target)
-        if not original.strip():
-            # An empty hot file is a degenerate world (the init template
-            # carries a header): refuse at entry — an empty world also
-            # cannot back the CAS observed-revision channel (observed 0
-            # violates the positive-int invariant).
-            _refuse({
-                "code": "schema_violation",
-                "detail": f"{target} is empty — not a valid governance hot "
-                          f"file; refuse to append (create it via "
-                          f"governance init first)",
-            })
-        if expected_revision is not None \
-                and expected_revision != len(original):
-            _refuse(_error_result(
-                op_id, "revision_conflict",
-                f"expected revision {expected_revision} != observed "
-                f"{len(original)} — re-read the target and re-judge",
-                observed_revision=len(original)))
+        original = _read_append_base(target, op_id, expected_revision)
         text = _decode_utf8(target, original)
         ledger = _load_ledger(governance_dir)
         existing = ledger["operations"].get(op_id)
@@ -1513,14 +1655,15 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
         if marker in text:
             stored_line = next(line for line in text.splitlines() if marker in line)
             stored_cells = _split_row(stored_line)
+            saved = None
             if len(stored_cells) == EVIDENCE_COLUMNS:
                 _, facts, _ = structured_fact_result(stored_cells[3], stored_cells[4], machine_attested=True)
                 saved_review = facts.get("review") if isinstance(facts, dict) else None
                 saved = saved_review.get("input_fingerprint") if isinstance(saved_review, dict) else None
-                if (review_records or saved) and saved != fingerprint:
-                    _refuse(_error_result(op_id, "operation_id_conflict",
-                                          "persisted review evidence belongs to a different request",
-                                          observed_revision=len(original)))
+            if (review_records or saved) and saved != fingerprint:
+                _refuse(_error_result(op_id, "operation_id_conflict",
+                                      "persisted review evidence belongs to a different request",
+                                      observed_revision=len(original)))
             _recover_append(
                 governance_dir, op_id, "evidence-append", task_id,
                 fingerprint, marker, len(original), now)
@@ -1530,12 +1673,13 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
                             "observed_revision": None,
                             "execution": "succeeded", "detail": None}},
                 source="world_recovery")
+        if cells is None:
+            _refuse(_error_result(op_id, "revision_conflict",
+                                  "review evidence disappeared before replay; re-read the target and retry",
+                                  observed_revision=len(original)))
         evd_id = _next_row_id(governance_dir, text, EVD_ROW_PREFIX)
-        row_text, _cells = _build_evidence_row(
-            evd_id=evd_id, task_id=task_id, evd_type=evd_type,
-            description=description, basis=basis, artifacts=artifacts,
-            actor=actor, date_str=date_str, gate=gate, conclusion=conclusion,
-            refs=checked_refs, op_id=op_id)
+        cells[0] = evd_id
+        row_text = _render_evidence_row(cells)
         # FIX-439: the FULL row validator runs BEFORE any byte is written
         # (DoD 1 as written: fully validated before the target is opened for
         # writing). Until this fix the content checks (目标对齐 skeleton,
@@ -1585,8 +1729,8 @@ def _recover_append(governance_dir, op_id, command, task_id, fingerprint,
 # ── decision-append (B-2) ────────────────────────────────────────────────────
 
 
-def _build_decision_row(*, dec_id, date_str, decider, content, basis, op_id,
-                        premise=None):
+def _decision_cells(*, dec_id, date_str, decider, content, basis, op_id,
+                    premise=None):
     marker = (f"（机器写入：governance-store decision-append {op_id}；"
               f"schema v{SCHEMA_VERSION}）")
     # FIX-463: the premise declaration rides INSIDE the machine marker tail
@@ -1597,13 +1741,23 @@ def _build_decision_row(*, dec_id, date_str, decider, content, basis, op_id,
                   f"schema v{SCHEMA_VERSION}；"
                   f"premise={{observable:{premise['observable']},"
                   f"threshold:{premise['threshold']}}}）")
-    basis_cell = f"{basis} {marker}".strip() if basis else marker
-    cells = [dec_id, date_str, decider, content, basis_cell]
-    _cells_no_newline("decision cell", cells)
+    raw_basis = f"{basis} {marker}" if basis else marker
+    cells = [dec_id, date_str, decider, content, raw_basis.strip()]
+    _validate_input_cells("decision cell", cells, [*cells[:-1], raw_basis])
+    return cells
+
+
+def _render_decision_row(cells):
     row_text = _render_row(cells)
     _validate_row_shape(row_text, expected_columns=DEC_COLUMNS,
                         mandatory=DEC_MANDATORY_CELLS)
     return row_text
+
+
+def _build_decision_row(*, dec_id, date_str, decider, content, basis, op_id, premise=None):
+    cells = _decision_cells(dec_id=dec_id, date_str=date_str, decider=decider, content=content,
+                            basis=basis, op_id=op_id, premise=premise)
+    return _render_decision_row(cells)
 
 
 def _decision_row_validator(row_text, op_id):
@@ -1732,12 +1886,15 @@ def decision_append(*, decider, content, basis="", date=None,
     governance_dir, target, _root = _append_context(
         governance_dir, repo_root, DECISION_FILE_NAME)
 
+    def prepare_cells():
+        return _decision_cells(dec_id="", date_str=date_str, decider=decider, content=content,
+                               basis=basis, op_id=op_id, premise=premise)
+
+    cells = _validate_before_append(target, op_id, expected_revision, prepare_cells, dry_run=dry_run)
+
     def build(text):
-        return _build_decision_row(
-            dec_id=_next_row_id(governance_dir, text, DEC_ROW_PREFIX),
-            date_str=date_str,
-            decider=decider, content=content, basis=basis, op_id=op_id,
-            premise=premise)
+        cells[0] = _next_row_id(governance_dir, text, DEC_ROW_PREFIX)
+        return _render_decision_row(cells)
 
     if dry_run:
         return _dry_run_append(
@@ -1756,25 +1913,7 @@ def decision_append(*, decider, content, basis="", date=None,
         # under lock hold the marker cannot move again).
         authority = _revalidate_authority_in_lock(
             governance_dir, authority, timeout_seconds)
-        original = _read_bytes(target)
-        if not original.strip():
-            # An empty hot file is a degenerate world (the init template
-            # carries a header): refuse at entry — an empty world also
-            # cannot back the CAS observed-revision channel (observed 0
-            # violates the positive-int invariant).
-            _refuse({
-                "code": "schema_violation",
-                "detail": f"{target} is empty — not a valid governance hot "
-                          f"file; refuse to append (create it via "
-                          f"governance init first)",
-            })
-        if expected_revision is not None \
-                and expected_revision != len(original):
-            _refuse(_error_result(
-                op_id, "revision_conflict",
-                f"expected revision {expected_revision} != observed "
-                f"{len(original)} — re-read the target and re-judge",
-                observed_revision=len(original)))
+        original = _read_append_base(target, op_id, expected_revision)
         text = _decode_utf8(target, original)
         ledger = _load_ledger(governance_dir)
         existing = ledger["operations"].get(op_id)
@@ -1799,9 +1938,8 @@ def decision_append(*, decider, content, basis="", date=None,
                             "execution": "succeeded", "detail": None}},
                 source="world_recovery")
         dec_id = _next_row_id(governance_dir, text, DEC_ROW_PREFIX)
-        row_text = _build_decision_row(
-            dec_id=dec_id, date_str=date_str, decider=decider,
-            content=content, basis=basis, op_id=op_id, premise=premise)
+        cells[0] = dec_id
+        row_text = _render_decision_row(cells)
         # FIX-439: same pre-write validation order the JSON leg already has
         # (it validates at build time) — a refusal must leave zero bytes
         # persisted on the md leg too, never a written row plus an error.
@@ -1960,6 +2098,12 @@ def _decision_append_json(*, decider, content, basis, date_str,
             "error": False,
         }
 
+    def prepare_cells():
+        return _decision_cells(dec_id="", date_str=date_str, decider=decider, content=content,
+                               basis=basis, op_id=op_id, premise=premise)
+
+    cells = _validate_before_append(json_target, op_id, expected_revision, prepare_cells, json_store=True)
+
     with _TargetLock(json_target, timeout_seconds):
         # ── FEAT-061 / REVIEW-FEAT-061-CODE-R0 P0-F1 (json leg): the same
         # in-lock authority revalidation as the md leg — the entry check
@@ -1967,21 +2111,7 @@ def _decision_append_json(*, decider, content, basis, date_str,
         # scheduling gap before this critical section is entered.
         authority = _revalidate_authority_in_lock(
             governance_dir, authority, timeout_seconds)
-        original = _read_bytes(json_target)
-        if not original.strip():
-            _refuse({
-                "code": "schema_violation",
-                "detail": f"{json_target} is empty — not a valid JSON "
-                          f"store; refuse to append (create it via the "
-                          f"migration activation first)",
-            })
-        if expected_revision is not None \
-                and expected_revision != len(original):
-            _refuse(_error_result(
-                op_id, "revision_conflict",
-                f"expected revision {expected_revision} != observed "
-                f"{len(original)} — re-read the target and re-judge",
-                observed_revision=len(original)))
+        original = _read_append_base(json_target, op_id, expected_revision, json_store=True)
         store = load_json_store(json_target)
         ledger = _load_ledger(governance_dir)
         existing = ledger["operations"].get(op_id)
@@ -2013,9 +2143,8 @@ def _decision_append_json(*, decider, content, basis, date_str,
         archive_numbers = _scan_archive_ids(governance_dir, DEC_ROW_PREFIX)
         dec_id = next_decision_id(store["records"],
                                   archive_numbers=archive_numbers)
-        row_text = _build_decision_row(
-            dec_id=dec_id, date_str=date_str, decider=decider,
-            content=content, basis=basis, op_id=op_id, premise=premise)
+        cells[0] = dec_id
+        row_text = _render_decision_row(cells)
         _decision_row_validator(row_text, op_id)
         cells = _split_row(row_text)
         new_record = {
@@ -2402,6 +2531,7 @@ def locks_extend(*, task_id, files, ttl_seconds=None, extend_by=None,
     SCHEMA_WINDOW.require_supported("locks_extend", SCHEMA_VERSION)
     task_id = _locks_common(task_id)
     _require_text("--reason", reason)
+    _refuse_forbidden_characters("--reason", reason)
     _locks_ttl_args(ttl_seconds, extend_by, required=True)
     lock_files = sorted({_normalize_path(f) for f in (files or []) if f})
     if not lock_files:
@@ -2472,6 +2602,7 @@ def locks_amend(*, task_id, add_file=None, expected_new=False,
     SCHEMA_WINDOW.require_supported("locks_amend", SCHEMA_VERSION)
     task_id = _locks_common(task_id)
     _require_text("--reason", reason)
+    _refuse_forbidden_characters("--reason", reason)
     if not add_file and ttl_seconds is None and extend_by is None:
         _refuse({
             "code": "schema_violation",
@@ -2486,7 +2617,9 @@ def locks_amend(*, task_id, add_file=None, expected_new=False,
         })
     governance_dir = Path(governance_dir)
     root = Path(repo_root) if repo_root is not None else Path.cwd()
-    normalized_add = _normalize_path(add_file) if add_file else None
+    raw_add = str(add_file) if add_file else ""
+    _refuse_forbidden_characters("--add-file", raw_add)
+    normalized_add = _normalize_path(raw_add) if raw_add else None
     if normalized_add and not expected_new \
             and not (root / normalized_add).is_file():
         _refuse({

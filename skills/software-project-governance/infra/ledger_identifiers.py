@@ -201,49 +201,51 @@ def _print_sequential_id_check(si_result):
     return issue_count
 
 
+# Existing reports group these separators by character, then by position.
+_LEGACY_SEPARATORS = (
+    ("U+000B", "\x0b"), ("U+000C", "\x0c"), ("U+001C", "\x1c"), ("U+001D", "\x1d"),
+    ("U+001E", "\x1e"), ("U+0085", "\x85"), ("U+2028", "\u2028"), ("U+2029", "\u2029"),
+)
+_LEGACY_CODEPOINTS = frozenset(ord(char) for _, char in _LEGACY_SEPARATORS)
+FORBIDDEN_CHARACTERS = (
+    _LEGACY_CODEPOINTS | (set(range(0x20)) - {9, 10}) | set(range(0x7F, 0xA0))
+    | {0xFEFF} | set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A))
+)
+_FORBIDDEN_PATTERN = re.compile("[" + re.escape("".join(map(chr, sorted(FORBIDDEN_CHARACTERS)))) + "]")
+
+
+def find_forbidden_characters(text):
+    """Yield regex matches in source order, with the character and its unmodified offset."""
+    return _FORBIDDEN_PATTERN.finditer(text)
+
+
+def normalize_governance_text(text):
+    """Normalize raw UTF-8 or decoded ledger text, stripping exactly one file signature."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8-sig")
+    else:
+        text = text.removeprefix("\ufeff")
+    return text.replace("\r\n", "\n")
+
+
 def _scan_unicode_line_separators(*, governance_dir):
-    """FIX-349 ⑥: Unicode line/segment separators in governance hot files.
+    """Report §K3 characters as WARN. The aggregate is non-blocking; standalone validation exits 1.
 
-    EVD-890: a U+000B (VT) inside one evidence-log row silently became a line
-    boundary for splitlines-style consumers (Python ``str.splitlines``,
-    editors, markdown renderers) while the "\\n"-based governance checks saw
-    one long line — the M5.4b false positive. EVD-1063 repaired that single
-    occurrence without a systemic guard; this scan closes the class. It
-    reports every occurrence of the FIX-349 ⑥ separator family (VT, FF,
-    FS/GS/RS, NEL, LS, PS — all honored as line boundaries by splitlines-style
-    consumers) in the hot files that line-based governance checks parse.
-
-    Severity caliber (FIX-350 F-2): the WARN issues emitted here are
-    non-blocking inside the ``check-governance`` aggregation
-    (``structural_issue_is_blocking`` treats WARN as non-blocking), but the
-    standalone ``check-structural-validity`` CLI exits 1 on ANY issue,
-    WARN included — run it only when a fail-closed reading is intended.
-
-    WARN severity (same caliber as ``evidence_col_mismatch``): the
-    characters are a parsing hazard, not a broken schema, and the data fix
-    belongs to the Coordinator's governance write-back, not to this check.
+    Keep the original EVD-890 separator diagnostics first in each file. Report
+    all other forbidden characters in encounter order, using normalized line and column.
     """
     scan_files = (
         "plan-tracker.md", "evidence-log.md", "decision-log.md",
         "risk-log.md", "session-snapshot.md",
-    )
-    separators = (
-        ("U+000B", "\x0b"),    # VT  — vertical tab (EVD-890 incident character)
-        ("U+000C", "\x0c"),    # FF  — form feed (FIX-350 F-1: splitlines boundary)
-        ("U+001C", "\x1c"),    # FS  — file separator
-        ("U+001D", "\x1d"),    # GS  — group separator
-        ("U+001E", "\x1e"),    # RS  — record separator
-        ("U+0085", "\x85"),    # NEL — next line
-        ("U+2028", "\u2028"),  # LS  — line separator
-        ("U+2029", "\u2029"),  # PS  — paragraph separator
     )
     issues = []
     for name in scan_files:
         path = governance_dir / name
         if not path.is_file():
             continue  # 存在才扫 — optional hot files (e.g. session-snapshot)
-        content = path.read_text(encoding="utf-8")
-        for label, char in separators:
+        # Read bytes so universal-newline translation cannot erase an unpaired CR.
+        content = normalize_governance_text(path.read_bytes())
+        for label, char in _LEGACY_SEPARATORS:
             pos = content.find(char)
             while pos != -1:
                 issues.append({
@@ -257,6 +259,19 @@ def _scan_unicode_line_separators(*, governance_dir):
                               f"EVD-890 class)",
                 })
                 pos = content.find(char, pos + 1)
+        for line_no, line in enumerate(content.split("\n"), 1):
+            for match in find_forbidden_characters(line):
+                codepoint = ord(match.group())
+                if codepoint in _LEGACY_CODEPOINTS:
+                    continue
+                issues.append({
+                    "type": "forbidden_character",
+                    "severity": "WARN",
+                    "file": f".governance/{name}",
+                    "line": line_no,
+                    "col": match.start() + 1,
+                    "detail": f"U+{codepoint:04X} forbidden character in governance hot file (§K3)",
+                })
     return issues
 
 

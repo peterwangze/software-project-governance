@@ -179,7 +179,9 @@ from task_priority import _TASK_FAMILY_PREFIXES as _TASK_FAMILY_PREFIXES_SOURCE 
 __all__ = [
     "COMMANDS",
     "DEC_COLUMNS",
+    "DECISION_COLUMN_NAMES",
     "EVIDENCE_COLUMNS",
+    "EVIDENCE_COLUMN_NAMES",
     "LEDGER_FILE_NAME",
     "SCHEMA_VERSION",
     "SCHEMA_WINDOW",
@@ -220,12 +222,15 @@ SCHEMA_WINDOW = SchemaVersionWindow(minimum=1, current=1)
 #: TRIAGE family shape — id | task_ref | type | description | basis |
 #: artifacts | actor | date | gate | conclusion).
 EVIDENCE_COLUMNS = 10
+EVIDENCE_COLUMN_NAMES = ("id", "task_ref", "type", "description", "basis", "artifacts",
+                         "actor", "date", "gate", "conclusion")
 
 #: The live decision-log row shape (DEC-147…DEC-221 hot-file convention):
 #: 编号 | 日期 | 决策人 | 决策内容 | 依据.  The file's 11-column header is a
 #: legacy projection; live hot rows are 5 cells and Check 13/14 do not read
 #: decision rows by position — this writer follows the live shape.
 DEC_COLUMNS = 5
+DECISION_COLUMN_NAMES = ("编号", "日期", "决策人", "决策内容", "依据")
 
 #: Mandatory non-empty decision cells: 编号 / 日期 / 决策人 / 决策内容.
 DEC_MANDATORY_CELLS = 4
@@ -568,10 +573,25 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-def _ledger_scan(line):
-    from governance_readers import scan_ledger_row
+def _ledger_scan(line, *, expected_columns=None, ledger=None, source_cells=None):
+    import governance_readers as readers
 
-    return scan_ledger_row(line)
+    scan = readers.scan_ledger_row(line)
+    if expected_columns is not None and (len(scan.code_span_cells) != expected_columns or not scan.consistent):
+        names = {"evidence": EVIDENCE_COLUMN_NAMES, "decision": DECISION_COLUMN_NAMES}.get(ledger)
+        facts = readers.describe_row_disagreement(scan, column_names=names, expected_columns=expected_columns)
+        tail_site = None
+        earlier_fold = False
+        if facts["category"] == "readback_to_border":
+            # Earlier folded pipes may have closed, even when their openers
+            # occupy every slot in the bounded list of diagnostic sites.
+            tail = scan.unclosed[0]
+            tail_site = readers._cell_location(scan, tail, names)
+            earlier_fold = any(e.kind == "readback_swallows" and e.offset < tail for e in scan.events)
+        if source_cells is not None:
+            _locate_writer_separators(scan, facts, source_cells, names, readers._cell_location, tail_site)
+        _refuse_row_shape(facts, ledger, tail_site=tail_site, earlier_fold=earlier_fold)
+    return scan
 
 
 def _split_row(line: str):
@@ -881,7 +901,110 @@ def _next_row_id(governance_dir: Path, text: str, prefix: str):
     return candidate
 
 
-def _validate_row_shape(row_text, *, expected_columns, mandatory):
+def _locate_writer_separators(scan, facts, source_cells, names, locate, tail_site):
+    """Only the renderer knows which separators were inserted between its inputs."""
+    # These ranges match _render_row's leading "| " and middle " | ".
+    start = 2
+    ranges = []
+    for cell in source_cells:
+        end = start + len(cell)
+        ranges.append((start, end))
+        start = end + 3
+    boundaries = {end + 1 for _, end in ranges[:-1]}
+    if facts["category"] == "shared_code_span":
+        # Genuine inline spans may also contain pipes. Only spans swallowing
+        # an actual argument boundary caused distinct inputs to merge.
+        openers = {pipe.code_open for pipe in scan.both_hide if pipe.offset in boundaries}
+        positions = openers | {scan.code_ends[p] for p in openers if p in scan.code_ends}
+        if facts["border_swallowed"]:
+            positions.add(scan.unclosed[0])
+        facts["cells"] = [locate(scan, p, names) for p in sorted(positions)[:8]]
+
+    # The scanner's indices and offsets describe its code-span reading. The
+    # originating writer column may differ after an earlier split or merge.
+    if names:
+        sites = facts["cells"] if tail_site is None else [*facts["cells"], tail_site]
+        for site in sites:
+            start, end = scan.cell_ranges[site["index"] - 1]
+            segment = scan.line[start:end]
+            position = start + len(segment) - len(segment.lstrip()) + site["offset"]
+            for name, (left, right) in zip(names, ranges):
+                if left <= position < right:
+                    site["column"] = name
+                    break
+
+    # A separator seen by both grammars in the middle of an input is a raw
+    # pipe. It belongs to neither parsed cell, so locate it in the original
+    # argument using the same code-point and context rules as the scanner.
+    if len(facts["cells"]) < 8:
+        hidden = {event.offset for event in scan.events if event.kind == "readback_swallows"}
+        original = scan._replace(cell_ranges=ranges, code_span_cells=[cell.strip() for cell in source_cells])
+        for _, position in scan.cell_ranges[:-1]:
+            if position not in boundaries and position not in hidden:
+                facts["cells"].append(locate(original, position, names))
+                if len(facts["cells"]) == 8:
+                    break
+
+
+def _refuse_row_shape(facts, ledger, *, tail_site, earlier_fold):
+    category = facts.pop("category")
+    count, expected = facts["separator_count"], facts["expected_columns"]
+    if count != expected:
+        detail = (f"row has {count} columns, expected {expected} — a raw '|' outside an inline "
+                  f"code span changes the shape; reword, use the full-width ｜, or wrap the segment in backticks")
+    else:
+        detail = f"row has {facts['readback_count']} columns on read-back, expected {expected} — the two readings disagree"
+    if ledger is not None:
+        facts["ledger"] = ledger
+    sites = facts["cells"]
+    where = ""
+    first = tail_site or next(iter(sites), None)
+    if first:
+        column = f"（{first['column']}）" if "column" in first else ""
+        where = f"第 {first['index']} 格{column}偏移 {first['offset']} 的 {first['char']}（{first['codepoint']}）"
+    if category == "both_directions":
+        cause = "两种读法不一致，两个方向各有分隔竖线被当作格内文字"
+        if facts["shorter_view"] == "equal":
+            cause += "，格数相同但文字不同"
+        remedy = "改写带竖线的格，或把竖线改用全角 ｜"
+    elif category == "readback_to_border":
+        cause = f"{where} 落单，读回折格直至行尾"
+        remedy = "补全配对的括号或引号；只把它包进反引号没有用"
+        if earlier_fold:
+            cause = f"先前已闭合的成对区段内有竖线，读回折格；{where} 落单，行尾边框竖线被并入末格"
+            remedy = "把成对区段内的竖线写成全角 ｜；" + remedy
+    elif category == "paired_readback":
+        cause = "两种读法不一致，成对的引号或括号内有竖线"
+        remedy = "把整段包进反引号，或把竖线改用全角 ｜"
+    elif category == "code_span_hides":
+        cause = "两种读法不一致，引号里的反引号使代码跨度吞入分隔竖线"
+        remedy = "去掉或补配这个反引号，或把竖线改用全角 ｜"
+    elif category == "shared_code_span":
+        cause = "反引号的代码跨度把两种读法一起折格"
+        if facts["border_swallowed"]:
+            cause += "，落单的开字符吞入行尾边框竖线"
+        remedy = "把反引号补配在同一格，或改用全角字符"
+    elif category == "swallowed_border":
+        cause = "两种读法不一致，行尾边框竖线被并入末格"
+        remedy = "补全末格的配对，或改用全角字符"
+        if count > expected or any(site["char"] == "|" for site in sites):
+            cause += "，另有裸竖线"
+            remedy += "；把裸竖线改写、写全角 ｜ 或包进反引号"
+    elif category == "extra_columns":
+        cause = f"裸竖线多分出格子：{where}" if where else "多出的分隔符可能是格内裸竖线，单凭行文本无法定位原入参"
+        remedy = "改写裸竖线、写全角 ｜ 或包进反引号"
+    else:
+        cause = "格数少于期望"
+        remedy = "补足缺的格"
+    detail += f": {cause}"
+    if where and where not in cause:
+        detail += f"（{where}）"
+    _refuse({"code": "schema_violation", "detail": detail, "cause": cause,
+             "remedy": remedy, "details": facts})
+
+
+
+def _validate_row_shape(row_text, *, expected_columns, mandatory, ledger=None, source_cells=None):
     """The ONE row validator — used pre-write and post-write (DoD 1/4)."""
     if "\n" in row_text.strip():
         _refuse({
@@ -889,15 +1012,8 @@ def _validate_row_shape(row_text, *, expected_columns, mandatory):
             "detail": "rendered row spans multiple lines — a newline got "
                       "into a cell",
         })
-    cells = _split_row(row_text)
-    if len(cells) != expected_columns:
-        _refuse({
-            "code": "schema_violation",
-            "detail": f"row has {len(cells)} columns, expected "
-                      f"{expected_columns} — a raw '|' outside an inline "
-                      f"code span changes the shape; reword, use the "
-                      f"full-width ｜, or wrap the segment in backticks",
-        })
+    cells = _ledger_scan(row_text, expected_columns=expected_columns, ledger=ledger,
+                         source_cells=source_cells).code_span_cells
     for index in range(mandatory):
         if not cells[index]:
             _refuse({
@@ -1357,7 +1473,7 @@ def _evidence_cells(*, evd_id, task_id, evd_type, description, basis,
 def _render_evidence_row(cells):
     row_text = _render_row(cells)
     _validate_row_shape(row_text, expected_columns=EVIDENCE_COLUMNS,
-                        mandatory=EVIDENCE_COLUMNS)
+                        mandatory=EVIDENCE_COLUMNS, ledger="evidence", source_cells=cells)
     return row_text
 
 
@@ -1527,7 +1643,7 @@ def _validate_declared_evidence(description, basis):
 
 def _evidence_row_validator(row_text, op_id):
     cells = _validate_row_shape(row_text, expected_columns=EVIDENCE_COLUMNS,
-                                mandatory=EVIDENCE_COLUMNS)
+                                mandatory=EVIDENCE_COLUMNS, ledger="evidence")
     _validate_evidence_content(cells)
     if requires_impact_evidence(cells[1], cells[2], cells[5]):
         _validate_declared_evidence(cells[3], cells[4])
@@ -1763,7 +1879,7 @@ def _decision_cells(*, dec_id, date_str, decider, content, basis, op_id,
 def _render_decision_row(cells):
     row_text = _render_row(cells)
     _validate_row_shape(row_text, expected_columns=DEC_COLUMNS,
-                        mandatory=DEC_MANDATORY_CELLS)
+                        mandatory=DEC_MANDATORY_CELLS, ledger="decision", source_cells=cells)
     return row_text
 
 
@@ -1775,7 +1891,7 @@ def _build_decision_row(*, dec_id, date_str, decider, content, basis, op_id, pre
 
 def _decision_row_validator(row_text, op_id):
     cells = _validate_row_shape(row_text, expected_columns=DEC_COLUMNS,
-                                mandatory=DEC_MANDATORY_CELLS)
+                                mandatory=DEC_MANDATORY_CELLS, ledger="decision")
     if not _DATE_RE.match(cells[1]):
         _refuse({
             "code": "schema_violation",

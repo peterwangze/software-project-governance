@@ -325,7 +325,7 @@ def _decision_table_rows(content, split_row):
 
 
 def _decision_table_issues(content, split_row):
-    from governance_store import DEC_COLUMNS, DEC_MANDATORY_CELLS, StoreError, _require_date
+    from governance_store import DEC_COLUMNS, DECISION_COLUMN_NAMES, DEC_MANDATORY_CELLS, StoreError, _require_date
 
     issues = []
     unknown = []
@@ -341,8 +341,7 @@ def _decision_table_issues(content, split_row):
         context = ""
         if len(cells) == DEC_COLUMNS:
             compact = True
-            names = ("编号", "日期", "决策人", "决策内容", "依据")
-            missing = [name for name, value in zip(names, cells[:DEC_MANDATORY_CELLS])
+            missing = [name for name, value in zip(DECISION_COLUMN_NAMES, cells[:DEC_MANDATORY_CELLS])
                        if not value]
             if cells[1]:
                 try:

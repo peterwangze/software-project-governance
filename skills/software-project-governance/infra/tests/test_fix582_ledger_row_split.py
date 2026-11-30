@@ -322,3 +322,222 @@ class LedgerRowSplitTests(unittest.TestCase):
         self.assertEqual(1, len(imports))
         adapter = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_ledger_scan")
         self.assertIn(imports[0], list(ast.walk(adapter)))
+
+
+class WriterRowValidationTests(unittest.TestCase):
+    def refused(self, validator, *args):
+        with self.assertRaises(store.StoreError) as refusal:
+            validator(*args)
+        result = refusal.exception.payload
+        self.assertEqual("schema_violation", result["code"])
+        return result
+
+    def test_historical_cut_points_to_both_openers_and_refuses_before_any_file_write(self):
+        import tempfile
+        from tests.test_governance_store import _call_evidence, _make_governance_dir
+
+        basis = '依据🔬读数（{"import_count": 177, "import_set_sha256": "ac8cc66e5bd50cd7）'
+        with tempfile.TemporaryDirectory() as tmp:
+            gov = _make_governance_dir(Path(tmp))
+            def files():
+                return {p.relative_to(gov): p.read_bytes() for p in gov.rglob("*") if p.is_file()}
+
+            before = files()
+            op = store.new_operation_id()
+            for preview in (True, False):
+                result = _call_evidence(gov, {"basis": basis}, operation_id=op, dry_run=preview)
+                self.assertEqual(("schema_violation", "validation"), (result["code"], result["disposition"]))
+                self.assertEqual(before, files())
+                facts = result["details"]
+                self.assertEqual(("row_split_disagreement", "evidence", 10, 10, 5, 5, 0, True, "brace"),
+                                 tuple(facts[k] for k in ("cause_key", "ledger", "expected_columns",
+                                       "separator_count", "readback_count", "hidden_separators",
+                                       "code_span_hidden_separators", "border_swallowed", "open_state")))
+                text = "事实依据：" + basis
+                expected = [(5, "basis", "{", "U+007B", text.index("{")),
+                            (5, "basis", '"', "U+0022", text.rindex('"'))]
+                self.assertEqual(expected, [(c["index"], c["column"], c["char"], c["codepoint"], c["offset"])
+                                            for c in facts["cells"]])
+                for cell in facts["cells"]:
+                    self.assertIn(cell["char"], cell["context"])
+                    self.assertLessEqual(len(cell["context"]), 32)
+                for word in ("读回折格", "落单", "basis", "U+007B"):
+                    self.assertIn(word, result["cause"])
+                self.assertIn("只把它包进反引号没有用", result["remedy"])
+            self.assertEqual("succeeded", _call_evidence(gov, operation_id=op)["execution"])
+            replay = _call_evidence(gov, operation_id=op)
+            self.assertIs(replay.get("replayed"), True)
+            self.assertEqual("ledger", replay["replay_source"])
+
+    def test_two_equal_counts_cannot_hide_different_cells(self):
+        for row, differing, hidden, code_hidden, border, words in (
+            (EXAMPLE_A, list(range(4, 11)), 6, 6, False, ("格数相同", "文字不同", "两个方向")),
+            (EXAMPLE_B, [10], 0, 0, True, ("末格", "行尾边框竖线")),
+        ):
+            with self.subTest(row=row):
+                reply = self.refused(store._evidence_row_validator, row, "op")
+                d = reply["details"]
+                self.assertEqual((10, 10, differing, hidden, code_hidden, border),
+                                 tuple(d[k] for k in ("separator_count", "readback_count", "differing_cells",
+                                                        "hidden_separators", "code_span_hidden_separators",
+                                                        "border_swallowed")))
+                for word in words:
+                    self.assertIn(word, reply["cause"])
+
+    def test_quoted_pipe_openers_and_shared_code_spans_keep_their_actual_diagnoses(self):
+        def failure(value, last=None):
+            cells = ["X"] * 10
+            cells[3] = value
+            if last is not None:
+                cells[-1] = last
+            return self.refused(store._evidence_row_validator, rendered(cells), "op")
+
+        for index in (2, 3, 4, 8, 18, 21, 24, 25, 26, 27, 30, 32, 33):
+            with self.subTest(value=PROBE_PAYLOADS[index]):
+                result = failure(PROBE_PAYLOADS[index])
+                self.assertIn("读回折格", result["cause"])
+                self.assertIn("补全配对", result["remedy"])
+        for index in (11, 12, 16):
+            result = failure(PROBE_PAYLOADS[index])
+            self.assertRegex(result["detail"], r"^row has 1[12] columns, expected 10")
+            self.assertIn("成对的", result["cause"])
+            self.assertIn("把整段包进反引号", result["remedy"])
+        self.assertIn("引号里的反引号", failure(PROBE_PAYLOADS[-1])["cause"])
+        result = failure("甲`乙")
+        self.assertIn("一起", result["cause"])
+        self.assertIn("落单", result["cause"])
+        self.assertTrue(result["details"]["border_swallowed"])
+        result = failure("甲`乙", "丙`丁")
+        self.assertEqual("separator_count_mismatch", result["details"]["cause_key"])
+        self.assertNotIn("落单", result["cause"])
+        self.assertEqual([4, 4], [p["index"] for p in result["details"]["cells"]])
+        self.assertLess(result["details"]["cells"][0]["offset"], result["details"]["cells"][1]["offset"])
+        self.assertIn("末格", failure("`普通 | 跨度`", "落单`")["cause"])
+
+    def test_raw_pipe_location_requires_actual_input_boundaries(self):
+        # Both sets render identical bytes; the writer still knows who supplied the pipe.
+        a = ["DEC-1", "2026-11-30", "A | B", "C", "Z"]
+        b = ["DEC-1", "2026-11-30", "A", "B | C", "Z"]
+        self.assertEqual(rendered(a), rendered(b))
+        for cells, index, column in ((a, 3, "决策人"), (b, 4, "决策内容")):
+            for tail in ("Z", "Z {"):
+                with self.subTest(column=column, tail=tail):
+                    result = self.refused(store._render_decision_row, [*cells[:-1], tail])
+                    self.assertIn("裸竖线", result["cause"])
+                    pipes = [v for v in result["details"]["cells"] if v["char"] == "|"]
+                    self.assertEqual([(index, column, 2, "U+007C")],
+                                     [(p["index"], p["column"], p["offset"], p["codepoint"]) for p in pipes])
+                    if tail.endswith("{"):
+                        self.assertIn("补全末格的配对", result["remedy"])
+                        brace = next(v for v in result["details"]["cells"] if v["char"] == "{")
+                        self.assertEqual((6, "依据", 2), (brace["index"], brace["column"], brace["offset"]))
+        row_only = self.refused(store._decision_row_validator, rendered(a), "op")
+        self.assertEqual([], row_only["details"]["cells"])
+
+    def test_closed_early_segment_and_open_tail_have_distinct_remedies(self):
+        for content in ("paired [a|b] in description", " ".join(["[a|b]"] * 9)):
+            with self.subTest(content=content):
+                cells = ["DEC-9", "2026-09-01", "actor", content, "tail {"]
+                result = self.refused(store._render_decision_row, cells)
+                facts = result["details"]
+                self.assertTrue(result["detail"].startswith(
+                    f"row has {facts['separator_count']} columns, expected 5"))
+                self.assertIn("成对", result["cause"])
+                self.assertIn("U+007B", result["cause"])
+                self.assertIn("依据", result["cause"])
+                self.assertNotIn("U+005B） 落单", result["cause"])
+                self.assertIn("全角", result["remedy"])
+                self.assertIn("补全配对", result["remedy"])
+
+    def test_equal_width_border_reports_only_raw_pipes_in_the_source_arguments(self):
+        first = ["DEC-9", "2026-09-01", "actor`A", "B` | RAW", "tail {"]
+        second = ["DEC-9", "2026-09-01", "actor`A | B`", "RAW", "tail {"]
+        self.assertEqual(rendered(first), rendered(second))
+        for origin, raw in ((first, True), (second, False), (None, False)):
+            with self.subTest(origin=origin):
+                if origin is None:
+                    result = self.refused(store._decision_row_validator, rendered(first), "op")
+                else:
+                    result = self.refused(store._render_decision_row, origin)
+                facts = result["details"]
+                self.assertEqual((5, 5, True), (facts["separator_count"], facts["readback_count"],
+                                                facts["border_swallowed"]))
+                self.assertEqual(raw, "裸竖线" in result["cause"])
+                self.assertEqual(raw, "裸竖线" in result["remedy"])
+                if raw:
+                    self.assertIn("全角 ｜", result["remedy"])
+                    self.assertIn("反引号", result["remedy"])
+                    self.assertTrue(any(p["char"] == "|" and p["column"] == "决策内容" and p["offset"] == 3
+                                        for p in facts["cells"]))
+
+    def test_supported_rows_keep_every_cell_and_share_one_validator(self):
+        for value in ('{"a":[1,2]}', '"q"', "[a] [b]", "`a|b`", "｛a｜b｝"):
+            cells = ["x"] * 9 + [value]
+            self.assertEqual(cells, readers.governance_table_cells(store._render_evidence_row(cells)))
+        self.assertEqual(store.EVIDENCE_COLUMNS, len(store.EVIDENCE_COLUMN_NAMES))
+        self.assertEqual(store.DEC_COLUMNS, len(store.DECISION_COLUMN_NAMES))
+        tree = ast.parse((INFRA / "governance_store.py").read_text(encoding="utf8"))
+        callers = {f.name for f in tree.body if isinstance(f, ast.FunctionDef) and any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_validate_row_shape"
+            for n in ast.walk(f))}
+        self.assertEqual({"_render_evidence_row", "_evidence_row_validator",
+                          "_render_decision_row", "_decision_row_validator"}, callers)
+
+
+    def test_decision_content_refused_in_preview_and_write_on_both_authorities(self):
+        import tempfile
+        from tests.test_decision_migration import MigrationWorld
+
+        for activate_json in (False, True):
+            with self.subTest(json_authority=activate_json), tempfile.TemporaryDirectory() as tmp:
+                world = MigrationWorld(Path(tmp))
+                if activate_json:
+                    _, activated = world.cutover()
+                    self.assertEqual("JSON_ACTIVE", activated["state"])
+                before = {p: p.read_bytes() for p in world.gov.rglob("*") if p.is_file()}
+                op = store.new_operation_id()
+                for content, codepoint in (("内容 {", "U+007B"), ("内容 [", "U+005B"), ('内容 "', "U+0022")):
+                    for preview in (True, False):
+                        reply = world.append(content, operation_id=op, dry_run=preview)
+                        self.assertEqual(("schema_violation", "validation"), (reply["code"], reply["disposition"]))
+                        facts = reply["details"]
+                        self.assertEqual("decision", facts["ledger"])
+                        self.assertEqual((4, "决策内容", 3, codepoint),
+                                         tuple(facts["cells"][0][k] for k in ("index", "column", "offset", "codepoint")))
+                        self.assertEqual(before, {p: p.read_bytes() for p in world.gov.rglob("*") if p.is_file()})
+                corrected = world.append('完整 {"规则":[1]}，`甲|乙`', operation_id=op)
+                self.assertEqual("ok", corrected["code"])
+                self.assertFalse(corrected.get("replayed"), corrected)
+                replay = world.append('完整 {"规则":[1]}，`甲|乙`', operation_id=op)
+                self.assertIs(replay["replayed"], True)
+                self.assertIn('完整 {"规则":[1]}，`甲|乙`', world.md_text())
+
+    def test_paired_final_evidence_cells_round_trip_on_disk(self):
+        import tempfile
+        from tests.test_governance_store import _call_evidence, _make_governance_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gov = _make_governance_dir(Path(tmp))
+            for value in ('x {y}', '"q"', '`c`', '{"条目":[1,2]}', '`a|b`', '｛a｜b｝'):
+                reply = _call_evidence(gov, {"conclusion": value}, operation_id=store.new_operation_id())
+                self.assertEqual("ok", reply["code"], reply)
+                line = (gov / "evidence-log.md").read_text(encoding="utf8").splitlines()[-1]
+                self.assertEqual(markdown_table_cells(line), readers.governance_table_cells(line))
+                self.assertEqual(value, readers.governance_table_cells(line)[-1])
+
+    def test_exported_ledger_columns_have_one_production_definition(self):
+        for name in ("EVIDENCE_COLUMN_NAMES", "DECISION_COLUMN_NAMES"):
+            self.assertIn(name, store.__all__)
+            fields = getattr(store, name)
+            definitions = []
+            for path in INFRA.rglob("*.py"):
+                if "tests" in path.relative_to(INFRA).parts:
+                    continue
+                source = path.read_text(encoding="utf-8")
+                if not all(field in source for field in fields):
+                    continue
+                for node in ast.walk(ast.parse(source, filename=str(path))):
+                    if isinstance(node, ast.Tuple) and all(isinstance(part, ast.Constant) for part in node.elts):
+                        if tuple(part.value for part in node.elts) == fields:
+                            definitions.append(path.relative_to(INFRA).as_posix())
+            self.assertEqual(["governance_store.py"], definitions)

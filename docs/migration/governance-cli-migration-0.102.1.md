@@ -204,3 +204,30 @@ python -I -c "import sys; sys.path.insert(0, 'skills/software-project-governance
 机器回执与证据行仍写裸 `unresolved_blockers=0`。只是提到键的行、标题、不带值的键、围栏示例里的键不判；不带键的非零叙述机器看不见，归审查者。复述前几轮的阻断数时带键会被拒，去掉键或放进围栏示例。生效日之前写下的带日期证据行与记录照旧（提交门对旧记录比改前略宽：旧规则下可证明为零的带注解令牌，改前报冲突、现在放行；旧规则报冲突的再按白名单判一次，两份都报冲突才报冲突）；文件渠道没有日期，一律按白名单判，手写记录文件里带白名单外余文的零升级后按白名单判（消费拷贝今天 6 份）。冒号写法只在白名单模式下认。协议仍只写等号。
 
 等号两侧带空格、值后又带余文的写法（`unresolved_blockers = 0 P3=8`）不在白名单里，登记会被拒；冒号写法不受这一条影响，冒号前后的空白不计。键被加粗或反引号包住、后面再跟冒号与非零数的写法（`- **unresolved_blockers**: 01`）仍被拒，拒绝消息是原有的字段冲突消息，列出冲突的字段、不点行号；首格是键的表格行与行首的声明形也走这条消息。
+
+## S11b `locks-amend` 的 `--add-file` 可重复给与回执语义（FIX-597）
+
+### 范围
+
+`governance_store` 的 `locks-amend`、`locks-extend`、`locks-release` 的成功输出；`locks-amend` 的 `--add-file`、`--ttl-seconds`、`--extend-by` 帮助；`agent-locks-acquire` 的 `--files` 帮助文字（只改帮助，不改它的行为）。
+
+### 行为
+
+改前 `--add-file` 重复给只留最后一个；改后每个选项给一个仓库相对路径，全部目标在同一次事务内校验与写入，任一目标不合法则整体拒绝、零写入。操作指纹由单值 `add_file` 改为序列 `add_files`（规范化、去重、排序）。改前新 `operation-id` 的首次执行报 `replayed: true`；改后报 `false`、`replay_source` 仍是 `apply`；同一 `operation-id` 重放仍报 `true`、来源 `ledger`。成功输出只增不改：`locks-amend` 增 `held_files`、`held_count`，带调档参数时增 `ttl_scope`、`retuned_count`；`locks-release` 增 `released_files`、`released_count`。
+
+### 操作者复验
+
+以下两行在同一临时消费项目的根目录执行。`FIX-100` 已持有 `docs/a.md`，`docs/b.md` 和 `docs/c.md` 均存在。将 `<插件安装根>` 换成本机路径。第一次使用项目中尚未登记的操作号；第二次沿用同一个号。
+
+```text
+python "<插件安装根>/skills/software-project-governance/infra/verify_workflow.py" --project-root . locks-amend --task FIX-100 --reason retune --operation-id op-11111111111111111111111111111111 --add-file docs/c.md --add-file docs/b.md
+python "<插件安装根>/skills/software-project-governance/infra/verify_workflow.py" --project-root . locks-amend --task FIX-100 --reason retune --operation-id op-11111111111111111111111111111111 --add-file docs/c.md --add-file docs/b.md
+```
+
+两次均退出 0。首个结果的 `held_files` 含上述三个路径，`held_count` 为 3，`replayed` 为 false、`replay_source` 为 apply；第二个结果的 `replayed` 为 true、`replay_source` 为 ledger，锁表字节相同。实现见 `infra/governance_store.py:749` 的回执构造、`infra/governance_store.py:2593` 的补锁入口和 `infra/workflow_cli_operations.py:364` 的获取锁帮助。
+
+该 ledger 重放示例使用升级后新登记的 operation-id。升级前已成功的同号补锁也会报 operation_id_conflict，实际锁表及旧回执保持原样，已完成的动作无需重提。
+
+### 边界
+
+升级前登记、仍为 pending 的 locks-amend 操作不能用原命令续上——以同一 `operation-id` 重提得到 `operation_id_conflict`（拒绝，不丢数据）。这类条目留在账本里即可，不要手工改账；是否重提、以什么参数重提，按当时 `agent-locks.json` 的读数定。按 `replay_source` 分流的调用方不受影响；按 `replayed` 的字面判断首执的脚本要改读 `replay_source`。

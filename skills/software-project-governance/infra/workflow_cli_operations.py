@@ -361,7 +361,7 @@ def register_write_guard(subparsers):
     ala_p.add_argument("--task", required=True,
                        help="Dispatch task id (PREFIX-NNN)")
     ala_p.add_argument("--files", required=True,
-                       help="Comma-separated repo-relative lock targets")
+                       help="多个路径写进同一个 --files，逗号分隔（仓库相对路径）")
     ala_p.add_argument("--expected-new", default="",
                        help="Comma-separated subset of --files the task "
                             "will create (not on disk yet) — the "

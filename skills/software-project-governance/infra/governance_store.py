@@ -743,6 +743,9 @@ def _ledger_transaction(governance_dir: Path, mutate, timeout_seconds=10.0):
         return result
 
 
+_REPLAY_SOURCES = {"ledger", "resume", "world_recovery"}
+
+
 def _replay_payload(entry: dict, source="ledger") -> dict:
     stored = entry["result"]
     result = WriterResult(
@@ -757,7 +760,7 @@ def _replay_payload(entry: dict, source="ledger") -> dict:
         result,
         disposition=ERROR_CODE_DISPOSITIONS.get(result.code),
         error=result.code != RESULT_OK,
-        replayed=True,
+        replayed=source in _REPLAY_SOURCES,
         replay_source=source,
     )
 
@@ -2496,6 +2499,15 @@ def _complete_pending(governance_dir, op_id, entry, *, source,
 
     def complete(operation_ledger):
         stored = operation_ledger["operations"].get(op_id)
+        released_files = None
+        if (stored is not None and stored.get("status") == "pending"
+                and stored.get("command") == entry.get("command") == "locks-release"
+                and stored.get("input_fingerprint") == entry["input_fingerprint"]):
+            # Preserve the registered deletion evidence in the same replacement as OK.
+            effects = stored.get("pending_effects")
+            if isinstance(effects, dict) and isinstance(effects.get("file_locks"), dict):
+                released_files = sorted(effects["file_locks"])
+                stored["released_files"] = released_files
         if stored is None:
             stored = entry
             operation_ledger["operations"][op_id] = stored
@@ -2506,12 +2518,17 @@ def _complete_pending(governance_dir, op_id, entry, *, source,
         stored["baseline_effects"] = None
         stored["updated_at"] = now.replace(microsecond=0).isoformat()
 
-    _ledger_transaction(governance_dir, complete, timeout_seconds)
-    return _replay_payload(
+        return released_files
+
+    released_files = _ledger_transaction(governance_dir, complete, timeout_seconds)
+    payload = _replay_payload(
         {"result": {"operation_id": op_id, "code": RESULT_OK,
                     "new_revision": revision, "observed_revision": None,
                     "execution": "succeeded", "detail": None}},
         source=source)
+    if released_files is not None:
+        payload["released_files"] = released_files
+    return payload
 
 
 @_returns_payload
@@ -2583,14 +2600,17 @@ def _task_reference_entry(data, task_id):
     return {"ttl_seconds": 14400}
 
 
+_AMEND_TTL_SCOPE = "调档作用于该任务名下全部锁，理由随之改写"
+
+
 @_returns_payload
-def locks_amend(*, task_id, add_file=None, expected_new=False,
+def locks_amend(*, task_id, add_file=None, add_files=(), expected_new=False,
                 ttl_seconds=None, extend_by=None, reason,
                 governance_dir, repo_root=None, operation_id=None,
                 now=None, timeout_seconds=10.0):
     """B-3: amend an existing dispatch lock — add a file or fix TTL fields.
 
-    ``--add-file`` appends the target to the task's ``active_tasks``
+    Each ``--add-file`` appends one target to the task's ``active_tasks``
     ``target_files``/``files`` lists AND writes a schema-correct
     ``file_locks`` entry (``locked_by``/``locked_at``/``ttl_seconds``/
     ``ttl_reason``, ``expected_new`` when declared) — the same shape the
@@ -2603,40 +2623,53 @@ def locks_amend(*, task_id, add_file=None, expected_new=False,
     task_id = _locks_common(task_id)
     _require_text("--reason", reason)
     _refuse_forbidden_characters("--reason", reason)
-    if not add_file and ttl_seconds is None and extend_by is None:
+    raw_files = [add_files] if isinstance(add_files, (str, Path)) else list(add_files or ())
+    if add_file:
+        raw_files.append(add_file)
+    if not raw_files and ttl_seconds is None and extend_by is None:
         _refuse({
             "code": "schema_violation",
             "detail": "nothing to amend — give --add-file and/or exactly "
                       "one of --ttl-seconds / --extend-by",
         })
     _locks_ttl_args(ttl_seconds, extend_by, required=False)
-    if expected_new and not add_file:
+    if expected_new and not raw_files:
         _refuse({
             "code": "schema_violation",
             "detail": "--expected-new requires --add-file",
         })
     governance_dir = Path(governance_dir)
     root = Path(repo_root) if repo_root is not None else Path.cwd()
-    raw_add = str(add_file) if add_file else ""
-    _refuse_forbidden_characters("--add-file", raw_add)
-    normalized_add = _normalize_path(raw_add) if raw_add else None
-    if normalized_add and not expected_new \
-            and not (root / normalized_add).is_file():
-        _refuse({
-            "code": "cross_record_violation",
-            "detail": f"add-file target {normalized_add} does not exist — "
-                      f"declare --expected-new for a to-be-created file "
-                      f"(RISK-046 pre-write path rule)",
-        })
+    paths = set()
+    for raw in raw_files:
+        _refuse_forbidden_characters("--add-file", str(raw))
+        path = _normalize_path(raw)
+        if not path:
+            _refuse({"code": "schema_violation", "detail": "--add-file requires a nonempty path"})
+        paths.add(path)
+    additions = sorted(paths)
+    if not expected_new:
+        missing = [path for path in additions if not (root / path).is_file()]
+        if missing:
+            label = "target" if len(missing) == 1 else "targets"
+            verb = "does" if len(missing) == 1 else "do"
+            _refuse({
+                "code": "cross_record_violation",
+                "detail": f"add-file {label} {', '.join(missing)} {verb} not exist — "
+                          f"declare --expected-new for a to-be-created file "
+                          f"(RISK-046 pre-write path rule)",
+            })
     fingerprint = _fingerprint({
-        "command": "locks-amend", "task": task_id, "add_file": normalized_add,
+        "command": "locks-amend", "task": task_id, "add_files": additions,
         "expected_new": bool(expected_new), "ttl_seconds": ttl_seconds,
         "extend_by": extend_by, "reason": reason,
     })
 
+    locked_at = now.replace(microsecond=0).isoformat()
+
     def mutate(data, owner):
         active = data["active_tasks"][owner]
-        if normalized_add:
+        for normalized_add in additions:
             existing = data["file_locks"].get(normalized_add)
             if isinstance(existing, dict) \
                     and existing.get("locked_by") != owner:
@@ -2647,7 +2680,7 @@ def locks_amend(*, task_id, add_file=None, expected_new=False,
             if not isinstance(existing, dict):
                 entry = {
                     "locked_by": owner,
-                    "locked_at": now.replace(microsecond=0).isoformat(),
+                    "locked_at": locked_at,
                     "ttl_seconds": _task_reference_entry(data, owner)[
                         "ttl_seconds"],
                     "ttl_reason": reason,
@@ -2678,53 +2711,38 @@ def locks_amend(*, task_id, add_file=None, expected_new=False,
         return None
 
     def effects_of(data):
-        state = {"file_locks": {}}
-        if normalized_add:
-            state["file_locks"][normalized_add] = _snapshot_lock_fields(
-                data, [normalized_add]).get(normalized_add, {})
+        affected = set(additions)
+        if ttl_seconds is not None or extend_by is not None:
+            affected.update(path for path, entry in data["file_locks"].items()
+                            if isinstance(entry, dict) and entry.get("locked_by") == task_id)
+        snapshot = _snapshot_lock_fields(data, affected)
+        state = {"file_locks": {path: snapshot.get(path, {}) for path in sorted(affected)}}
+        if additions:
             owner_entry = data["active_tasks"].get(task_id, {})
             state["active_tasks"] = {
                 task_id: {key: list(owner_entry.get(key, []))
                           for key in ("target_files", "files")}}
-        else:
-            owned = [f for f, e in data["file_locks"].items()
-                     if isinstance(e, dict)
-                     and e.get("locked_by") == task_id]
-            state["file_locks"] = _snapshot_lock_fields(data, owned)
         return state
 
     with _TargetLock(governance_dir / LOCKS_FILE_NAME, timeout_seconds):
-        return _locks_execute(
+        if additions and operation_id:
+            prior = _load_ledger(governance_dir)["operations"].get(op_id)
+            if (prior and prior.get("status") == "pending"
+                    and prior.get("input_fingerprint") == fingerprint
+                    and isinstance(prior.get("recorded_at"), str)):
+                # Reapplying the registered baseline must reproduce the original lock timestamp.
+                locked_at = prior["recorded_at"]
+        payload = _locks_execute(
             governance_dir, op_id, fingerprint, task_id, mutate, effects_of,
             command="locks-amend", now=now, timeout_seconds=timeout_seconds)
-
-
-def _pending_released_files(governance_dir, op_id, fingerprint):
-    """FIX-375 边缘③ + F-1 (REVIEW-FIX-370 F-1): the release recovery
-    legs' audit source.  BOTH cross-crash recovery legs complete the
-    release WITHOUT running ``effects_of`` — the resume leg (world already
-    at the recorded target) and the re-apply leg (world at baseline →
-    re-apply → complete with source="apply") — so the caller's
-    ``owned_files`` stays empty by construction and the fresh-apply stamp
-    condition never fires on either.  The pending entry carried the exact
-    list in its registered ``pending_effects`` (B-10 登记先行), but
-    ``_complete_pending`` nulls the effects in the same transaction that
-    marks the entry ok — the list must therefore be captured BEFORE the
-    pipeline completes the entry.  This is a read-only pre-read of the
-    caller's own operation id, guarded by command AND input fingerprint so
-    a foreign or mutated entry can never feed the audit stamp (a mismatch
-    is simply not stamped — the pipeline itself refuses it independently)."""
-    entry = _load_ledger(governance_dir)["operations"].get(op_id)
-    if not isinstance(entry, dict) or entry.get("status") != "pending":
-        return []
-    if entry.get("command") != "locks-release" \
-            or entry.get("input_fingerprint") != fingerprint:
-        return []
-    effects = entry.get("pending_effects")
-    if not isinstance(effects, dict) \
-            or not isinstance(effects.get("file_locks"), dict):
-        return []
-    return sorted(effects["file_locks"])
+        if not payload.get("error"):
+            _, current = locks_load(governance_dir)
+            held = sorted(path for path, entry in current["file_locks"].items()
+                          if isinstance(entry, dict) and entry.get("locked_by") == task_id)
+            payload.update(held_files=held, held_count=len(held))
+            if ttl_seconds is not None or extend_by is not None:
+                payload.update(ttl_scope=_AMEND_TTL_SCOPE, retuned_count=len(held))
+        return payload
 
 
 @_returns_payload
@@ -2755,9 +2773,6 @@ def locks_release(*, task_id, governance_dir, repo_root=None,
     fingerprint = _fingerprint({
         "command": "locks-release", "task": task_id,
     })
-    # FIX-375 边缘③: capture the recovery legs' audit list BEFORE the
-    # pipeline completes the pending entry (completion nulls the recorded
-    # effects); a fresh operation reads an empty ledger and gets [].
 
     def holds_lock(data):
         if task_id in data["active_tasks"]:
@@ -2797,52 +2812,18 @@ def locks_release(*, task_id, governance_dir, repo_root=None,
         return state
 
     with _TargetLock(governance_dir / LOCKS_FILE_NAME, timeout_seconds):
-        # F-4 (review R0): the pre-read sits UNDER the target lock — a
-        # same-op-id concurrent re-run can no longer slip between the
-        # pending registration and the locks write — and still BEFORE the
-        # pipeline call (completion nulls the recorded effects, so the
-        # capture must precede it; read-only, no ledger lock taken).
-        resume_released = _pending_released_files(governance_dir, op_id,
-                                                  fingerprint)
         payload = _locks_execute(
             governance_dir, op_id, fingerprint, task_id, mutate, effects_of,
             command="locks-release", now=now, timeout_seconds=timeout_seconds,
             holds_lock=holds_lock)
-    stamped_files = None
-    if payload.get("replay_source") == "apply" and owned_files:
-        # B-10 留痕: the shared pipeline drops effect payloads on the ok
-        # row (family convention); for a DELETION the released file list
-        # is the audit record, so the completed entry is stamped with it.
-        # Fresh apply leg: the list is the effects_of closure's live
-        # capture (the "ledger" replay re-judges an already-applied world
-        # where owned_files is empty by construction).  The pending row
-        # already carried the full detail BEFORE the locks write (登记先
-        # 行); this stamp only persists it past completion.
-        stamped_files = list(owned_files)
-    elif payload.get("replay_source") == "apply" \
-            and not owned_files and resume_released:
-        # F-1 (review R0 / REVIEW-FIX-370 F-1, 探针⑤): the re-apply
-        # recovery leg (world == recorded baseline → the pipeline re-applies
-        # the mutator and completes with source="apply") never runs
-        # effects_of either, so owned_files is empty by construction and
-        # the fresh-apply branch above short-circuits — this leg takes its
-        # list from the SAME pre-read capture (登记先行).  A fresh apply
-        # reads resume_released == [] and never enters this branch.
-        stamped_files = list(resume_released)
-    elif payload.get("replay_source") == "resume" and resume_released:
-        # FIX-375 边缘③ (REVIEW-FIX-370 F-1): the resume leg (world ==
-        # recorded target) completes WITHOUT running effects_of — same
-        # empty owned_files, same pre-read audit source.  With the re-apply
-        # branch above, the released-file audit is identical across ALL
-        # THREE completion legs (fresh apply / re-apply / resume).
-        stamped_files = list(resume_released)
-    if stamped_files is not None:
-        def stamp(operation_ledger):
-            stored = operation_ledger["operations"].get(op_id)
-            if stored is not None and stored.get("status") == "ok":
-                stored["released_files"] = stamped_files
-
-        _ledger_transaction(governance_dir, stamp, timeout_seconds)
+        if not payload.get("error"):
+            if payload["replay_source"] == "ledger":
+                stored = _load_ledger(governance_dir)["operations"][op_id]
+                # Historical successful releases may not have retained a file list.
+                released = stored.get("released_files", [])
+            else:
+                released = payload.get("released_files", [])
+            payload.update(released_files=released, released_count=len(released))
     return payload
 
 
@@ -2949,10 +2930,11 @@ def add_locks_amend_arguments(parser: argparse.ArgumentParser) -> None:
     """Option fact source for ``locks-amend`` (see
     :func:`add_locks_extend_arguments`)."""
     parser.add_argument("--task", required=True)
-    parser.add_argument("--add-file", default="")
+    parser.add_argument("--add-file", action="append", default=[],
+                        help="每个 --add-file 只给一个仓库相对路径，多个路径重复给该选项")
     parser.add_argument("--expected-new", action="store_true")
-    parser.add_argument("--ttl-seconds", type=int, default=None)
-    parser.add_argument("--extend-by", type=int, default=None)
+    parser.add_argument("--ttl-seconds", type=int, default=None, help=_AMEND_TTL_SCOPE)
+    parser.add_argument("--extend-by", type=int, default=None, help=_AMEND_TTL_SCOPE)
     parser.add_argument("--reason", required=True)
     parser.add_argument("--operation-id", default="")
     parser.add_argument("--timeout", type=float, default=10.0)
@@ -3096,11 +3078,14 @@ def cmd_locks_extend(args) -> int:
 def cmd_locks_amend(args) -> int:
     """Engine dispatch face (see :func:`cmd_locks_extend`)."""
     _configure_stdio()
+    raw = args.add_file
+    files = [raw] if isinstance(raw, str) else list(raw or ())
+    governance_dir = _governance_dir_from(args)
     payload = _run(locks_amend, dict(
-        task_id=args.task, add_file=args.add_file or None,
+        task_id=args.task, add_files=[path for path in files if path],
         expected_new=args.expected_new,
         ttl_seconds=args.ttl_seconds, extend_by=args.extend_by,
-        reason=args.reason, governance_dir=_governance_dir_from(args),
+        reason=args.reason, governance_dir=governance_dir, repo_root=governance_dir.parent,
         operation_id=args.operation_id or None,
         timeout_seconds=args.timeout))
     return _emit(payload)

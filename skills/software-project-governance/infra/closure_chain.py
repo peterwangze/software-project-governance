@@ -2602,11 +2602,11 @@ def _cancel_locks_leg(root: Path, closure_id: str, task: str,
            "world_before": world, "world_after": world_after}
     if not payload.get("error") and not world_after["held_files"] \
             and not world_after["active_task_entry"]:
-        # the locks family's _complete_pending marks EVERY ok completion
-        # replayed=True (source="apply" for a fresh apply — the effect-based
-        # pipeline convention); the leg discriminator is replay_source:
-        # "ledger" = a true writer replay, any other source converged THIS
-        # run.
+        # Only an already completed ledger entry makes this leg done_replayed.
+        # A fresh or recovered apply executes the mutation; resume completes a
+        # pending operation from the observed world without repeating the write.
+        # Both kinds of pending operation converge during this cancellation.
+        # Keep the writer's replayed value for audit and classify by its source.
         leg["state"] = ("done_replayed"
                         if payload.get("replay_source") == "ledger"
                         else "done")

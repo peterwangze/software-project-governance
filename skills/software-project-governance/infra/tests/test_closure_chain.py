@@ -2350,6 +2350,13 @@ class CancellationNormalTests(_CancellationFixture):
     writer-registered DEC row, own locks released, reconciliation
     consistent, terminal semantics enforced afterwards."""
 
+    def test_locks_leg_records_replayed_false_and_state_done(self):
+        self._make_blocked_closure()
+        code, result = self._cancel("--authorized-by", "test-coordinator", "--reason", "验收变更")
+        self.assertEqual(code, 0, result)
+        self.assertIs(result["legs"]["locks"]["replayed"], False)
+        self.assertEqual(result["legs"]["locks"]["state"], "done")
+
     def test_normal_cancel_full_semantics_and_reconciliation(self):
         self._make_blocked_closure()
         flips_before = self.tracker_text().count("✅ 完成")

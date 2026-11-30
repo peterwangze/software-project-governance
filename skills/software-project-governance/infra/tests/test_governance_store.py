@@ -1917,6 +1917,32 @@ class CliSubprocessTests(unittest.TestCase):
              "--project-root", str(self.tmp), *args],
             capture_output=True, timeout=60)
 
+    def test_missing_locks_target_does_not_create_any_project_paths(self):
+        variants = (
+            ("locks-release",),
+            ("locks-extend", "--files", "src/x.py", "--extend-by", "60", "--reason", "test"),
+            ("locks-amend", "--add-file", "src/new.py", "--expected-new", "--reason", "test"),
+            ("locks-amend", "--ttl-seconds", "120", "--reason", "test"),
+        )
+        for i, args in enumerate(variants):
+            for initialized in (False, True):
+                with self.subTest(command=args, governance_dir=initialized):
+                    root = self.tmp / f"missing-{i}-{initialized}"
+                    root.mkdir()
+                    if initialized:
+                        (root / ".governance").mkdir()
+                    before = set(root.rglob("*"))
+                    result = subprocess.run(
+                        [sys.executable, str(_INFRA_DIR / "verify_workflow.py"), "--project-root", str(root),
+                         *args, "--task", "FIX-100"], cwd=self.tmp, capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertFalse(result.stderr)
+                    payload = json.loads(result.stdout)
+                    self.assertEqual(payload["code"], "manual_intervention")
+                    self.assertIn("cannot read", payload["detail"])
+                    self.assertEqual(payload["details"], {"root": str(root), "root_source": "project_root"})
+                    self.assertEqual(set(root.rglob("*")), before)
+
     def test_evidence_append_happy_path_exit0(self):
         proc = self._run(
             "evidence-append", "--task", "FEAT-046", "--type", "产品代码",

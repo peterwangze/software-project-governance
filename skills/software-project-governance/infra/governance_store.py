@@ -614,10 +614,13 @@ class _TargetLock:
     not to wiring.
     """
 
+    @staticmethod
+    def path_for(target: Path) -> Path:
+        return target.parent / LOCK_DIR_NAME / (target.name + ".lock")
+
     def __init__(self, target: Path, timeout_seconds: float = 10.0):
-        lock_dir = target.parent / LOCK_DIR_NAME
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        self.path = lock_dir / (target.name + ".lock")
+        self.path = self.path_for(target)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.timeout_seconds = timeout_seconds
         self._inproc = _inproc_mutex(str(self.path))
         self._acquired = False
@@ -2384,6 +2387,23 @@ def _state_matches(data, state) -> bool:
     return True
 
 
+def _dispatch_target_lock(governance_dir, timeout_seconds):
+    """Refuse a missing locks file before creating the first writer artifact."""
+    target = governance_dir / LOCKS_FILE_NAME
+    try:
+        target.stat()
+    except FileNotFoundError:
+        # An existing holder may be publishing the target. Preserve its normal
+        # wait/retry path, and let the transaction read the world under the lock.
+        if not os.path.lexists(_TargetLock.path_for(target)):
+            _load_ledger(governance_dir)  # The existing ledger diagnosis has precedence.
+            _read_bytes(target)  # Same refusal and root hint; a newly appeared target proceeds.
+    except OSError:
+        # Only definite absence takes the early path. Keep all other lock/read diagnostics.
+        pass
+    return _TargetLock(target, timeout_seconds)
+
+
 def _locks_execute(governance_dir, op_id, fingerprint, task_id, mutator,
                    effects_of, *, command, now, timeout_seconds,
                    holds_lock=None):
@@ -2586,7 +2606,7 @@ def locks_extend(*, task_id, files, ttl_seconds=None, extend_by=None,
     def effects_of(data):
         return {"file_locks": _snapshot_lock_fields(data, lock_files)}
 
-    with _TargetLock(governance_dir / LOCKS_FILE_NAME, timeout_seconds):
+    with _dispatch_target_lock(governance_dir, timeout_seconds):
         return _locks_execute(
             governance_dir, op_id, fingerprint, task_id, mutate, effects_of,
             command="locks-extend", now=now, timeout_seconds=timeout_seconds)
@@ -2724,7 +2744,7 @@ def locks_amend(*, task_id, add_file=None, add_files=(), expected_new=False,
                           for key in ("target_files", "files")}}
         return state
 
-    with _TargetLock(governance_dir / LOCKS_FILE_NAME, timeout_seconds):
+    with _dispatch_target_lock(governance_dir, timeout_seconds):
         if additions and operation_id:
             prior = _load_ledger(governance_dir)["operations"].get(op_id)
             if (prior and prior.get("status") == "pending"
@@ -2811,7 +2831,7 @@ def locks_release(*, task_id, governance_dir, repo_root=None,
             state["active_tasks"] = {task_id: None}  # absence marker
         return state
 
-    with _TargetLock(governance_dir / LOCKS_FILE_NAME, timeout_seconds):
+    with _dispatch_target_lock(governance_dir, timeout_seconds):
         payload = _locks_execute(
             governance_dir, op_id, fingerprint, task_id, mutate, effects_of,
             command="locks-release", now=now, timeout_seconds=timeout_seconds,

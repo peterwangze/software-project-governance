@@ -2662,39 +2662,49 @@ class TestDemandSourceRevisionCliTests(unittest.TestCase):
             self.assertNotIn("同步行内", out)
 
     def test_jsonl_append_invalidates_cached_analysis(self):
-        """修订事件追加（文件 append——目录 mtime 不变）必须击穿缓存：缓存
-        失效键取 change-triage 目录+全部条目 mtime 的最大值."""
-        import contextlib
-        import io
+        """An append to an existing revision stream invalidates the cached source."""
+        import os
         import tempfile
-        from task_priority import run_cli_analysis
+        import change_triage as ct
+
         with tempfile.TemporaryDirectory(prefix="spg-tpa-revm-") as tmp:
             gov = self._fixture(tmp, revise=False)
-            (gov / "evidence-log.md").write_text(
-                "# Evidence Log\n", encoding="utf-8")
-            out = self._run_cli(tmp, force=True)  # 建缓存（无事件）
-            self.assertIn("machine-signal:2", out)
-            self.assertNotIn("同步行内", out)
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                run_cli_analysis(gov / "plan-tracker.md", gov,
-                                 gov / "evidence-log.md")
-            self.assertIn("复用上次分析", buf.getvalue())
-            # 追加修订事件（append-only——目录 mtime 不变，文件 mtime 变化）.
-            import change_triage as ct
+            (gov / "evidence-log.md").write_text("# Evidence Log\n", encoding="utf-8")
+            directory = gov / "change-triage"
+            stream = directory / "FIX-981.demand-revisions.jsonl"
+            stream.touch()
+            initial_size = stream.stat().st_size
+            initial_time = 1_700_000_000_000_000_000
+            appended_time = initial_time + 4_000_000_000
+
+            def modification_times():
+                return {path: path.stat().st_mtime_ns for path in (directory, *directory.iterdir())}
+
+            for path in (directory, *directory.iterdir()):
+                os.utime(path, ns=(initial_time, initial_time))
+            prior_times = modification_times()
+            self.assertEqual(set(prior_times.values()), {initial_time})
+
+            report = self._run_cli(tmp, force=True)
+            self.assertIn("machine-signal:2", report)
+            self.assertNotIn("同步行内", report)
+            self.assertIn("复用上次分析", self._run_cli(tmp, force=False))
+
             summary = ct.append_demand_revision(
                 task_id="FIX-981", to="user-named",
                 demand_basis="用户原话：缓存失效演示",
                 basis_kind="user-quote", revised_by="Coordinator",
                 governance_dir=gov)
-            assert not summary.get("error"), summary
-            buf2 = io.StringIO()
-            with contextlib.redirect_stdout(buf2):
-                run_cli_analysis(gov / "plan-tracker.md", gov,
-                                 gov / "evidence-log.md")
-            self.assertNotIn("复用上次分析", buf2.getvalue(),
-                             "jsonl append must invalidate the cache")
-            self.assertIn("src=user-named", buf2.getvalue())
+            self.assertNotIn("error", summary, summary)
+            self.assertGreater(stream.stat().st_size, initial_size)
+            os.utime(stream, ns=(appended_time, appended_time))
+            # Keep directory timestamp resolution out of this file-append test.
+            os.utime(directory, ns=(initial_time, initial_time))
+            self.assertEqual(modification_times(), {**prior_times, stream: appended_time})
+
+            report = self._run_cli(tmp, force=False)
+            self.assertNotIn("复用上次分析", report, "jsonl append must invalidate the cache")
+            self.assertIn("src=user-named", report)
 
 
     def test_same_tick_append_recomputes_from_native_revision_stream(self):

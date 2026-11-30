@@ -672,3 +672,71 @@ class WriteGuardLedgerRowsTests(unittest.TestCase):
             self.assertIn("未闭合", open_border)
             self.assertIn("行尾边框", open_border)
             self.assertIn("成对", later_opener)
+
+
+class CheckFiveLedgerRowTests(unittest.TestCase):
+    def test_bound_evidence_diagnostics_and_historical_layouts(self):
+        import tempfile
+        from tests.test_verify_workflow import _format_issues
+
+        evidence = [
+            "| EVD-2461 | T | type | description | partial { | path | actor | 2025-01-01 | G1 | done |",
+            EXAMPLE_A.replace("EVD-1", "EVD-2", 1),
+            EXAMPLE_B.replace("EVD-1", "EVD-3", 1),
+            "| EVD-4 | T | type | d | b | who | 2025-01-01 | G1 | done",
+            "| EVD-5 | T | type | d | b | path | actor | date |",
+            "| REVIEW-X | T | type | d | ignored { | path | actor | date | G1 | done |",
+            "| EVD-7 | T | type | d | b | | actor | 2025-01-01 | G1 | done |",
+            '| EVD-8 | T | type | d | "a|b" | path | actor | 2025-01-01 | G1 | done |',
+            '| EVD-9 | T | type | d | "mark`end" | path | actor | 2025-01-01 | G1 | done |',
+            "| EVD-10 | release { | unfinished description | final basis",
+            "| EVD-11 | pair [a|b] | tail { | final basis",
+            "| EVD-12 | pair [a|b] | tail {",
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            issues = _format_issues(tmp, "\n".join(evidence))
+        by_id = {issue.partition(":")[0]: issue for issue in issues}
+        self.assertEqual(len(issues), len(by_id))
+        self.assertEqual(set(by_id), {"EVD-2461", "EVD-2", "EVD-3", "EVD-5", "EVD-7", "EVD-8", "EVD-9", "EVD-10", "EVD-11", "EVD-12"})
+        expected = {
+            "EVD-2461": ("row folds on read-back", "10 cells by separator count read as 5", "cell 5", "U+007B", "5 separators"),
+            "EVD-2": ("row reads back differently", "both readings give 10 cells", "cells 4-10 differ"),
+            "EVD-3": ("row reads back differently", "both readings give 10 cells", "border", "cell 10", "U+007B"),
+            "EVD-8": ("row folds on read-back", "11 cells by separator count read as 10", "cell 5", "U+0022"),
+            "EVD-9": ("row folds by separator count", "5 cells by separator count read as 10", "cell 5", "U+0060"),
+        }
+        expected.update({
+            "EVD-10": ("4 cells by separator count read as 2", "cell 2", "unpaired", "U+007B", "2 separators"),
+            "EVD-11": ("row folds on read-back", "cell 2", "U+005B", "cell 4", "unpaired", "U+007B"),
+            "EVD-12": ("row folds on read-back", "cell 2", "U+005B"),
+        })
+        for key, parts in expected.items():
+            with self.subTest(key=key):
+                for part in parts:
+                    self.assertIn(part, by_id[key])
+                self.assertTrue(by_id[key].endswith("; append-only ledger, see DEC-450"))
+        self.assertNotIn("unpaired", by_id["EVD-8"])
+        self.assertNotIn("that hides 2 separators", by_id["EVD-11"])
+        self.assertNotIn("that hides 1 separator", by_id["EVD-12"])
+        self.assertEqual(by_id["EVD-5"], "EVD-5: only 8 data fields (expected ≥9)")
+        self.assertIn("Location", by_id["EVD-7"])
+
+    def test_direct_caller_without_new_reader_retains_short_row_issue(self):
+        import re
+        import tempfile
+        from gate_consistency import check_protocol_compliance
+        from task_priority import read_task_rows
+
+        with tempfile.TemporaryDirectory() as tmp:
+            gov = Path(tmp)
+            plan = gov / "plan-tracker.md"
+            plan.write_text("# Plan", encoding="utf8")
+            (gov / "evidence-log.md").write_text("| EVD-1 | t | type | desc | { | a | b | c | d | e |", encoding="utf8")
+            for optional in ({}, {"scan_ledger_row": None}):
+                with self.subTest(optional=optional):
+                    issues = check_protocol_compliance(
+                        governance_dir=gov, plan_path=plan, date_shape=re.compile(r"\d{4}-\d{2}-\d{2}"),
+                        governance_table_cells=readers.governance_table_cells, status_is_terminal_cell=lambda _: False,
+                        read_task_rows=read_task_rows, **optional,
+                    )
+                    self.assertEqual(issues["evidence_format"], ["EVD-1: only 5 data fields (expected ≥9)"])

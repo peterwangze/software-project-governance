@@ -255,9 +255,58 @@ def check_gate_consistency(*, current_governance_dir, archive_reader, check_evid
     return issues
 
 
+def _evidence_split_warning(evd_id, facts):
+    """Explain only differences visible in this ledger row."""
+    c, j = facts["separator_count"], facts["readback_count"]
+    readback, code = facts["hidden_separators"], facts["code_span_hidden_separators"]
+    width = f"{c} cell{'s' if c != 1 else ''}"
+    counts = f"{width} by separator count read as {j}"
+    if readback and not code:
+        summary = f"row folds on read-back — {counts}"
+    elif code and not readback:
+        summary = f"row folds by separator count — {counts}"
+    else:
+        counts = f"both readings give {width}" if c == j else counts
+        summary = f"row reads back differently — {counts}"
+        if readback and code and c == j:
+            cells = facts["differing_cells"]
+            if cells == list(range(cells[0], cells[-1] + 1)) and len(cells) > 1:
+                indices = f"{cells[0]}-{cells[-1]}"
+            else:
+                indices = ", ".join(str(i) for i in cells)
+            # The shared description lists at most eight differing cells.
+            if len(cells) == 8:
+                summary += f"; differences include cells {indices}"
+            else:
+                summary += f" but cells {indices} differ"
+        if facts["border_swallowed"]:
+            summary += "; read-back merges the closing border pipe into the last cell"
+
+    details = []
+    sites = facts["cells"]
+    tail = facts.get("unclosed_cell")
+    if sites and sites[0] != tail:
+        first = sites[0]
+        details.append(f"cell {first['index']} holds {first['char']!r} {first['codepoint']}")
+    if tail:
+        details.append(f"cell {tail['index']} holds an unpaired {tail['char']!r} {tail['codepoint']}")
+    if readback:
+        n = f"{readback} separator{'s' if readback != 1 else ''}"
+        if tail and not facts["earlier_fold"]:
+            details[-1] += f" that hides {n}"
+        else:
+            details.append(f"read-back hides {n}")
+    if code:
+        n = f"{code} separator{'s' if code != 1 else ''}"
+        details.append(f"the separator count hides {n}")
+    if details:
+        summary += " (" + "; ".join(details) + ")"
+    return f"{evd_id}: {summary}; append-only ledger, see DEC-450"
+
+
 def check_protocol_compliance(
     *, governance_dir, plan_path, date_shape, governance_table_cells,
-    status_is_terminal_cell, read_task_rows,
+    status_is_terminal_cell, read_task_rows, scan_ledger_row=None,
 ):
     """Check protocol compliance: DRI assignment, evidence format, conditional pass tracking.
 
@@ -368,7 +417,14 @@ def check_protocol_compliance(
             # present; a 9-cell row failing that shape test is a truncated
             # LIVE row (Date cell lost) and is validated against the LIVE
             # offsets with Date reported missing (review-FIX-372-CODE-R0 F-1).
-            cells = governance_table_cells(line)
+            if scan_ledger_row is None:
+                cells = governance_table_cells(line)
+            else:
+                scan, disagreement = scan_ledger_row(line)
+                if disagreement:
+                    issues["evidence_format"].append(_evidence_split_warning(scan.code_span_cells[0], disagreement))
+                    continue
+                cells = scan.readback_cells
             if len(cells) < 9:
                 issues["evidence_format"].append(
                     f"{cells[0] if cells else '???'}: only {len(cells)} data fields (expected ≥9)"

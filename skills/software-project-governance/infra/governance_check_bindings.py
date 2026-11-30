@@ -206,6 +206,22 @@ def _task_row_is_completed():
     return read
 
 
+def _scan_evidence_row(line):
+    from governance_readers import _cell_location, describe_row_disagreement, scan_ledger_row
+
+    scan = scan_ledger_row(line)
+    if scan.consistent:
+        return scan, None
+    facts = describe_row_disagreement(scan)
+    if scan.unclosed:
+        # The first reported site may have closed before the final unpaired
+        # opener. A historical row also need not have a trailing border.
+        tail = scan.unclosed[0]
+        facts["unclosed_cell"] = _cell_location(scan, tail, None)
+        facts["earlier_fold"] = any(e.kind == "readback_swallows" and e.offset < tail for e in scan.events)
+    return scan, facts
+
+
 def check_protocol_compliance():
     import workflow_context_bindings as context_checks
 
@@ -214,7 +230,7 @@ def check_protocol_compliance():
         governance_dir=paths.GOVERNANCE_DIR, plan_path=paths.SAMPLE_PATH, date_shape=_EVIDENCE_DATE_SHAPE_RE,
         governance_table_cells=_governance_table_cells,
         status_is_terminal_cell=context_checks._status_is_terminal_cell,
-        read_task_rows=_task_row_reader(),
+        read_task_rows=_task_row_reader(), scan_ledger_row=_scan_evidence_row,
     )
 
 

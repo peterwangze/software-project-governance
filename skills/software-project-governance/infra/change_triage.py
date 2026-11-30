@@ -17,7 +17,7 @@ it is created in plan-tracker:
   a. **dependency analysis** — runs task-priority-analysis
      (:mod:`task_priority` parse + compute) and snapshots the full tool
      output (rendered text + JSON report) into the triage record;
-  b. **priority determination** — P0/P1/P2 with in-flight task counts and
+  b. **priority determination** — P0/P1/P2/P3 with in-flight task counts and
      the version-chain context from the plan-tracker roadmap;
   c. **conflict check** — same-file overlap with in-flight tasks (the
      existing triage records are the machine registry of in-flight file
@@ -39,7 +39,7 @@ it is created in plan-tracker:
 Behavior contract (ADR-017 §4.4 / FIX-237.4 / DEC-139):
 
   - **Fail-closed intake**: an unknown task-family dependency, a priority
-    outside P0/P1/P2, an empty ``files`` list, a target version lower than
+    outside P0/P1/P2/P3, an empty ``files`` list, a target version lower than
     the current version, a new-task dependency cycle, or a malformed task id
     produces NO record and a non-zero CLI exit — the task cannot be created
     without a triage record. Step-e WARN issues are advisory (exit 0) —
@@ -128,7 +128,7 @@ __version__ = "0.77.0"
 # Record layout (relative to .governance/).
 TRIAGE_SUBDIR = "change-triage"
 TRIAGE_SCHEMA_VERSION = 1
-PRIORITIES = ("P0", "P1", "P2")
+PRIORITIES = ("P0", "P1", "P2", "P3")
 UNVERSIONED_MARKERS = ("未规划版本", "未定版本", "—", "-", "")
 
 # FEAT-077 / ADR-021 §2.2.1 — demand_source (M1 provenance) 三值封闭枚举 +
@@ -686,21 +686,21 @@ def analyze_priority_context(plan_tracker_text: str, priority: str) -> dict:
 
     Args:
         plan_tracker_text: raw plan-tracker markdown.
-        priority: proposed priority, MUST be P0/P1/P2.
+        priority: proposed priority, MUST be P0/P1/P2/P3.
 
     Returns:
         dict with ``proposed``, ``in_flight`` (per-priority counts of
         non-completed tasks) and ``version_chain``.
 
     Raises:
-        ValueError: priority outside P0/P1/P2.
+        ValueError: priority outside P0/P1/P2/P3.
     """
     priority = str(priority or "").strip().upper()
     if priority not in PRIORITIES:
         raise ValueError(
-            "priority must be one of P0/P1/P2 (got {0!r})".format(priority))
+            "priority must be one of {0} (got {1!r})".format("/".join(PRIORITIES), priority))
     tasks = parse_task_dependencies(plan_tracker_text)
-    in_flight = {"P0": 0, "P1": 0, "P2": 0}
+    in_flight = dict.fromkeys(PRIORITIES, 0)
     for task in tasks:
         if not task.is_completed() and task.priority in in_flight:
             in_flight[task.priority] += 1
@@ -1719,14 +1719,14 @@ def _intake_demand_source(task_id, priority, demand_source, demand_basis):
             "user-named（防 BC-4 出身洗白——用户点名判定必须可"
             "追溯：用户原话/DEC 引用/活性缺陷证据锚；"
             "ADR-021 §2.2.1）")
-    if (demand_source == "user-named"
-            and str(priority or "").strip().upper() == "P2"):
+    proposed = str(priority or "").strip().upper()
+    if demand_source == "user-named" and proposed in ("P2", "P3"):
         # FEAT-077 规则（ADR-021 R0 返工版 §2.2.1 已正式收编该条款：
         # P2 化是倒挂以降级形态复活的路径）。拒绝而非静默升级：升级会篡改申报优先级，拒绝保持
         # 记录如实 + 调用方重新申报 ≥P1。
         return demand_source, demand_basis, (
-            "user-named 需求优先级强制 ≥P1（P2+user-named 拒绝"
-            "——用户点名需求以 P2 顺延即倒挂入口；请以 P0/P1 "
+            f"user-named 需求优先级强制 ≥P1（{proposed}+user-named 拒绝"
+            f"——用户点名需求以 {proposed} 顺延即倒挂入口；请以 P0/P1 "
             "重新申报，FEAT-077 / DEC-286(7)）")
     return demand_source, demand_basis, None
 
@@ -1996,7 +1996,7 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
         maps it to exit 2);
       - ``user-named`` REQUIRES ``demand_basis`` (溯源依据：用户原话/DEC
         引用/活性缺陷证据锚 — 防 BC-4 出身洗白：user-named 判定必须可追溯);
-      - ``user-named`` enforces a P1 priority floor (P2+user-named →
+      - ``user-named`` enforces a P1 priority floor (P2/P3+user-named →
         rejected, FEAT-077 task rule: 用户点名需求被 P2 顺延即倒挂入口 —
         NOTE: ADR-021 §2.2.1 carries no such clause; reported to the
         Coordinator as an ADR gap pending amendment);
@@ -2012,7 +2012,7 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
     Args:
         task_id: new task id (PREFIX-NNN).
         title: one-line task title.
-        priority: proposed priority (P0/P1/P2).
+        priority: proposed priority (P0/P1/P2/P3).
         target_version: target version (semver or unversioned marker).
         depends_on: the raw ``--depends-on`` declaration — a string, or a
             list or tuple of entries (joined with commas). Kept entries are

@@ -140,7 +140,7 @@ def register_change_requests(subparsers):
     ctri_p.add_argument("--gate")
     ctri_p.add_argument("--parent")
     ctri_p.add_argument("--priority", required=True,
-                        choices=["P0", "P1", "P2"],
+                        choices=["P0", "P1", "P2", "P3"],
                         help="Proposed priority (determined with in-flight + "
                              "version-chain context)")
     # FEAT-080 / ADR-021 §2.2.1 写路径窗口关闭 (DEC-290(5)): the B2-era

@@ -61,6 +61,7 @@ from datetime import date
 from pathlib import Path
 
 from change_triage import (
+    PRIORITIES,
     PRIOR_ART_NORMALIZATION_DATE,
     PRIOR_ART_REQUIRED_FAMILIES,
     is_prior_art_placeholder,
@@ -185,9 +186,9 @@ def validate_triage_record(record: dict) -> list:
     for field in RECORD_REQUIRED_FIELDS:
         if field not in record:
             issues.append("record missing required field {0!r}".format(field))
-    if "priority" in record and record.get("priority") not in ("P0", "P1", "P2"):
-        issues.append("record priority {0!r} not in P0/P1/P2".format(
-            record.get("priority")))
+    if "priority" in record and record.get("priority") not in PRIORITIES:
+        issues.append("record priority {0!r} not in {1}".format(
+            record.get("priority"), "/".join(PRIORITIES)))
     analysis = record.get("analysis")
     if not isinstance(analysis, dict):
         issues.append("record analysis must be an object")

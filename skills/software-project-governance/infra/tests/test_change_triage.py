@@ -289,7 +289,7 @@ class PriorityAndVersionTests(unittest.TestCase):
 
     def test_priority_context_rejects_invalid_priority(self):
         with self.assertRaises(ValueError):
-            ct.analyze_priority_context(_FIXTURE_TRACKER, "P3")
+            ct.analyze_priority_context(_FIXTURE_TRACKER, "P4")
 
     def test_parse_version_chain_strips_markdown(self):
         chain = ct.parse_version_chain(_FIXTURE_TRACKER)
@@ -627,7 +627,7 @@ class TriageRecordTests(unittest.TestCase):
             ["REL-076"])
 
     def test_invalid_priority_fails_closed(self):
-        summary = self._run(priority="P3")
+        summary = self._run(priority="P4")
         self.assertIn("error", summary)
         self.assertFalse((self.gov / "change-triage" / "FIX-103.json").exists())
 

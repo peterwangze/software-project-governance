@@ -609,20 +609,20 @@ def _status_is_candidate_eligible(status_cell: str) -> bool:
 # ─────────────────────────────────────────────────────────────────────────────
 # Priority parsing
 # ─────────────────────────────────────────────────────────────────────────────
-# The priority cell is ``**P0**`` / ``**P1**`` / ``**P2**`` (markdown bold) or
-# bare ``P0``/``P1``/``P2``, or ``—`` (no priority, used in the archived-version
-# pointer table). Lower rank number = higher priority (P0 < P1 < P2).
-_PRIORITY_RE = re.compile(r"\bP([012])\b", re.IGNORECASE)
+# The priority cell is ``**P0**`` / ``**P1**`` / ``**P2**`` / ``**P3**`` (markdown bold) or
+# bare ``P0``/``P1``/``P2``/``P3``, or ``—`` (no priority, used in the archived-version
+# pointer table). Lower rank number = higher priority (P0 < P1 < P2 < P3).
+_PRIORITY_RE = re.compile(r"\bP([0-3])\b", re.IGNORECASE)
 _NO_PRIORITY_SENTINEL = "P9"  # sorts last (lowest priority)
 
 
 def _parse_priority(cell: str) -> str:
-    """Extract a priority label (``P0`` / ``P1`` / ``P2``) from a cell.
+    """Extract a priority label (``P0`` / ``P1`` / ``P2`` / ``P3``) from a cell.
 
     Returns the canonical uppercase label, or :data:`_NO_PRIORITY_SENTINEL`
     (``P9``) when the cell has no priority (``—`` or empty). ``P9`` is a sentinel
     that sorts after every real priority so unprioritized tasks never preempt
-    real P0/P1/P2 work in :func:`_priority_sort_key`.
+    real P0/P1/P2/P3 work in :func:`_priority_sort_key`.
     """
     m = _PRIORITY_RE.search(cell)
     if m:
@@ -790,7 +790,7 @@ class TaskDep:
 
     Attributes:
         task_id: the task ID (e.g. ``FIX-226``).
-        priority: ``P0`` / ``P1`` / ``P2`` / ``P9`` (P9 = no priority / unprioritized,
+        priority: ``P0`` / ``P1`` / ``P2`` / ``P3`` / ``P9`` (P9 = no priority / unprioritized,
             used by the archived-version pointer table; sorts last).
         status: the RAW status cell text (e.g. ``"✅ 完成 (2026-06-30)"`` or
             ``"⏳ 待执行"``). Use :func:`is_completed` to interpret.
@@ -897,7 +897,7 @@ class PriorityReport:
         unblocked: tasks that are NOT completed AND whose ALL task-family
             dependencies are completed (or have none). These are ready to work.
         recommended_next: the highest-priority ``unblocked`` tasks, sorted by
-            priority (P0 > P1 > P2) then target_version (ascending). Typically
+            priority (P0 > P1 > P2 > P3) then target_version (ascending). Typically
             the single best next step is ``recommended_next[0]``.
         total: total number of tasks parsed.
         dependency_graph: ``{task_id: (task_family_dependency_ids, ...)}`` for
@@ -2312,8 +2312,8 @@ def _priority_sort_key(task: TaskDep) -> tuple:
     FEAT-077 / ADR-021 §2.2.2 (4), 裁决点 D1 (DEC-289 采纳): demand_source
     is the FIRST tie-break WITHIN a priority level (same-P: user-named >
     active-defect > machine-signal; legacy/conflict rank with user-named),
-    and never crosses priority levels — P0/P1/P2/P9 sort lexicographically
-    first because they are zero-padded single digits ("P0" < "P1" < "P2" <
+    and never crosses priority levels — P0/P1/P2/P3/P9 sort lexicographically
+    first because they are zero-padded single digits ("P0" < "P1" < "P2" < "P3" <
     "P9"). Direct ``_DEMAND_RANK`` indexing is deliberate (ADR code
     verbatim): the enum is closed and both producers (:func:`_parse_task_row`
     row markers, :func:`resolve_demand_source` authority merge) emit only

@@ -409,14 +409,73 @@ def _returns_payload(fn):
     return wrapper
 
 
+_ROOT_REMEDY = "从用户项目根运行，或传 --project-root <项目根>"
+
+
+def _root_hint(path: Path):
+    """Root-resolution note for a refusal about a governance hot file.
+
+    REL-108 S11a: ``_read_bytes`` and ``_append_context`` receive only the
+    path, and the writers' ``--project-root`` defaults to ``.`` — a refusal
+    used to name a relative path with no way to tell which root it was
+    resolved against.  The root is inferred from the ``<root>/.governance``
+    shape; a path outside a ``.governance`` directory (library callers
+    passing their own ``locks_path``) gets no note at all.
+    """
+    path = Path(path)
+    if path.parent.name != GOVERNANCE_DIR_NAME:
+        return None
+    root = os.path.abspath(path.parent.parent)
+    governance_dir = os.path.abspath(path.parent)
+    cwd = os.path.abspath(os.getcwd())
+    root_source = "cwd" if os.path.normcase(root) == os.path.normcase(cwd) \
+        else "project_root"
+    detail = (f" — 治理目录按当前目录（或按 --project-root）解析：{root}"
+              f"（{governance_dir}）")
+    try:
+        from resolve_entry import PLUGIN_HOME  # the consumer-project misuse
+        if Path.cwd().resolve().is_relative_to(Path(PLUGIN_HOME).resolve()):
+            detail += "；当前目录是插件目录，不是项目根"
+    except Exception:  # noqa: BLE001 — the hint never breaks the refusal
+        pass
+    detail += f"；补救：{_ROOT_REMEDY}"
+    return {
+        "detail": detail,
+        "details": {"root": root, "root_source": root_source},
+        "remedy": _ROOT_REMEDY,
+    }
+
+
+def _apply_root_hint(payload, path):
+    """Attach the root-resolution hint to a refusal payload, best effort.
+
+    REL-108 S11a CR0-01/CR0-02: the hint must never break the refusal it
+    annotates.  If it cannot be produced (``_root_hint`` returns ``None``,
+    or raises — an unavailable cwd included), the original payload comes
+    back unchanged: no ``details``, no ``remedy``, the old ``detail``.
+    """
+    try:
+        hint = _root_hint(path)
+    except Exception:  # noqa: BLE001 — the hint never breaks the refusal
+        hint = None
+    if hint is None:
+        return payload
+    payload["detail"] += hint["detail"]
+    payload["details"] = hint["details"]
+    payload["remedy"] = hint["remedy"]
+    return payload
+
+
 def _read_bytes(path: Path) -> bytes:
     try:
         return path.read_bytes()
     except OSError as exc:
-        _refuse({
+        payload = {
             "code": "manual_intervention",
             "detail": f"cannot read {path}: {exc}",
-        })
+        }
+        payload = _apply_root_hint(payload, path)
+        _refuse(payload)
 
 
 def _decode_utf8(path: Path, data: bytes) -> str:
@@ -727,11 +786,13 @@ def _append_context(governance_dir, repo_root, file_name):
     governance_dir = Path(governance_dir)
     target = governance_dir / file_name
     if not target.is_file():
-        _refuse({
+        payload = {
             "code": "manual_intervention",
             "detail": f"{target} does not exist — governance hot files are "
                       f"created by governance init, never by an append",
-        })
+        }
+        payload = _apply_root_hint(payload, target)
+        _refuse(payload)
     root = Path(repo_root) if repo_root is not None else Path.cwd()
     return governance_dir, target, root
 

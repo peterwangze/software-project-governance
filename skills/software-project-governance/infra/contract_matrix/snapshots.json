@@ -287,7 +287,7 @@
         "execution-packets.json 结构（Check 18c 字段表）",
         "受管行族对账（EVD/DEC/REVIEW/任务状态列/ops 台账——机器凭证披露，分族姿态 FEAT-057/FEAT-064）",
         "pin 豁免台账（FIX-462：STATIC_PIN_EXEMPTIONS 结构 FAIL + 手改无 provenance WARN vs 交付 amnesty）",
-        "台账行逐格读回（证据与决定两本热账）"
+        "台账行逐格读回（证据与决定热账、证据归档卷）"
       ],
       "face_line_regex": "^  \\[(FAIL|PASS|SKIPPED)\\] .+\\ —\\ \\d+\\ issue\\(s\\)$",
       "fixture_strategy": "deterministic temp-dir fixtures: empty host (all SKIPPED → PASS/exit 0) + malformed plan-tracker row (FAIL/exit 1) + well-formed plan-tracker (PASS face/exit 0)",
@@ -469,14 +469,14 @@
   },
   "generated": {
     "generator_relpath": "skills/software-project-governance/infra/contract_matrix/generator.py",
-    "git_head": "5efc80f70c456c6bc6e74e2ca243e6e2a1172969",
+    "git_head": "e8321590bee7d0b68162203dd18dbcbb2259f561",
     "python": {
       "family": "3.14",
       "implementation": "cpython",
       "platform": "win32",
       "version": "3.14.3"
     },
-    "timestamp_utc": "2026-11-30T20:36:39+00:00"
+    "timestamp_utc": "2026-11-30T23:20:18+00:00"
   },
   "python_family_pins": [
     {

@@ -75,7 +75,7 @@ def cmd_governance_write_guard(args, *, governance_dir, check_shapes):
         ("pin_ledger",
          "pin 豁免台账（FIX-462：STATIC_PIN_EXEMPTIONS 结构 FAIL + 手改无 "
          "provenance WARN vs 交付 amnesty）"),
-        ("ledger_rows", "台账行逐格读回（证据与决定两本热账）"),
+        ("ledger_rows", "台账行逐格读回（证据与决定热账、证据归档卷）"),
     )
     print()
     print("=== Governance Write Guard (G3 扩展 — FEAT-011, Coordinator 直写路径) ===")
@@ -94,7 +94,10 @@ def cmd_governance_write_guard(args, *, governance_dir, check_shapes):
                 where = "L{0} ".format(issue["line"])
             if issue.get("task_id"):
                 where += "{0} ".format(issue["task_id"])
-            print("    - {0}: {1}".format(where.strip(), issue["detail"]))
+            detail = issue["detail"]
+            if key == "ledger_rows" and issue["type"] == "ledger_row_split_disagreement":
+                detail = f"{issue['file']} — {detail}"
+            print("    - {0}: {1}".format(where.strip(), detail))
             if issue.get("expected"):
                 print("      期望列形: {0}".format(issue["expected"]))
     baselined = result["row_families"].get("baselined") or []

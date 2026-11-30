@@ -71,28 +71,50 @@ def _ledger_row_detail(scan, facts, unclosed):
     return "；".join(parts)
 
 
+def _ledger_rows_unreadable(source, exc):
+    return {"type": "ledger_rows_unreadable", "file": source, "line": None,
+            "task_id": "", "detail": f"{source} 无法读取：{exc}",
+            "expected": "请核对文件可读且为 UTF-8，再复跑守卫。"}
+
+
 def _ledger_rows_face(governance_dir):
+    from archive_indexing import evidence_archive_files
     from governance_readers import _cell_location, describe_row_disagreement, scan_ledger_row
 
     issues = []
     status = "SKIPPED"
-    for filename in ("evidence-log.md", "decision-log.md"):
-        path = governance_dir / filename
-        source = ".governance/" + filename
+    paths = [governance_dir / "evidence-log.md", governance_dir / "decision-log.md"]
+    archive_dir = governance_dir / "archive" / "evidence"
+    try:
+        volumes = evidence_archive_files(archive_dir)
+        if not volumes and archive_dir.is_symlink():
+            archive_dir.stat()  # A dangling link looks absent to the enumerator.
+        paths.extend(volumes)
+    except OSError as exc:
+        issues.append(_ledger_rows_unreadable(".governance/archive/evidence", exc))
+        status = "PASS"
+
+    for path in paths:
+        source = ".governance/" + path.relative_to(governance_dir).as_posix()
+        archived = path.parent == archive_dir
         try:
             content = path.read_text(encoding="utf-8")
         except (OSError, UnicodeError) as exc:
-            if isinstance(exc, FileNotFoundError) and not path.is_symlink():
+            # An enumerated volume that vanished cannot be certified as read.
+            if not archived and isinstance(exc, FileNotFoundError) and not path.is_symlink():
                 continue
             status = "PASS"
-            issues.append({"type": "ledger_rows_unreadable", "file": source, "line": None,
-                           "task_id": "", "detail": f"{source} 无法读取：{exc}",
-                           "expected": "请核对文件可读且为 UTF-8，再复跑守卫。"})
+            issues.append(_ledger_rows_unreadable(source, exc))
             continue
         status = "PASS"
-        for number, line in enumerate(content.splitlines(), 1):
+        lines = content.split("\n") if archived else content.splitlines()
+        for number, line in enumerate(lines, 1):
             stripped = line.lstrip()
             if not stripped.startswith("|"):
+                continue
+            # Without an opener both grammars split on every pipe. A lone
+            # border still needs the scanner (one empty cell versus no cells).
+            if archived and len(stripped.rstrip()) > 1 and not any(c in stripped for c in ('"', "`", "[", "{")):
                 continue
             scan = scan_ledger_row(line)
             if scan.consistent:

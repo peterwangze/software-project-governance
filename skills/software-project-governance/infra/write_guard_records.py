@@ -336,9 +336,111 @@ def _extract_ops_ledger_records(content):
     return records
 
 
+TASK_ROW_RECEIPT_MISSING = "receipt_missing"
+"""FIX-581 receipt-join cause: the status cell's end anchor has no receipt in
+the row's ``plan-tracker.md.ops.jsonl`` ledger — a hand-added anchor, a
+ledger that is absent or unreadable, or the writer's
+effect-present-without-receipt window. Distinct from ``digest_mismatch``
+in the disclosure text."""
+
+TASK_ROW_DIGEST_MISMATCH = "digest_mismatch"
+"""FIX-581 receipt-join cause: the row's full-length write-after sha256 no
+longer equals the receipt's ``row_after_sha256`` — the row changed after the
+writer last wrote it (the status-cell anchor does not cover the other
+cells)."""
+
+_ROW_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+
+
+def _task_row_receipt_index(governance_dir, surface):
+    """FIX-581: ``{operation_id: receipt}`` for one managed surface.
+
+    Reads the writer's receipt ledger (``<surface>.ops.jsonl``) through the
+    writer's own ``_read_receipts`` (single parser — never a second ledger
+    reader). A missing/unreadable ledger and torn lines resolve to what that
+    reader reports (empty / skipped); a repeated operation id resolves to
+    the last receipt (append order). Never raises — this feeds a disclosure
+    judge, not a second state machine.
+    """
+    from task_row_update import _ledger_path_for, _read_receipts
+    index = {}
+    try:
+        ledger = _ledger_path_for(Path(governance_dir) / surface)
+        for receipt in _read_receipts(ledger):
+            operation_id = receipt.get("operation_id")
+            if isinstance(operation_id, str):
+                index[operation_id] = receipt
+    except Exception:  # noqa: BLE001 — the cause judge never raises
+        return index
+    return index
+
+
+def _task_row_receipt_cause(surface, content, governance_dir):
+    """FIX-581 per-surface receipt-join judge (``None`` for other surfaces).
+
+    Returns ``None`` unless ``surface`` is the task table; otherwise returns
+    a callable ``(record) -> (cause or None, operation_id or None)`` that
+    consumes the row's end-anchored operation id, looks it up in the writer
+    receipt ledger, and — only when the receipt carries a 64-hex
+    ``row_after_sha256`` — compares the CURRENT raw line's full-length
+    sha256 (``task_row_update.row_sha256``) against it.
+
+    Ordered exactly as the design's judge: no end anchor → no cause (the
+    legacy no-credential path owns that wording); anchor without receipt →
+    ``TASK_ROW_RECEIPT_MISSING``; receipt without a digest-shaped write-
+    after value → pass (deliberate FIX-581 boundary); unequal digest →
+    ``TASK_ROW_DIGEST_MISMATCH``; equal → credentialed.
+
+    Never raises: a broken receipt row, a missing ledger or an unexpected
+    record shape degrades to the cause the readable facts support (an
+    empty index reads as receipt missing), never to an exception.
+    """
+    if surface != "plan-tracker.md":
+        return None
+    from task_row_update import row_operation_id, row_sha256
+    receipts = _task_row_receipt_index(governance_dir, surface)
+    raw_lines = content.split("\n")
+
+    def _cause(record):
+        try:
+            cells = governance_readers.governance_table_cells(
+                record.get("text") or "")
+            if not cells:
+                return None, None
+            operation_id = row_operation_id(cells[-1])
+            if operation_id is None:
+                return None, None
+            receipt = receipts.get(operation_id)
+            if receipt is None:
+                return TASK_ROW_RECEIPT_MISSING, operation_id
+            digest = receipt.get("row_after_sha256")
+            if not isinstance(digest, str) \
+                    or _ROW_SHA256_RE.fullmatch(digest) is None:
+                return None, operation_id
+            line_number = record.get("line")
+            if not isinstance(line_number, int) \
+                    or not 1 <= line_number <= len(raw_lines):
+                return None, operation_id
+            if row_sha256(raw_lines[line_number - 1]) != digest:
+                return TASK_ROW_DIGEST_MISMATCH, operation_id
+            return None, operation_id
+        except Exception:  # noqa: BLE001 — the cause judge never raises
+            return None, None
+
+    return _cause
+
+
 def _row_family_credential_ok(surface, row_key, row_text, *, review_marker, store_prefix, operation_anchor):
     """True when the changed row carries its writer's machine credential
-    (authority mapping in the FEAT-057 block comment above)."""
+    (authority mapping in the FEAT-057 block comment above).
+
+    For plan-tracker task rows this is the ANCHOR-SHAPE half only: the
+    receipt-join half (anchor operation id → ledger receipt → write-after
+    digest) is judged per surface by :func:`_task_row_receipt_cause` and
+    consumed through the reconciliation engine's ``_row_credentialed``
+    (FIX-581). This function stays the evidence/decision/ops credential
+    source and the plan-tracker fallback when no per-surface cause judge is
+    wired (probe callers, direct engine tests)."""
     if surface == "plan-tracker.md":
         from task_row_update import STATUS_CELL_OP_SUFFIX_PATTERN
         cells = governance_readers.governance_table_cells(row_text)

@@ -240,10 +240,12 @@ def _stamp_deferred_observation(observation):
 
 
 def _reconcile_row_families(governance_dir, persist_state=False, detections_out=None, records_index_out=None, deferred_out=None):
+    from write_guard_records import _task_row_receipt_cause
     from write_guard_reconciliation import RowInspection, _reconcile_row_families as reconcile
     return reconcile(
         governance_dir, persist_state, detections_out, records_index_out, deferred_out,
-        inspect=RowInspection(_extract_managed_row_records, _credential_index, _judge_row_delta),
+        inspect=RowInspection(_extract_managed_row_records, _credential_index,
+                              _judge_row_delta, _task_row_receipt_cause),
         load_baseline=_load_write_guard_state, baseline_exists=state_path_seen,
         surfaces=policies._product_policy("_ROW_FAMILY_TEXT_SURFACES"), schema_version=policies._product_policy("_WRITE_GUARD_STATE_SCHEMA_VERSION"),
         tool=policies._product_policy("_WRITE_GUARD_STATE_TOOL"), now=datetime.now,
@@ -271,14 +273,15 @@ def _rows_snapshot(records):
     return snapshot(records)
 
 
-def _credential_index(surface, records, surface_kind='text'):
+def _credential_index(surface, records, surface_kind='text', receipt_cause=None):
     from write_guard_reconciliation import _credential_index as index
-    return index(surface, records, surface_kind, has_receipt=_row_family_credential_ok)
+    return index(surface, records, surface_kind, has_receipt=_row_family_credential_ok,
+                 receipt_cause=receipt_cause)
 
 
-def _judge_row_delta(surface, rel, records, baseline_rows, issues, surface_kind='text', detections_out=None, family_postures=None, honored_families=frozenset(), deferred_out=None, observation=None):
+def _judge_row_delta(surface, rel, records, baseline_rows, issues, surface_kind='text', detections_out=None, family_postures=None, honored_families=frozenset(), deferred_out=None, observation=None, receipt_cause=None):
     from write_guard_reconciliation import _judge_row_delta as judge
-    return judge(surface, rel, records, baseline_rows, issues, surface_kind, detections_out, family_postures, honored_families, deferred_out, observation, has_receipt=_row_family_credential_ok)
+    return judge(surface, rel, records, baseline_rows, issues, surface_kind, detections_out, family_postures, honored_families, deferred_out, observation, has_receipt=_row_family_credential_ok, receipt_cause=receipt_cause)
 
 
 def _build_violation_detection(surface, surface_kind, rel, record, before_hash=None):

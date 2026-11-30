@@ -96,8 +96,9 @@ id appended to the status cell (`` 〔op-<32hex>〕``), so the written line is
 self-identifying on its face, and every write additionally produces a
 structured receipt row in the ledger (task_id / operation_id / before-after
 states / timestamp / row + file fingerprints) — the structural-join anchor.
-Enforcement posture is **WARN** (per the ticket: this ticket only *produces*
-the credential; the join/enforcement check surface lands in batch 2.3).
+Enforcement posture is **WARN** (this ticket only *produces* the credential;
+the join/enforcement check surface is now consumed by the guard — FIX-581
+比对面已由守卫消费).
 
 Supported platforms for reliable persistence (DoD 3): Windows NTFS and
 POSIX — temp file is created in the target's own directory (same volume, so
@@ -205,7 +206,8 @@ WRITER_ID = "task_row_update/0.86.0-batch1"
 """Writer identity stamped on every receipt (machine-provenance anchor)."""
 
 RECEIPT_RECORD_KIND = "task_row_update"
-"""Ledger ``record_kind`` — the structural-join face consumed (batch 2.3)."""
+"""Ledger ``record_kind`` — the structural-join face is consumed by the guard
+(FIX-581 比对面已由守卫消费)."""
 
 SCHEMA_VERSION_WINDOW = SchemaVersionWindow(minimum=1, current=1)
 """Compatibility window over the record-family schema (face 4 carrier).
@@ -229,6 +231,43 @@ tail anchor before re-appending); live terminal rows may carry narrative
 brackets AFTER the anchor (FEAT-061's 〔R0 …〕 group), so the refresh surface
 locates the anchor anywhere inside the cell and never assumes it is last.
 """
+
+
+def row_sha256(row_line: str) -> str:
+    """Full-length sha256 of one task row, byte-for-byte as written.
+
+    The receipt field ``row_after_sha256`` uses exactly this algorithm —
+    un-stripped raw line, UTF-8, full 64-hex digest — and every same-
+    algorithm call site in this module now goes through this one name
+    (FIX-581): the write-after digest and the three write-before digests,
+    plus the read-only ``inspect_target`` report. The guard consumes the
+    SAME function for the receipt join, so the writer and the guard can
+    never carry two digest shapes. The guard's reconciliation baseline
+    digest (``write_guard_records._write_guard_row_digest``) is a
+    stripped, truncated 128-bit value for state diffing only — never
+    compared against a receipt.
+    """
+    return hashlib.sha256(row_line.encode("utf-8")).hexdigest()
+
+
+def row_operation_id(status_cell: str) -> Optional[str]:
+    """The operation id in the status cell's end-anchored ops receipt anchor.
+
+    Consumes the writer's own ``STATUS_CELL_OP_SUFFIX_PATTERN`` only — no
+    second anchor shape, and neither anchor regex gains a capture group.
+    Returns the id without the surrounding ``〔〕`` (the same literal as the
+    receipt ``operation_id``), or ``None`` when the cell does not END with
+    an anchor: a narrative bracket after the anchor (FEAT-061) is
+    deliberately not an end anchor, matching the write side's reading.
+    """
+    match = STATUS_CELL_OP_SUFFIX_PATTERN.search(status_cell or "")
+    if match is None:
+        return None
+    anchor = match.group(0).strip()
+    # Strip only the surrounding 〔 〕 — the id keeps its "op-" prefix, the
+    # same literal the receipt's ``operation_id`` carries.
+    return anchor[1:-1]
+
 
 _OPEN_PAREN_CHARS = "(（"
 _CLOSE_PAREN_CHARS = ")）"
@@ -1411,8 +1450,7 @@ def _commit_row_and_receipt(
     # composite action against every writer of this target.
     receipt = dict(receipt)
     receipt["revision_after"] = new_revision
-    receipt["row_after_sha256"] = hashlib.sha256(
-        candidate_row.encode("utf-8")).hexdigest()
+    receipt["row_after_sha256"] = row_sha256(candidate_row)
     writer_result = dict(receipt.get("writer_result") or {})
     writer_result["new_revision"] = new_revision
     receipt["writer_result"] = writer_result
@@ -1677,8 +1715,7 @@ def execute_update(
             "target_file": str(target),
             "revision_before": observed,
             "status_cell_before": status_cell_before,
-            "row_before_sha256": hashlib.sha256(
-                row_line.encode("utf-8")).hexdigest(),
+            "row_before_sha256": row_sha256(row_line),
             "input_fingerprint": fingerprint,
             "evidence_refs": [
                 {"kind": ref.kind, "value": ref.value,
@@ -1779,8 +1816,7 @@ def _anchor_receipt(*, schema_version: int, operation_id: str, task_id: str,
         "target_file": str(target),
         "revision_before": observed,
         "status_cell_before": status_cell_before,
-        "row_before_sha256": hashlib.sha256(
-            row_line.encode("utf-8")).hexdigest(),
+        "row_before_sha256": row_sha256(row_line),
         "input_fingerprint": fingerprint,
         "evidence_refs": [
             {"kind": ref.kind, "value": ref.value,
@@ -2286,8 +2322,7 @@ def execute_refresh(
             "target_file": str(target),
             "revision_before": observed,
             "status_cell_before": cell_core,
-            "row_before_sha256": hashlib.sha256(
-                row_line.encode("utf-8")).hexdigest(),
+            "row_before_sha256": row_sha256(row_line),
             "input_fingerprint": fingerprint,
             "evidence_refs": [
                 {"kind": ref.kind, "value": ref.value,
@@ -2390,8 +2425,7 @@ def inspect_target(
         return report
     report["found"] = True
     report["state"] = detect_row_state(row_line, status_column=row_column)
-    report["row_sha256"] = hashlib.sha256(
-        row_line.encode("utf-8")).hexdigest()
+    report["row_sha256"] = row_sha256(row_line)
     report["receipts_on_record"] = sum(
         1 for r in _read_receipts(ledger_path)
         if r.get("task_id") == task_id)

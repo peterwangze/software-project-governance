@@ -48,12 +48,12 @@
           "end": "     不得自行\"拍板通过\"。"
         },
         "line_span": [
-          498,
-          555
+          502,
+          561
         ],
-        "content_sha256": "4048ae02ff3ba70d3ea91a44b164f05e2465fa6b8779527bb590d371efcffdb6",
-        "file_sha256": "07ba2c909b5ab50c0568f87e379e2badaffefd3505aae4171f29c2c680923127",
-        "source_blob": "7e865aabdd275f7247b7824cfc6957e3a2d859ec"
+        "content_sha256": "255215a458a7c05adb0bf8452296614070c12b75e8b0984f87606af2c11ed580",
+        "file_sha256": "d8276c7da74e2580c4aa124346040b0f698ebed060c2e87b4cc08a19294e3c97",
+        "source_blob": "42519824975035bc70e125447057e177992b7f6c"
       },
       {
         "path": "skills/software-project-governance/SKILL.md",
@@ -70,39 +70,26 @@
     ],
     "rebaseline": {
       "last": {
-        "at": "2026-11-21",
-        "task": "FEAT-130",
-        "authorization": "子单元退出后自动回原父目标。跨入未授权的新目标才需推荐与裁决。独立审查的复审、阻断、升级与单元回执仍适用。",
-        "scope": "M7.4 step 4.6 原件及主 SKILL 关键行为契约 C2 的宿主投影",
+        "at": "2026-11-30",
+        "task": "DOC-012",
+        "authorization": "依据 design-0.102.1.md §4.4（DEC-426 的批准对象）与 DEC-418（备注去向）；「可证明为零」一段的定稿对照 design-addendum-05-s5-r3-applied.md §3.1 与第 15 条（FIX-559 派单所依据的设计，DEC-470）：M7.4 step 4.6 的 (C4) 增『可证明为零』『备注去向』两段，T1 与细则 C1 各增「不得预设裁决」，调度模板占位符表增「审查工单附加约束」一行；不改变通过终态定义与熔断口径，协议 4.6 步的 (C1)、(C3)、(C5) 不动。",
+        "scope": "behavior-protocol.md M7.4 step 4.6 的 (C4) 与 T1 两处增补；五个夹具、contracts.py 与批 1 消费方不变",
         "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
         "prior": [
           {
             "path": "skills/software-project-governance/references/behavior-protocol.md",
             "section": "M7.4 step 4.6 Review 闭环状态机（MANDATORY）——含转移表 + 强制条款 C1~C8（C8 含 FEAT-091 --scope/--delta-base 记录）+ FIX-253/REQ-112 最小契约投影 + FIX-224 确定性触发器 T1~T4（T1 含 FEAT-091 R2 复审注入面 delta 语义）",
             "line_span": [
-              511,
-              557
+              498,
+              555
             ],
-            "content_sha256": "988f3bb510eb0993e26f854942dd29131bfb62bfa53884f88fde6b9bcfe571bc",
-            "file_sha256": "c9b918adf3e300d3b197628d329e2e651fb52a1f3c47c4955662361ffeeccd7f",
-            "source_blob": "a91b9b5eb5e3d00d65137c24115df2ed41b5c759"
-          },
-          {
-            "path": "skills/software-project-governance/SKILL.md",
-            "section": "关键行为契约完整注入节（C1–C11）——含完整细则必读与不可读停止边界；FIX-450 已审正文迁移",
-            "heading": "### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）",
-            "line_span": [
-              221,
-              235
-            ],
-            "content_sha256": "89e97f58ca96ed8e408657912b4621b3b26c68581823946ab40d6ecf9ff18f7d",
-            "file_sha256": "bcc710b85b0ac00341b8081c9d89b2adcc830b1b9fb7981e7f0d6dbcdb2ce2d8",
-            "source_revision": "2d7bedd66ec7e41d3fa35b8c5e5d92866d7372bb"
+            "content_sha256": "4048ae02ff3ba70d3ea91a44b164f05e2465fa6b8779527bb590d371efcffdb6",
+            "file_sha256": "07ba2c909b5ab50c0568f87e379e2badaffefd3505aae4171f29c2c680923127",
+            "source_blob": "7e865aabdd275f7247b7824cfc6957e3a2d859ec"
           }
         ],
         "source_blobs": {
-          "skills/software-project-governance/references/behavior-protocol.md": "7e865aabdd275f7247b7824cfc6957e3a2d859ec",
-          "skills/software-project-governance/SKILL.md": "72f9c842ead65bd306115fe8df7b0983bfce0295"
+          "skills/software-project-governance/references/behavior-protocol.md": "42519824975035bc70e125447057e177992b7f6c"
         }
       },
       "history": [
@@ -220,6 +207,42 @@
               "source_revision": "3622889ba35c909c07951045761257b97c9b662c"
             }
           ]
+        },
+        {
+          "at": "2026-11-21",
+          "task": "FEAT-130",
+          "authorization": "子单元退出后自动回原父目标。跨入未授权的新目标才需推荐与裁决。独立审查的复审、阻断、升级与单元回执仍适用。",
+          "scope": "M7.4 step 4.6 原件及主 SKILL 关键行为契约 C2 的宿主投影",
+          "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
+          "prior": [
+            {
+              "path": "skills/software-project-governance/references/behavior-protocol.md",
+              "section": "M7.4 step 4.6 Review 闭环状态机（MANDATORY）——含转移表 + 强制条款 C1~C8（C8 含 FEAT-091 --scope/--delta-base 记录）+ FIX-253/REQ-112 最小契约投影 + FIX-224 确定性触发器 T1~T4（T1 含 FEAT-091 R2 复审注入面 delta 语义）",
+              "line_span": [
+                511,
+                557
+              ],
+              "content_sha256": "988f3bb510eb0993e26f854942dd29131bfb62bfa53884f88fde6b9bcfe571bc",
+              "file_sha256": "c9b918adf3e300d3b197628d329e2e651fb52a1f3c47c4955662361ffeeccd7f",
+              "source_blob": "a91b9b5eb5e3d00d65137c24115df2ed41b5c759"
+            },
+            {
+              "path": "skills/software-project-governance/SKILL.md",
+              "section": "关键行为契约完整注入节（C1–C11）——含完整细则必读与不可读停止边界；FIX-450 已审正文迁移",
+              "heading": "### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）",
+              "line_span": [
+                221,
+                235
+              ],
+              "content_sha256": "89e97f58ca96ed8e408657912b4621b3b26c68581823946ab40d6ecf9ff18f7d",
+              "file_sha256": "bcc710b85b0ac00341b8081c9d89b2adcc830b1b9fb7981e7f0d6dbcdb2ce2d8",
+              "source_revision": "2d7bedd66ec7e41d3fa35b8c5e5d92866d7372bb"
+            }
+          ],
+          "source_blobs": {
+            "skills/software-project-governance/references/behavior-protocol.md": "7e865aabdd275f7247b7824cfc6957e3a2d859ec",
+            "skills/software-project-governance/SKILL.md": "72f9c842ead65bd306115fe8df7b0983bfce0295"
+          }
         }
       ]
     }

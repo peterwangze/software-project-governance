@@ -36,6 +36,7 @@
 | `{file_list}` | 获准路径。沿用已明确的 `allowed_change_scope`，只读任务标明只读。 |
 | `{acceptance_criteria}` | 沿用已明确的 `acceptance_contract`，给出工件、正常验收入口、可观察的完成条件和结果位置。 |
 | `{hard_gates}` | 本事务的硬门槛。有建议步数预算时注明建议值。 |
+| 审查工单附加约束 | 派给审查者的工单在 `{hard_gates}` 里附上这一条约束：不预设、暗示或要求审查结论，也不预设、暗示或要求 `unresolved_blockers` 的取值；结论行用 ASCII 机器记号原样输出（审查结论是 APPROVED、APPROVED_WITH_NOTES、NEEDS_CHANGE、BLOCKED 之一，`unresolved_blockers=<数字>`），不翻译、不改写。其余工单不附。 |
 | `{destructive_redlines}` | 按下节填写。 |
 | `{work_order_version}`、`{supersedes}` | 工单版本号与被取代的版本号，写法见下文「工单修订」：版本号从 1 起，每次派发（含修订）各占一个；首版的被取代版本填「无」。 |
 | `{pending}` | 行内标记，写在该条之前，不替换：标的是未经用户确认的解读，执行者对该条暂不执行。写法见下文「工单修订」。 |

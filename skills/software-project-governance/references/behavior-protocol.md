@@ -528,6 +528,8 @@ Agent 从项目 profile 推断模式。用户可随时通过说"仅在关键决�
           - round ≤ 3 且 NEEDS_CHANGE → 继续返工
           - round > 3 仍 NEEDS_CHANGE → MUST 转 BLOCKED，走 escalation（不得无限循环，不得在第 4 轮”勉强 APPROVED”）
      (C4) `APPROVED` 与 `APPROVED_WITH_NOTES` 是通过终态（✓）；后者必须保留备注，并在本轮审查输出与 REVIEW 证据中包含独立结构字段 `unresolved_blockers=0`。字段缺失、非零、非法或重复矛盾均必须 fail-closed；自然语言中偶然出现的 `blocking` 不构成该事实。`BLOCKED` 是闭链终态（✗ → escalation），但不是通过态。`NEEDS_CHANGE`、`NEEDS_CHANGES`、未知或格式错误结论均为非通过，必须 fail-closed。”审查拒绝”是中间态，不得作为任务最终状态。
+          **可证明为零**：`APPROVED_WITH_NOTES` 的通过条件是 `unresolved_blockers` 为 0，或带注解但可证明为零——结构值为单个 0，其后只允许分隔符与 `P0`–`P3` 的计数项（写法固定为 `P<n>` 后接 `=`、`×`、`x`、`X` 再接不带前导零的 ASCII 数字，计数项前至少一个分隔符、之内不容空格），且 P0、P1 的计数为 0；分隔符只有半角与全角的逗号、分号、斜杠、括号与空白字符（含全角空格），以及 Markdown 的收尾记号（反引号、`**`、`__`）；白名单之外的任何写法（`P1: 1`、`P1 级 1 条`、`P1 = 0`、`P1=01`、全角数字、小写）都不可证明。首格是 `unresolved_blockers` 的表格行不是这个字段：两列、三列及以上、只有一格且格内只有键的，写入侧一律报 CONFLICT、读取侧不判为零；代价是报告同时有裸零与一行两列的汇总表时也报 CONFLICT，把那一行改写成字段行即可。非零、歧义、重复矛盾均 fail-closed。写入与读取采用同一判定。
+          **备注去向**：备注是不阻断交付的建议。`APPROVED_WITH_NOTES` 且阻断为零表示可交付；是否处理备注由交付负责人在通过终态时显式决定并记录——带备注交付、转为后续任务、或修完备注再交付（后者作为同一单元的新尝试，轮次继续计数并受熔断约束）。MUST NOT 不做该决定而继续开审查轮次。
      (C5) round>3 的 `APPROVED` 或 `APPROVED_WITH_NOTES` 仅在 escalation 中用户明确”接受降级”后才允许记为 WARN 终态；否则强制 BLOCKED。
      (C6) 每轮复审的证据编号：REVIEW-{task_id}-R1 / -R2 / -R3（向后兼容：无后缀 = R0/首轮）。
      (C7) round 完全由 evidence-log 中已存在 R{n} 的最大值派生，无内存状态，并行安全。
@@ -539,7 +541,7 @@ Agent 从项目 profile 推断模式。用户可随时通过说"仅在关键决�
 
    **FIX-224 确定性触发器（M5.1b 风格——不依赖 Coordinator 自觉）**：
      当 Coordinator 收到 Reviewer 的审查结论时，MUST 先按 (C8) 通过 `review-record` CLI 机器持久化结论，再检测以下触发条件并执行对应动作，不得跳过：
-     - **T1（NEEDS_CHANGE 触发复审）**：审查结论含 `NEEDS_CHANGE`（含变体 `NEEDS_CHANGES`）且 round < 3 → **MUST** 立即 spawn 同一 Reviewer 复审（round+1），注入前轮 review 报告路径。不得在此处输出任何”是否需要复审”的问句——复审是强制的，不是可选的。
+     - **T1（NEEDS_CHANGE 触发复审）**：审查结论含 `NEEDS_CHANGE`（含变体 `NEEDS_CHANGES`）且 round < 3 → **MUST** 立即 spawn 同一 Reviewer 复审（round+1），注入前轮 review 报告路径。不得在此处输出任何”是否需要复审”的问句——复审是强制的，不是可选的。复审的工单不得预设裁决——不预设、暗示或要求审查结论或 `unresolved_blockers` 的取值。
         **R2 复审注入面（FEAT-091 delta 复审）**：复审必达、round+1、Reviewer 同人不变——变的是注入范围。R{n+1} 复审 prompt 注入面 = 修复 diff + 前轮 review 报告路径（review-{id}-R{n}.md）+ 验收标准，三者足矣；MUST NOT 默认全量重建上下文式重审（实测 REV×11=99.4M ≈ 全系统 31%、单 REV 平均 9M，R2 全量重审为成本大头，而契约原文只要求注入前轮报告路径——delta 复审不是降低标准，是消除上下文重建浪费）。边界：产物发生整体结构性变更（文件重组/大面积重写）时，Reviewer 仍可要求全量注入后再出结论（Reviewer 裁定权保留，复审结论注明「要求全量」即视为行使）。
      - **T2（NEEDS_CHANGE 触发熔断）**：审查结论含 `NEEDS_CHANGE` 且 round ≥ 3 → **MUST** 转 BLOCKED + escalation AskUserQuestion。
      - **T3（APPROVED 终态）**：审查结论含 `APPROVED` 或 `APPROVED_WITH_NOTES`（含 `unresolved_blockers=0`） → 审查通过终态，可继续 step 5 commit。

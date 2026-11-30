@@ -767,19 +767,68 @@ class BlockedWhitelistTransitionTests(unittest.TestCase):
 
 class BlockedWhitelistWordingTests(unittest.TestCase):
     def test_fix559_wordings_share_one_judgment(self):
+        import re
+
         phrase = "为 0，或带注解但可证明为零"
-        expected = {
-            "loop-role-mapping.md": 1,
-            "behavior-protocol.md": 3,
-            "behavior-contract-details.md": 1,
-            "agent-communication-protocol.md": 2,
+
+        def references(name):
+            return (_SKILL / "references" / name).read_text(encoding="utf-8")
+
+        def passage(text, start, stop):
+            # Locate the rule by its responsibility before inspecting its wording.
+            matches = list(re.finditer(start + r".*?(?=" + stop + r"|\Z)", text, re.M | re.S))
+            self.assertEqual(len(matches), 1, f"Expected one rule matching {start}")
+            return matches[0].group()
+
+        heading = r"^[ \t]*#{1,3}[ \t]"
+        mapping = passage(references("loop-role-mapping.md"), r"^[ \t]*## 裁决与复审", heading)
+        approved = passage(mapping, r"^[ \t]*- `APPROVED` 表示", r"^[ \t]*(?:- |$)")
+        self.assertIn("APPROVED_WITH_NOTES", approved)
+        self.assertIn("unresolved_blockers=0", approved, "裁决与复审 / APPROVED_WITH_NOTES")
+
+        protocol = passage(references("behavior-protocol.md"), r"^[ \t]*### M7\.4\b", heading)
+        review = passage(protocol, r"^[ \t]*4\.5 \*\*审查触达检查", r"^[ \t]*4\.(?:5[a-z]|6)\b")
+        states = passage(review, r"^[ \t]*审查状态 MUST 同步更新到", r"^[ \t]*(?:IF |$)")
+        machine = passage(protocol, r"^[ \t]*4\.6 \*\*Review 闭环状态机", r"^[ \t]*5\. \*\*Commit")
+        details = passage(references("behavior-contract-details.md"), r"^[ \t]*### C1[ \t]*$", heading)
+        recheck = passage(details, r"^[ \t]*1\. \*\*复审必达", r"^[ \t]*$")
+        communication = passage(references("agent-communication-protocol.md"),
+                                r"^[ \t]*## Review 结论的 Coordinator 处理流程", heading)
+        output = passage(communication, r"^[ \t]*每个 Reviewer 的 Output", r"^[ \t]*(?:\||$)")
+
+        actions = passage(communication, r"^[ \t]*\|[ \t]*Reviewer 结论[ \t]*\|", r"^[ \t]*$")
+        terminal = passage(recheck, r"(?<=[；;])[ \t\n]*APPROVED 或带", "[；;。]")
+        self.assertIn("唯一通过终态", terminal, "细则 C1 / 通过分句")
+
+        rules = {
+            "mapping / 通过条件": approved,
+            "M7.4 4.5 / 审查之前": passage(review, r"^[ \t]*\*\*产品代码任务执行完成后", "。"),
+            "M7.4 4.5 / 审查通过后": passage(review, r"^[ \t]*只有审查结论为", "。"),
+            "M7.4 4.5 / 已审查": passage(states, r"^[ \t]*- 审查 APPROVED，或带", r"^[ \t]*(?:- |$)"),
+            "细则 C1 / 唯一通过终态": terminal,
+            "Reviewer 输出 / 备注通过条件": passage(output, r"`APPROVED_WITH_NOTES` 必须保留具体备注", "[；;。]"),
+            "Reviewer 结论表 / 动作": passage(actions, r"^[ \t]*\|[ \t]*APPROVED_WITH_NOTES[ \t]*\|", r"\||$"),
         }
-        for name, count in expected.items():
-            text = (_SKILL / "references" / name).read_text(encoding="utf-8")
-            self.assertEqual(text.count(phrase), count, name)
-        mapping = (_SKILL / "references" / "loop-role-mapping.md").read_text(
-            encoding="utf-8")
-        self.assertIn("unresolved_blockers=0", mapping)
+
+        # S5 precedes S14. G8 owns the existence of the new definition after S14.
+        definition = r"^[ \t]*\*\*可证明为零\*\*："
+        if re.search(definition, machine, re.M):
+            c4 = passage(machine, r"^[ \t]*\(C4\)[ \t]", r"^[ \t]*\(C5\)[ \t]")
+            rule = passage(c4, definition, r"^[ \t]*(?:\*\*|$)")
+            # Bind the verdict, field and allowed zero to the opening affirmative clause.
+            claim = re.sub(definition, "", rule, count=1, flags=re.M)
+            claim = "".join(claim.replace("`", "").split()).replace(",", "，")
+            with self.subTest(rule="M7.4 4.6 / C4 可证明为零"):
+                self.assertRegex(
+                    claim, r"^APPROVED_WITH_NOTES的通过条件(?:是|为)?[：:]?"
+                    r"unresolved_blockers(?:字段|的值)?[，：:]?"
+                    + re.escape("".join(phrase.split())),
+                )
+
+        for label, rule in rules.items():
+            with self.subTest(rule=label):
+                # Markdown source may wrap a sentence across lines.
+                self.assertIn("".join(phrase.split()), "".join(rule.split()), label)
 
 
 if __name__ == "__main__":

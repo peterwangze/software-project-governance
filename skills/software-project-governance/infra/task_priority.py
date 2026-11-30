@@ -88,6 +88,7 @@ from __future__ import annotations
 
 import json
 import re
+import stat
 import sys
 import unicodedata
 from dataclasses import dataclass, field, replace
@@ -1111,34 +1112,32 @@ def _archive_index_mtime(governance_dir):
         return None
 
 
-def _triage_records_mtime(governance_dir):
-    """Max st_mtime over ``change-triage/`` and ALL its entries, or None.
+def _triage_records_fingerprint(governance_dir):
+    """Capture triage directory and entry metadata in a JSON-stable shape.
 
-    FEAT-077 cache-guard input: the report is a function of the triage
-    records AND the demand-revision event streams (authority merge,
-    ADR-021 §2.2.1/§2.2.2), so a cache written before a change must not be
-    reused (stale provenance). A directory mtime alone would miss
-    APPENDS to an existing ``.demand-revisions.jsonl`` (append-only — the
-    dir entry set is unchanged, only the file content grows), hence the
-    max-sweep over the directory plus every entry. Records are immutable
-    (FIX-247); appends bump the stream file's mtime — the sweep catches
-    additions, removals and appends alike.
+    FEAT-077 consumes both immutable records and append-only revision streams.
+    An append can change size within the same timestamp tick. Entry names also
+    distinguish replacements whose size and time happen to match.
+    A missing directory has a stable stamp; unreadable metadata prevents reuse.
     """
+    path = Path(governance_dir) / "change-triage"
+    entries = []
     try:
-        path = Path(governance_dir) / "change-triage"
-        if not path.is_dir():
-            return None
-        latest = path.stat().st_mtime
-        for child in path.iterdir():
-            try:
-                mtime = child.stat().st_mtime
-            except OSError:
-                continue
-            if mtime > latest:
-                latest = mtime
-        return latest
+        directory = path.stat()
+    except FileNotFoundError:
+        return {"directory_mtime_ns": None, "entry_count": 0, "entries": entries}
     except OSError:
         return None
+    if not stat.S_ISDIR(directory.st_mode):
+        return None
+    try:
+        for child in sorted(path.iterdir(), key=lambda entry: entry.name):
+            metadata = child.stat()
+            entries.append([child.name, metadata.st_mtime_ns, metadata.st_size])
+    except OSError:
+        return None
+    return {"directory_mtime_ns": directory.st_mtime_ns,
+            "entry_count": len(entries), "entries": entries}
 
 
 def _premise_events_mtime(governance_dir):
@@ -3406,7 +3405,7 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
     needs_live_report = (bool(evidence_task) and not duplicate_reco) or strict
     state = None if (force or needs_live_report) else read_last_run_state(
         governance_dir)
-    triage_mtime = _triage_records_mtime(governance_dir)
+    triage_fingerprint = _triage_records_fingerprint(governance_dir)
     try:
         runtime_mtime = (Path(governance_dir) / "flow-unit-runtime.json").stat().st_mtime_ns
     except OSError:
@@ -3422,14 +3421,10 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
         reuse = (state.get("archive_index_mtime")
                  == _archive_index_mtime(governance_dir))
     if reuse:
-        # FEAT-077: the report is also a function of the triage records
-        # (demand_source authority merge) — a cache written before a triage
-        # record appeared must not be reused (stale provenance). Old caches
-        # without the key fail this check whenever a change-triage dir
-        # exists — one extra full run, never a stale report (FIX-341
-        # upgrade pattern).
-        reuse = (state.get("triage_records_mtime")
-                 == triage_mtime)
+        # Preserve the on-disk key. Legacy scalar values cannot match a
+        # directory fingerprint, and an unreadable input is never reusable.
+        reuse = (triage_fingerprint is not None
+                 and state.get("triage_records_mtime") == triage_fingerprint)
     if reuse:
         # FIX-463: the report is also a function of the premise events —
         # a cache written before a count/review event landed must not be
@@ -3491,7 +3486,7 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
         write_last_run_state(governance_dir, {
             "date": today, "plan_tracker_mtime": tracker_mtime,
             "archive_index_mtime": _archive_index_mtime(governance_dir),
-            "triage_records_mtime": triage_mtime,
+            "triage_records_mtime": triage_fingerprint,
             "runtime_mtime_ns": runtime_mtime,
             "premise_events_mtime": _premise_events_mtime(governance_dir),
             "revision_lag_warnings": revision_lag_warnings,

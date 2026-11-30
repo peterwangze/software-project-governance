@@ -2697,6 +2697,96 @@ class TestDemandSourceRevisionCliTests(unittest.TestCase):
             self.assertIn("src=user-named", buf2.getvalue())
 
 
+    def test_same_tick_append_recomputes_from_native_revision_stream(self):
+        import os
+        import tempfile
+        import change_triage as ct
+
+        tick = 1_700_000_000_000_000_000
+        with tempfile.TemporaryDirectory(prefix="spg-tpa-same-tick-") as tmp:
+            gov = self._fixture(tmp)
+            directory = gov / "change-triage"
+            stream = directory / "FIX-981.demand-revisions.jsonl"
+            for path in [directory, *directory.iterdir()]:
+                os.utime(path, ns=(tick, tick))
+            initial = stream.stat()
+            self.assertIn("src=user-named", self._run_cli(tmp))
+            self.assertIn("复用上次分析", self._run_cli(tmp, force=False))
+
+            summary = ct.append_demand_revision(
+                task_id="FIX-981", to="active-defect",
+                demand_basis="已复核隔离现场的现行缺陷",
+                basis_kind="session-record", revised_by="Coordinator",
+                governance_dir=gov)
+            self.assertNotIn("error", summary, summary)
+            os.utime(stream, ns=(tick, tick))
+            os.utime(directory, ns=(tick, tick))
+            updated = stream.stat()
+            self.assertEqual(initial.st_mtime_ns, updated.st_mtime_ns)
+            self.assertGreater(updated.st_size, initial.st_size)
+            report = self._run_cli(tmp, force=False)
+            self.assertNotIn("复用上次分析", report)
+            self.assertIn("src=active-defect", report)
+            self.assertEqual(report, self._run_cli(tmp))
+            self.assertIn("复用上次分析", self._run_cli(tmp, force=False))
+
+    def test_same_tick_entry_add_rename_and_remove_recompute(self):
+        import os
+        import tempfile
+
+        tick = 1_700_000_000_000_000_000
+        with tempfile.TemporaryDirectory(prefix="spg-tpa-entries-") as tmp:
+            gov = self._fixture(tmp, revise=False)
+            directory = gov / "change-triage"
+            for path in [directory, *directory.iterdir()]:
+                os.utime(path, ns=(tick, tick))
+            self._run_cli(tmp)
+            self.assertIn("复用上次分析", self._run_cli(tmp, force=False))
+            source = directory / "invalid-old.json"
+            source.write_text("{}", encoding="utf-8")
+            os.utime(source, ns=(tick, tick))
+            os.utime(directory, ns=(tick, tick))
+            report = self._run_cli(tmp, force=False)
+            self.assertNotIn("复用上次分析", report)
+            self.assertIn("[WARN] invalid-old.json", report)
+
+            previous = source.stat()
+            renamed = source.rename(directory / "invalid-new.json")
+            os.utime(directory, ns=(tick, tick))
+            current = renamed.stat()
+            self.assertEqual((previous.st_mtime_ns, previous.st_size),
+                             (current.st_mtime_ns, current.st_size))
+            report = self._run_cli(tmp, force=False)
+            self.assertNotIn("复用上次分析", report)
+            self.assertNotIn("[WARN] invalid-old.json", report)
+            self.assertIn("[WARN] invalid-new.json", report)
+
+            renamed.unlink()
+            os.utime(directory, ns=(tick, tick))
+            report = self._run_cli(tmp, force=False)
+            self.assertNotIn("复用上次分析", report)
+            self.assertNotIn("[WARN] invalid-new.json", report)
+
+    def test_legacy_cache_shape_recomputes_then_reuses_even_without_records(self):
+        import tempfile
+        from task_priority import read_last_run_state, write_last_run_state
+
+        with tempfile.TemporaryDirectory(prefix="spg-tpa-cache-upgrade-") as tmp:
+            gov = self._fixture(tmp, revise=False)
+            directory = gov / "change-triage"
+            (directory / "FIX-981.json").unlink()
+            directory.rmdir()
+            expected = self._run_cli(tmp)
+            for legacy in (None, 1_700_000_000.0):
+                with self.subTest(legacy=legacy):
+                    old = read_last_run_state(gov)
+                    old["triage_records_mtime"] = legacy
+                    old["report_text"] = "discarded legacy analysis"
+                    write_last_run_state(gov, old)
+                    self.assertEqual(self._run_cli(tmp, force=False), expected)
+                    self.assertIn("复用上次分析", self._run_cli(tmp, force=False))
+
+
 class CollapsedPremiseReportTests(unittest.TestCase):
     """FIX-463: TPA three-state pinning for collapsed decision premises.
 

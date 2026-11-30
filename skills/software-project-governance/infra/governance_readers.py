@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from pathlib import Path
 
 
@@ -335,29 +335,225 @@ def is_evidence_id(cell):
     return re.match(r"^(?:EVD-\d+|REVIEW-[A-Z]+-\d+)", cell) is not None
 
 
-def markdown_table_cells(line):
-    """Split a markdown table row while ignoring pipes inside inline code."""
+# The two readings intentionally disagree on some historical rows. Offsets in
+# this scan refer to the original line, including its surrounding whitespace.
+_LedgerScan = namedtuple(
+    "_LedgerScan",
+    "line code_span_cells readback_parts readback_cells consistent events both_hide "
+    "depth in_string in_code_span code_only_in_span unclosed cell_ranges code_ends",
+)
+_Separator = namedtuple("_Separator", "kind offset sources")
+_SharedPipe = namedtuple("_SharedPipe", "offset code_open readback_sources")
+
+
+def _collect_openers(sources, positions):
+    # The immutable bracket chain is shared by all pipes at a given depth.
+    # Visiting an opener once includes all its ancestors, even on deeply
+    # nested inputs with many hidden separators.
+    bracket, quote, backtick = sources
+    while bracket and bracket[0] not in positions:
+        position, bracket = bracket
+        positions.add(position)
+    positions.update(p for p in (quote, backtick) if p is not None)
+
+
+def scan_ledger_row(line):
+    """Read one physical ledger row using both historical separator grammars."""
     stripped = line.strip()
-    if not stripped.startswith("|"):
-        return []
-    cells = []
-    buf = []
-    in_code = False
-    i = 1 if stripped.startswith("|") else 0
-    end = len(stripped) - 1 if stripped.endswith("|") else len(stripped)
-    while i < end:
-        ch = stripped[i]
-        if ch == "`":
-            in_code = not in_code
-            buf.append(ch)
-        elif ch == "|" and not in_code:
-            cells.append("".join(buf).strip())
-            buf = []
+    bordered = stripped.startswith("|")
+    first = len(line) - len(line.lstrip()) + 1
+    last = len(line.rstrip()) - int(stripped.endswith("|"))
+    cell_start = first
+    cell_ranges = []
+    parts = []
+    part_start = 0
+    bracket = None
+    depth = 0
+    quote = readback_code = cell_code = None
+    escaped = False
+    events = []
+    both_hide = []
+    code_ends = {}
+
+    for offset, ch in enumerate(line):
+        if ch not in '`"|{}[]\\\\':
+            escaped = False
+            continue
+        inside = bordered and first <= offset < last
+        if inside and ch == "`":
+            if cell_code is None:
+                cell_code = offset
+            else:
+                code_ends[cell_code] = offset
+                cell_code = None
+
+        # In the read-back grammar a quote inside code is literal, whereas
+        # brackets inside code still change the depth. Closing brackets need
+        # not match the kind of the opener (the previous reader used a count).
+        if ch == "`" and quote is None:
+            readback_code = offset if readback_code is None else None
+        elif quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quote = None
+        elif ch == '"' and readback_code is None:
+            quote = offset
+        elif ch in "{[":
+            bracket = (offset, bracket)
+            depth += 1
+        elif ch in "}]" and bracket:
+            bracket = bracket[1]
+            depth -= 1
+
+        if ch != "|":
+            continue
+        readback_splits = bracket is None and quote is None and readback_code is None
+        if readback_splits:
+            parts.append(line[part_start:offset])
+            part_start = offset + 1
+        if inside:
+            if cell_code is None:
+                cell_ranges.append((cell_start, offset))
+                cell_start = offset + 1
+                if not readback_splits:
+                    sources = (bracket, quote, readback_code)
+                    events.append(_Separator("readback_swallows", offset, sources))
+            elif readback_splits:
+                events.append(_Separator("code_span_swallows", offset, (None, None, cell_code)))
+            else:
+                sources = (bracket, quote, readback_code)
+                both_hide.append(_SharedPipe(offset, cell_code, sources))
+        elif bordered and offset == last and not readback_splits:
+            sources = (bracket, quote, readback_code)
+            events.append(_Separator("border_swallowed", offset, sources))
+
+    if bordered:
+        cell_ranges.append((cell_start, last))
+    code_cells = [line[start:end].strip() for start, end in cell_ranges]
+    parts.append(line[part_start:])
+    readback_cells = [part.strip() for part in parts]
+    if readback_cells and not readback_cells[0]:
+        del readback_cells[0]
+    if readback_cells and not readback_cells[-1]:
+        readback_cells.pop()
+    openers = set()
+    _collect_openers((bracket, quote, readback_code), openers)
+    return _LedgerScan(
+        line, code_cells, parts, readback_cells, code_cells == readback_cells,
+        events, both_hide, depth, quote is not None, readback_code is not None,
+        cell_code is not None, tuple(sorted(openers)), cell_ranges, code_ends,
+    )
+
+
+def _disagreement_category(scan, expected, readback_hidden, code_hidden, border):
+    if readback_hidden and code_hidden:
+        return "both_directions"
+    if readback_hidden:
+        return "readback_to_border" if border else "paired_readback"
+    if code_hidden:
+        return "code_span_hides"
+    width = len(scan.code_span_cells)
+    if expected is not None and width < expected and scan.both_hide:
+        return "shared_code_span"
+    if border:
+        # Without a family width a closed inline span cannot identify an
+        # original caller boundary. An open span hiding an interior pipe can.
+        if expected is None and any(p.code_open not in scan.code_ends for p in scan.both_hide):
+            return "shared_code_span"
+        return "swallowed_border"
+    if expected is not None and width > expected:
+        return "extra_columns"
+    if not scan.consistent or (expected is not None and width < expected):
+        return "missing_columns"
+    return None
+
+
+def _cell_location(scan, position, column_names):
+    for index, (start, end) in enumerate(scan.cell_ranges, 1):
+        if start <= position < end:
+            break
+    else:
+        return None
+    cell = scan.code_span_cells[index - 1]
+    leading = len(scan.line[start:end]) - len(scan.line[start:end].lstrip())
+    offset = position - start - leading
+    char = scan.line[position]
+    # Treat each escaped control as a unit when clipping the visible context.
+    def visible(ch):
+        return ch if ch.isprintable() else ascii(ch)[1:-1]
+
+    left = [visible(ch) for ch in cell[max(0, offset - 12):offset]]
+    right = [visible(ch) for ch in cell[offset + 1:offset + 13]]
+    cut_left = offset > 12
+    cut_right = len(cell) - offset - 1 > 12
+    while True:
+        before = ("…" if cut_left else "") + "".join(left)
+        after = "".join(right) + ("…" if cut_right else "")
+        context = before + visible(char) + after
+        if len(context) <= 32:
+            break
+        if len(before) >= len(after):
+            left.pop(0)
+            cut_left = True
         else:
-            buf.append(ch)
-        i += 1
-    cells.append("".join(buf).strip())
-    return cells
+            right.pop()
+            cut_right = True
+    entry = {"index": index, "char": char, "codepoint": f"U+{ord(char):04X}",
+             "offset": offset, "context": context}
+    if column_names and index <= len(column_names):
+        entry["column"] = column_names[index - 1]
+    return entry
+
+
+def describe_row_disagreement(scan, *, column_names=None, expected_columns=None):
+    """Describe observable separator differences without re-parsing the row."""
+    c, j = len(scan.code_span_cells), len(scan.readback_cells)
+    readback_hidden = sum(e.kind == "readback_swallows" for e in scan.events)
+    code_hidden = sum(e.kind == "code_span_swallows" for e in scan.events)
+    border = any(e.kind == "border_swallowed" for e in scan.events)
+    category = _disagreement_category(scan, expected_columns, readback_hidden, code_hidden, border)
+    positions = set()
+    for event in scan.events:
+        if event.kind != "border_swallowed":
+            _collect_openers(event.sources, positions)
+    if border:
+        positions.add(scan.unclosed[0])
+    if category == "shared_code_span":
+        hidden_by_span = defaultdict(int)
+        for pipe in scan.both_hide:
+            hidden_by_span[pipe.code_open] += 1
+        for start, count in hidden_by_span.items():
+            if expected_columns is None:
+                implicated = start not in scan.code_ends
+            else:
+                # Only identify a particular span when the other hidden pipes
+                # cannot account for the observed shortage of columns.
+                implicated = len(scan.both_hide) - count < expected_columns - c
+            if implicated:
+                positions.add(start)
+                if start in scan.code_ends:
+                    positions.add(scan.code_ends[start])
+    locations = [_cell_location(scan, position, column_names) for position in sorted(positions)[:8]]
+    state_name = {"{": "brace", "[": "bracket", '"': "quote", "`": "backtick"}
+    different = [i for i, (a, b) in enumerate(zip(scan.code_span_cells, scan.readback_cells), 1) if a != b]
+    return {
+        "category": category,
+        "cause_key": "row_split_disagreement" if not scan.consistent else "separator_count_mismatch",
+        "expected_columns": expected_columns, "separator_count": c, "readback_count": j,
+        "shorter_view": "readback" if j < c else "code_span" if c < j else "equal",
+        "hidden_separators": readback_hidden, "code_span_hidden_separators": code_hidden,
+        "border_swallowed": border, "differing_cells": different[:8] if c == j else [],
+        "open_state": state_name[scan.line[scan.unclosed[0]]] if scan.unclosed else None,
+        "cells": [entry for entry in locations if entry is not None],
+    }
+
+
+def markdown_table_cells(line):
+    """Return the code-span reading of a ledger row."""
+    return scan_ledger_row(line).code_span_cells
 
 
 def count_evidence_rows(evidence_text):
@@ -370,61 +566,8 @@ def count_evidence_rows(evidence_text):
 
 
 def split_governance_table_row(line):
-    """Split a Markdown table row while preserving pipes inside JSON cells.
-
-    FIX-373: a ``"`` inside a code span is literal text and must NOT open
-    the JSON-string state — an unguarded quote flipped ``in_string`` on,
-    which in turn suppressed the code-span backtick toggle (backtick branch
-    requires ``not in_string``), pinned the state to end-of-line and folded
-    every remaining pipe (live: EVD-248 row folded 10 data cells -> 5).
-    """
-    parts = []
-    current = []
-    depth = 0
-    in_string = False
-    in_code_span = False
-    escape = False
-
-    for ch in line:
-        if ch == "`" and not in_string:
-            in_code_span = not in_code_span
-            current.append(ch)
-            continue
-
-        if in_string:
-            current.append(ch)
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-            continue
-
-        if ch == '"' and not in_code_span:
-            in_string = True
-            current.append(ch)
-        elif ch in "{[":
-            depth += 1
-            current.append(ch)
-        elif ch in "}]":
-            if depth > 0:
-                depth -= 1
-            current.append(ch)
-        elif ch == "|" and depth == 0 and not in_code_span:
-            parts.append("".join(current))
-            current = []
-        else:
-            current.append(ch)
-
-    parts.append("".join(current))
-    return parts
+    return scan_ledger_row(line).readback_parts
 
 
 def governance_table_cells(line):
-    cells = [p.strip() for p in split_governance_table_row(line.strip())]
-    if cells and cells[0] == "":
-        cells = cells[1:]
-    if cells and cells[-1] == "":
-        cells = cells[:-1]
-    return cells
+    return scan_ledger_row(line).readback_cells

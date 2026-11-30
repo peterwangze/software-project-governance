@@ -568,34 +568,14 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-def _split_row(line: str):
-    """Split a markdown table row ignoring pipes inside inline code spans.
+def _ledger_scan(line):
+    from governance_readers import scan_ledger_row
 
-    Same semantics as the engine's Check-14 splitter (code-span aware, no
-    backslash-escape support): the leading/trailing empty parts of the
-    ``| … |`` form are dropped and cell text is stripped.
-    """
-    stripped = line.strip()
-    if not stripped.startswith("|"):
-        return []
-    cells = []
-    buf = []
-    in_code = False
-    end = len(stripped) - 1 if stripped.endswith("|") else len(stripped)
-    i = 1
-    while i < end:
-        ch = stripped[i]
-        if ch == "`":
-            in_code = not in_code
-            buf.append(ch)
-        elif ch == "|" and not in_code:
-            cells.append("".join(buf).strip())
-            buf = []
-        else:
-            buf.append(ch)
-        i += 1
-    cells.append("".join(buf).strip())
-    return cells
+    return scan_ledger_row(line)
+
+
+def _split_row(line: str):
+    return _ledger_scan(line).code_span_cells
 
 
 def _render_row(cells) -> str:

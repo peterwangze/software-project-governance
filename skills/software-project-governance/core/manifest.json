@@ -86,7 +86,11 @@
       "pyproject.toml",
       "LICENSE",
       "changelog.md",
-      "cordis.patch.yml"
+      "cordis.patch.yml",
+      "infra/verify_workflow.py",
+      "infra/resolve_entry.py",
+      "infra/cleanup.py",
+      "infra/archive.py"
     ],
     "directories": []
   },

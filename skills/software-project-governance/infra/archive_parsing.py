@@ -658,7 +658,7 @@ def _decision_archive_version(line, related_idx, task_versions):
     return task_versions[best], "would_archive", "v{0}".format(
         task_versions[best])
 
-def _decision_narrative_title(parts):
+def _decision_narrative_title(parts, *, content_columns=slice(4, 6)):
     """FIX-407 (EXC-003 终局票): display title for a narrative decision row.
 
     The hand-era compact form is 编号/日期/决策人/决策内容/理由 — the first
@@ -667,12 +667,15 @@ def _decision_narrative_title(parts):
     is preserved verbatim below the header regardless (FIX-162 P2-1), and a
     non-``DEC-\\d+``-clean id (e.g. ``DEC-194 补记``) simply falls to the
     FIX-384 entry-less archive registration — both index calibers stay
-    single-sourced on the strict extractor regex.
+    single-sourced on the strict extractor regex. The migration caller supplies
+    the writer-derived content slice. The default preserves the one-argument
+    title formatter re-exported by archive.py.
     """
-    for cell in parts[4:6]:
+    for cell in parts[content_columns]:
         if cell:
             return cell[:80]
-    return (parts[3] if len(parts) > 3 else "") or "（narrative 行）"
+    owner = content_columns.start - 1
+    return (parts[owner] if len(parts) > owner else "") or "（narrative 行）"
 
 # Closed/done status markers — a risk is migratable ONLY if its status cell
 # contains one of these substrings. Keep conservative: an unknown status is

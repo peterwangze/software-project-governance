@@ -275,6 +275,112 @@ def _scan_unicode_line_separators(*, governance_dir):
     return issues
 
 
+_DECISION_TEMPLATE_FIELDS = (
+    "编号", "日期", "主题", "背景", "决策内容", "备选方案", "选择原因",
+    "影响范围", "决策人", "关联任务", "后续动作",
+)
+_DECISION_LONG_REQUIRED = ("编号", "日期", "决策内容", "决策人", "选择原因")
+
+
+def _decision_table_rows(content, split_row):
+    """Yield records with their table's optional legacy header and source line."""
+    lines = content.split("\n")
+    header = None
+    table_kind = None
+    fence = None
+    for number, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = None
+            continue
+        marker = re.match(r"^(`{3,}|~{3,})", line)
+        if marker:
+            fence = marker[1]
+        if not line.startswith("|"):
+            table_kind = None
+            continue
+        cells = split_row(line)
+        if not cells or all(re.fullmatch(r":?-+:?", c) for c in cells):
+            continue
+        if number < len(lines) and re.fullmatch(r"\s*\|(?:\s*:?-+:?\s*\|)+\s*", lines[number]):
+            if ({"决策内容", "选择原因"}.intersection(cells)
+                    and {"编号", "日期", "决策人"}.intersection(cells)):
+                header = tuple(cells)
+                table_kind = "decision"
+            else:
+                table_kind = "other"
+            continue
+        if table_kind == "other":
+            continue
+        # Historical ledgers can separate the header from its DEC rows with
+        # blank lines or notes. Keep its named positions for these rows only.
+        named_id = header.index("编号") if header and "编号" in header else 0
+        has_id = any(index < len(cells) and re.match(r"DEC-\d+\b", cells[index])
+                     for index in (0, named_id))
+        missing_id_with_date = (len(cells) >= 2 and not cells[0]
+                                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", cells[1]))
+        if table_kind == "decision" or has_id or missing_id_with_date:
+            yield number, cells, header
+
+
+def _decision_table_issues(content, split_row):
+    from governance_store import DEC_COLUMNS, DEC_MANDATORY_CELLS, StoreError, _require_date
+
+    issues = []
+    unknown = []
+    compact = long_form = long_header = headerless = False
+    fallback_reported = False
+
+    def finding(kind, detail, **fields):
+        return dict(type=kind, file=".governance/decision-log.md", detail=detail, **fields)
+
+    for number, cells, header in _decision_table_rows(content, split_row):
+        if header and len(header) == len(_DECISION_TEMPLATE_FIELDS):
+            long_header = True
+        context = ""
+        if len(cells) == DEC_COLUMNS:
+            compact = True
+            names = ("编号", "日期", "决策人", "决策内容", "依据")
+            missing = [name for name, value in zip(names, cells[:DEC_MANDATORY_CELLS])
+                       if not value]
+            if cells[1]:
+                try:
+                    _require_date("日期", cells[1])
+                except StoreError:
+                    missing.append("日期（需为有效 ISO 日期 YYYY-MM-DD）")
+            identifier = cells[0]
+        elif len(cells) == len(_DECISION_TEMPLATE_FIELDS):
+            long_form = True
+            if header is None or len(header) != len(_DECISION_TEMPLATE_FIELDS):
+                header = None
+                headerless = True
+                context = "（无表头，按模板列序）"
+            values = dict(zip(header or _DECISION_TEMPLATE_FIELDS, cells))
+            missing = [name for name in _DECISION_LONG_REQUIRED if not values.get(name)]
+            identifier = values.get("编号")
+        else:
+            unknown.append(f"第 {number} 行 {len(cells)} 格")
+            continue
+        if missing:
+            fallback_reported |= bool(context)
+            issues.append(finding("decision_table_fields",
+                                  f"{identifier or '决策行'} 第 {number} 行{context}："
+                                  f"缺少或无效的必填字段 — {', '.join(missing)}", line=number))
+    if unknown:
+        issues.append(finding("decision_unknown_row_shape", "未识别的行形：" + "、".join(unknown),
+                              severity="INFO"))
+    notes = []
+    if compact and (long_form or long_header):
+        other_shape = "11 列表头" if long_header else "11 格行"
+        notes.append(f"5 格行与 {other_shape}并存（E34）；归档门不按关联任务迁移 5 格行")
+    if headerless and (notes or not fallback_reported):
+        notes.append("无表头，按模板列序")
+    if notes:
+        issues.append(finding("decision_table_layout", "；".join(notes), severity="INFO"))
+    return issues
+
+
 def check_structural_validity(*, governance_dir, skill_file, manifest_file, extract_skill_version,
                               split_markdown_table_row):
     """Validate structural integrity of governance files:
@@ -375,6 +481,7 @@ def check_structural_validity(*, governance_dir, skill_file, manifest_file, extr
     required_decision_fields = ["日期", "状态", "决策", "原因"]
     if dec_path.is_file():
         dec_content = dec_path.read_text(encoding="utf-8")
+        issues.extend(_decision_table_issues(dec_content, split_markdown_table_row))
         # Parse ADR sections: each ADR starts with "## DEC-XXX"
         adr_sections = re.split(r"\n(?=## DEC-)", dec_content)
         for section in adr_sections:

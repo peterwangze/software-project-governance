@@ -77,10 +77,9 @@ def _migrate_decisions_impl(version_start, version_end, task_versions,
     背景/决策内容/备选/选择原因/影响范围/决策人/关联任务/后续动作). There is no
     accepted/active vs superseded/withdrawn signal to gate on, and a row's text
     routinely contains words like '失效'/'停滞' describing decisions about OTHER
-    items, so whole-row marker scanning would be unsafe. The version-range
-    membership test (related task already archived) is therefore the only sound
-    migration gate for decisions. This is consistent with the AUDIT-127 root
-    cause, which was exclusively a risk-log regression (OPEN risks migrated).
+    items, so whole-row status scanning would be unsafe. Five-cell narrative
+    rows use the Q6 date window and reference checks. Other rows retain the
+    related-task and version-range gate (FIX-312).
 
     FIX-301: when ``explain_out`` is a list, every scanned decision row appends
     exactly one {"id", "reason", "detail"} record (single source of truth —
@@ -142,6 +141,9 @@ def _migrate_decisions_impl(version_start, version_end, task_versions,
                 {"id": dec_id, "reason": reason, "detail": detail[:60]}
             )
 
+    from governance_readers import markdown_table_cells
+    from governance_store import DEC_COLUMNS, DEC_MANDATORY_CELLS
+
     kept_lines = []
     archived = []  # (dec_id, title, version, original_line, q6_detail|None)
     for line in lines:
@@ -149,41 +151,35 @@ def _migrate_decisions_impl(version_start, version_end, task_versions,
         if not stripped.startswith("| DEC-"):
             kept_lines.append(line)
             continue
-        parts = [p.strip() for p in line.split("|")]
+        parts = [p.strip() for p in line.split("|", 4)]
         dec_id = parts[1] if len(parts) > 1 else ""
-        title = parts[3] if len(parts) > 3 else ""
         if not (dec_id and re.match(r"DEC-\d+", dec_id)):
             kept_lines.append(line)
             continue
-        ver, reason, detail = _decision_archive_version(
-            line, related_idx, task_versions)
+
+        # Five-cell decision rows have no related-task column, even when
+        # the surrounding long table places that column inside their width.
+        cells = markdown_table_cells(line)
+        if len(cells) == DEC_COLUMNS:
+            migrate, reason, detail, ver = _decision_narrative_verdict(
+                line, dec_id, anchor_counts, task_versions, narrative_ref_verdict,
+                version_end, host["_q6_date_window_fallback"])
+            if migrate and _version_in_range(ver, version_start, version_end):
+                content_columns = slice(DEC_MANDATORY_CELLS - 1, DEC_COLUMNS)
+                title = _decision_narrative_title(cells, content_columns=content_columns)
+                archived.append((dec_id, title, ver, line, detail))
+                _note(dec_id, "would_archive_narrative_q6", detail)
+            else:
+                kept_lines.append(line)
+                _note(dec_id, reason, detail)
+            continue
+
+        ver, reason, detail = _decision_archive_version(line, related_idx, task_versions)
         if ver and _version_in_range(ver, version_start, version_end):
+            title = parts[3] if len(parts) > 3 else ""
             archived.append((dec_id, title, ver, line, None))
             _note(dec_id, "would_archive", f"v{ver}")
         else:
-            if reason == "decision_row_too_short" and len(parts) == 7:
-                # FIX-407: narrative row-family fallback — line-level DEC
-                # anchor + ISO date recognition (machine format NOT
-                # required), Q6 date-window ruling, fail-closed retention.
-                # FIX-411 structure gate (B-group contract ruling: the
-                # STRUCTURE judgment precedes the narrative judgment): only
-                # the REGULAR narrative shape — exactly 5 data cells
-                # (编号/日期/决策人/决策内容/理由, len(parts)==7 incl. the
-                # split empties) — enters the narrative verdict; ragged
-                # headerless forms (4/6/10/12 cells) keep the FIX-342
-                # fail-closed decision_row_too_short reason.
-                migrate, n_reason, n_detail, n_ver = (
-                    _decision_narrative_verdict(
-                        line, dec_id, anchor_counts, task_versions,
-                        narrative_ref_verdict, version_end,
-                        host["_q6_date_window_fallback"]))
-                if migrate and _version_in_range(n_ver, version_start,
-                                                 version_end):
-                    archived.append((dec_id, _decision_narrative_title(parts),
-                                     n_ver, line, n_detail))
-                    _note(dec_id, "would_archive_narrative_q6", n_detail)
-                    continue
-                reason, detail = n_reason, n_detail
             kept_lines.append(line)
             if ver is None:
                 _note(dec_id, reason, detail)

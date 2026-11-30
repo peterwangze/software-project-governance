@@ -253,9 +253,17 @@ def cmd_check_structural_validity(args, *, check_structural_validity):
     issues = check_structural_validity()
     print()
     print("=== Structural Validity Check ===")
-    if issues:
-        print(f"  [FAIL] {len(issues)} structural issue(s):")
-        for v in issues:
+    # Existing warnings and unknown kinds retain this command's nonzero exit.
+    advisory_types = {"decision_table_layout", "decision_unknown_row_shape"}
+    failures = []
+    for item in issues:
+        if item.get("type") in advisory_types and item.get("severity") == "INFO":
+            print(f"  [INFO] {item['file']}: {item['detail']}")
+        else:
+            failures.append(item)
+    if failures:
+        print(f"  [FAIL] {len(failures)} structural issue(s):")
+        for v in failures:
             ftype = v.get("type", "unknown")
             ffile = v.get("file", "?")
             detail = v.get("detail", "")

@@ -106,6 +106,17 @@ TRIAGE_PRODUCT_CODE_PATTERNS = (
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
 
 
+def _date_from_evidence_cell(cell: str) -> date | None:
+    """Parse the first ISO calendar date in a selected evidence date cell."""
+    match = _ISO_DATE_RE.search(cell)
+    if not match:
+        return None
+    try:
+        return date.fromisoformat(match.group(1))
+    except ValueError:
+        return None
+
+
 def _verify_workflow_path(root: Path) -> Path:
     """Locate verify_workflow.py under the plugin root."""
     candidates = (
@@ -256,12 +267,9 @@ def _evidence_dates_by_task(evidence_text: str, task_id: str) -> list:
             continue
         if task_id not in cells[1]:
             continue
-        match = _ISO_DATE_RE.search(cells[7])
-        if match:
-            try:
-                dates.append(date.fromisoformat(match.group(1)))
-            except ValueError:
-                continue
+        observed = _date_from_evidence_cell(cells[7])
+        if observed is not None:
+            dates.append(observed)
     return sorted(dates)
 
 

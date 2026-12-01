@@ -86,38 +86,33 @@ def _with_notes(sentence, notes):
     return "{0}（{1}）".format(sentence, "，".join(notes))
 
 
-def _p0_completed_rows(scan, is_completed):
-    """P0 tasks whose row completion predicate fires, or a disclosure reason.
-
-    Returns ``(p0_tasks, reason, skipped)``. A non-empty ``reason`` means
-    不适用 — no row read, or a required column absent — and ``p0_tasks`` is
-    empty; the caller discloses it instead of reporting PASS (S25 §5). A row
-    of the same scan that lacks 优先级 or 状态 (a headerless window row, or a
-    table without the column) is skipped per row — the pre-R1 code called
-    ``.strip()`` on the NO_COLUMN sentinel and raised (CR0-03); its count is
-    disclosed.
-    """
-    if not scan.rows:
-        return {}, _with_notes(
-            "不适用：没有读到任务行（表头：{0}）".format(scan.header_text()),
-            scan.notes()), 0
-    missing = [name for name in ("优先级", "状态")
-               if not any(row.has(name) for row in scan.rows)]
+def _p0_completed_rows(hot, cold, completed):
+    """Prefer current declared priorities, then unambiguous archived priorities."""
+    scans = [hot, *cold]
+    rows = [row for scan in scans for row in scan.rows]
+    if not rows:
+        return set(), _with_notes(
+            "不适用：没有读到任务行（表头：{0}）".format(hot.header_text()), hot.notes()), 0, []
+    missing = [name for name in ("优先级", "状态") if not any(row.has(name) for row in rows)]
     if missing:
-        return {}, _with_notes(
-            "不适用：任务表没有{0}列".format("、".join(missing)),
-            scan.notes()), 0
-    p0_tasks = {}
-    skipped = 0
-    for row in scan.rows:
-        if not (row.has("优先级") and row.has("状态")):
-            skipped += 1
-            continue
-        if row.cell("优先级") != "P0":
-            continue
-        if is_completed(row.cell("状态")):
-            p0_tasks[row.task_id] = True
-    return p0_tasks, "", skipped
+        return set(), _with_notes(
+            "不适用：任务表没有{0}列".format("、".join(missing)), hot.notes()), 0, []
+
+    def priority_values(items):
+        values = {}
+        for row in items:
+            if row.task_id in completed and row.has("优先级") and row.has("状态"):
+                priority = row.cell("优先级")
+                if priority in {"P0", "P1", "P2", "P3"}:
+                    values.setdefault(row.task_id, set()).add(priority)
+        return values
+
+    priorities = priority_values(row for scan in cold for row in scan.rows)
+    priorities.update(priority_values(hot.rows))
+    unknown = sorted(task for task, values in priorities.items() if "P0" in values and len(values) > 1)
+    skipped = sum(not (row.has("优先级") and row.has("状态")) for row in rows)
+    return {task for task, values in priorities.items() if values == {"P0"}}, "", skipped, unknown
+
 
 
 def _activation_reason(result, read_note):
@@ -149,8 +144,8 @@ def check_agent_activation(*, evidence_path, plan_path, split_governance_table_r
       positional segment/slice count (the pre-S25 read required >= 11 split
       segments and read priority at segment 11/3, so the current seven-column
       template produced "P0 cross-layer product tasks: 0" without reading a
-      row). A row counts when its priority cell is P0 and the row completion
-      predicate fires on the status cell.
+      row). A task must hold priority P0, be complete under S8c, and have
+      eligible product evidence in the hot ledger.
     - Product code: evidence file locations in skills/, agents/, infra/, etc.
     - Cross-layer: >= 2 distinct top-level directories in evidence locations
     - Analyst involvement: evidence author contains "Analyst" or description
@@ -162,11 +157,10 @@ def check_agent_activation(*, evidence_path, plan_path, split_governance_table_r
     Returns dict with total_p0_cross_layer, analyst_activated, analyst_bypassed,
     pass, applicable, reason, task_rows_read.
     """
-    PRODUCT_CODE_PATTERNS = [
-        "skills/", "agents/", "infra/", "commands/",
-        "adapters/", ".claude-plugin/", ".codex-plugin/", ".agents/",
-        "project/",
-    ]
+    from checks import review_domain
+    from checks.evidence_domain import _is_audit_or_review_type
+    from governance_archive_data import parse_completed_task_ids
+
     ARCH_LAYER_MAP = {
         "skills/": "skills",
         "commands/": "commands",
@@ -194,14 +188,28 @@ def check_agent_activation(*, evidence_path, plan_path, split_governance_table_r
     content = plan_path.read_text(encoding="utf-8")
     scan = read_task_rows(content)
     result["task_rows_read"] = scan.table_rows_read
-    p0_tasks, disclosure, skipped = _p0_completed_rows(scan, is_completed)
+    archived = [read_task_rows(path.read_text(encoding="utf-8"))
+                for path in sorted((plan_path.parent / "archive" / "tasks").glob("*.md"))]
+    result["archived_task_rows_read"] = sum(item.table_rows_read for item in archived)
+    completed = parse_completed_task_ids(plan_path=plan_path)
+    p0_tasks, disclosure, skipped, unknown = _p0_completed_rows(scan, archived, completed)
+    result["ambiguous_priority_tasks"] = unknown
     if disclosure:
         result["applicable"] = False
         result["pass"] = None
         result["reason"] = disclosure
         return result
     read_notes = scan.notes(skipped)
+    if result["archived_task_rows_read"]:
+        read_notes.append("归档 {0} 行".format(result["archived_task_rows_read"]))
+    if unknown:
+        read_notes.append("归档优先级不确定：" + "、".join(unknown))
     read_note = "，" + "，".join(read_notes) if read_notes else ""
+    if unknown and not p0_tasks:
+        result["applicable"] = False
+        result["pass"] = None
+        result["reason"] = _with_notes("不适用：归档记录不能确定 P0 范围", read_notes)
+        return result
     if not p0_tasks:
         result["reason"] = "No P0 completed tasks ({0} task rows read{1})".format(
             result["task_rows_read"], read_note)
@@ -218,57 +226,32 @@ def check_agent_activation(*, evidence_path, plan_path, split_governance_table_r
         return result
     evidence_content = evidence_path.read_text(encoding="utf-8")
 
-    # Build map: task_id -> [(evd_id, file_location, entry_method, description, evd_type)]
+    rows = list(review_domain._scope_evidence_rows(evidence_content.split("\n"), split_governance_table_row))
+    cutoff, date_error = review_domain._project_review_effective_date(plan_path, content)
+    result["scope_date_error"] = date_error
+    if date_error:
+        result["applicable"] = False
+        result["pass"] = None
+        result["reason"] = date_error
+        return result
+    eligible, outside, stats = review_domain._product_evidence_window(
+        rows, p0_tasks, cutoff, _is_audit_or_review_type)
+    result.update(stats)
+    result["out_of_scope_analyst_bypassed"] = 0
+
+    # A product row uses the entire task cell to establish the date. The legacy
+    # analysis/role inspection once inside the window also recognizes grouped tasks.
     task_entries = {}
-    for line in evidence_content.split("\n"):
-        line = line.strip()
-        if not line.startswith("| EVD-"):
-            continue
-        # FIX-372: split via _split_governance_table_row (not raw split) so
-        # pipes inside JSON/code-span cells stay intact; the len(parts) < 9
-        # guard keeps the same row-shape reachability (parts[0..8]).
-        parts = [p.strip() for p in split_governance_table_row(line)]
+    for parts, type_column in rows:
         if len(parts) < 9:
             continue
-        evd_id = parts[1]
         raw_ids = parts[2]
-        # FIX-372 (review-FIX-368-CODE-R0 P1-1): LIVE evidence-log column
-        # layout is parts[3]=type, parts[4]=description, parts[5]=fact basis,
-        # parts[6]=file location (10 data cells -> 12 split parts incl. the
-        # leading/trailing empties). The pre-fix parts[4]/parts[5] read was a
-        # +1 offset: evd_type read the description column, so
-        # evd_type == "影响分析" was always false and the impact scan swept
-        # the fact-basis column — Check 20 fail-open (analyst_bypassed
-        # systematically under-counted).
-        evd_type = parts[3] if len(parts) > 3 else ""
-        description = parts[4] if len(parts) > 4 else ""
-        file_location = parts[6] if len(parts) > 6 else ""
-        # FIX-372 (P3-1): parts[7] is the 录入方式 column in LIVE rows
-        # (recorder identity, e.g. "Coordinator 机写"); legacy rows kept the
-        # author there — the column position did not drift, only its label.
-        # Either way the cell carries the recorder identity, so the
-        # Analyst/Architect substring check stays on parts[7]; renamed from
-        # `author` to `entry_method` to match the LIVE column semantics.
-        entry_method = parts[7] if len(parts) > 7 else ""
+        kind = type_column or 3
+        for tid in expand_task_ids(raw_ids) if re.search(r"[A-Z]+-\d+", raw_ids) else ():
+            task_entries.setdefault(tid, []).append((parts[1], parts[6], parts[7], parts[kind + 1], parts[kind]))
 
-        for tid in expand_task_ids(raw_ids) if raw_ids and re.search(r"[A-Z]+-\d+", raw_ids) else []:
-            task_entries.setdefault(tid, []).append(
-                (evd_id, file_location, entry_method, description, evd_type)
-            )
-
-    for task_id in sorted(p0_tasks):
+    for task_id in sorted(eligible | outside):
         entries = task_entries.get(task_id, [])
-        if not entries:
-            continue
-
-        # Check product code involvement
-        is_product_code = any(
-            any(pat in file_loc for pat in PRODUCT_CODE_PATTERNS)
-            for _, file_loc, _, _, _ in entries
-        )
-        if not is_product_code:
-            continue
-
         # Count architecture layers
         all_locs = " ".join(file_loc for _, file_loc, _, _, _ in entries)
         layers = set()
@@ -279,7 +262,7 @@ def check_agent_activation(*, evidence_path, plan_path, split_governance_table_r
             # Not cross-layer — skip (only single layer change)
             continue
 
-        result["total_p0_cross_layer"] += 1
+
 
         # Check for Analyst/Architect involvement
         # Look for impact analysis evidence entries covering this task
@@ -294,33 +277,10 @@ def check_agent_activation(*, evidence_path, plan_path, split_governance_table_r
                 if "Analyst:" in description or "Architect:" in description:
                     has_analyst_involvement = True
 
-        # Also check if any evidence entry for ANY task has impact analysis
-        # that references this task (e.g., separate Analyst analysis entry)
-        for line in evidence_content.split("\n"):
-            line = line.strip()
-            if not line.startswith("| EVD-"):
-                continue
-            # FIX-372: same LIVE layout alignment as the main scan above —
-            # parts[3]=type gate, parts[4]=description, parts[7]=entry method
-            # (P1-1/P3-1). Pre-fix the parts[4] != "影响分析" gate was near
-            # always true, leaving this cross-reference path effectively dead.
-            parts = [p.strip() for p in split_governance_table_row(line)]
-            if len(parts) < 9:
-                continue
-            evd_type = parts[3] if len(parts) > 3 else ""
-            if evd_type != "影响分析":
-                continue
-            raw_ids = parts[2]
-            description = parts[4] if len(parts) > 4 else ""
-            entry_method = parts[7] if len(parts) > 7 else ""
-            covered = expand_task_ids(raw_ids) if raw_ids and re.search(r"[A-Z]+-\d+", raw_ids) else set()
-            if task_id in covered:
-                has_impact_analysis = True
-                if "Analyst" in entry_method or "Architect" in entry_method:
-                    has_analyst_involvement = True
-                if "Analyst:" in description or "Architect:" in description:
-                    has_analyst_involvement = True
-
+        if task_id in outside:
+            result["out_of_scope_analyst_bypassed"] += int(has_impact_analysis and not has_analyst_involvement)
+            continue
+        result["total_p0_cross_layer"] += 1
         if has_impact_analysis and not has_analyst_involvement:
             result["analyst_bypassed"] += 1
             result["bypassed_tasks"].append(task_id)
@@ -331,6 +291,10 @@ def check_agent_activation(*, evidence_path, plan_path, split_governance_table_r
 
     result["pass"] = result["analyst_bypassed"] == 0
     result["reason"] = _activation_reason(result, read_note)
+    if result["pass"] and unknown:
+        result["applicable"] = False
+        result["pass"] = None
+        result["reason"] = _with_notes("不适用：归档记录不能确定完整 P0 范围", read_notes)
     return result
 
 

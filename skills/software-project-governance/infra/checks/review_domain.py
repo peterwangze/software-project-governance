@@ -30,6 +30,7 @@ import re
 import sys
 from pathlib import Path
 from contextlib import contextmanager
+from contextvars import ContextVar
 from functools import lru_cache
 from datetime import date, timedelta
 
@@ -659,96 +660,390 @@ def _parse_review_covered_tasks(evidence_path=None, review_dir=None):
     return covered
 
 
-def check_agent_team_review():
-    """SYSGAP-035: Check 19 — Agent Team review completeness.
+# Set to the approved UTC publication window when the release candidate is assembled.
+S26_RELEASE_UTC_DATE = None
 
-    For completed tasks involving product code changes, verify that an
-    independent code review was performed. Review evidence is identified
-    by REVIEW-prefixed task IDs in evidence-log or review-*.md files
-    in .governance/.
 
-    Product code detection: evidence file locations outside .governance/
-    (skills/, agents/, infra/, commands/, adapters/, .claude-plugin/,
-    .codex-plugin/, .agents/, project/).
+def _includes_s26(plan):
+    from governance_readers import project_config
 
-    Returns dict with total_tasks, reviewed, unreviewed, review_gap_tasks, pass.
+    version = project_config(plan).get("工作流版本", "")
+    match = re.match(r"^\s*(\d+)\.(\d+)\.(\d+)(?![.\w-])", version, re.ASCII)
+    return tuple(map(int, match.groups())) >= (0, 102, 1) if match else None
+
+
+def _local_repository_root(plan_path):
+    # A missing HEAD can make Git skip a damaged inner repository entirely.
+    for directory in plan_path.resolve().parents:
+        try:
+            (directory / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        return directory
+    return None
+
+
+# Limit only the caller's Git reads; a deadline is not part of a committed
+# history result's identity. Concurrent checks keep their own budgets.
+_review_git_deadline = ContextVar("review_git_deadline", default=None)
+
+
+class ReviewScopeDeadline(Exception):
+    """The caller's budget expired before the adoption evidence could be read."""
+
+
+def _windows_scope_git(env, deadline):
+    """Resolve the actual builtin process for a bounded Git for Windows read."""
+    import subprocess
+    import time
+    from shutil import which
+
+    name = which("git.exe")
+    if name is None:
+        raise FileNotFoundError("git.exe")
+    selected = Path(name).resolve(strict=True)
+    root = selected.parent.parent
+    if selected.parent.name.lower() == "bin" and (root / "libexec" / "git-core").is_dir():
+        return selected
+    error = f"无法核实 {selected} 所属安装的 Git 限时读取程序"
+    if selected.parent.name.lower() not in {"cmd", "bin"} or not (root / "cmd" / "git.exe").is_file():
+        raise ValueError(error)
+
+    # The selected launcher's compiled exec-path identifies its active package
+    # prefix, including installations with an old prefix left alongside it.
+    # This query reads no repository or history. Never use GIT_EXEC_PATH as
+    # authorization to execute a different binary.
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ReviewScopeDeadline()
+    try:
+        result = subprocess.run([selected, "--exec-path"], env=env, cwd=root, capture_output=True,
+                                check=True, timeout=min(15, remaining))
+    except subprocess.TimeoutExpired as exc:
+        if remaining <= 15:
+            raise ReviewScopeDeadline() from exc
+        raise
+    core = Path(result.stdout.decode("utf-8").rstrip("\r\n"))
+    if (not core.is_absolute() or core.name.lower() != "git-core" or core.parent.name.lower() != "libexec"
+            or core.parent.parent.parent != root or not core.is_dir() or core.resolve() != core):
+        raise ValueError(error)
+    executable = core.parent.parent / "bin" / "git.exe"
+    if not executable.is_file() or executable.resolve() != executable:
+        raise ValueError(error)
+    return executable
+
+
+def _require_local_review_objects(run):
+    """Check local reads and return Git's failed repository discovery, if any."""
+    capability = run(["--no-lazy-fetch", "--version"])
+    if capability.returncode == 0:
+        return
+    if capability.returncode != 129:  # Git's unrecognized-option usage exit
+        capability.check_returncode()
+
+    # Shared config can register a promisor even outside any repository.
+    # Discover the Git directory without reading objects. Hand its failure to
+    # the caller, which distinguishes no repository from a damaged worktree.
+    discovery = run(["rev-parse", "--git-dir"])
+    if discovery.returncode:
+        return discovery
+
+    # Older Git may silently ignore GIT_NO_LAZY_FETCH. Its own effective
+    # configuration identifies ordinary full repositories that still work.
+    # A partial-clone filter independently registers a promisor remote.
+    declarations = run(["config", "--null", "--name-only", "--get-regexp",
+                        r"^(extensions\.partialclone|remote\..+\.(partialclonefilter|promisor))$"])
+    if declarations.returncode == 1:
+        return
+    declarations.check_returncode()
+    names = declarations.stdout.split(b"\0")
+    enabled = any(name.endswith(b".partialclonefilter") for name in names)
+    if not enabled and b"extensions.partialclone" in names:
+        # Git's repository format comes from the common local config itself.
+        # A global setting or an included sample is not a repository extension.
+        extension = run(["config", "--local", "--no-includes", "--get", "extensions.partialclone"])
+        if extension.returncode not in (0, 1):
+            extension.check_returncode()
+        enabled = extension.returncode == 0
+    if not enabled and any(name.endswith(b".promisor") for name in names):
+        flags = run(["config", "--null", "--bool", "--get-regexp", r"^remote\..+\.promisor$"])
+        if flags.returncode not in (0, 1):
+            flags.check_returncode()
+        enabled = any(entry.endswith(b"\ntrue") for entry in flags.stdout.split(b"\0"))
+    if not enabled:
+        return
+    raise ValueError("此仓库已配置按需获取对象，本机 Git 未提供可核实的禁用开关；已跳过限时历史读取")
+
+
+def _scope_git(directory, args, *, data=None, repository_root=None):
+    import subprocess
+
+    # A hook can carry another repository's Git paths. Let Git resolve the
+    # explicit plan directory, and read committed, non-replaced objects.
+    env = {key: value for key, value in os.environ.items()
+           if key not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                          "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"}}
+    if repository_root is not None and repository_root != repository_root.parent:
+        ceilings = env.get("GIT_CEILING_DIRECTORIES", "")
+        env["GIT_CEILING_DIRECTORIES"] = os.pathsep.join(filter(None, (ceilings, str(repository_root.parent))))
+    env["LC_ALL"] = "C"
+    deadline = _review_git_deadline.get()
+    executable = None
+    if deadline is not None:
+        import time
+        if time.monotonic() >= deadline:
+            raise ReviewScopeDeadline()
+        if os.name == "nt":
+            env.pop("GIT_EXEC_PATH", None)
+            executable = _windows_scope_git(env, deadline)
+        env["GIT_NO_LAZY_FETCH"] = "1"
+        # GIT_CONFIG selects a different file only for git-config. Inspect the
+        # same repository configuration that log and cat-file will actually use.
+        env.pop("GIT_CONFIG", None)
+
+    def run(command, payload=None):
+        timeout = 15
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ReviewScopeDeadline()
+            timeout = min(timeout, remaining)
+        try:
+            result = subprocess.run(["git", *command], cwd=directory, executable=executable, env=env,
+                                    input=payload, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            if deadline is not None and remaining <= 15:
+                raise ReviewScopeDeadline() from exc
+            raise
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ReviewScopeDeadline()
+        return result
+
+    if deadline is not None:
+        discovery_error = _require_local_review_objects(run)
+        if discovery_error is not None:
+            return discovery_error
+    return run(["--no-replace-objects", "--literal-pathspecs", *args], data)
+
+
+@lru_cache(maxsize=16)
+def _committed_review_adoption(plan_path, head, repository_root):
+    """Reuse only a completed read of this exact plan and immutable Git head."""
+    from io import BytesIO
+
+    def git(*args, data=None):
+        receipt = _scope_git(plan_path.parent, args, data=data, repository_root=repository_root)
+        receipt.check_returncode()
+        return receipt.stdout
+
+    history = git("log", "--first-parent", "--no-ext-diff", "--no-textconv", "--max-count=33",
+                  "--format=%H %cI", "-G工作流版本", head, "--", plan_path.name).decode().splitlines()
+    if not 2 <= len(history) <= 32:
+        return None
+    changes = [line.split() for line in reversed(history)]
+    requests = "".join(f"{commit}:./{plan_path.name}\n" for commit, _ in changes)
+    blobs = BytesIO(git("cat-file", "--batch", data=requests.encode()))
+    previous = None
+    adopted = None
+    for _, stamp in changes:
+        header = blobs.readline().split()
+        if len(header) != 3 or header[1] != b"blob":
+            return None
+        value = _includes_s26(blobs.read(int(header[2])).decode("utf-8"))
+        blobs.read(1)  # cat-file terminates each binary object with LF.
+        if value is True and previous is None:
+            return None  # Import or gap, no proved pre-upgrade version.
+        if value is True and previous is False and adopted is None:
+            adopted = date.fromisoformat(stamp[:10])  # Committer's recorded local calendar.
+        previous = value
+    return adopted if previous else None
+
+
+def _current_git_ref_is_missing(directory, repository_root):
+    # An unresolved HEAD can mean an unborn branch or a broken current ref.
+    target = _scope_git(directory, ["symbolic-ref", "--quiet", "HEAD"], repository_root=repository_root)
+    target.check_returncode()
+    name = target.stdout.rstrip(b"\r\n")
+    if not name:
+        raise ValueError("Git 未返回 HEAD 对应的引用名")
+    # Verify the exact target through Git's ref backend (loose or packed).
+    # If it became readable since the failed HEAD probe, absence is unproved.
+    ref = _scope_git(directory, ["show-ref", "--verify", "--quiet", "--", os.fsdecode(name)],
+                     repository_root=repository_root)
+    if ref.returncode == 1:
+        return True
+    ref.check_returncode()
+    return False
+
+
+def _project_review_effective_date(plan_path, plan_text=None, *, deadline=None):
+    """Return (date, read error); an incomplete Git query cannot establish absence."""
+    import subprocess
+
+    if plan_text is None:
+        plan_text = plan_path.read_text(encoding="utf-8")
+    fallback = (S26_RELEASE_UTC_DATE, None)
+    if _includes_s26(plan_text) is not True:
+        return fallback
+    repository_root = None
+    token = _review_git_deadline.set(deadline)
+    try:
+        repository_root = _local_repository_root(plan_path)
+        probe = _scope_git(plan_path.parent, ["rev-parse", "--is-shallow-repository", "--verify", "--quiet", "HEAD"],
+                           repository_root=repository_root)
+        if probe.returncode:
+            if (probe.returncode == 1 and probe.stdout.strip() in (b"true", b"false")
+                    and _current_git_ref_is_missing(plan_path.parent, repository_root)):
+                return fallback
+            if probe.returncode == 128 and repository_root is None:
+                return fallback
+            probe.check_returncode()
+        shallow, head = probe.stdout.decode().splitlines()
+        if shallow == "true":
+            return fallback
+        adopted = _committed_review_adoption(plan_path.resolve(), head, repository_root)
+        return (adopted, None) if adopted is not None else fallback
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if isinstance(exc, FileNotFoundError) and repository_root is None:
+            return fallback
+        error = str(exc)
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            error = f"{error}：{exc.stderr.decode('utf-8', errors='replace').strip()}"
+        return None, f"无法核实本项目工作流版本采用历史：{error}"
+    finally:
+        _review_git_deadline.reset(token)
+
+
+
+def _scope_evidence_rows(lines, split):
+    """Carry the declared table layout separately from the cell contents.
+
+    The old template had a stage before the type. Current machine append rows
+    identify their schema in their basis cell even when appended under that
+    older header. An archive's generic presentation header declares neither.
     """
-    EVIDENCE_PATH = _sources.evidence_path()
-    expand_task_ids = _sources.expand_task_ids
-    parse_completed_task_ids = _sources.completed_task_ids
-    _is_audit_or_review_type = _sources.is_audit_or_review_type
-    PRODUCT_CODE_PATTERNS = [
-        "skills/", "agents/", "infra/", "commands/",
-        "adapters/", ".claude-plugin/", ".codex-plugin/", ".agents/",
-        "project/",
-    ]
+    from contracts import OPERATION_ID_PATTERN
 
-    result = {
-        "total_tasks": 0,
-        "reviewed": 0,
-        "unreviewed": 0,
-        "review_gap_tasks": [],
-        "ignored_review_entries": [],
-        "pass": True,
+    writer_marker = rf"（机器写入：governance-store evidence-append {OPERATION_ID_PATTERN}；schema v1）$"
+    type_column = None
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            type_column = None
+            continue
+        if not stripped.startswith("| EVD-"):
+            if "证据类型" in stripped:
+                header = [part.strip() for part in split(stripped)]
+                if header[3:5] == ["阶段", "证据类型"]:
+                    type_column = 4
+                elif header[3:5] == ["证据类型", "证据说明"]:
+                    type_column = 3
+            continue
+        parts = [part.strip() for part in split(stripped)]
+        if len(parts) <= 6:
+            continue
+        if re.search(writer_marker, parts[5]):
+            yield parts, 3
+        else:
+            yield parts, type_column
+
+
+def _cold_scope_evidence():
+    """Read each original volume once, keeping its header available for product rows."""
+    from archive_indexing import evidence_archive_files
+
+    source = _sources.archive_reader(sample_path=_sources.plan_path(), evidence_path=_sources.evidence_path())
+    documents = []
+    unreadable = []
+    try:
+        for path in evidence_archive_files(source.archive_evidence_dir):
+            try:
+                documents.append(path.read_text(encoding="utf-8").split("\n"))
+            except (OSError, UnicodeError):
+                unreadable.append(str(path))
+    except OSError:
+        unreadable.append(str(source.archive_evidence_dir))
+    return documents, unreadable
+
+
+
+def _evidence_date_in_scope(day, effective_date):
+    """An unknown evidence date cannot establish membership in a dated window."""
+    return day is not None and effective_date is not None and day >= effective_date
+
+
+def _product_evidence_window(rows, completed, cutoff, is_audit_or_review):
+    """Count physical product rows and partition distinct completed tasks by evidence date."""
+    from checks.triage_domain import _date_from_evidence_cell
+
+    product_tasks = set()
+    eligible = set()
+    hits = undated = unattributed = unknown_layout = 0
+    for parts, type_column in rows:
+        if not any(p in parts[6] for p in PRODUCT_CODE_PATTERNS):
+            continue
+        if type_column is None:
+            # With no declared or recorded layout the two historical positions
+            # can describe the same bytes differently. Do not certify a product
+            # row when enrollment depends on choosing one of those readings.
+            if is_audit_or_review(parts[3]) != is_audit_or_review(parts[4]):
+                unknown_layout += 1
+                continue
+            type_column = 3
+        if is_audit_or_review(parts[type_column]):
+            continue
+        hits += 1
+        task = parts[2]
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*-[0-9]+", task):
+            unattributed += 1
+            continue
+        if task not in completed:
+            continue
+        product_tasks.add(task)
+        day = _date_from_evidence_cell(parts[8]) if len(parts) > 8 else None
+        if day is None:
+            undated += 1
+        # When there is no adopted/signed window yet, keep pre-release review
+        # coverage intact. A real window can only be entered with a valid date.
+        if cutoff is None or _evidence_date_in_scope(day, cutoff):
+            eligible.add(task)
+    outside = product_tasks - eligible
+    return eligible, outside, {
+        "effective_date": cutoff.isoformat() if cutoff else None,
+        "product_code_completed_tasks_in_scope": len(eligible),
+        "product_code_completed_tasks_out_of_scope": len(outside),
+        "undated_product_rows": undated,
+        "unattributed_product_rows": unattributed,
+        "unknown_evidence_layout_rows": unknown_layout,
+        "product_code_evidence_hits": hits,
     }
 
-    completed = parse_completed_task_ids()
-    if not completed:
-        return result
 
-    # Read evidence-log (FEAT-076: hot + cold — a completed task's EVD rows
-    # may have migrated to the archive; product-code detection must not go
-    # blind for archived tasks).
-    if not EVIDENCE_PATH.is_file():
-        return result
-    evidence_lines = EVIDENCE_PATH.read_text(encoding="utf-8").split("\n")
-    evidence_lines.extend(_cold_review_evidence_lines())
+def check_agent_team_review():
+    """Check 19: review completed product work inside this project's evidence-date window."""
+    from itertools import chain
+    from governance_readers import split_governance_table_row
 
-    # Build map: task_id -> list of evidence metadata
-    task_file_locations = {}
-    for line in evidence_lines:
-        line = line.strip()
-        if not line.startswith("| EVD-"):
-            continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 8:
-            continue
-        raw_ids = parts[2]
-        evd_type = parts[4] if len(parts) > 4 else ""
-        file_location = parts[6] if len(parts) > 6 else ""
-        for tid in expand_task_ids(raw_ids) if raw_ids and re.search(r"[A-Z]+-\d+", raw_ids) else []:
-            task_file_locations.setdefault(tid, []).append({
-                "file_location": file_location,
-                "evd_type": evd_type,
-            })
-
-    # Build review coverage map. Degraded runtime evidence and self-review rows
-    # are retained as ignored diagnostics, but never unlock completed product work.
-    review_covered, ignored_reviews = _parse_review_coverage_details()
-    result["ignored_review_entries"] = ignored_reviews
-
-    for task_id in sorted(completed):
-        entries = task_file_locations.get(task_id, [])
-        if not entries:
-            continue
-
-        is_product_code = any(
-            any(pat in e["file_location"] for pat in PRODUCT_CODE_PATTERNS)
-            and not _is_audit_or_review_type(e["evd_type"])
-            for e in entries
-        )
-        if not is_product_code:
-            continue
-
-        result["total_tasks"] += 1
-        if task_id in review_covered:
-            result["reviewed"] += 1
-        else:
-            result["unreviewed"] += 1
-            result["review_gap_tasks"].append(task_id)
-
-    result["pass"] = result["unreviewed"] == 0
-    return result
+    path = _sources.evidence_path()
+    completed = _sources.completed_task_ids()
+    hot_text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    cold_docs, unreadable = _cold_scope_evidence() if path.is_file() else ([], [str(path)])
+    documents = [hot_text.split("\n"), *cold_docs]
+    rows = chain.from_iterable(_scope_evidence_rows(lines, split_governance_table_row) for lines in documents)
+    cutoff, date_error = _project_review_effective_date(_sources.plan_path())
+    eligible, outside, stats = _product_evidence_window(
+        rows, completed, cutoff, _sources.is_audit_or_review_type)
+    # Preserve the review parser's established REVIEW then EVD ordering.
+    cold_reviews = [line for prefix in ("| REVIEW-", "| EVD-") for lines in cold_docs for line in lines
+                    if line.strip().startswith(prefix)]
+    covered, ignored = _parse_review_coverage_details(cold_rows=cold_reviews) if completed and path.is_file() else ({}, [])
+    missing = sorted(eligible.difference(covered))
+    return {
+        **stats, "scope_date_error": date_error, "unreadable_evidence_sources": unreadable,
+        "total_tasks": len(eligible), "reviewed": len(eligible) - len(missing),
+        "unreviewed": len(missing), "review_gap_tasks": missing, "ignored_review_entries": ignored,
+        "out_of_scope_unreviewed": len(outside.difference(covered)), "pass": None if date_error else not missing,
+    }
 
 
 # ── SYSGAP-042: Review Debt Check (Check 21) ─────────────────────

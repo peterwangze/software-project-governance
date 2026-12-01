@@ -508,21 +508,14 @@ def _load_archive_module(*, plugin_root, host_root):
 
 
 def parse_completed_task_ids(*, plan_path):
-    """Return set of completed task IDs from plan-tracker."""
+    """Read the project's hot, runtime and archive completion facts through S8c."""
+    from change_triage import completed_task_ids
+    from loop_workflow import _payload
+
     content = plan_path.read_text(encoding="utf-8")
-    completed = set()
-    for line in content.split("\n"):
-        line = line.strip()
-        if not line.startswith("| ") or "---" in line:
-            continue
-        m = re.search(r"\|\s*(?:\*\*)?([A-Z]+-\d+)(?:\*\*)?\s*\|", line)
-        if not m:
-            continue
-        task_id = m.group(1)
-        parts = [p.strip() for p in line.split("|")]
-        if any("已完成" in part for part in parts):
-            completed.add(task_id)
-    return completed
+    governance_dir = plan_path.parent
+    units = _payload(governance_dir / "flow-unit-runtime.json")["flow_units"]
+    return set(completed_task_ids(content, governance_dir, flow_units=units, plan_path=plan_path))
 
 
 def check_archive_integrity(*, plan_path, governance_dir, plan_directory, load_archive):

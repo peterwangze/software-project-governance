@@ -503,9 +503,51 @@ class _Builder:
 
     def check_budget(self, section):
         if time.monotonic() >= self.deadline:
-            self.deferred.append({"section": section,
-                                  "reason": "budget_exhausted"})
-            raise _BudgetExhausted()
+            self.defer(section)
+
+    def defer(self, section):
+        self.deferred.append({"section": section, "reason": "budget_exhausted"})
+        raise _BudgetExhausted()
+
+
+_IN_SCOPE = "product_code_completed_tasks_in_scope"
+_OUT_OF_SCOPE = "product_code_completed_tasks_out_of_scope"
+_NO_PRODUCT_IN_SCOPE = "有产品代码证据，但没有生效日及之后的产品代码证据行可查"
+
+
+def _project_product_scope(plan_path, plan_text, units, builder):
+    """Use Check 19's scope rules on this host, without scanning review coverage."""
+    from archive_indexing import evidence_archive_files
+    from change_triage import completed_task_ids
+    from checks import review_domain
+    from checks.evidence_domain import _is_audit_or_review_type
+    from governance_readers import split_governance_table_row
+
+    gov_dir = plan_path.parent
+    builder.check_budget("project.product_code_scope")
+    try:
+        cutoff, error = review_domain._project_review_effective_date(plan_path, plan_text, deadline=builder.deadline)
+    except review_domain.ReviewScopeDeadline:
+        builder.defer("project.product_code_scope")
+    builder.check_budget("project.product_code_scope")
+    if error:
+        return None, error
+
+    def rows():
+        hot = gov_dir / "evidence-log.md"
+        for path in (hot, *evidence_archive_files(gov_dir / "archive" / "evidence")):
+            builder.check_budget("project.product_code_scope")
+            try:
+                lines = path.read_text(encoding="utf-8").split("\n")
+                yield from review_domain._scope_evidence_rows(lines, split_governance_table_row)
+            except UnicodeError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
+
+    completed = completed_task_ids(plan_text, gov_dir, units, plan_path=plan_path)
+    _, _, stats = review_domain._product_evidence_window(rows(), completed, cutoff, _is_audit_or_review_type)
+    counts = {key: stats[key] for key in (_IN_SCOPE, _OUT_OF_SCOPE)}
+    idle = stats[_IN_SCOPE] == 0 and stats["product_code_evidence_hits"] > 0
+    return counts, _NO_PRODUCT_IN_SCOPE if idle else None
 
 
 def _build_payload(host_root, envelope, budget_ms, profile, started, *, include_session_closure=True, include_wip=False):
@@ -524,7 +566,12 @@ def _build_payload(host_root, envelope, budget_ms, profile, started, *, include_
     plan_path = gov_dir / "plan-tracker.md"
     builder = _Builder(deadline=started + budget_ms / 1000.0)
 
-    plan_text = _read_text(plan_path)
+    plan_error = None
+    try:
+        plan_text = plan_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        plan_error = str(exc)
+        plan_text = _read_text(plan_path)
 
     try:
         from governance_readers import loop_state, project_name
@@ -546,6 +593,17 @@ def _build_payload(host_root, envelope, budget_ms, profile, started, *, include_
             overview = parse_overview_row(plan_text)
             project["overview"] = {key: overview[key] for key in ("project", "latest_retro") if key in overview}
         payload["project"] = project
+        builder.check_budget("project.product_code_scope")
+        note = plan_error or (loops.get("message") if loops["state"] == "invalid" else None)
+        counts = None
+        if not note:
+            try:
+                counts, note = _project_product_scope(plan_path, plan_text, loops["units"], builder)
+            except (OSError, ValueError) as exc:
+                note = str(exc)
+        project.update(counts or {_IN_SCOPE: None, _OUT_OF_SCOPE: None})
+        if note:
+            payload.setdefault("notes", []).append(note if counts else f"产品审查范围未知：{note}")
 
         if plan_text and not has_open_units and loops["state"] != "invalid":
             builder.check_budget("tasks")
@@ -978,6 +1036,9 @@ def format_text(payload):
         % (project.get("name"), project.get("profile"), project.get("trigger_mode"),
            project.get("permission_mode")),
     ]
+    if project.get(_IN_SCOPE) is not None:
+        lines[-1] += " | completed product tasks: in scope %s, out of scope %s" % (
+            project[_IN_SCOPE], project[_OUT_OF_SCOPE])
     if payload.get("materials_if_needed"):
         lines.append("materials if needed: " + payload["materials_if_needed"])
     lines.extend(format_loop_lines(loops, limit=6))

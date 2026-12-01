@@ -1238,9 +1238,6 @@ _ALLOWED_DEFINITIONS = {
     # The two completion-predicate families' definitions.
     ("task_priority.py", "task_row_is_completed"): 1,     # S25 predicate
     ("plan_status.py", "_status_is_completed_cell"): 1,   # FIX-479 family
-    # Named exception kept until S26 (the "any cell contains 已完成" row
-    # predicate; moving it would change Check 27 and two call sites).
-    ("governance_archive_data.py", "parse_completed_task_ids"): 1,
     # Three sites that are NOT task-row completion verdicts (R2 Q3: no lock
     # extension): an archived index status-label mapping, an overview header
     # text scan, and Check 28c's delivered check.

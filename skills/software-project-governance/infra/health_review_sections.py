@@ -54,22 +54,55 @@ def section_10_user_questions(
     return issue_count
 
 
+def review_scope_unverified(result):
+    return bool(result.get("scope_date_error") or result.get("unreadable_evidence_sources"))
+
+
+def review_task_count_lines(result):
+    if review_scope_unverified(result):
+        if result["total_tasks"]:
+            yield f"Product-code tasks observed (scope unverified): {result['total_tasks']}"
+    else:
+        yield f"Product-code tasks (completed): {result['total_tasks']}"
+        yield f"Reviewed: {result['reviewed']}"
+
+
+def review_scope_messages(result, historical_gap):
+    """Describe the coverage window from the check's existing facts."""
+    if result.get("scope_date_error"):
+        yield result["scope_date_error"]
+        return
+    for path in result.get("unreadable_evidence_sources", ()):
+        yield f"无法读取证据来源：{path}"
+    outside = result.get("product_code_completed_tasks_out_of_scope", 0)
+    if outside:
+        key, label = historical_gap
+        yield f"已完成产品代码任务范围外 {outside}，其中{label} {result.get(key, 0)}。"
+    for key, label in (("undated_product_rows", "无有效日期"),
+                       ("unattributed_product_rows", "无法归属单一任务"),
+                       ("unknown_evidence_layout_rows", "无法确定证据类型格")):
+        if count := result.get(key):
+            yield f"产品证据行{label}：{count}。"
+
+
 def section_19_team_review(check_agent_team_review):
     issue_count = 0
     print("\n┌─ Check 19: Agent Team Review ────────────────────────┐")
     atr_result = check_agent_team_review()
-    print(f"│  Product-code tasks (completed): {atr_result['total_tasks']}")
-    print(f"│  Reviewed: {atr_result['reviewed']}")
+    for message in review_task_count_lines(atr_result):
+        print(f"│  {message}")
     if atr_result.get("ignored_review_entries"):
         print(f"│  Ignored degraded/self-review entries: {len(atr_result['ignored_review_entries'])}")
         for entry in atr_result["ignored_review_entries"][:5]:
             print(f"│    - {entry['source']}: {entry['reason']}")
+    for message in review_scope_messages(atr_result, ("out_of_scope_unreviewed", "缺独立审查")):
+        print(f"│  [INFO] {message}")
     if atr_result["unreviewed"] > 0:
         issue_count += atr_result["unreviewed"]
         print(f"│  [FAIL] {atr_result['unreviewed']} product-code task(s) without review evidence:")
         for tid in atr_result["review_gap_tasks"]:
             print(f"│    - {tid}")
-    else:
+    elif not review_scope_unverified(atr_result):
         if atr_result["total_tasks"] > 0:
             print(f"│  [PASS] All product-code tasks have review evidence.")
         else:
@@ -82,6 +115,9 @@ def section_20_agent_activation(check_agent_activation):
     issue_count = 0
     print("\n┌─ Check 20: Agent Activation (Analyst/Architect) ─────┐")
     aa_result = check_agent_activation()
+    if not aa_result.get("scope_date_error"):  # An inapplicable check already prints the original reason.
+        for message in review_scope_messages(aa_result, ("out_of_scope_analyst_bypassed", "缺 Analyst")):
+            print(f"│  [INFO] {message}")
     if aa_result.get("applicable", True):
         # R2 Q14: the counts are only printed when the face could verify them;
         # a 不适用 run must not show unverified zeros next to its reason.

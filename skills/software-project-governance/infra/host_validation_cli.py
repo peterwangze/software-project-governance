@@ -26,6 +26,7 @@ def cmd_check_loop_role_skills(_args, *, check_loop_role_skill_consistency):
 
 def cmd_check_agent_team(args, *, check_agent_activation, check_agent_team_review):
     """Run Check 19 (Agent Team Review) + Check 20 (Agent Activation) together."""
+    from health_review_sections import review_scope_messages, review_scope_unverified, review_task_count_lines
     try:
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     except Exception:
@@ -36,14 +37,16 @@ def cmd_check_agent_team(args, *, check_agent_activation, check_agent_team_revie
     # Check 19: Agent Team Review
     print("\n=== Check 19: Agent Team Review (SYSGAP-035) ===")
     atr_result = check_agent_team_review()
-    print(f"  Product-code tasks (completed): {atr_result['total_tasks']}")
-    print(f"  Reviewed: {atr_result['reviewed']}")
+    for message in review_task_count_lines(atr_result):
+        print(f"  {message}")
+    for message in review_scope_messages(atr_result, ("out_of_scope_unreviewed", "缺独立审查")):
+        print(f"  [INFO] {message}")
     if atr_result["unreviewed"] > 0:
         issues += atr_result["unreviewed"]
         print(f"  [FAIL] {atr_result['unreviewed']} product-code task(s) without review evidence:")
         for tid in atr_result["review_gap_tasks"]:
             print(f"    - {tid}")
-    else:
+    elif not review_scope_unverified(atr_result):
         if atr_result["total_tasks"] > 0:
             print(f"  [PASS] All product-code tasks have review evidence.")
         else:
@@ -52,6 +55,9 @@ def cmd_check_agent_team(args, *, check_agent_activation, check_agent_team_revie
     # Check 20: Agent Activation
     print("\n=== Check 20: Agent Activation (SYSGAP-036) ===")
     aa_result = check_agent_activation()
+    if not aa_result.get("scope_date_error"):  # An inapplicable check already prints the original reason.
+        for message in review_scope_messages(aa_result, ("out_of_scope_analyst_bypassed", "缺 Analyst")):
+            print(f"  [INFO] {message}")
     if aa_result.get("applicable", True):
         # R2 Q14: unverified counts are not printed on a 不适用 face.
         print(f"  P0 cross-layer product tasks: {aa_result['total_p0_cross_layer']}")
@@ -71,7 +77,9 @@ def cmd_check_agent_team(args, *, check_agent_activation, check_agent_team_revie
 
     # Summary
     print(f"\n  ── Agent Team Check Summary ──")
-    if issues == 0:
+    if not issues and (review_scope_unverified(atr_result) or aa_result.get("scope_date_error")):
+        print("  Result: scope unverified — 0 confirmed issues")
+    elif issues == 0:
         print(f"  Result: PASSED — 0 issues found")
     else:
         print(f"  Result: ISSUES FOUND — {issues} issue(s)")

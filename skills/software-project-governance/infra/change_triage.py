@@ -372,7 +372,7 @@ def _live_completion_rows(plan_tracker_text: str) -> dict:
     return rows
 
 
-def _archive_completed_ids(governance_dir) -> frozenset:
+def _archive_completed_ids(governance_dir, *, plan_path=None) -> frozenset:
     """The two existing archive readers' completion claim (union).
 
     CR1-04: the SECOND reader (``get_all_completed_task_ids``) is not
@@ -391,7 +391,7 @@ def _archive_completed_ids(governance_dir) -> frozenset:
         pass
     try:
         from governance_archive_data import GovernanceDataSource
-        done.update(GovernanceDataSource(governance_dir)
+        done.update(GovernanceDataSource(governance_dir, sample_path=plan_path)
                     .get_all_completed_task_ids())
     except Exception:  # read-only face: a broken archive never blocks triage
         pass
@@ -399,7 +399,7 @@ def _archive_completed_ids(governance_dir) -> frozenset:
 
 
 def completed_task_ids(plan_tracker_text: str, governance_dir,
-                       flow_units=None) -> frozenset:
+                       flow_units=None, *, plan_path=None) -> frozenset:
     """REL-108 §K2 rule two — ONE completion predicate for every consumer.
 
     A task is completed when ANY of these three branches holds:
@@ -426,6 +426,7 @@ def completed_task_ids(plan_tracker_text: str, governance_dir,
 
     Args:
         plan_tracker_text: raw plan-tracker markdown.
+        plan_path: optional physical hot plan for the archive reader to consult.
         governance_dir: ``.governance`` root for the two archive readers.
         flow_units: optional iterable of unit dicts (``task_id`` +
             ``runtime_status``); omit it when the caller has no unit state.
@@ -438,14 +439,14 @@ def completed_task_ids(plan_tracker_text: str, governance_dir,
     done = {task_id for task_id, (completed, _status) in live.items()
             if completed}
     done.update(units_completed_task_ids(flow_units))
-    for task_id in _archive_completed_ids(governance_dir):
+    for task_id in _archive_completed_ids(governance_dir, plan_path=plan_path):
         if task_id in live and not live[task_id][0]:
             continue  # (c) needs "no unfinished live row"
         done.add(task_id)
     return frozenset(done)
 
 
-def status_contradictions(plan_tracker_text: str, governance_dir) -> frozenset:
+def status_contradictions(plan_tracker_text: str, governance_dir, *, plan_path=None) -> frozenset:
     """Tasks whose live row is unfinished while an archive reader says done.
 
     These stay in flight (unless every unit is closed) and both output faces
@@ -453,7 +454,7 @@ def status_contradictions(plan_tracker_text: str, governance_dir) -> frozenset:
     """
     live = _live_completion_rows(plan_tracker_text)
     return frozenset(
-        task_id for task_id in _archive_completed_ids(governance_dir)
+        task_id for task_id in _archive_completed_ids(governance_dir, plan_path=plan_path)
         if task_id in live and not live[task_id][0])
 
 
@@ -479,7 +480,7 @@ def units_completed_task_ids(flow_units) -> frozenset:
         if states and all(state == "completed" for state in states))
 
 
-def _in_flight_notes(plan_tracker_text: str, governance_dir) -> dict:
+def _in_flight_notes(plan_tracker_text: str, governance_dir, *, plan_path=None) -> dict:
     """``{task_id: {"reason"[, "remedy"]}}`` — why a conflict entry is in flight.
 
     Two classes share the ONE reason column (design S8c/S8d):
@@ -490,7 +491,7 @@ def _in_flight_notes(plan_tracker_text: str, governance_dir) -> dict:
         Both texts join into the same reason rather than overwriting.
     """
     notes = {}
-    contradicted = status_contradictions(plan_tracker_text, governance_dir)
+    contradicted = status_contradictions(plan_tracker_text, governance_dir, plan_path=plan_path)
     for task in task_priority.parse_task_dependencies(plan_tracker_text):
         reasons = []
         remedy = None
@@ -1973,7 +1974,7 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
                target_version: str, depends_on, files, reason: str = "",
                acceptance: str = "", declared_side_effects: str = "",
                demand_source: str = "machine-signal", demand_basis: str = "",
-               prior_art=None, plan_tracker_text: str,
+               prior_art=None, plan_tracker_text: str, plan_path=None,
                current_version: str = "",
                governance_dir, existing_records=None, records_dir=None,
                evidence_path=None, native_intake=None, flow_units=None,
@@ -2078,7 +2079,7 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
         task_id=task_id, title=title, priority=priority, target_version=target_version,
         depends_on=depends_on, files=files, reason=reason, acceptance=acceptance,
         declared_side_effects=declared_side_effects, demand_source=demand_source, demand_basis=demand_basis,
-        prior_art=prior_art, plan_tracker_text=plan_tracker_text, current_version=current_version,
+        prior_art=prior_art, plan_tracker_text=plan_tracker_text, plan_path=plan_path, current_version=current_version,
         governance_dir=governance_dir, existing_records=existing_records, records_dir=records_dir,
         evidence_path=evidence_path, native_intake=native_intake, flow_units=flow_units,
         dep_classification=dep_classification, _checked_native_intake=_checked_native_intake)
@@ -2089,7 +2090,7 @@ def _prepare_triage(*, task_id: str, title: str = "", priority: str,
                target_version: str, depends_on, files, reason: str = "",
                acceptance: str = "", declared_side_effects: str = "",
                demand_source: str = "machine-signal", demand_basis: str = "",
-               prior_art=None, plan_tracker_text: str,
+               prior_art=None, plan_tracker_text: str, plan_path=None,
                current_version: str = "",
                governance_dir, existing_records=None, records_dir=None,
                evidence_path=None, native_intake=None, flow_units=None,
@@ -2161,7 +2162,7 @@ def _prepare_triage(*, task_id: str, title: str = "", priority: str,
                    if isinstance(unit, dict) and unit.get("flow_unit_id")}
     if dep_classification is None:
         dep_classification = classify_dep_refs(
-            depends_on, live_task_ids | _archive_completed_ids(governance_dir),
+            depends_on, live_task_ids | _archive_completed_ids(governance_dir, plan_path=plan_path),
             live_task_ids, unit_ids=unit_status)
     classified = dep_classification
     depends_on = list(classified["deps"])
@@ -2183,7 +2184,7 @@ def _prepare_triage(*, task_id: str, title: str = "", priority: str,
     # set is still injected for its dedicated ``archive_resolved_deps`` face;
     # the contradictions face tells both outputs WHY a task stays in flight.
     completion = completed_task_ids(
-        plan_tracker_text, governance_dir, flow_units=flow_units)
+        plan_tracker_text, governance_dir, flow_units=flow_units, plan_path=plan_path)
     source_warnings = []
     records = existing_records
     if records is None:
@@ -2210,7 +2211,7 @@ def _prepare_triage(*, task_id: str, title: str = "", priority: str,
         unit_completed_ids=units_completed_task_ids(flow_units),
         unit_status=unit_status, exact_units=classified.get("exact_units", ()),
         intake_unit_id=native_intake["unit_id"] if _checked_native_intake and native_intake else None,
-        contradicted_ids=status_contradictions(plan_tracker_text, governance_dir),
+        contradicted_ids=status_contradictions(plan_tracker_text, governance_dir, plan_path=plan_path),
         unregistered_prefix_deps=classified["unregistered_prefix_deps"],
         cross_entity_refs=classified["cross_entity_refs"])
     dependency["dependency_entry_hints"] = classified.get("dependency_entry_hints", [])
@@ -2225,7 +2226,7 @@ def _prepare_triage(*, task_id: str, title: str = "", priority: str,
 
     conflicts = check_conflicts(
         files, records, completion,
-        in_flight_notes=_in_flight_notes(plan_tracker_text, governance_dir))
+        in_flight_notes=_in_flight_notes(plan_tracker_text, governance_dir, plan_path=plan_path))
 
     # Step e (FIX-271 / AUDIT-146 §7.2 R2): execution side-effect
     # declaration — purely additive analysis appended AFTER the four
@@ -2496,7 +2497,7 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
         title = args.title or next((r["title"] for r in read_task_rows(plan)
                                     if r["id"] == args.task and r.get("title")), "")
         live_ids = frozenset(task.task_id for task in parse_task_dependencies(plan))
-        archived = _archive_completed_ids(gov)
+        archived = _archive_completed_ids(gov, plan_path=plan_path)
         units = state["flow_units"]
         classified = classify_dep_refs(args.depends_on, live_ids | archived, live_ids,
                                        unit_ids=(unit["flow_unit_id"] for unit in units))
@@ -2547,7 +2548,7 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
             depends_on=args.depends_on, files=split_cli_items(args.files), reason=getattr(args, "reason", "") or "",
             acceptance=args.acceptance or "", declared_side_effects=declared_side_effects,
             demand_source=getattr(args, "demand_source", "") or "", demand_basis=getattr(args, "demand_basis", "") or "",
-            prior_art=split_cli_items(getattr(args, "prior_art", None)), plan_tracker_text=plan,
+            prior_art=split_cli_items(getattr(args, "prior_art", None)), plan_tracker_text=plan, plan_path=plan_path,
             current_version=derive_project_current_version(plan), governance_dir=gov, native_intake=declaration,
             flow_units=units, dep_classification=classified,
             _checked_native_intake=not any(u["flow_unit_id"] == args.task and u["runtime_status"] == "completed"

@@ -179,68 +179,22 @@ def cmd_check_sequential_ids(args, *, check_sequential_ids):
     except Exception:
         pass
     result = check_sequential_ids()
+    from ledger_identifiers import _sequential_report, sequential_baseline_proposal
+
+    if getattr(args, "print_baseline", False):
+        for detail in result["baseline_diagnostics"]:
+            print(detail, file=sys.stderr)
+        if result["proposal_read_error"]:
+            print(f"task_table_parse_error: {result['proposal_read_error']}", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps(sequential_baseline_proposal(result), indent=2, ensure_ascii=False))
+        return
+
     print()
     print("=== Sequential ID Check ===")
-    fail = False
-
-    def _report(prefix, ids, gaps):
-        nonlocal fail
-        if ids:
-            print(f"  {prefix}: {ids[0]:03d}-{ids[-1]:03d} ({len(ids)} entries)")
-        else:
-            print(f"  {prefix}: no entries found")
-        if gaps:
-            fail = True
-            print(f"    [FAIL] Gaps detected: missing {gaps}")
-        else:
-            print(f"    [PASS] No gaps.")
-
-    _report("DEC", result["dec_ids"], result["dec_gaps"])
-    _report("EVD", result["evd_ids"], result["evd_gaps"])
-    _report("RISK", result["risk_ids"], result["risk_gaps"])
-
-    # REL-108 S8b/CR0-04: a broken task table must not pass as "no tasks" —
-    # the parse error leads, the two task-dependent readings are reported as
-    # NOT EVALUATED (never their empty-set PASS lines), and the standalone
-    # run fails (the aggregate face in ledger_identifiers prints WARN).
-    parse_error = result.get("task_table_parse_error", "")
-    if parse_error:
-        fail = True
-        print(f"\n  [FAIL] task_table_parse_error: plan-tracker task table "
-              f"could not be parsed — {parse_error}")
-        print("    任务表读不出来：下面两项本轮未评估，先修任务表再读。")
-
-    # Orphan cross-references (REL-108 S8b). Label caliber: WARN on both
-    # exits; this command keeps its "any issue → non-zero exit" rule, so the
-    # same entry still fails the standalone run. Same 10-entry cap as
-    # ledger_identifiers._print_sequential_id_check.
-    orphans = (result.get("orphan_evidence_refs", []) +
-               result.get("orphan_decision_refs", []) +
-               result.get("orphan_risk_refs", []))
-    if parse_error:
-        print(f"\n  [未评估] cross-referenced task IDs — task table unreadable "
-              f"({len(orphans)} candidate(s) not judged)")
-    elif orphans:
-        fail = True
-        print(f"\n  [WARN] {len(orphans)} cross-reference(s) to non-existent task IDs: "
-              f"{orphans[:10]}")
-        if len(orphans) > 10:
-            print(f"         ... and {len(orphans) - 10} more")
-        print("    （独立命令口径：任一问题即非零退出）")
-    else:
-        print(f"\n  [PASS] All cross-referenced task IDs exist in plan-tracker.")
-
-    missing_evd = result.get("completed_missing_evidence", [])
-    if parse_error:
-        print("  [未评估] completed tasks without evidence — task table unreadable")
-    elif missing_evd:
-        fail = True
-        print(f"  [FAIL] {len(missing_evd)} completed task(s) without evidence: {missing_evd}")
-    else:
-        print(f"  [PASS] All completed tasks have evidence.")
-
+    _, failed = _sequential_report(result, standalone=True)
     print()
-    if fail:
+    if failed:
         sys.exit(1)
 
 

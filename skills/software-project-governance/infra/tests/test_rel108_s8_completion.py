@@ -176,21 +176,17 @@ class TaskTableReadTests(unittest.TestCase):
 
     def test_orphan_two_exits_share_warn_label_and_cap(self):
         orphans = ["FIX-{0}".format(800 + n) for n in range(12)]
-        result = {
-            "dec_ids": [], "dec_gaps": [], "evd_ids": [], "evd_gaps": [],
-            "risk_ids": [], "risk_gaps": [],
-            "orphan_evidence_refs": orphans,
-            "orphan_decision_refs": [], "orphan_risk_refs": [],
-            "completed_missing_evidence": [],
-            "historical_completed_missing_evidence": [],
-            "task_table_parse_error": "",
-        }
+        (self.gov / "evidence-log.md").write_text(
+            "| EVD-001 | " + ", ".join(orphans) + " | note |\n", encoding="utf-8")
+        result = ledger.check_sequential_ids(
+            governance_dir=self.gov, data_source=lambda: GovernanceDataSource(self.gov))
         aggregate = io.StringIO()
         with contextlib.redirect_stdout(aggregate):
             ledger._print_sequential_id_check(result)
         self.assertIn("[WARN]", aggregate.getvalue())
         self.assertIn("and 2 more", aggregate.getvalue())
-        self.assertNotIn("[INFO]", aggregate.getvalue())
+        self.assertIn("FIX-800", aggregate.getvalue())
+        self.assertNotIn("FIX-810", aggregate.getvalue())
 
         standalone = io.StringIO()
         with contextlib.redirect_stdout(standalone):
@@ -200,6 +196,191 @@ class TaskTableReadTests(unittest.TestCase):
         self.assertEqual(ctx.exception.code, 1)
         self.assertIn("[WARN]", standalone.getvalue())
         self.assertIn("and 2 more", standalone.getvalue())
+
+
+class SequentialIdBaselineTests(unittest.TestCase):
+    def setUp(self):
+        self.gov = _gov_dir(_mkdtemp(self, "sequential-baseline-"))
+        (self.gov / "plan-tracker.md").write_text(
+            "| 优先级 | ID | 事项 | 依赖 | 目标版本 | 闭环路径 | 状态 |\n"
+            "|---|---|---|---|---|---|---|\n"
+            "| P2 | FIX-101 | Test | — | x | x | dev |\n", encoding="utf-8")
+        self.ev = self.gov / "evidence-log.md"
+        self.ev.write_text("| EVD-001 | FIX-999 | note |\n", encoding="utf-8")
+        (self.gov / "risk-log.md").write_text("| RISK-001 | FIX-999 |\n", encoding="utf-8")
+        self.file = self.gov / "sequential-id-baseline.json"
+
+    def read(self):
+        return ledger.check_sequential_ids(
+            governance_dir=self.gov, data_source=lambda: GovernanceDataSource(self.gov))
+
+    def standalone(self, print_baseline=False):
+        from argparse import Namespace
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            try:
+                fact_cli.cmd_check_sequential_ids(
+                    Namespace(print_baseline=print_baseline), check_sequential_ids=self.read)
+            except SystemExit as exc:
+                return exc.code, stdout.getvalue(), stderr.getvalue()
+        return 0, stdout.getvalue(), stderr.getvalue()
+
+    def approve_fixture(self):
+        code, out, _ = self.standalone(True)
+        self.assertEqual(code, 0)
+        proposal = json.loads(out)
+        self.assertFalse(self.file.exists())
+        proposal.update(basis="DEC-001", notes="approved fixture")
+        self.save(proposal)
+        return proposal
+
+    def save(self, data):
+        self.file.write_text(json.dumps(data), encoding="utf-8")
+
+    def faces(self, code, issues):
+        result = self.read()
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            self.assertEqual(ledger._print_sequential_id_check(result), issues)
+        status, standalone, _ = self.standalone()
+        self.assertEqual(status, code)
+        return [out.getvalue(), standalone]
+
+    def test_same_count_different_histories_identify_different_new_source(self):
+        first = self.approve_fixture()
+        self.assertEqual(first["orphan_task"], {"FIX-999": 2})
+        self.ev.write_text("| EVD-001 | FIX-999 |\n| EVD-002 | FIX-999, FIX-999 |\n", encoding="utf-8")
+        for old, expected in (("EVD-001", "EVD-002"), ("EVD-002", "EVD-001")):
+            first["source_witnesses"]["orphan_task"]["FIX-999"] = [["EVD", old], ["RISK", "RISK-001"]]
+            self.save(first)
+            for output in self.faces(1, 0):
+                line = next(s for s in output.splitlines() if "[WARN]" in s and "FIX-999" in s)
+                self.assertIn("净超 1", line)
+                self.assertIn("见证对照新增来源 " + expected, line)
+                self.assertIn("RISK-001", line)
+        del first["source_witnesses"]
+        self.save(first)
+        for output in self.faces(1, 0):
+            self.assertIn("无法唯一指出新增来源", output)
+
+    def test_suppressed_pruned_and_unknown_are_independent(self):
+        config = self.approve_fixture()
+        self.faces(0, 0)
+        self.ev.write_text("| EVD-001 | ZNEW-919, DEC-001 |\n", encoding="utf-8")
+        for out in self.faces(1, 0):
+            self.assertIn("可修剪", out)
+            self.assertIn("FIX-999", out)
+            self.assertIn("ZNEW-919", out)
+        config["non_task_prefixes"] = ["ZNEW"]
+        self.save(config)
+        for out in self.faces(0, 0):
+            self.assertNotIn("[WARN]", out)
+            self.assertIn("DEC-001", out)
+        self.assertEqual(json.loads(self.standalone(True)[1])["basis"], "DEC-001")
+
+    def test_invalid_core_and_bad_single_witness_have_distinct_effects(self):
+        config = self.approve_fixture()
+        self.ev.write_text("| EVD-001 | FIX-999 |\n| EVD-002 | FIX-999 |\n", encoding="utf-8")
+        config["source_witnesses"]["orphan_task"]["FIX-999"] = [["EVD", "RISK-001"]] * 2
+        self.save(config)
+        for out in self.faces(1, 0):
+            self.assertIn("净超 1", out)
+            self.assertIn("source_witnesses.orphan_task.FIX-999", out)
+        config["non_task_prefixes"] = ["FIX"]
+        self.save(config)
+        for out in self.faces(1, 0):
+            self.assertIn("non_task_prefixes", out)
+            self.assertIn("净超 3", out)
+        code, out, err = self.standalone(True)
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["orphan_task"]["FIX-999"], 3)
+        self.assertIn("non_task_prefixes", err)
+        self.file.write_text('{"schema":1,"schema":2}', encoding="utf-8")
+        self.assertIn("schema", self.standalone(True)[2])
+
+    def test_non_json_constants_in_optional_witness_invalidate_the_whole_allowance(self):
+        config = self.approve_fixture()
+        config["source_witnesses"]["orphan_task"]["FIX-999"] = None
+        valid = json.dumps(config)
+        self.file.write_text(valid, encoding="utf-8")
+        for output in self.faces(0, 0):
+            self.assertIn("source_witnesses.orphan_task.FIX-999", output)
+            self.assertIn("存量：引用 2 处", output)
+
+        for constant in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(constant=constant):
+                self.file.write_text(valid.replace("null", constant), encoding="utf-8")
+                for output in self.faces(1, 0):
+                    self.assertIn("FIX-999 净超 2 处", output)
+                    self.assertIn(constant, output)
+                code, stdout, stderr = self.standalone(True)
+                self.assertEqual(code, 0)
+                proposal = json.loads(stdout)
+                self.assertEqual(proposal["basis"], "")
+                self.assertEqual(proposal["notes"], "")
+                self.assertEqual(proposal["orphan_task"], {"FIX-999": 2})
+                self.assertIn(constant, stderr)
+                self.assertIn(str(self.file), stderr)
+
+    def test_replaced_and_moved_sources_use_only_the_net_count(self):
+        _write_archive_index(self.gov)
+        cold = self.gov / "archive" / "evidence" / "evidence-v0.1.0.md"
+        cold.parent.mkdir()
+        baseline = self.approve_fixture()
+        cold.write_bytes(self.ev.read_bytes())
+        self.faces(0, 0)
+        self.ev.write_text("", encoding="utf-8")
+        self.faces(0, 0)
+        (self.gov / "risk-log.md").write_text("", encoding="utf-8")
+        self.ev.write_text("| EVD-002 | FIX-999 |\n", encoding="utf-8")
+        self.faces(0, 0)
+        self.ev.write_text("| EVD-002 | FIX-999 |\n| EVD-003 | FIX-999, FIX-999 |\n", encoding="utf-8")
+        for out in self.faces(1, 0):
+            self.assertIn("净超 1 处", out)
+            self.assertIn("见证对照新增来源 EVD-002、EVD-003", out)
+        self.assertEqual(json.loads(self.file.read_bytes()), baseline)
+
+    def test_unusable_witness_leaves_other_tokens_witness_intact(self):
+        self.ev.write_text("| EVD-001 | FIX-999, ZNEW-919 |\n", encoding="utf-8")
+        proposal = self.approve_fixture()
+        proposal["source_witnesses"]["orphan_task"]["FIX-999"] = None
+        self.save(proposal)
+        self.ev.write_text("| EVD-001 | FIX-999, ZNEW-919 |\n| EVD-002 | FIX-999, ZNEW-919 |\n",
+                           encoding="utf-8")
+        for out in self.faces(1, 0):
+            orphan, unknown = [s for s in out.splitlines() if "[WARN]" in s]
+            self.assertIn("无法唯一指出新增来源", orphan)
+            self.assertIn("ZNEW-919", unknown)
+            self.assertIn("见证对照新增来源 EVD-002", unknown)
+
+    def test_quick_status_ignores_verdict_words_in_the_approved_basis(self):
+        from quickscan_selector import parse_engine_sections, segment_states
+        from health_governance_sections import section_13_sequential_ids
+        proposal = self.approve_fixture()
+        proposal["basis"] = "DEC-001（对上次 [WARN] 的复核）"
+        self.save(proposal)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            count = section_13_sequential_ids(self.read, ledger._print_sequential_id_check)
+        segment = next(s for s in segment_states(parse_engine_sections(out.getvalue())) if s.check_id == "13")
+        self.assertEqual((segment.state, count), ("PASS", 0))
+        self.assertEqual(json.loads(self.standalone(True)[1])["basis"], proposal["basis"])
+
+    def test_gap_sets_and_unreadable_task_table(self):
+        self.ev.write_text("| EVD-001 | FIX-101 |\n| EVD-003 | FIX-101 |\n", encoding="utf-8")
+        for filename, fam in (("decision-log.md", "DEC"), ("risk-log.md", "RISK")):
+            (self.gov / filename).write_text(f"| {fam}-001 | note |\n| {fam}-003 | note |\n", encoding="utf-8")
+        self.faces(1, 2)
+        proposal = self.approve_fixture()
+        self.assertEqual(proposal["gaps"], {"DEC": [2], "EVD": [2], "RISK": [2]})
+        for out in self.faces(0, 0):
+            self.assertNotIn("[WARN]", out)
+        (self.gov / "plan-tracker.md").write_bytes(b"\xff")
+        code, out, err = self.standalone(True)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(out, "")
+        self.assertIn("task_table_parse_error", err)
+
 
 
 class LedgerReferenceClassificationTests(unittest.TestCase):

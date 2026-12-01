@@ -205,47 +205,34 @@ class FuseDecisionTests(unittest.TestCase):
 
 
 class EscalationPayloadTests(unittest.TestCase):
-    def test_escalation_payload_exactly_four_options(self):
-        """MUST have exactly 4 options — no 'reluctant APPROVED at round N+1' path."""
-        payload = loop_engine.escalation_payload(
-            FLOW_UNIT_ID, "inner", 6, "BLOCKED", 5
-        )
-        self.assertIn("question", payload)
-        self.assertIn("options", payload)
-        options = payload["options"]
-        self.assertEqual(len(options), 4, "exactly four options (C5 preserved)")
-        labels = [opt["label"] for opt in options]
-        # Verbatim labels per spec (M7.4 §4.6 C3/C4 translated to loop tier).
-        self.assertEqual(
-            labels,
-            [
-                "Human arbitration",
-                "Split the unit / reduce scope",
-                "Accept degraded",
-                "Withdraw the unit",
-            ],
-        )
-        # Each option must carry a non-empty description.
-        for opt in options:
-            self.assertIn("description", opt)
-            self.assertTrue(opt["description"].strip())
-        # Negative guard: the forbidden 5th path must NOT appear.
-        self.assertFalse(
-            any("APPROVED" in label.upper() for label in labels),
-            "forbidden 'reluctant APPROVED' 5th path present",
-        )
+    def test_escalation_payload_is_f02_sheet(self):
+        from question_shapes import FIXED_SHAPES
 
-    def test_escalation_payload_question_contains_context(self):
-        """The question string embeds round/max/last_result for the human."""
-        payload = loop_engine.escalation_payload(
-            FLOW_UNIT_ID, "middle", 4, "NEEDS_CHANGE", 3
-        )
-        q = payload["question"]
-        self.assertIn("middle", q)
-        self.assertIn(FLOW_UNIT_ID, q)
-        self.assertIn("round 4", q)
-        self.assertIn("max 3", q)
-        self.assertIn("NEEDS_CHANGE", q)
+        payload = loop_engine.escalation_payload(FLOW_UNIT_ID, "inner", 4, "NEEDS_CHANGE", 3)
+        self.assertEqual((payload["shape"], payload["source"]), ("F-02", "fixed"))
+        questions = payload["questions"]
+        self.assertEqual([len(question["options"]) for question in questions], [4, 2])
+        for question, template in zip(questions, FIXED_SHAPES["F-02"]["questions"]):
+            labels = [option["label"] for option in question["options"]]
+            self.assertEqual(labels, [option["label"] for option in template["options"]])
+            self.assertTrue(all(option["description"].strip() for option in question["options"]))
+            # Negative guard: the forbidden 5th path must NOT appear.
+            self.assertFalse(any("APPROVED" in label.upper() for label in labels),
+                             "forbidden 'reluctant APPROVED' 5th path present")
+
+    def test_escalation_payload_context_goes_to_refs(self):
+        context = (FLOW_UNIT_ID, "middle", 4, "NEEDS_CHANGE", 3)
+        refs = dict(zip(("flow_unit_id", "tier", "round", "last_result", "max_rounds"), context))
+        for display, prefix in (("", "这项工作"), ("结算页重构", "「结算页重构」")):
+            payload = loop_engine.escalation_payload(*context, display_name=display)
+            self.assertEqual(payload["refs"], refs)
+            self.assertTrue(payload["questions"][0]["question"].startswith(prefix))
+            for question in payload["questions"]:
+                visible = [question["question"], question["header"]]
+                for option in question["options"]:
+                    visible.extend([option["label"], option["description"]])
+                for token in context:
+                    self.assertNotIn(str(token), " ".join(visible))
 
 
 class ActivateLoopStateTests(unittest.TestCase):

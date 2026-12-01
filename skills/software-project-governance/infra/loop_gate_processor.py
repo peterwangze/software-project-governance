@@ -73,7 +73,7 @@ Usage:
         runtime_file=path_to_flow_unit_runtime_json,
     )
     if outcome.decision == "escalate":
-        ...  # outcome.escalation_payload is the 4-option AskUserQuestion
+        ...  # outcome.escalation_payload is the F-02 two-question sheet (question-batch input)
 
     # System-level block in the release/governance gate (§4.4):
     tripped = loop_fuse_check(root=host_project_root)
@@ -194,9 +194,9 @@ class GateOutcome:
             it to the would-be round).
         fuse_tripped: True iff the fuse tripped on this gate result (escalate
             via fuse exhaustion).
-        escalation_payload: the 4-option AskUserQuestion payload (from
-            :func:`loop_engine.escalation_payload`) when the fuse tripped; None
-            otherwise.
+        escalation_payload: the F-02 two-question sheet (fixed shape; built
+            by :func:`loop_engine.escalation_payload`, handed to
+            ``question-batch``) when the fuse tripped; None otherwise.
         cas_version: the committed ``cas_version`` after the transition (None
             when no transition was committed).
         events: the list of event dicts this transition *would* append to the
@@ -686,8 +686,10 @@ def process_gate_result(
             target_phase = ESCALATE
             terminal_override = None
             fuse_tripped = True
+            title = unit.get("title")
             escalation = loop_engine.escalation_payload(
                 unit_id, tier, new_loop_count, recorded_result, max_rounds,
+                display_name=title.strip() if isinstance(title, str) else "",
             )
             events.append(_event(
                 unit_id, "gate_result", gate_id, tier, actor, evidence_ref,

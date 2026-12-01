@@ -20,6 +20,7 @@ import ast
 import contextlib
 import hashlib
 import importlib
+import inspect
 import io
 import json
 import os
@@ -1137,6 +1138,13 @@ class TextExitTracebackTest(unittest.TestCase):
             self.assertIn("escaped refusal", text)
 
 
+# Python 3.11 includes empty AST fields. Keep that shape where ast.dump
+# offers a switch because newer versions omit some empty fields by default.
+_AST_DUMP_OPTIONS = (
+    {"show_empty": True} if "show_empty" in inspect.signature(ast.dump).parameters else {}
+)
+
+
 class RendererBypassGuardTest(unittest.TestCase):
     """AST guard: no hand-built refusal payload beside the renderer.
 
@@ -1180,29 +1188,29 @@ class RendererBypassGuardTest(unittest.TestCase):
     EXEMPT_SITES = {
         ("write_guard_state.py", "consume_violations", 1, "ccadad73636cf968"):
             "进程内返回值且不到任何 CLI 出口（reconcile_violation_state 转成 issue）",
-        ("loop_paro_engine.py", "_append_with_receipt", 1, "1c92b937423cab51"):
+        ("loop_paro_engine.py", "_append_with_receipt", 1, "5d8118c688586e21"):
             "不是拒绝的载荷形状（逐笔事件回执的原始异常，与 event_type、event_id、status 一起置于统一拒绝信封的 details.events 中）",
         ("loop_workflow.py", "verify_command", 1, "840e42a4bdef8052"):
             "不是拒绝的载荷形状（读它的键：command、error、output、expected_output）",
-        ("loop_workflow.py", "verify_command", 2, "ed91e0e2c4feb43a"):
+        ("loop_workflow.py", "verify_command", 2, "aa3f5c601fe3a047"):
             "不是拒绝的载荷形状（读它的键：command、error、output、expected_output）",
-        ("web_console.py", "_web_console_probe", 1, "ed91e0e2c4feb43a"):
+        ("web_console.py", "_web_console_probe", 1, "aa3f5c601fe3a047"):
             "不是拒绝的载荷形状（读它的键：state、error）",
-        ("dsh_doctor.py", "_boundary_stage", 1, "31439f766dfd67a8"):
+        ("dsh_doctor.py", "_boundary_stage", 1, "5f6b429477da60e8"):
             "不是拒绝的载荷形状（读它的键：verdict、criteria、issues）",
-        ("dsh_compat.py", "_composition_entry", 1, "6fc0a44e461015c8"):
+        ("dsh_compat.py", "_composition_entry", 1, "d13ce664e46a3cb7"):
             "不是拒绝的载荷形状（透传上游面，键为 path、status、error）",
-        ("closure_chain.py", "_read_locks_world", 1, "ed91e0e2c4feb43a"):
+        ("closure_chain.py", "_read_locks_world", 1, "aa3f5c601fe3a047"):
             "不是拒绝的载荷形状（读它的键：readable、held_files、"
             "active_task_entry、other_lock_count）——agent-locks.json 读取"
             "结果里的事实，出口助手只补顶层，补不到它",
         ("governance_store.py", "_returns_payload", 1, "fc49e3ff31db631b"):
             "信封由出口助手 _emit 补（写入器族）",
         ("archguard_ratchet.py", "scan_reverse_dependencies", 1,
-         "ed91e0e2c4feb43a"):
+         "aa3f5c601fe3a047"):
             "不是拒绝的载荷形状（检查报告面：读它的键 count、lines、error；"
             "两个调用方都只取 count、lines）",
-        ("authority_ledger.py", "status", 1, "c61578736d522c91"):
+        ("authority_ledger.py", "status", 1, "5caa32673431d09c"):
             "不是拒绝的载荷形状（读取结果里的事实：读它的键 exists、"
             "event_count、last_seq、stale、error；挂在返回值的 snapshot "
             "下，status 动作退 0）",
@@ -1235,9 +1243,10 @@ class RendererBypassGuardTest(unittest.TestCase):
 
     @staticmethod
     def _digest(node):
-        return hashlib.sha256(
-            ast.dump(node, annotate_fields=True, include_attributes=False)
-            .encode("utf-8")).hexdigest()[:16]
+        serialized = ast.dump(
+            node, annotate_fields=True, include_attributes=False, **_AST_DUMP_OPTIONS,
+        )
+        return hashlib.sha256(serialized.encode("utf-8")).hexdigest()[:16]
 
     @staticmethod
     def _enclosing_functions(tree):

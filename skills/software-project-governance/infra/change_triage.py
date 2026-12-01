@@ -107,6 +107,7 @@ Usage::
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from datetime import date, datetime
@@ -2073,6 +2074,28 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
     _build_triage_record / _write_triage_record; this function keeps the
     five-step analysis flow.
     """
+    prepared = _prepare_triage(
+        task_id=task_id, title=title, priority=priority, target_version=target_version,
+        depends_on=depends_on, files=files, reason=reason, acceptance=acceptance,
+        declared_side_effects=declared_side_effects, demand_source=demand_source, demand_basis=demand_basis,
+        prior_art=prior_art, plan_tracker_text=plan_tracker_text, current_version=current_version,
+        governance_dir=governance_dir, existing_records=existing_records, records_dir=records_dir,
+        evidence_path=evidence_path, native_intake=native_intake, flow_units=flow_units,
+        dep_classification=dep_classification, _checked_native_intake=_checked_native_intake)
+    return prepared if isinstance(prepared, dict) else _publish_triage(*prepared)
+
+
+def _prepare_triage(*, task_id: str, title: str = "", priority: str,
+               target_version: str, depends_on, files, reason: str = "",
+               acceptance: str = "", declared_side_effects: str = "",
+               demand_source: str = "machine-signal", demand_basis: str = "",
+               prior_art=None, plan_tracker_text: str,
+               current_version: str = "",
+               governance_dir, existing_records=None, records_dir=None,
+               evidence_path=None, native_intake=None, flow_units=None,
+               dep_classification=None,
+               _checked_native_intake=False):
+    """Return either a refusal or the exact record and arguments for its single publication."""
     task_id = str(task_id or "").strip()
     if not _TASK_ID_RE.match(task_id):
         return refused("task_id must match PREFIX-NNN (e.g. FIX-241)")
@@ -2232,18 +2255,8 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
     if evidence_path is None:
         evidence_path = Path(governance_dir) / "evidence-log.md"
     evidence_path = Path(evidence_path)
-    try:
-        records_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        return refused("cannot create triage record dir: {0}".format(exc))
-
     if native_intake is not None:
         record["loop_intake"] = native_intake
-    write_error = _write_triage_record(
-        record, records_dir, record_name, evidence_path, evidence_row)
-    if write_error is not None:
-        return refused(write_error)
-
     # REL-108 S8d — the record keeps the FULL data; the returned summary is
     # the distilled view (version chain ≤ 3, conflicts with intersecting
     # files only). The record path is in the summary for the full read.
@@ -2259,7 +2272,7 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
     summary = {
         "task_id": task_id,
         "record_path": str(records_dir / record_name),
-        "evidence_row_written": True,
+        "evidence_row_written": False,
         "record_id": "TRIAGE-{0}".format(task_id),
         "analysis": output_analysis,
         "snapshot": {
@@ -2272,7 +2285,19 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
     # success-output column, never an error: the triage is booked.
     summary.update(_task_row_hints(
         live_task_ids, task_id, summary["record_path"]))
-    return summary
+    return record, records_dir, evidence_path, summary, evidence_row
+
+
+def _publish_triage(record, records_dir, evidence_path, summary, evidence_row):
+    try:
+        records_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return refused("cannot create triage record dir: {0}".format(exc))
+    write_error = _write_triage_record(record, records_dir, Path(summary["record_path"]).name,
+                                       evidence_path, evidence_row)
+    if write_error is not None:
+        return refused(write_error)
+    return {**summary, "evidence_row_written": True}
 
 
 __all__ = [
@@ -2369,6 +2394,38 @@ def _dependency_without_unit(dependencies, flow_units, live_task_ids,
     return None
 
 
+def _require_intake_row(governance_dir, task, record):
+    """Check that publication begins without an orphan or resumes from its own unique hot row."""
+    from archive_indexing import evidence_archive_files, iter_evidence_family_rows
+    from delivery_acceptance import _project_path, _regular_stat
+
+    root = governance_dir.parent
+    hot = governance_dir / "evidence-log.md"
+    try:
+        _regular_stat(_project_path(root, ".governance/evidence-log.md"))
+    except FileNotFoundError:
+        pass
+    try:
+        archives = evidence_archive_files(_project_path(root, ".governance/archive/evidence"))
+    except FileNotFoundError:
+        archives = []
+    for volume in archives:
+        _regular_stat(_project_path(root, volume.relative_to(root).as_posix()))
+    rows = [row for row in iter_evidence_family_rows(hot, archives, "|")
+            if row["row_id"] == "TRIAGE-" + task]
+    if record is None:
+        if rows:
+            raise ValueError(f"TRIAGE-{task} already has evidence without its intake record; preserve the original")
+        return
+    if len(rows) != 1 or rows[0]["source"] != "hot":
+        raise ValueError(f"TRIAGE-{task} requires its unique original hot evidence row; found "
+                         f"{[r['file'] for r in rows]}")
+    expected, _ = _evidence_row(task, f"{task}.json", record.get("created_at", ""),
+                             DEMAND_SOURCE_ZH.get(record.get("demand_source"), ""))
+    if rows[0]["line"].strip() != expected.strip():
+        raise ValueError(f"TRIAGE-{task} evidence does not match the original intake record")
+
+
 def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_rows, check_write, output_json):
     """Thin entry — change-triage CLI (FIX-237.4 / ADR-017 §4.4).
 
@@ -2424,126 +2481,127 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    from loop_workflow import start, _payload, runtime_path
-    plan_tracker_text = plan_path.read_text(encoding="utf-8") if plan_path.is_file() else ""
-    if not args.title:
-        args.title = next((r["title"] for r in read_task_rows(plan_tracker_text)
-                           if r["id"] == args.task and r.get("title")), "")
-    live_task_ids = frozenset(
-        task.task_id for task in parse_task_dependencies(plan_tracker_text))
-    # REL-108 S8d / ruling 2: every kept dependency must be an EXISTING flow
-    # unit id. Read-only check BEFORE the first start() (including the
-    # dry-run preview): refusal = exit 2, zero writes (record, evidence row
-    # and runtime file unchanged). A lost runtime state (event journal has
-    # content) keeps the loop-start refusal verbatim — never "no units".
-    try:
-        unit_state = _payload(runtime_path(host_root))
-    except (OSError, ValueError) as exc:
-        output_json(refused_exc(exc, remedy=COMMAND_REMEDIES["change-triage"]))
-        sys.exit(2)
-    flow_units = unit_state.get("flow_units") or ()
-    archive_ids = _archive_completed_ids(governance_dir)
-    classified_deps = classify_dep_refs(
-        args.depends_on, live_task_ids | archive_ids, live_task_ids,
-        unit_ids=(unit["flow_unit_id"] for unit in flow_units))
-    dependencies = classified_deps["deps"]
-    refusal = _dependency_without_unit(dependencies, flow_units, live_task_ids, archive_ids)
-    if refusal is not None:
-        output_json(refusal)
-        sys.exit(2)
-    declaration = dict(unit_id=args.task, goal=args.title, acceptance=args.acceptance,
-                       tier=getattr(args, "tier", "inner"), gate=getattr(args, "gate", None),
-                       parent=getattr(args, "parent", None), dependencies=dependencies)
-    record_path = governance_dir / "change-triage" / (args.task + ".json")
-    try:
-        start(host_root, **declaration, dry_run=True)
-        state = _payload(runtime_path(host_root))
-        statuses = {u["flow_unit_id"]: u["runtime_status"] for u in state["flow_units"]}
-        if record_path.is_file():
-            stored = json.loads(record_path.read_text(encoding="utf-8"))
+    from loop_workflow import (_check_archived_task, _payload, _prepare_start, _start_identity,
+                               _start_transaction, _triage_intake, runtime_path)
+
+    root = Path(host_root)
+    path = runtime_path(root)
+    gov = Path(governance_dir)
+    record_path = gov / TRIAGE_SUBDIR / (args.task + ".json")
+    evidence_path = gov / "evidence-log.md"
+    declared_side_effects = str(getattr(args, "side_effects", "") or "").strip()
+
+    def evaluate(state, commit=None):
+        plan = plan_path.read_text(encoding="utf-8") if plan_path.is_file() else ""
+        title = args.title or next((r["title"] for r in read_task_rows(plan)
+                                    if r["id"] == args.task and r.get("title")), "")
+        live_ids = frozenset(task.task_id for task in parse_task_dependencies(plan))
+        archived = _archive_completed_ids(gov)
+        units = state["flow_units"]
+        classified = classify_dep_refs(args.depends_on, live_ids | archived, live_ids,
+                                       unit_ids=(unit["flow_unit_id"] for unit in units))
+        refusal = _dependency_without_unit(classified["deps"], units, live_ids, archived)
+        if refusal is not None:
+            return refusal
+        declaration = dict(unit_id=args.task, goal=title, acceptance=args.acceptance,
+                           tier=getattr(args, "tier", "inner"), gate=getattr(args, "gate", None),
+                           parent=getattr(args, "parent", None), dependencies=list(classified["deps"]))
+        identity = _start_identity(args.task, None, declaration["tier"], declaration["gate"])
+        options = {**declaration, **identity}
+        reread = _check_archived_task(root, path, args.task, args.task, shared=False, after=None,
+                                      goal=title, acceptance=args.acceptance, state=state,
+                                      defer_intake_error=commit is None)
+        exists = os.path.lexists(record_path)
+        if commit is None and (exists or reread):
+            # Another cooperating writer may be between its JSON and its evidence row.
+            return None
+        if exists:
+            stored = _triage_intake(root, args.task)
             if (stored.get("loop_intake") != declaration or stored.get("files") != split_cli_items(args.files)
                     or stored.get("priority") != args.priority or stored.get("demand_source") != args.demand_source
                     or stored.get("reason") != args.reason or stored.get("target_version") != args.version
                     or stored.get("demand_basis") != args.demand_basis
                     or stored.get("prior_art", []) != split_cli_items(args.prior_art)):
                 raise ValueError("an immutable intake record already exists with different scope")
-            issues = check_write(governance_dir / "evidence-log.md", record_path,
-                                                  record_id="TRIAGE-" + args.task)
+            unit, candidate = _prepare_start(root, state, stored, **options)
+            _require_intake_row(gov, args.task, stored)
+            issues = check_write(evidence_path, record_path, record_id="TRIAGE-" + args.task)
             if issues:
                 raise ValueError("; ".join(issues))
-            unit = start(host_root, **declaration)
-            # CR0-08: the replay output carries the SAME two task-row
-            # columns as the first acceptance (one formula).
-            hints = _task_row_hints(
-                live_task_ids, args.task, str(record_path))
-            if entry_hints := classified_deps["dependency_entry_hints"]:
+            if candidate is not None:
+                # Recovery will create the missing unit. Match any declaration recorded by its writer.
+                analysis = stored.get("analysis")
+                effects = analysis.get("side_effect") if isinstance(analysis, dict) else None
+                if isinstance(effects, dict) and "declared" in effects and effects["declared"] != declared_side_effects:
+                    raise ValueError("the original intake has a different --side-effects declaration")
+            commit(unit, candidate)
+            hints = _task_row_hints(live_ids, args.task, str(record_path))
+            if entry_hints := classified["dependency_entry_hints"]:
                 hints["analysis"] = {"dependency": {"dependency_entry_hints": entry_hints}}
-            output_json({"record_path": str(record_path),
-                         "unit": unit["flow_unit_id"], "replayed": True,
-                         **hints})
-            return
-    except (ValueError, OSError) as exc:
-        output_json(refused_exc(exc, remedy=COMMAND_REMEDIES["change-triage"]))
-        sys.exit(2)
-    # FIX-288 ⑨: project current version from the host roadmap — two-layer
-    # version semantics (workflow version ≠ project version).
-    current_version = derive_project_current_version(plan_tracker_text)
-    summary = run_triage(
-        task_id=args.task,
-        title=getattr(args, "title", "") or "",
-        priority=args.priority,
-        target_version=getattr(args, "version", "未规划版本") or "未规划版本",
-        depends_on=getattr(args, "depends_on", "") or "",
-        files=split_cli_items(args.files),
-        reason=getattr(args, "reason", "") or "",
-        acceptance=getattr(args, "acceptance", "") or "",
-        declared_side_effects=getattr(args, "side_effects", "") or "",
-        demand_source=getattr(args, "demand_source", "") or "",
-        demand_basis=getattr(args, "demand_basis", "") or "",
-        prior_art=split_cli_items(getattr(args, "prior_art", None)),
-        plan_tracker_text=plan_tracker_text,
-        current_version=current_version,
-        governance_dir=governance_dir, native_intake=declaration,
-        flow_units=state["flow_units"],
-        dep_classification=classified_deps,
-        # start(dry_run=True) verified the declaration and archive ownership.
-        # A terminal native unit with no remaining intake is not an open registration.
-        _checked_native_intake=statuses.get(args.task) != "completed",
-    )
-    if summary.get("error"):
-        output_json(with_command_remedy("change-triage", summary))
-        sys.exit(2)
-    # FIX-278 G3: write-time structural guard over the artifacts just written.
-    # ``record_id`` identifies the JUST-WRITTEN evidence row (append semantics:
-    # the written row is the LAST TRIAGE row — matching by id prevents both
-    # false-pass on an earlier row and false-fail behind an old-format row).
-    guard_issues = check_write(
-        governance_dir / "evidence-log.md",
-        summary.get("record_path", ""),
-        record_id=summary.get("record_id") or "")
-    if guard_issues:
-        output_json({
-            **summary,
-            **refused(
-                "change-triage write guard: " + "; ".join(guard_issues),
+            return {"record_path": str(record_path), "unit": unit["flow_unit_id"], "replayed": True,
+                    **hints}
+
+        prepared = _prepare_triage(
+            task_id=args.task, title=title, priority=args.priority,
+            target_version=getattr(args, "version", "未规划版本") or "未规划版本",
+            depends_on=args.depends_on, files=split_cli_items(args.files), reason=getattr(args, "reason", "") or "",
+            acceptance=args.acceptance or "", declared_side_effects=declared_side_effects,
+            demand_source=getattr(args, "demand_source", "") or "", demand_basis=getattr(args, "demand_basis", "") or "",
+            prior_art=split_cli_items(getattr(args, "prior_art", None)), plan_tracker_text=plan,
+            current_version=derive_project_current_version(plan), governance_dir=gov, native_intake=declaration,
+            flow_units=units, dep_classification=classified,
+            _checked_native_intake=not any(u["flow_unit_id"] == args.task and u["runtime_status"] == "completed"
+                                           for u in units))
+        if isinstance(prepared, dict):
+            if commit is None and os.path.lexists(record_path):
+                return None
+            # Preserve start's earlier invalid parent/gate/acceptance diagnostic.
+            _prepare_start(root, state, {}, **options)
+            return with_command_remedy("change-triage", prepared)
+        record = prepared[0]
+        unit, candidate = _prepare_start(root, state, record, **options)
+        try:
+            _require_intake_row(gov, args.task, None)
+        except ValueError:
+            if commit is None and os.path.lexists(record_path):
+                return None
+            raise
+        if commit is None:
+            return None
+        summary = _publish_triage(*prepared)
+        if summary.get("error"):
+            return with_command_remedy("change-triage", summary)
+        issues = check_write(evidence_path, record_path, record_id=summary["record_id"])
+        if issues:
+            return {**summary, **refused(
+                "change-triage write guard: " + "; ".join(issues),
                 remedy=(
                     "修复写入产物（证据行/记录 JSON）后重新入账；记录已存在时"
                     "先人工处置 (change-triage/{0}.json + TRIAGE-{0} evidence "
                     "row) 再重试；列数标准来源=evidence-log 行族首行（首个非本次"
                     "写入的 TRIAGE 行，无行族时 EVD fallback——DEC-168 行族权威），"
                     "历史异构库中该标准行可能为旧行（列数漂移）——写入行符合当前"
-                    "格式时先核对标准行本身".format(summary.get("task_id", "?"))),
-                details={"guard_issues": guard_issues},
-            ),
-        })
-        sys.exit(2)
+                    "格式时先核对标准行本身".format(args.task)), details={"guard_issues": issues})}
+        try:
+            commit(unit, candidate)
+        except (OSError, ValueError) as exc:
+            return {**summary, **refused_exc(exc, remedy=COMMAND_REMEDIES["change-triage"])}
+        return {**summary, "unit": unit["flow_unit_id"]}
+
     try:
-        unit = start(host_root, **declaration)
-    except (OSError, ValueError) as exc:
-        output_json({**summary, **refused_exc(
-            exc, remedy=COMMAND_REMEDIES["change-triage"])})
+        result = evaluate(_payload(path))
+        if result is None:
+            with _start_transaction(root) as (state, commit):
+                result = evaluate(state, commit)
+    except (ValueError, OSError) as exc:
+        result = refused_exc(exc, remedy=COMMAND_REMEDIES["change-triage"])
+    if result.get("error"):
+        output_json(result)
         sys.exit(2)
-    output_json({**summary, "unit": unit["flow_unit_id"]}, indent=2)
+    if result.get("replayed"):
+        output_json(result)
+    else:
+        output_json(result, indent=2)
 
 
 def cmd_demand_source_revise(args, *, governance_dir):

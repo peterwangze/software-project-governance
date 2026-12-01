@@ -31,6 +31,7 @@ Run:
 
 import copy
 import json
+import multiprocessing
 import os
 import sys
 import tempfile
@@ -38,6 +39,7 @@ import threading
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from unittest.mock import patch
 
 _HERE = Path(__file__).resolve().parent
 _INFRA_DIR = _HERE.parent
@@ -175,6 +177,588 @@ def _activated_payload(unit_id="shitu.story.Skeleton", tier="inner",
 # ═══════════════════════════════════════════════════════════════════════════
 # 1. Pure validator: legal + illegal transitions (no I/O)
 # ═══════════════════════════════════════════════════════════════════════════
+
+
+def _race_first_transition(runtime, journal, uid, barrier, queue):
+    # Reach CAS from the same pre-commit snapshot in separate interpreters.
+    def rendezvous(unit, event):
+        barrier.wait(timeout=15)
+        return unit
+
+    result = paro.apply_transition(uid, "act", runtime_file=runtime, event_log=journal,
+                                   side_effects=rendezvous)
+    queue.put((uid, result.status, result.reason))
+
+
+class FirstWorkQuotaTests(unittest.TestCase):
+    def setUp(self):
+        folder = tempfile.TemporaryDirectory()
+        self.addCleanup(folder.cleanup)
+        self.root = Path(folder.name)
+        self.runtime = _write_payload(self.root, _valid_payload([_valid_unit(k) for k in ("a", "b")]))
+        self.log = self.root / "loop-event-log.jsonl"
+        for uid in ("a", "b"):
+            result = paro.activate_unit(uid, runtime_file=self.runtime, tier="outer",
+                                        fuse_max_rounds=3, event_log=self.log)
+            self.assertTrue(result.success, result.reason)
+
+    def step(self, uid, phase, **kwargs):
+        return paro.apply_transition(uid, phase, runtime_file=self.runtime,
+                                     **({"event_log": self.log} | kwargs))
+
+    def events(self):
+        import loop_event_log
+        return loop_event_log.read_events(log_path=self.log)
+
+    def test_first_continued_denied_then_released(self):
+        import loop_admission
+        import loop_event_log
+        first = loop_admission.check_wip_budget("outer", runtime_file=self.runtime)
+        self.assertEqual((first.active_count, first.admitted), (0, True))
+        self.assertTrue(self.step("a", "act").success)
+        self.assertTrue(self.step("a", "observe").success)
+        previous = self.runtime.read_bytes()
+        denied = self.step("b", "act")
+        self.assertFalse(denied.success)
+        self.assertIn("a", denied.reason)
+        self.assertEqual(self.runtime.read_bytes(), previous)
+        self.assertTrue(self.step("a", "withdrawn").success)
+        self.assertTrue(self.step("b", "act").success)
+        events = self.events()
+        self.assertEqual([(r["unit_id"], r["event_type"]) for r in events if r["event_type"].startswith("wip_")],
+                         [("a", "wip_admit"), ("b", "wip_deny"), ("b", "wip_admit")])
+        for uid in ("a", "b"):
+            rows = [r for r in events if r["unit_id"] == uid]
+            self.assertEqual(loop_event_log.check_cas_monotonicity(rows) + loop_event_log.check_phase_legality(rows), [])
+
+    def _race(self, units):
+        ctx = multiprocessing.get_context("spawn")
+        barrier, queue = ctx.Barrier(2), ctx.Queue()
+        workers = [ctx.Process(target=_race_first_transition,
+                               args=(self.runtime, self.log, uid, barrier, queue)) for uid in units]
+        for child in workers:
+            child.start()
+        try:
+            for child in workers:
+                child.join(20)
+                self.assertEqual(child.exitcode, 0)
+            return [queue.get(timeout=3) for _ in workers]
+        finally:
+            for child in workers:
+                if child.is_alive():
+                    child.terminate()
+                    child.join(5)
+            queue.close()
+
+    def test_different_processes_compete_for_last_slot(self):
+        results = self._race(("a", "b"))
+        won, = [uid for uid, status, _ in results if status == paro.STATUS_SUCCESS]
+        lost, = [reason for uid, status, reason in results if uid != won]
+        self.assertIn(won, lost)
+        events = self.events()
+        self.assertCountEqual([r["event_type"] for r in events],
+                              ["phase_enter", "phase_enter", "phase_transition", "wip_admit", "wip_deny"])
+        self.assertEqual(next(r for r in events if r["event_type"] == "wip_deny")["payload"]["occupants"], [won])
+
+    def test_same_unit_contention_reports_cas_not_budget(self):
+        results = self._race(("a", "a"))
+        self.assertCountEqual([status for _, status, _ in results], [paro.STATUS_SUCCESS, paro.STATUS_CONFLICT])
+        self.assertCountEqual([r["event_type"] for r in self.events()],
+                              ["phase_enter", "phase_enter", "phase_transition", "wip_admit"])
+
+    def test_ordinary_callback_cannot_redirect_work(self):
+        original, journal = self.runtime.read_bytes(), self.log.read_bytes()
+        for full in (False, True):
+            self.runtime.write_bytes(original)
+            self.log.write_bytes(journal)
+            if full:
+                self.assertTrue(self.step("a", "act").success)
+            before, history = self.runtime.read_bytes(), self.log.read_bytes()
+            for section, field, value in ((None, "runtime_status", "dormant"), (None, "parent_unit_id", "a"),
+                                          ("loop_state", "active_loop_tier", "inner"),
+                                          ("loop_state", "agent_phase", "observe"), ("loop_state", "active_loop", 1)):
+                with self.subTest(full=full, field=field):
+                    def change(unit, event):
+                        (unit[section] if section else unit)[field] = value
+                        return unit
+                    result = self.step("b", "act", side_effects=change)
+                    self.assertEqual(result.status, paro.STATUS_ILLEGAL)
+                    self.assertIn(field, result.reason)
+                    self.assertEqual(self.runtime.read_bytes(), before)
+                    self.assertEqual(self.log.read_bytes(), history)
+        self.runtime.write_bytes(original)
+        self.log.write_bytes(journal)
+        self.assertTrue(self.step("b", "act").success)
+        self.assertTrue(self.step("b", "observe").success)
+        before, history = self.runtime.read_bytes(), self.log.read_bytes()
+        def redirect(unit, event):
+            unit["loop_state"]["active_loop_tier"] = "inner"
+            return unit
+        result = self.step("b", "reflect", event={"gate_result": "APPROVED"}, side_effects=redirect)
+        self.assertEqual(result.status, paro.STATUS_ILLEGAL)
+        self.assertEqual((self.runtime.read_bytes(), self.log.read_bytes()), (before, history))
+
+    def test_bad_active_version_keeps_measurement_unknown_and_log_unchanged(self):
+        import loop_admission
+        original, journal = self.runtime.read_bytes(), self.log.read_bytes()
+        absent = object()
+        for version in (absent, None, True, False, -1, 1.0, "1"):
+            with self.subTest(version=version):
+                state = json.loads(original)
+                loop = state["flow_units"][0]["loop_state"]
+                if version is absent:
+                    del loop["cas_version"]
+                else:
+                    loop["cas_version"] = version
+                self.runtime.write_text(json.dumps(state), encoding="utf-8")
+                before = self.runtime.read_bytes()
+                measurements = [
+                    loop_admission.evaluate_wip_budget(state, "outer"),
+                    loop_admission.check_wip_budget("outer", runtime_file=self.runtime, log_path=self.log),
+                ]
+                for result in measurements:
+                    self.assertFalse(result.admitted)
+                    self.assertIsNone(result.active_count)
+                    self.assertIsNone(result.event)
+                    self.assertIn("a: loop_state.cas_version", result.reason)
+                self.assertIn(self.runtime.name, measurements[1].reason)
+                self.assertFalse(self.step("b", "act").success)
+                self.assertEqual((self.runtime.read_bytes(), self.log.read_bytes()), (before, journal))
+        # A real dependency block remains the first reason for this candidate.
+        state["flow_units"][1]["dependencies"] = ["a"]
+        self.runtime.write_text(json.dumps(state), encoding="utf-8")
+        dependency = loop_admission.check_admission("b", runtime_file=self.runtime, log_path=self.log)
+        self.assertEqual(dependency.blocking_dependencies, ["a"])
+        self.assertIsNone(dependency.wip_active_count)
+        self.assertEqual([event["event_type"] for event in dependency.events], ["dependency_block"])
+        self.assertEqual(self.events()[-1]["event_type"], "dependency_block")
+
+    def test_parsed_bad_shape_is_distinct_from_io_warning(self):
+        import loop_admission
+        journal = self.log.read_bytes()
+        for state in (None, [], {}, {"origin": "native-loop", "flow_units": {}}):
+            with self.subTest(state=state):
+                raw = json.dumps(state).encode()
+                self.runtime.write_bytes(raw)
+                result = loop_admission.check_wip_budget("outer", runtime_file=self.runtime, log_path=self.log)
+                self.assertFalse(result.admitted)
+                self.assertIsNone(result.active_count)
+                self.assertIsNone(result.event)
+                self.assertIn(self.runtime.name, result.reason)
+                self.assertEqual((self.runtime.read_bytes(), self.log.read_bytes()), (raw, journal))
+        with patch.object(Path, "read_text", side_effect=PermissionError("fixture read denied")):
+            for tier, allowed in (("outer", True), ("undefined", False)):
+                result = loop_admission.check_wip_budget(tier, runtime_file=self.runtime, log_path=self.log)
+                self.assertIs(result.admitted, allowed)
+                self.assertIsNone(result.active_count)
+                self.assertIsNone(result.event)
+                self.assertIn("unknown", result.reason)
+        self.assertEqual(self.log.read_bytes(), journal)
+
+    def test_locked_source_changes_and_learning_merge_are_type_aware(self):
+        original, journal = self.runtime.read_bytes(), self.log.read_bytes()
+        replace = paro._atomic_replace_bytes
+        for mode in ("source changed type", "new learning"):
+            with self.subTest(mode=mode):
+                state = json.loads(original)
+                state["flow_units"][0]["test_value"] = 1
+                self.runtime.write_text(json.dumps(state), encoding="utf-8")
+                self.log.write_bytes(journal)
+                def concurrent_feedback(candidate, event):
+                    if mode == "source changed type":
+                        state["flow_units"][0]["test_value"] = True
+                    else:
+                        state["flow_units"][0]["learning"] = [{
+                            "id": "feedback", "unit": "a", "kind": "note", "gate": "G6", "iteration": 0,
+                            "attempt": 0, "observation": "checked", "action": "run", "validation": "passed",
+                            "evidence": "note.txt", "sha256": "a" * 64,
+                        }]
+                    self.runtime.write_text(json.dumps(state), encoding="utf-8")
+                    return candidate
+                def save_then_fail(path, data):
+                    replace(path, data)
+                    raise OSError("post-write failure")
+                with patch.object(paro, "_atomic_replace_bytes", side_effect=save_then_fail):
+                    result = self.step("a", "act", side_effects=concurrent_feedback)
+                if mode == "source changed type":
+                    self.assertEqual(result.status, paro.STATUS_CONFLICT)
+                    self.assertEqual(self.log.read_bytes(), journal)
+                    self.assertIs(json.loads(self.runtime.read_bytes())["flow_units"][0]["test_value"], True)
+                else:
+                    self.assertTrue(result.success, result.reason)
+                    self.assertIs(result.diagnostics["state_committed"], True)
+                    updated = json.loads(self.runtime.read_bytes())["flow_units"][0]
+                    self.assertEqual(updated["learning"], state["flow_units"][0]["learning"])
+                    self.assertEqual(result.unit, updated)
+                    self.assertEqual(updated["loop_state"]["cas_version"], 1)
+
+    def test_versioned_receipt_readback_preserves_json_types_and_identity(self):
+        import loop_event_log
+        append = loop_event_log.append_event
+        original, journal = self.runtime.read_bytes(), self.log.read_bytes()
+        for field, expected in (("cas_version", "inconsistent"), ("from_version", "inconsistent"),
+                                ("payload", "inconsistent"), ("duplicate", "inconsistent"),
+                                ("event_id", "unconfirmed"), ("reordered", "confirmed")):
+            with self.subTest(field=field):
+                self.runtime.write_bytes(original)
+                self.log.write_bytes(journal)
+                def write_then_fail(row, *, log_path):
+                    if row["event_type"] != "phase_transition":
+                        return append(row, log_path=log_path)
+                    if field == "duplicate":
+                        append(row, log_path=log_path)
+                    elif field == "reordered":
+                        with log_path.open("a", encoding="utf-8") as stream:
+                            stream.write(json.dumps(dict(reversed(row.items()))) + "\n")
+                        raise OSError("written reordered")
+                    elif field == "event_id":
+                        row["event_id"] = "different-from-the-original"
+                    elif field == "payload":
+                        row["payload"]["loop_count"] = False
+                    else:
+                        row[field] = field == "cas_version"
+                    append(row, log_path=log_path)
+                    raise OSError("uncertain append")
+                with patch.object(loop_event_log, "append_event", side_effect=write_then_fail):
+                    result = self.step("a", "act")
+                self.assertTrue(result.success)
+                self.assertIs(result.diagnostics["state_committed"], True)
+                first, second = result.diagnostics["events"]
+                self.assertEqual((first["status"], second["status"]), ("confirmed", expected))
+                written = [r for r in self.events() if r["event_id"] == second["event_id"]]
+                self.assertEqual(len(written), {"duplicate": 2, "event_id": 0}.get(field, 1))
+                if field in ("cas_version", "from_version"):
+                    self.assertIs(type(written[0][field]), bool)
+
+    def test_replacement_readback_preserves_types_and_unique_target(self):
+        original, journal = self.runtime.read_bytes(), self.log.read_bytes()
+        replace = paro._atomic_replace_bytes
+        for mode in ("changed-new", "changed-old", "duplicate", "reformatted"):
+            with self.subTest(mode=mode):
+                self.runtime.write_bytes(original)
+                self.log.write_bytes(journal)
+                def write_then_fail(path, data):
+                    state = json.loads(original if mode == "changed-old" else data)
+                    target = state["flow_units"][0]
+                    if mode.startswith("changed"):
+                        target["loop_state"]["cas_version"] = mode == "changed-new"
+                    elif mode == "duplicate":
+                        state["flow_units"].append(dict(target))
+                    replace(path, json.dumps(state).encode())
+                    raise OSError("uncertain replacement")
+                with patch.object(paro, "_atomic_replace_bytes", side_effect=write_then_fail):
+                    result = self.step("a", "act")
+                if mode == "reformatted":
+                    self.assertTrue(result.success)
+                    self.assertIs(result.diagnostics["state_committed"], True)
+                    self.assertEqual([e["event_type"] for e in self.events()[-2:]], ["wip_admit", "phase_transition"])
+                else:
+                    self.assertEqual(result.status, paro.STATUS_ERROR)
+                    self.assertIsNone(result.diagnostics["state_committed"])
+                    self.assertIsNone(result.diagnostics["new_cas_version"])
+                    self.assertEqual(self.log.read_bytes(), journal)
+                    if mode.startswith("changed"):
+                        self.assertIs(type(json.loads(self.runtime.read_bytes())["flow_units"][0]["loop_state"]["cas_version"]), bool)
+
+    def test_unprovable_parent_exclusion_returns_no_measurement_or_audit(self):
+        import loop_admission
+        self.assertTrue(self.step("a", "act").success)
+        snapshot = json.loads(self.runtime.read_bytes())
+        snapshot["flow_units"].append(_valid_unit("grand"))
+        absent = object()
+        cases = (("self cycle", {"b": "b"}, "b -> b"),
+                 ("candidate cycle", {"b": "a", "a": "b"}, "b -> a -> b"),
+                 ("ancestor cycle", {"b": "a", "a": "grand", "grand": "a"}, "b -> a -> grand -> a"),
+                 ("missing ancestor", {"b": "a", "a": "absent"}, "b -> a -> absent"),
+                 ("missing field", {"b": "a", "a": absent}, "missing parent_unit_id at b -> a"),
+                 ("missing candidate field", {"b": absent}, "missing parent_unit_id at b"),
+                 ("bad value", {"b": "a", "a": []}, "invalid parent_unit_id at b -> a"),
+                 ("empty reference", {"b": ""}, "invalid parent_unit_id at b"))
+        journal = self.log.read_bytes()
+        for name, edges, diagnostic_path in cases:
+            with self.subTest(name=name):
+                state = json.loads(json.dumps(snapshot))
+                for unit in state["flow_units"]:
+                    uid = unit["flow_unit_id"]
+                    if uid in edges and edges[uid] is absent:
+                        del unit["parent_unit_id"]
+                    elif uid in edges:
+                        unit["parent_unit_id"] = edges[uid]
+                self.runtime.write_text(json.dumps(state), encoding="utf-8")
+                before = self.runtime.read_bytes()
+                new_log = self.root / "uncreated-budget.jsonl"
+                for measured in (
+                    loop_admission.evaluate_wip_budget(state, "outer", unit_id="b"),
+                    loop_admission.check_wip_budget("outer", runtime_file=self.runtime, unit_id="b", log_path=new_log),
+                ):
+                    self.assertFalse(measured.admitted)
+                    self.assertIsNone(measured.active_count)
+                    self.assertIsNone(measured.event)
+                    self.assertIn(diagnostic_path, measured.reason)
+                    self.assertIn("parent", measured.reason)
+                advisory = loop_admission.check_admission("b", runtime_file=self.runtime, log_path=self.log)
+                self.assertFalse(advisory.admitted)
+                self.assertIsNone(advisory.wip_active_count)
+                self.assertEqual(advisory.events, [])
+                self.assertFalse(self.step("b", "act").success)
+                self.assertEqual(self.runtime.read_bytes(), before)
+                self.assertEqual(self.log.read_bytes(), journal)
+                self.assertFalse(new_log.exists())
+                self.assertFalse(new_log.with_suffix(".jsonl.lock").exists())
+        state = json.loads(json.dumps(snapshot))
+        state["flow_units"][1].update(parent_unit_id="b", dependencies=["a"])
+        self.runtime.write_text(json.dumps(state), encoding="utf-8")
+        blocked = loop_admission.check_admission("b", runtime_file=self.runtime, log_path=self.log)
+        self.assertEqual(blocked.blocking_dependencies, ["a"])
+        self.assertEqual([e["event_type"] for e in blocked.events], ["dependency_block"])
+        self.assertEqual(len(self.log.read_bytes().splitlines()), len(journal.splitlines()) + 1)
+        self.assertEqual(self.events()[-1], blocked.events[0])
+
+    def test_only_the_requested_parent_chain_is_excluded(self):
+        import loop_admission
+        self.assertTrue(self.step("a", "act").success)
+        state = json.loads(self.runtime.read_bytes())
+        a, b = state["flow_units"]
+        b["parent_unit_id"] = "a"
+        sibling = _valid_unit("sibling", runtime_status="active", loop_state=_active_loop_state(cas_version=1, tier="outer"))
+        sibling["parent_unit_id"] = "a"
+        state["flow_units"].append(sibling)
+        def measure(uid, parent=None):
+            return loop_admission.evaluate_wip_budget(state, "outer", unit_id=uid, enclosing_unit=parent)
+        self.assertEqual(measure("b").occupants, ["sibling"])
+        self.assertEqual(measure("new", "a").occupants, ["sibling"])
+        self.assertEqual(measure("new").occupants, ["a", "sibling"])
+        for invalid in ("unknown", "", False):
+            with self.subTest(parent=invalid):
+                result = measure("new", invalid)
+                self.assertIsNone(result.active_count)
+                self.assertIsNone(result.event)
+        # The explicit parent takes precedence over an existing candidate's stored parent.
+        self.assertEqual(measure("b", "sibling").occupants, [])
+        a["parent_unit_id"] = "a"
+        b["parent_unit_id"] = None
+        self.assertEqual(measure("b").occupants, ["a", "sibling"])
+        self.assertEqual(measure(None).occupants, ["a", "sibling"])
+
+    def test_escape_in_runtime_readback_preserves_original_error_and_site(self):
+        original, journal = self.runtime.read_bytes(), self.log.read_bytes()
+        atomic = paro._atomic_replace_bytes
+        for changed in (chr(0xd83d), chr(0xde00), 1):
+            with self.subTest(changed=ascii(changed)):
+                state = json.loads(original)
+                state["flow_units"][0]["probe_flag"] = True
+                self.runtime.write_text(json.dumps(state), encoding="utf-8")
+                captured = []
+                def replace_then_fail(path, data):
+                    candidate = json.loads(data)
+                    unit = candidate["flow_units"][0]
+                    if type(changed) is int:
+                        unit["probe_flag"] = changed
+                    else:
+                        unit["goal"] = changed
+                    raw = json.dumps(candidate, ensure_ascii=True).encode("ascii")
+                    captured.append(raw)
+                    atomic(path, raw)
+                    raise OSError("write interrupted after replacement")
+                with patch.object(paro, "_atomic_replace_bytes", side_effect=replace_then_fail):
+                    result = self.step("a", "act")
+                self.assertEqual(result.status, paro.STATUS_ERROR)
+                self.assertIsNone(result.diagnostics["state_committed"])
+                self.assertIsNone(result.diagnostics["new_cas_version"])
+                self.assertEqual(result.diagnostics["candidate_cas_version"], 1)
+                self.assertEqual(result.diagnostics["write_error"], "OSError: write interrupted after replacement")
+                self.assertEqual(result.diagnostics["events"], [])
+                self.assertEqual((self.runtime.read_bytes(), self.log.read_bytes()), (captured[0], journal))
+
+    def test_escape_in_same_id_log_is_provably_inconsistent(self):
+        import loop_event_log
+        original, journal = self.runtime.read_bytes(), self.log.read_bytes()
+        append = loop_event_log.append_event
+        for changed in (chr(0xd83d), chr(0xde00), 1):
+            with self.subTest(changed=ascii(changed)):
+                self.runtime.write_bytes(original)
+                self.log.write_bytes(journal)
+                lines = []
+                def append_then_fail(row, *, log_path):
+                    if row["event_type"] != "phase_transition":
+                        return append(row, log_path=log_path)
+                    altered = dict(row)
+                    altered["payload"] = dict(row["payload"], reason={changed: changed} if isinstance(changed, str) else 1)
+                    raw = json.dumps(altered, ensure_ascii=True).encode("ascii") + b"\n"
+                    with log_path.open("ab") as stream:
+                        stream.write(raw)
+                    lines.append(raw)
+                    raise OSError("write interrupted after append")
+                with patch.object(loop_event_log, "append_event", side_effect=append_then_fail):
+                    result = self.step("a", "act", event={"reason": True})
+                self.assertTrue(result.success, result.reason)
+                self.assertIs(result.diagnostics["state_committed"], True)
+                self.assertEqual(result.new_cas_version, 1)
+                first, second = result.diagnostics["events"]
+                self.assertEqual((first["status"], second["status"]), ("confirmed", "inconsistent"))
+                self.assertEqual(second["error"], "OSError: write interrupted after append")
+                self.assertEqual(second["event_id"], json.loads(lines[0])["event_id"])
+                self.assertTrue(self.log.read_bytes().endswith(lines[0]))
+                self.assertEqual(len(self.events()), len(journal.splitlines()) + 2)
+
+    def test_source_changed_to_escaped_text_reports_conflict(self):
+        original, journal = self.runtime.read_bytes(), self.log.read_bytes()
+        def interleave(candidate, event):
+            state = json.loads(original)
+            state["flow_units"][0]["goal"] = chr(0xd83d)
+            self.runtime.write_bytes(json.dumps(state, ensure_ascii=True).encode("ascii"))
+            return candidate
+        result = self.step("a", "act", side_effects=interleave)
+        self.assertEqual(result.status, paro.STATUS_CONFLICT)
+        self.assertEqual(self.log.read_bytes(), journal)
+        self.assertEqual(json.loads(self.runtime.read_bytes())["flow_units"][0]["goal"], chr(0xd83d))
+
+    def test_raw_occupants_and_parent_chain(self):
+        import loop_admission
+        def unit(uid, version, tier="inner", parent=None, status="active"):
+            u = _valid_unit(uid, runtime_status=status, loop_state=_active_loop_state(cas_version=version, tier=tier))
+            u["parent_unit_id"] = parent
+            return u
+        snapshot = _valid_payload([unit("grand", 2), unit("parent", 1, parent="grand"),
+                                   unit("kid", 1, parent="parent"), unit("sibling", 1, parent="parent"),
+                                   unit("free", 0), unit("finished", 7, status="completed"),
+                                   unit("other", 2, tier="middle")])
+        _write_payload(self.root, snapshot)
+        adapter = loop_admission.check_wip_budget
+        self.assertEqual(adapter("inner", runtime_file=self.runtime).occupants, ["grand", "kid", "parent", "sibling"])
+        self.assertEqual(adapter("inner", runtime_file=self.runtime, unit_id="kid").occupants, ["kid", "sibling"])
+        self.assertEqual(adapter("inner", runtime_file=self.runtime, unit_id="kid", count_self=True).occupants, ["sibling"])
+        log = self.root / "budget.jsonl"
+        result = adapter("inner", runtime_file=self.runtime, enclosing_unit="parent",
+                         unit_id="new", log_path=log, budgets={"inner": 0})
+        self.assertFalse(result.admitted)
+        self.assertEqual(result.occupants, ["kid", "sibling"])
+        self.assertEqual(json.loads(log.read_bytes())["event_id"], result.event["event_id"])
+
+    def test_advisory_unknown_count_cannot_authorize_engine_write(self):
+        import loop_admission
+        journal = self.log.read_bytes()
+        for name, raw, advisory in (("missing", None, True), ("invalid json", b"{broken", True),
+                                    ("foreign origin", b'{"origin":"other","flow_units":[]}', False)):
+            with self.subTest(name=name):
+                if raw is None:
+                    self.runtime.unlink()
+                else:
+                    self.runtime.write_bytes(raw)
+                result = loop_admission.check_wip_budget("outer", runtime_file=self.runtime)
+                self.assertIs(result.admitted, advisory)
+                self.assertIsNone(result.active_count)
+                self.assertTrue(result.reason)
+                self.assertFalse(self.step("a", "act").success)
+                self.assertEqual(self.runtime.read_bytes() if self.runtime.exists() else None, raw)
+                self.assertEqual(self.log.read_bytes(), journal)
+
+    def test_irregular_or_changed_runtime_never_grants_first_work(self):
+        original = self.runtime.read_bytes()
+        journal = self.log.read_bytes()
+        for name in ("missing candidate CAS", "sibling bad CAS", "origin changed", "phase changed"):
+            with self.subTest(name=name):
+                state = json.loads(original)
+                if name in ("origin changed", "phase changed"):
+                    self.runtime.write_bytes(original)
+                    if name.startswith("origin"):
+                        state["origin"] = "foreign"
+                    else:
+                        state["flow_units"][0]["loop_state"]["agent_phase"] = "observe"
+                    def change_after_read(unit, event):
+                        self.runtime.write_text(json.dumps(state), encoding="utf-8")
+                        return unit
+                    result = self.step("a", "act", side_effects=change_after_read)
+                else:
+                    target = state["flow_units"][0 if name.startswith("missing") else 1]["loop_state"]
+                    target.pop("cas_version")
+                    self.runtime.write_text(json.dumps(state), encoding="utf-8")
+                    result = self.step("a", "act")
+                self.assertFalse(result.success, result)
+                self.assertEqual(json.loads(self.runtime.read_bytes()), state)
+                self.assertEqual(self.log.read_bytes(), journal)
+
+    def test_write_failure_confirms_old_new_or_unknown_state(self):
+        original, journal = self.runtime.read_bytes(), self.log.read_bytes()
+        atomic = paro._atomic_replace_bytes
+        for mode, committed in (("before", False), ("after", True), ("unknown", None)):
+            with self.subTest(mode=mode):
+                self.runtime.write_bytes(original)
+                self.log.write_bytes(journal)
+                def interrupt(path, data):
+                    if mode == "after":
+                        atomic(path, data)
+                    elif mode == "unknown":
+                        path.write_bytes(b"unreadable")
+                    raise OSError("injected replace failure")
+                with patch.object(paro, "_atomic_replace_bytes", side_effect=interrupt):
+                    result = self.step("a", "act")
+                self.assertIs(result.diagnostics["state_committed"], committed)
+                self.assertEqual(result.success, committed is True)
+                if committed is True:
+                    self.assertEqual(result.new_cas_version, 1)
+                    self.assertEqual([e["event_type"] for e in self.events()][-2:], ["wip_admit", "phase_transition"])
+                else:
+                    self.assertEqual(self.log.read_bytes(), journal)
+                    self.assertEqual(self.runtime.read_bytes(), original if committed is False else b"unreadable")
+
+    def test_disabled_and_callback_sinks_and_independent_event_failures(self):
+        original, journal = self.runtime.read_bytes(), self.log.read_bytes()
+        for failed in ({"wip_admit"}, {"phase_transition"}, {"wip_admit", "phase_transition"}, set()):
+            with self.subTest(failed=failed):
+                self.runtime.write_bytes(original)
+                calls = []
+                def sink(event):
+                    calls.append(event)
+                    if event["event_type"] in failed:
+                        raise OSError("audit unavailable")
+                result = self.step("a", "act", event_log=sink)
+                self.assertTrue(result.success)
+                self.assertEqual([e["event_type"] for e in calls], ["wip_admit", "phase_transition"])
+                if failed:
+                    self.assertIs(result.diagnostics["state_committed"], True)
+                    self.assertEqual(result.diagnostics["new_cas_version"], 1)
+                    for receipt, event in zip(result.diagnostics["events"], calls, strict=True):
+                        expected = "unconfirmed" if receipt["event_type"] in failed else "confirmed"
+                        self.assertEqual((receipt["status"], receipt["event_id"]), (expected, event["event_id"]))
+                else:
+                    self.assertIsNone(result.diagnostics)
+                self.assertEqual(self.log.read_bytes(), journal)
+        self.runtime.write_bytes(original)
+        self.assertTrue(self.step("a", "act", event_log=None).success)
+        self.assertEqual(self.log.read_bytes(), journal)
+        before_deny = self.runtime.read_bytes()
+        def bad_sink(row):
+            self.assertEqual(row["event_type"], "wip_deny")
+            raise OSError("denial log unavailable")
+        denied = self.step("b", "act", event_log=bad_sink)
+        self.assertFalse(denied.success)
+        self.assertIs(denied.diagnostics["state_committed"], False)
+        self.assertEqual([r["status"] for r in denied.diagnostics["events"]], ["unconfirmed"])
+        self.assertEqual(self.runtime.read_bytes(), before_deny)
+        self.assertEqual(self.log.read_bytes(), journal)
+
+    def test_file_sink_ambiguous_write_checks_identity_and_content(self):
+        import loop_event_log
+        append = loop_event_log.append_event
+        original, journal = self.runtime.read_bytes(), self.log.read_bytes()
+        for mode, expected in (("same", "confirmed"), ("different", "inconsistent")):
+            with self.subTest(mode=mode):
+                self.runtime.write_bytes(original)
+                self.log.write_bytes(journal)
+                def write_then_fail(event, *, log_path):
+                    if event["event_type"] == "wip_admit":
+                        row = event if mode == "same" else dict(event, actor="another actor")
+                        append(row, log_path=log_path)
+                        raise OSError("fsync result unavailable")
+                    append(event, log_path=log_path)
+                with patch.object(loop_event_log, "append_event", side_effect=write_then_fail):
+                    result = self.step("a", "act", event_log=True)
+                self.assertTrue(result.success)
+                receipt, phase = result.diagnostics["events"]
+                self.assertEqual((receipt["status"], phase["status"]), (expected, "confirmed"))
+                self.assertEqual(sum(row["event_id"] == receipt["event_id"] for row in self.events()), 1)
+                self.assertFalse(self.step("a", "act").success)
 
 
 class PureValidatorLegalTransitionsTests(unittest.TestCase):

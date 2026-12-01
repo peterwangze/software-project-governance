@@ -590,8 +590,427 @@ class PhaseLegalityTests(unittest.TestCase):
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _assert_first_work_audit(test, event, uid):
+    test.assertEqual((event["event_type"], event["unit_id"]), ("wip_admit", uid))
+    test.assertTrue(event["event_id"])
+    test.assertTrue(event["timestamp"])
+    test.assertTrue(event["actor"])
+    test.assertEqual([event[k] for k in ("cas_version", "from_version", "from_phase", "to_phase")], [None] * 4)
+    test.assertEqual(event["payload"]["active_count_after"], 1)
+
+
+class NativeReplayTests(unittest.TestCase):
+    uid = "shitu.story.Skeleton"
+
+    def setUp(self):
+        workspace = tempfile.TemporaryDirectory()
+        self.addCleanup(workspace.cleanup)
+        self.log = _log_path(workspace.name)
+        self.runtime = _write_payload(workspace.name, _valid_payload())
+
+    def audit(self, kind):
+        return elog.build_event(self.uid, kind, actor="admission", cas_version=None, from_version=None)
+
+    def activate(self, tier="inner"):
+        result = paro.activate_unit(self.uid, runtime_file=self.runtime, tier=tier,
+                                    fuse_max_rounds=_TEST_MAX_ROUNDS, event_log=self.log)
+        self.assertTrue(result.success, result.reason)
+
+    def gate(self, result, gate="G6"):
+        attempt = len(_unit_on_disk(self.uid, self.runtime).get("gate_history", []))
+        outcome = _apply_verified(self.uid, gate, result, evidence_ref=f"review-{attempt}.md",
+                                  actor="reviewer", runtime_file=self.runtime, event_log=self.log)
+        self.assertTrue(outcome.success, outcome.reason)
+
+    def checks(self, events):
+        from checks.flow_unit_runtime_v2 import validate_loop_runtime_v2_with_transitions
+        return (elog.check_cas_monotonicity(events) + elog.check_phase_legality(events),
+                validate_loop_runtime_v2_with_transitions(
+                    json.loads(self.runtime.read_text(encoding="utf-8")), event_log=events))
+
+    def file_checks(self):
+        from checks.flow_unit_runtime_v2 import validate_loop_runtime_v2_with_transitions
+        return validate_loop_runtime_v2_with_transitions(
+            json.loads(self.runtime.read_text(encoding="utf-8")), event_log=self.log)
+
+    def start_native(self):
+        from loop_workflow import runtime_path, start
+        root = self.log.parent.parent
+        start(root, unit_id=self.uid, goal="work", acceptance="checked", tier="inner")
+        self.runtime = runtime_path(root)
+
+    def test_ordinary_commits_can_append_out_of_order_before_first_gate(self):
+        from unittest.mock import patch
+        self.start_native()
+        append = elog.append_event
+        following = []
+
+        def interleave(event, **kwargs):
+            if event["event_type"] == "phase_transition" and event["cas_version"] == 1:
+                following.append(paro.apply_transition(
+                    self.uid, "observe", {}, runtime_file=self.runtime, event_log=self.log))
+            return append(event, **kwargs)
+
+        with patch.object(elog, "append_event", side_effect=interleave):
+            first = paro.apply_transition(self.uid, "act", {}, runtime_file=self.runtime, event_log=self.log)
+        self.assertTrue(first.success, first.reason)
+        self.assertEqual(len(following), 1)
+        self.assertTrue(following[0].success, following[0].reason)
+        events = elog.read_events(log_path=self.log)
+        self.assertEqual([(e["event_type"], e["cas_version"]) for e in events],
+                         [("phase_enter", 0), ("wip_admit", None), ("phase_transition", 2), ("phase_transition", 1)])
+        _assert_first_work_audit(self, events[1], self.uid)
+        self.assertEqual(self.file_checks(), [])
+        self.assertEqual(self.checks(events), ([], []))
+
+    def test_recovery_excludes_native_transition_with_null_predecessor(self):
+        self.start_native()
+        first = paro.apply_transition(self.uid, "act", {}, runtime_file=self.runtime, event_log=self.log)
+        self.assertTrue(first.success, first.reason)
+        bad = elog.build_event(self.uid, "phase_transition", actor="engine", cas_version=2,
+                               from_version=None, from_phase="act", to_phase="observe")
+        elog.append_event(bad, log_path=self.log)
+        original = self.log.read_bytes()
+        self.assertTrue(any(bad["event_id"] in issue and "from_version" in issue
+                            for issue in self.file_checks()))
+        restart = paro.recover_state(self.runtime, event_log=self.log)
+        self.assertTrue(any(bad["event_id"] in issue and "from_version" in issue
+                            for issue in restart.issues), restart.issues)
+        self.assertEqual((restart.conflicts, restart.synthetic_events), ([], []))
+        self.assertEqual(restart.units[self.uid]["cas_version"], 1)
+        self.assertEqual(self.log.read_bytes(), original)
+
+    def test_recovery_does_not_trust_a_damaged_envelope_without_event_id(self):
+        self.start_native()
+        transition = paro.apply_transition(self.uid, "act", {}, runtime_file=self.runtime, event_log=self.log)
+        self.assertTrue(transition.success, transition.reason)
+        disk = self.runtime.read_bytes()
+        prefix = self.log.read_bytes()
+        entered, admitted, advanced = elog.read_events(log_path=self.log)
+        _assert_first_work_audit(self, admitted, self.uid)
+        self.assertEqual((entered["cas_version"], advanced["cas_version"]), (0, 1))
+        native = elog.build_event(self.uid, "phase_transition", actor="engine", cas_version=2,
+                                  from_version=1, from_phase="act", to_phase="observe")
+        thin = {"unit_id": self.uid, "event_type": "phase_transition", "from_phase": "act",
+                "to_phase": "observe", "cas_version": 2}
+        without_id = {key: value for key, value in native.items() if key != "event_id"}
+        missing_source = {key: value for key, value in without_id.items() if key != "from_version"}
+        for name, row in (("native null", dict(without_id, from_version=None)),
+                          ("native missing", missing_source),
+                          ("remaining envelope timestamp", dict(thin, timestamp=native["timestamp"])),
+                          ("explicit null on thin record", dict(thin, from_version=None))):
+            with self.subTest(case=name):
+                journal = prefix + (json.dumps(row) + "\n").encode("utf-8")
+                self.log.write_bytes(journal)
+                self.assertTrue(any("from_version" in msg for msg in self.file_checks()))
+                result = paro.recover_state(self.runtime, event_log=self.log)
+                self.assertTrue(any(self.uid in msg and "event #4" in msg and "from_version" in msg
+                                    for msg in result.issues), result.issues)
+                self.assertEqual((result.conflicts, result.synthetic_events), ([], []))
+                self.assertEqual(result.units[self.uid]["cas_version"], 1)
+                self.assertNotIn("last_logged_version", result.units[self.uid])
+                self.assertEqual((self.runtime.read_bytes(), self.log.read_bytes()), (disk, journal))
+
+        for name, row in (("native", native), ("valid predecessor without ID", without_id),
+                          ("historical phase record", thin),
+                          ("version-only observation", {"unit_id": self.uid, "cas_version": 2})):
+            with self.subTest(ahead=name):
+                journal = prefix + (json.dumps(row) + "\n").encode("utf-8")
+                self.log.write_bytes(journal)
+                result = paro.recover_state(self.runtime, event_log=self.log)
+                self.assertEqual(result.issues, [])
+                self.assertEqual(result.conflicts, [self.uid])
+                self.assertEqual(result.units[self.uid]["last_logged_version"], 2)
+                self.assertEqual(result.synthetic_events, [])
+                self.assertEqual((self.runtime.read_bytes(), self.log.read_bytes()), (disk, journal))
+
+    def test_interleaved_gate_records_consume_the_same_commit(self):
+        from unittest.mock import patch
+        self.activate()
+        _drive_to_reflect(self.uid, self.runtime, self.log)
+        append = elog.append_event
+        transitions = []
+
+        def interleave(event, **kwargs):
+            result = append(event, **kwargs)
+            if event["event_type"] == "gate_result":
+                transitions.append(paro.apply_transition(self.uid, "act", {},
+                                    runtime_file=self.runtime, event_log=self.log))
+            return result
+
+        with patch.object(elog, "append_event", side_effect=interleave):
+            self.gate("NEEDS_CHANGE")
+        self.assertEqual(len(transitions), 1)
+        self.assertTrue(transitions[0].success)
+        events = elog.read_events(log_path=self.log)
+        self.assertEqual([(e["event_type"], e["cas_version"]) for e in events[-3:]],
+                         [("gate_result", 4), ("phase_transition", 5), ("back_edge", 4)])
+        self.assertEqual(self.file_checks(), [])
+        self.assertEqual(self.checks(events), ([], []))
+        restart = paro.recover_state(self.runtime, event_log=self.log)
+        self.assertEqual(restart.synthetic_events, [])
+        for bad in (events[:-1], [*events[:-1], dict(events[-1], evidence_ref="other.md")]):
+            for issues in self.checks(bad):
+                self.assertTrue(issues)
+
+    def test_first_gate_checks_activation_and_original_registration(self):
+        self.activate()
+        _drive_to_reflect(self.uid, self.runtime, self.log)
+        self.gate("APPROVED")
+        events = elog.read_events(log_path=self.log)
+        self.assertEqual(self.checks(events), ([], []))
+        for event in events[-2:]:
+            event.update(tier="outer", gate_id="G11")
+        for issues in self.checks(events):
+            self.assertTrue(any("gate" in msg and "expected" in msg for msg in issues), issues)
+        self.log.write_text("".join(json.dumps(e) + "\n" for e in events), encoding="utf-8")
+        self.assertTrue(any("expected" in msg for msg in self.file_checks()))
+        # Even when all journal tier hints agree with the substitution, the
+        # runtime entry contract identifies the original tier and gate.
+        for event in events:
+            if event.get("tier"):
+                event["tier"] = "outer"
+        events[0]["payload"]["entry_tier"] = "outer"
+        self.assertTrue(self.checks(events)[1])
+
+    def test_strict_jsonl_reports_physical_lines_without_changing_journal(self):
+        self.activate()
+        _drive_to_reflect(self.uid, self.runtime, self.log)
+        lines = self.log.read_bytes().splitlines(keepends=True)
+        for label, position, rows in (("only", 0, []), ("tail", len(lines), lines), ("middle", 2, lines)):
+            with self.subTest(case=label):
+                damaged = b"".join([*rows[:position], b'{"unit_id":\n', b'[]\n', *rows[position:]])
+                self.log.write_bytes(damaged)
+                issues = self.file_checks()
+                for line in (position + 1, position + 2):
+                    self.assertTrue(any(str(self.log) in msg and f"line {line}:" in msg
+                                        for msg in issues), issues)
+                self.assertEqual(len(elog.read_events(log_path=self.log)), len(rows))
+                self.assertEqual(self.log.read_bytes(), damaged)
+        self.log.write_bytes(b"".join([lines[0], b"\xff\n", *lines[1:]]))
+        self.assertTrue(any(f"{self.log}: line 2:" in msg for msg in self.file_checks()))
+        self.assertEqual(elog.read_events(log_path=self.log), [])
+
+    def test_invalid_wip_never_supplies_restart_version(self):
+        self.activate()
+        _drive_to_reflect(self.uid, self.runtime, self.log)
+        bad = dict(self.audit("wip_deny"), cas_version=99)
+        elog.append_event(bad, log_path=self.log)
+        restart = paro.recover_state(self.runtime, event_log=self.log)
+        self.assertEqual(restart.conflicts, [])
+        self.assertEqual(restart.synthetic_events, [])
+        self.assertTrue(any(bad["event_id"] in msg and "cas_version" in msg for msg in restart.issues),
+                        restart.issues)
+        # A real state advance lost its physical record. A persisted
+        # recovery observation acknowledges this gap, even with the bad WIP.
+        self.gate("NEEDS_CHANGE")
+        lines = self.log.read_bytes().splitlines(keepends=True)
+        self.log.write_bytes(b"".join(lines[:-2]))
+        missing = paro.recover_state(self.runtime, event_log=self.log)
+        self.assertEqual([e["cas_version"] for e in missing.synthetic_events], [4])
+        self.assertEqual(elog.commit_recovery(missing, log_path=self.log), 1)
+        recovered = paro.recover_state(self.runtime, event_log=self.log)
+        self.assertEqual((recovered.conflicts, recovered.synthetic_events), ([], []))
+
+    def test_confirmed_log_ahead_remains_blocked_after_conflict_observation(self):
+        self.activate()
+        previous = self.runtime.read_bytes()
+        _drive_to_reflect(self.uid, self.runtime, self.log)
+        self.runtime.write_bytes(previous)
+        ahead = paro.recover_state(self.runtime, event_log=self.log)
+        self.assertEqual(ahead.conflicts, [self.uid])
+        self.assertEqual(elog.commit_recovery(ahead, log_path=self.log), 1)
+        journal = self.log.read_bytes()
+        again = paro.recover_state(self.runtime, event_log=self.log)
+        self.assertEqual(again.conflicts, [self.uid])
+        self.assertEqual(again.synthetic_events, [])
+        self.assertEqual(elog.commit_recovery(again, log_path=self.log), 0)
+        self.assertEqual(self.log.read_bytes(), journal)
+
+    def test_unowned_admission_cannot_borrow_recovery_observation(self):
+        from checks.flow_unit_runtime_v2 import _replay_event_log
+        audit = self.audit("wip_admit")
+        observation = elog.build_event(self.uid, "phase_recovery", actor="recover_state",
+                                        cas_version=0, from_version=None, payload={"recovered_version": 0})
+        issues = _replay_event_log([audit, observation], [], "runtime")
+        self.assertTrue(any(audit["event_id"] in msg and "absent" in msg for msg in issues), issues)
+        self.activate()
+        historical = elog.read_events(log_path=self.log)
+        self.assertEqual(_replay_event_log([audit, *historical, observation], [], "runtime"), [])
+
+    def test_complete_journal_with_admission_and_paired_gates(self):
+        elog.append_event(self.audit("dependency_block"), log_path=self.log)
+        self.activate()
+        elog.append_event(self.audit("wip_deny"), log_path=self.log)
+        _drive_to_reflect(self.uid, self.runtime, self.log)
+        self.gate("NEEDS_CHANGE")
+        elog.append_event(self.audit("wip_admit"), log_path=self.log)
+        _drive_to_reflect(self.uid, self.runtime, self.log)
+        self.gate("APPROVED")
+        elog.append_event(self.audit("wip_deny"), log_path=self.log)
+        events = elog.read_events(log_path=self.log)
+        self.assertEqual([row["event_type"] for row in events], [
+            "dependency_block", "phase_enter", "wip_deny", "wip_admit",
+            "phase_transition", "phase_transition", "phase_transition", "gate_result", "back_edge",
+            "wip_admit", "phase_transition", "phase_transition", "phase_transition", "gate_result", "loop_exit",
+            "wip_deny"])
+        _assert_first_work_audit(self, events[3], self.uid)
+        self.assertEqual(self.checks(events), ([], []))
+        from checks.flow_unit_runtime_v2 import validate_loop_runtime_v2_with_transitions
+        self.assertEqual(validate_loop_runtime_v2_with_transitions(
+            json.loads(self.runtime.read_text(encoding="utf-8")), event_log=self.log), [])
+
+    def test_malformed_audit_phase_and_gate_records_are_not_skipped(self):
+        self.activate()
+        _drive_to_reflect(self.uid, self.runtime, self.log)
+        self.gate("APPROVED")
+        first, admitted, act, observe, reflect, receipt, exit_row = elog.read_events(log_path=self.log)
+        _assert_first_work_audit(self, admitted, self.uid)
+        self.assertEqual([r["event_type"] for r in (first, act, observe, reflect, receipt, exit_row)],
+                         ["phase_enter", "phase_transition", "phase_transition", "phase_transition",
+                          "gate_result", "loop_exit"])
+        audit = self.audit("wip_admit")
+        for label, bad, rest in (
+            ("audit phase", dict(audit, to_phase="plan"), []),
+            ("audit nested phase", dict(audit, payload={"to_phase": "plan"}), []),
+            ("audit version", dict(audit, from_version=0), []),
+            ("audit missing envelope", {k: v for k, v in audit.items() if k != "actor"}, []),
+            ("audit owner", dict(audit, unit_id="unknown"), []),
+            ("missing CAS", dict(act, cas_version=None), []),
+            ("missing source CAS", {k: v for k, v in act.items() if k != "from_version"}, []),
+            ("missing source phase", {k: v for k, v in act.items() if k != "from_phase"}, []),
+            ("CAS jump", dict(act, cas_version=2), []),
+            ("illegal phase", dict(act, to_phase="observe"), []),
+            ("wrong source phase", dict(act, from_phase="act", to_phase="observe"), []),
+            ("ordinary duplicate", act, [dict(act)]),
+            ("wrong gate", act, [observe, reflect, receipt, dict(exit_row, gate_id="G2")]),
+            ("wrong from version", act, [observe, reflect, receipt, dict(exit_row, from_version=2)]),
+            ("wrong receipt", act, [observe, reflect, receipt, dict(exit_row, evidence_ref="other.md")]),
+            ("wrong result", act, [observe, reflect, dict(receipt, payload={"result":"NEEDS_CHANGE",
+                                                                  "mapped_status":"failed"}), exit_row]),
+            ("passed without exit or continuation", act, [observe, reflect, receipt]),
+        ):
+            with self.subTest(case=label):
+                for findings in self.checks([first, admitted, bad, *rest]):
+                    self.assertTrue(findings, label)
+
+    def test_first_audit_preserves_native_activation_baseline(self):
+        from checks.flow_unit_runtime_v2 import validate_loop_runtime_v2_with_transitions
+        self.activate()
+        first, = elog.read_events(log_path=self.log)
+        events = [self.audit("wip_admit"), dict(first, cas_version=3, from_version=2)]
+        failures = validate_loop_runtime_v2_with_transitions(
+            json.loads(self.runtime.read_text(encoding="utf-8")), event_log=events)
+        self.assertTrue(any("must be 0" in issue for issue in failures), failures)
+        self.assertEqual(elog.check_cas_monotonicity(events), [])
+
+    def test_native_replay_reports_unreadable_log(self):
+        from checks.flow_unit_runtime_v2 import validate_loop_runtime_v2_with_transitions
+        self.log.write_bytes(b"\xff")
+        failures = validate_loop_runtime_v2_with_transitions(
+            json.loads(self.runtime.read_text(encoding="utf-8")), event_log=self.log)
+        self.assertTrue(any("cannot read event log" in issue for issue in failures), failures)
+        self.assertEqual(elog.read_events(log_path=self.log), [])
+
+    def test_unpaired_engine_exit_preserves_cas_but_lacks_gate_verdict(self):
+        self.activate()
+        _drive_to_reflect(self.uid, self.runtime, self.log)
+        result = paro.apply_transition(self.uid, "exit", {"gate_result": "APPROVED"},
+                                       runtime_file=self.runtime, event_log=self.log)
+        self.assertTrue(result.success, result.reason)
+        events = elog.read_events(log_path=self.log)
+        self.assertEqual(events[-1]["event_type"], "loop_exit")
+        self.assertEqual(elog.check_cas_monotonicity(events), [])
+        for findings in self.checks(events):
+            self.assertTrue(any("gate" in issue and "evidence" in issue for issue in findings), findings)
+
+    def test_real_gate_advance_rework_return_and_exit(self):
+        unit = _valid_unit(gate_state=_valid_gate_state(gate_id="G5"))
+        unit["entry_tier"] = "middle"
+        self.runtime = _write_payload(self.runtime.parent, _valid_payload(units=[unit]))
+        self.activate("middle")
+        for gate, result in (("G5", "APPROVED"), ("G7", "NEEDS_CHANGE"), ("G6", "APPROVED"),
+                             ("G7", "APPROVED"), ("G9", "APPROVED")):
+            _drive_to_reflect(self.uid, self.runtime, self.log)
+            self.gate(result, gate)
+        events = elog.read_events(log_path=self.log)
+        self.assertEqual(self.checks(events), ([], []))
+        substituted = [dict(event, tier="middle", gate_id="G9") if
+                       event.get("event_type") == "gate_result" and event.get("gate_id") == "G6"
+                       else event for event in events]
+        for findings in self.checks(substituted):
+            self.assertTrue(any("expected gate" in issue for issue in findings), findings)
+        first = next(event for event in events if event["event_type"] == "gate_result")
+        self.assertEqual(first["payload"]["next_gate"], "G7")
+        first["payload"]["next_gate"] = "G9"
+        for findings in self.checks(events):
+            self.assertTrue(any("continuation" in issue for issue in findings), findings)
+
+    def test_trailing_admission_does_not_replace_last_version_for_restart(self):
+        self.activate()
+        _drive_to_reflect(self.uid, self.runtime, self.log)
+        elog.append_event(self.audit("wip_deny"), log_path=self.log)
+        result = paro.recover_state(runtime_file=self.runtime, event_log=self.log)
+        self.assertEqual(result.conflicts, [])
+        self.assertEqual(result.synthetic_events, [])
+
+    def test_fuse_trip_uses_recorded_counter_and_limit(self):
+        self.activate()
+        for _ in range(_TEST_MAX_ROUNDS + 2):
+            _drive_to_reflect(self.uid, self.runtime, self.log)
+            self.gate("NEEDS_CHANGE")
+        events = elog.read_events(log_path=self.log)
+        self.assertEqual(events[-1]["event_type"], "fuse_trip")
+        self.assertEqual(self.checks(events), ([], []))
+        facts = events[-1]["payload"]
+        facts["loop_count"] = facts["max_rounds"]
+        for findings in self.checks(events):
+            self.assertTrue(any("fuse" in issue for issue in findings), findings)
+
+    def test_blocked_gate_and_resolution_resume_follow_separate_commits(self):
+        self.activate()
+        _drive_to_reflect(self.uid, self.runtime, self.log)
+        self.gate("BLOCKED")
+        events = elog.read_events(log_path=self.log)
+        self.assertEqual(events[-1]["event_type"], "unit_blocked")
+        self.assertEqual(self.checks(events), ([], []))
+        receipt = "resolution.md"
+        resume = elog.build_event(self.uid, "phase_enter", cas_version=5, from_version=4,
+                                  actor="operator", to_phase="plan", evidence_ref=receipt,
+                                  payload={"evidence": receipt, "actor": "operator", "sha256": "a" * 64})
+        self.assertEqual(self.checks([*events, resume]), ([], []))
+        for findings in self.checks([*events, dict(resume, evidence_ref="other.md")]):
+            self.assertTrue(any("resolution evidence" in msg for msg in findings), findings)
+
+
 class Feat005WiringTests(unittest.TestCase):
     """With event_log enabled, FEAT-005 appends events; backward-compat when None."""
+
+    def test_exact_escaped_payload_confirms_original_event_after_append_error(self):
+        from unittest.mock import patch
+        with tempfile.TemporaryDirectory() as tmp:
+            runtime = _write_payload(tmp, _activated_payload())
+            log = _log_path(tmp)
+            append = elog.append_event
+            reason = {chr(0xd83d): [chr(0xde00), chr(0x1f600), r"\ud83d"]}
+            def append_then_fail(row, *, log_path):
+                if row["event_type"] != "phase_transition":
+                    return append(row, log_path=log_path)
+                with log_path.open("ab") as stream:
+                    reordered = dict(reversed(row.items()))
+                    stream.write(json.dumps(reordered, ensure_ascii=True).encode("ascii") + b"\n")
+                raise OSError("written in escaped form")
+            with patch.object(elog, "append_event", side_effect=append_then_fail):
+                result = paro.apply_transition("shitu.story.Skeleton", "act", {"reason": reason},
+                                               runtime_file=runtime, event_log=log)
+            self.assertTrue(result.success, result.reason)
+            self.assertIs(result.diagnostics["state_committed"], True)
+            first, second = result.diagnostics["events"]
+            self.assertEqual((first["status"], second["status"]), ("confirmed", "confirmed"))
+            self.assertEqual(second["error"], "OSError: written in escaped form")
+            admitted, phase = elog.read_events(log_path=log)
+            self.assertEqual((admitted["event_id"], phase["event_id"]), (first["event_id"], second["event_id"]))
+            self.assertEqual(phase["payload"]["reason"], reason)
 
     def test_apply_transition_appends_phase_transition_event(self):
         tmpdir = tempfile.mkdtemp(prefix="elog_w5_")
@@ -602,12 +1021,13 @@ class Feat005WiringTests(unittest.TestCase):
                                   runtime_file=runtime_path, event_log=lp)
         self.assertTrue(r.success)
         events = elog.read_events(log_path=lp)
-        self.assertEqual(len(events), 1)
-        self.assertEqual(events[0]["event_type"], "phase_transition")
-        self.assertEqual(events[0]["cas_version"], 1)
-        self.assertEqual(events[0]["from_version"], 0)
-        self.assertEqual(events[0]["from_phase"], "plan")
-        self.assertEqual(events[0]["to_phase"], "act")
+        admitted, phase = events
+        _assert_first_work_audit(self, admitted, unit_id)
+        self.assertEqual(phase["event_type"], "phase_transition")
+        self.assertEqual(phase["cas_version"], 1)
+        self.assertEqual(phase["from_version"], 0)
+        self.assertEqual(phase["from_phase"], "plan")
+        self.assertEqual(phase["to_phase"], "act")
 
     def test_activate_unit_appends_phase_enter(self):
         tmpdir = tempfile.mkdtemp(prefix="elog_w5_")
@@ -651,8 +1071,11 @@ class Feat005WiringTests(unittest.TestCase):
         self.assertTrue(r.success)
         on_disk_cas = _unit_on_disk(unit_id, runtime_path)["loop_state"]["cas_version"]
         events = elog.read_events(log_path=lp)
-        self.assertEqual(events[0]["cas_version"], on_disk_cas)
-        self.assertEqual(events[0]["cas_version"], r.new_cas_version)
+        admitted, phase = events
+        _assert_first_work_audit(self, admitted, unit_id)
+        self.assertEqual(phase["event_type"], "phase_transition")
+        self.assertEqual(phase["cas_version"], on_disk_cas)
+        self.assertEqual(phase["cas_version"], r.new_cas_version)
 
     def test_full_forward_chain_events_monotonic(self):
         tmpdir = tempfile.mkdtemp(prefix="elog_w5_")
@@ -661,9 +1084,9 @@ class Feat005WiringTests(unittest.TestCase):
         unit_id = "shitu.story.Skeleton"
         _drive_to_reflect(unit_id, runtime_path, log_path=lp)
         events = elog.read_events(log_path=lp, unit_id=unit_id)
-        self.assertEqual(len(events), 3)
+        _assert_first_work_audit(self, events[0], unit_id)
         self.assertEqual([e["event_type"] for e in events],
-                         ["phase_transition", "phase_transition", "phase_transition"])
+                         ["wip_admit", "phase_transition", "phase_transition", "phase_transition"])
         # Monotonicity holds.
         self.assertEqual(elog.check_cas_monotonicity(events), [])
         # Phase legality holds.
@@ -680,7 +1103,9 @@ class Feat005WiringTests(unittest.TestCase):
         self.assertTrue(expected_log.is_file(),
                         "event_log=True should write to {0}".format(expected_log))
         events = elog.read_events(log_path=expected_log)
-        self.assertEqual(len(events), 1)
+        admitted, phase = events
+        _assert_first_work_audit(self, admitted, unit_id)
+        self.assertEqual((phase["event_type"], phase["cas_version"]), ("phase_transition", 1))
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -728,8 +1153,10 @@ class Feat006WiringTests(unittest.TestCase):
             runtime_file=runtime_path, event_log=lp,
         )
         events = elog.read_events(log_path=lp, unit_id=unit_id)
-        # 3 phase_transitions + gate_result + back_edge = 5
-        self.assertEqual(len(events), 5)
+        _assert_first_work_audit(self, events[0], unit_id)
+        self.assertEqual([(e["event_type"], e["cas_version"]) for e in events],
+                         [("wip_admit", None), ("phase_transition", 1), ("phase_transition", 2),
+                          ("phase_transition", 3), ("gate_result", 4), ("back_edge", 4)])
         # The full sequence is monotonic.
         self.assertEqual(elog.check_cas_monotonicity(events), [],
                          "events not monotonic: {0}".format(
@@ -858,17 +1285,26 @@ class DependencyBlockTests(unittest.TestCase):
 class WIPBudgetTests(unittest.TestCase):
     """Under budget → admitted; at/over budget → denied."""
 
-    def _active_units(self, n, tier="setup"):
-        """n active units in the given tier (setup budget default = 1)."""
+    def _active_units(self, n, tier="setup", *, started=True):
+        """Registered units or actual occupants in the given tier (setup budget = 1)."""
         units = []
         for i in range(n):
             units.append(_valid_unit(
                 unit_id="u{0}".format(i), runtime_status="active",
                 loop_state=_active_loop_state(
-                    agent_phase="plan", loop_count=0, cas_version=0, tier=tier),
+                    agent_phase="act" if started else "plan", loop_count=0,
+                    cas_version=1 if started else 0, tier=tier),
                 gate_state=_valid_gate_state(),
             ))
         return _valid_payload(units=units)
+
+    def test_registered_units_do_not_consume_setup_budget(self):
+        with tempfile.TemporaryDirectory() as folder:
+            runtime = _write_payload(folder, self._active_units(2, started=False))
+            before = runtime.read_bytes()
+            result = admit.check_wip_budget("setup", runtime_file=runtime)
+            self.assertEqual((result.admitted, result.active_count, result.budget), (True, 0, 1))
+            self.assertEqual(runtime.read_bytes(), before)
 
     def test_under_budget_admitted(self):
         tmpdir = tempfile.mkdtemp(prefix="elog_wip_")
@@ -877,9 +1313,10 @@ class WIPBudgetTests(unittest.TestCase):
         result = admit.check_wip_budget("setup", runtime_file=runtime_path,
                                         log_path=lp, unit_id="new")
         self.assertTrue(result.admitted)
-        self.assertEqual(result.budget, 1)
+        self.assertEqual((result.budget, result.active_count, result.occupants), (1, 0, []))
         events = elog.read_events(log_path=lp)
-        self.assertEqual(events[-1]["event_type"], "wip_admit")
+        self.assertEqual(events, [result.event])
+        self.assertEqual(events[0]["event_type"], "wip_admit")
 
     def test_at_budget_denied(self):
         tmpdir = tempfile.mkdtemp(prefix="elog_wip_")
@@ -931,8 +1368,12 @@ class WIPBudgetTests(unittest.TestCase):
     def test_missing_runtime_fail_open(self):
         tmpdir = tempfile.mkdtemp(prefix="elog_wip_")
         result = admit.check_wip_budget(
-            "inner", runtime_file=Path(tmpdir) / "nope.json")
-        self.assertTrue(result.admitted)  # no active units → trivially satisfied
+            "inner", runtime_file=Path(tmpdir) / "nope.json", log_path=_log_path(tmpdir))
+        self.assertTrue(result.admitted)
+        self.assertIsNone(result.active_count)
+        self.assertIsNone(result.event)
+        self.assertIn("unknown", result.reason)
+        self.assertFalse(_log_path(tmpdir).exists())
 
 
 # ═══════════════════════════════════════════════════════════════════════════

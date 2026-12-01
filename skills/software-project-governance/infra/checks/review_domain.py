@@ -4181,15 +4181,43 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
     return result
 
 
+def _receipt_wiring_calls(body):
+    """Recognize the native return/assignment call sites in executable statement blocks."""
+    for stmt in body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, (ast.Return, ast.Assign, ast.AnnAssign, ast.Expr)) and isinstance(stmt.value, ast.Call):
+            yield stmt.value
+        if isinstance(stmt, (ast.If, ast.While)) and isinstance(stmt.test, ast.Constant):
+            taken = stmt.body if stmt.test.value else stmt.orelse
+            yield from _receipt_wiring_calls(taken)
+            if isinstance(stmt, ast.If) and any(isinstance(s, (ast.Return, ast.Raise, ast.Break, ast.Continue))
+                                                for s in taken):
+                break
+        else:
+            for block in ("body", "orelse", "finalbody"):
+                yield from _receipt_wiring_calls(getattr(stmt, block, ()))
+            for handler in getattr(stmt, "handlers", ()):
+                yield from _receipt_wiring_calls(handler.body)
+        if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+            break
+
+
 def check_loop_wiring_call_sites(roots=None):
     """Require one scoped verdict writer and its review, command and delivery consumers."""
+    required_registration = None
     if roots is None:
-        roots = [_sources.product_root() / "skills/software-project-governance/infra"]
+        infra = _sources.product_root() / "skills/software-project-governance/infra"
+        roots = [infra]
+        required_registration = infra / "review_record.py"
     files = set()
     for entry in roots:
         path = Path(entry)
         files.update([path] if path.is_file() else path.rglob("*.py"))
-    sites, consumers, issues = [], [], []
+    sites, receipt_calls, issues = [], [], []
+    if required_registration is not None and required_registration not in files:
+        issues.append(f"missing formal review registration at {required_registration}")
+    review_delegates, locked_registrations, direct_registrations = set(), set(), set()
     for path in sorted(files):
         if "tests" in path.parts or "__pycache__" in path.parts:
             continue
@@ -4198,8 +4226,11 @@ def check_loop_wiring_call_sites(roots=None):
         except (OSError, UnicodeError, SyntaxError) as exc:
             issues.append(f"{path.name}: {exc}")
             continue
-        calls = {"loop_gate_processor": {"process_gate_result"}, "loop_workflow": {"_apply_receipt"}}
-        aliases = {"_apply_receipt": "_apply_receipt"} if path.name == "loop_workflow.py" else {}
+        calls = {"loop_gate_processor": {"process_gate_result"},
+                 "loop_workflow": {"_apply_receipt", "_gate_review_locked"}}
+        if path.name == "review_record.py":
+            calls["loop_workflow"].add("gate_review")
+        aliases = {name: name for name in calls["loop_workflow"]} if path.name == "loop_workflow.py" else {}
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module in calls:
                 for name in node.names:
@@ -4213,6 +4244,11 @@ def check_loop_wiring_call_sites(roots=None):
             continue
         owners = {node: fn.name for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
                   for node in ast.walk(fn) if isinstance(node, ast.Call)}
+        native = {"gate_review", "_gate_review_locked", "verify_command", "accept_delivery", "_apply_receipt"}
+        if path.name == "review_record.py":
+            native = {"write_review_record"}
+        live = {call for fn in tree.body if isinstance(fn, ast.FunctionDef) and fn.name in native
+                for call in _receipt_wiring_calls(fn.body)}
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call) or not isinstance(node.func, (ast.Name, ast.Attribute)):
                 continue
@@ -4220,11 +4256,29 @@ def check_loop_wiring_call_sites(roots=None):
             if not kind:
                 continue
             site = {"file": path.name, "path": str(path), "line": node.lineno, "function": owners.get(node)}
-            if kind == "_apply_receipt":
-                consumers.append(site)
+            owner = (site["file"], site["function"])
+            if kind == "gate_review":
+                if owner == ("review_record.py", "write_review_record") and node in live:
+                    direct_registrations.add(path)
+            elif kind == "_gate_review_locked":
+                if owner == ("loop_workflow.py", "gate_review"):
+                    if node in live:
+                        review_delegates.add(path)
+                elif owner == ("review_record.py", "write_review_record"):
+                    if node in live:
+                        locked_registrations.add(path)
+                else:
+                    issues.append(f"unexpected locked review caller at {path.name}:{node.lineno}")
+            elif kind == "_apply_receipt":
+                if site["file"] != "loop_workflow.py" or site["function"] not in {
+                    "gate_review", "_gate_review_locked", "verify_command", "accept_delivery"
+                }:
+                    issues.append(f"unexpected receipt consumer at {path.name}:{node.lineno}")
+                elif node in live:
+                    receipt_calls.append(site)
             else:
                 sites.append(site)
-                if (site["file"], site["function"]) != ("loop_workflow.py", "_apply_receipt") or not any(
+                if owner != ("loop_workflow.py", "_apply_receipt") or node not in live or not any(
                     kw.arg == "verified_native_review" and isinstance(kw.value, ast.Constant)
                     and kw.value.value is True for kw in node.keywords
                 ):
@@ -4232,8 +4286,25 @@ def check_loop_wiring_call_sites(roots=None):
     if len(sites) != 1:
         issues.append(f"expected one native verdict writer, found {len(sites)}")
     allowed = {"gate_review", "verify_command", "accept_delivery"}
-    actual = {site["function"] for site in consumers if site["file"] == "loop_workflow.py"}
-    if actual != allowed or any(site["file"] != "loop_workflow.py" for site in consumers):
+    consumers = []
+    locked_writers = {Path(site["path"]) for site in receipt_calls if site["function"] == "_gate_review_locked"}
+    for site in receipt_calls:
+        path = Path(site["path"])
+        if site["function"] == "_gate_review_locked":
+            if path not in review_delegates:
+                continue
+            site = dict(site, function="gate_review", via="_gate_review_locked")
+        consumers.append(site)
+    if len(sites) == 1:
+        workflow = Path(sites[0]["path"])
+        registration = required_registration or workflow.with_name("review_record.py")
+        if registration in files:
+            locked = workflow in locked_writers and registration in locked_registrations
+            direct = workflow not in review_delegates and registration in direct_registrations
+            if registration.parent != workflow.parent or not (locked or direct):
+                issues.append("formal review registration must reach the review receipt consumer")
+    if ({site["function"] for site in consumers} != allowed or
+            any(site["path"] != writer["path"] for site in consumers for writer in sites)):
         issues.append("review, command and delivery must each consume their own receipt through the native writer")
     return {"verdict": "FAIL" if issues else "PASS", "count": len(sites), "call_sites": sites,
             "consumers": consumers, "issues": issues,

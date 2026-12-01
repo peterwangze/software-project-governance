@@ -86,6 +86,7 @@ Usage:
         ...  # result.new_cas_version is the committed version
 """
 
+import copy
 import json
 import os
 import tempfile
@@ -385,6 +386,7 @@ class TransitionResult:
             reason otherwise.
         reason: short diagnostic (always populated).
         unit: the committed unit dict on SUCCESS; None otherwise.
+        diagnostics: commit/readback evidence when a state or event write reported a failure.
     """
     status: str
     unit_id: object = None
@@ -395,6 +397,7 @@ class TransitionResult:
     event_type: str = ""
     reason: str = ""
     unit: dict = None
+    diagnostics: dict = None
 
     @property
     def success(self):
@@ -521,6 +524,11 @@ def _serialize(payload):
     return json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2).encode("utf-8")
 
 
+def _json_value_text(value):
+    """Compare decoded JSON values, including escaped surrogates, without re-encoding to UTF-8."""
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
 # Per-file locks guarding the CAS critical section (re-read → check → replace).
 # The dict access itself is guarded by _FILE_LOCKS_GUARD. Locks are held ONLY
 # across the re-read-check-replace, never across the compute step (§3.3).
@@ -643,7 +651,7 @@ def _maybe_append_transition_event(event_log, event_log_path, *, unit_id,
     (e.g. an I/O error here) is recoverable via the §3.5 phase_recovery path
     on restart — it does NOT roll back the committed state. Never raises.
     """
-    sink, _ = _resolve_event_log_sink(event_log, event_log_path, runtime_path)
+    sink, path = _resolve_event_log_sink(event_log, event_log_path, runtime_path)
     if sink is None:
         return
     event_type = force_event_type or _TRANSITION_EVENT_TYPE.get(event_type_label)
@@ -652,25 +660,55 @@ def _maybe_append_transition_event(event_log, event_log_path, *, unit_id,
         # audit trail never loses an event (the monotonicity check will still
         # hold on cas_version/from_version).
         event_type = "phase_transition"
-    try:
-        import loop_event_log  # deferred peer import
-        ev = loop_event_log.build_event(
-            unit_id, event_type,
-            cas_version=cas_version, from_version=from_version,
-            actor=actor if actor else "loop_paro_engine",
-            from_phase=from_phase, to_phase=to_phase,
-            tier=tier,
-            payload={
-                "reason": (event.get("reason") if isinstance(event, dict) else None),
-                "loop_count": loop_count,
-            },
-        )
-        sink(ev)
-    except Exception:  # pragma: no cover - best-effort; never roll back state
-        # A lost event is recoverable via restart's phase_recovery synthesis
-        # (§3.5). Do NOT raise — the state write already committed.
-        return
+    import loop_event_log
+    ev = loop_event_log.build_event(
+        unit_id, event_type, cas_version=cas_version, from_version=from_version,
+        actor=actor or "loop_paro_engine", from_phase=from_phase, to_phase=to_phase, tier=tier,
+        payload={"reason": event.get("reason") if isinstance(event, dict) else None, "loop_count": loop_count},
+    )
+    return _append_with_receipt(sink, path, ev)
 
+
+def _append_with_receipt(sink, path, ev):
+    """Read back the original event ID after an ambiguous append. Never append twice."""
+    receipt = {"event_type": ev["event_type"], "event_id": ev["event_id"], "timestamp": ev["timestamp"]}
+    try:
+        # Preserve the original envelope if the file sink mutates its argument.
+        expected = copy.deepcopy(ev) if path is not None else ev
+        sink(ev)
+        receipt["status"] = "confirmed"
+    except Exception as exc:
+        receipt.update(status="unconfirmed", error=f"{type(exc).__name__}: {exc}")
+        if path is not None:
+            import loop_event_log
+            try:
+                issues = []
+                events = loop_event_log._read_event_file(path, errors=issues)
+                matches = [row for row in events if row.get("event_id") == receipt["event_id"]]
+                if matches and (len(matches) != 1 or _json_value_text(matches[0]) != _json_value_text(expected)):
+                    receipt["status"] = "inconsistent"
+                elif matches and not issues:
+                    receipt["status"] = "confirmed"
+                if issues:
+                    receipt["readback_error"] = "; ".join(issues)
+            except (OSError, TypeError, ValueError, RecursionError) as read_error:
+                receipt["readback_error"] = str(read_error)
+    return receipt
+
+
+def _transition_diagnostics(unit_id, previous, committed, receipts, write_error=None):
+    if not write_error and not any(receipt and "error" in receipt for receipt in receipts):
+        return None
+    candidate = 1 if previous is None else previous + 1
+    detail = {"unit": unit_id, "from_cas_version": previous, "candidate_cas_version": candidate,
+              "state_committed": committed,
+              "new_cas_version": candidate if committed is True else None,
+              "events": [receipt for receipt in receipts if receipt],
+              "recovery": "Re-read the unit CAS and the original event IDs. Continue from a committed "
+                          "step; use recover_state for a missing phase, without resubmitting the admission."}
+    if write_error:
+        detail["write_error"] = write_error
+    return detail
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -779,12 +817,39 @@ def _apply_side_effects(unit, to_phase, event, *, is_activation, loop_count,
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+def _ordinary_callback_issue(source, candidate, to_phase):
+    """Ordinary work stays bound to its source, even when a callback adds evidence."""
+    for field in ("runtime_status", "parent_unit_id"):
+        if candidate.get(field) != source.get(field):
+            return f"side_effects changed {field} during ordinary work"
+    old_state, new_state = _loop_state_of(source), _loop_state_of(candidate)
+    if new_state.get("active_loop") is not old_state.get("active_loop"):
+        return "side_effects changed active_loop during ordinary work"
+    if new_state.get("active_loop_tier") != old_state.get("active_loop_tier"):
+        return "side_effects changed active_loop_tier during ordinary work"
+    if new_state.get("agent_phase") != to_phase:
+        return "side_effects changed the target agent_phase during ordinary work"
+    return None
+
+
+def _readback_unit(runtime_path, unit_id):
+    """Only an unambiguous target in the native store can confirm the attempted write."""
+    from checks.flow_unit_runtime_v2 import native_origin_issue
+    observed = _load_runtime(runtime_path)
+    if native_origin_issue(observed, runtime_path.name) or not isinstance(observed.get("flow_units"), list):
+        return None
+    matches = [unit for unit in observed["flow_units"]
+               if isinstance(unit, dict) and unit.get("flow_unit_id") == unit_id]
+    return matches[0] if len(matches) == 1 else None
+
+
 def _commit_lock(runtime_path):
     from loop_event_log import _cross_process_lock
     return _cross_process_lock(runtime_path.with_suffix(".cas"))
 
 
-def _replace_unit(runtime_path, current, unit):
+def _updated_runtime_bytes(current, unit):
+    """Merge the current feedback and freeze the complete image for the atomic replacement."""
     identity = unit["flow_unit_id"]
     for index, stored in enumerate(current["flow_units"]):
         if stored.get("flow_unit_id") == identity:
@@ -794,12 +859,22 @@ def _replace_unit(runtime_path, current, unit):
                 unit["learning"] = stored["learning"]
             current["flow_units"][index] = unit
             break
-    _atomic_replace_bytes(runtime_path, _serialize(current))
+    return _serialize(current)
+
+
+def _activated_unit(unit, tier, fuse_max_rounds):
+    """Build the canonical activation without publishing an intermediate runtime."""
+    activated = _apply_side_effects(unit, PLAN, {}, is_activation=True, loop_count=0,
+                                    max_rounds=fuse_max_rounds, gate_result=None)
+    activated["runtime_status"] = "active"
+    activated["loop_state"].update(active_loop_tier=tier, cas_version=0)
+    activated["loop_state"]["fuse"]["max_rounds"] = fuse_max_rounds
+    return activated
 
 
 def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
                      side_effects=None, max_retries=0, event_log=None,
-                     event_log_path=None, actor=None):
+                     event_log_path=None, actor=None, first_work_check=None):
     """Apply a CAS-guarded PARO phase transition for ``unit_id``.
 
     Implements the §3.3 CAS protocol: READ → VALIDATE → COMPUTE → atomic WRITE
@@ -814,6 +889,11 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
     applied and BEFORE the cas_version bump; it may augment the new unit (e.g.
     FEAT-006 adding evidence_refs / pause points) and must return the (possibly
     mutated) unit dict. It is the extension hook for the gate processor.
+
+    A native acceptance can supply first_work_check(snapshot, unit) for its
+    first act. It validates an isolated copy of the trusted commit snapshot and
+    returns a mapping for confirmed state and audit receipts, or raises to refuse.
+    A pending unit without a prior CAS activates and takes that step in one write.
 
     **FEAT-007 event-log hook (additive, ADR-014 §5.2 point 3):** when
     ``event_log`` is provided, a transition event is appended to the event log
@@ -887,6 +967,19 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
                 reason="flow_unit_id {0!r} not found in runtime file".format(unit_id),
             )
 
+        source = unit
+        stored_version = _cas_version_of(source)
+        starting_dormant = (first_work_check is not None and source.get("runtime_status") == "dormant"
+                            and "cas_version" not in _loop_state_of(source) and not source.get("recheck"))
+        if first_work_check is not None:
+            if (not callable(first_work_check) or side_effects is not None or to_phase != ACT
+                    or not (starting_dormant or (source.get("runtime_status") == "active" and stored_version == 0))):
+                return TransitionResult(status=STATUS_CONFLICT, unit_id=unit_id, to_phase=to_phase,
+                                        reason="first-work request no longer matches the registered unit")
+            if starting_dormant:
+                fuse = _loop_state_of(source).get("fuse") or {}
+                unit = _activated_unit(source, source.get("entry_tier"),
+                                       fuse.get("max_rounds") if isinstance(fuse, dict) else None)
         ls = _loop_state_of(unit)
         from_phase = ls.get("agent_phase")
         expected_version = _cas_version_of(unit)
@@ -899,6 +992,10 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
                     "activate_unit() for the (entry)→plan transition".format(unit_id)
                 ),
             )
+        if expected_version < 0:
+            return TransitionResult(status=STATUS_ILLEGAL, unit_id=unit_id, to_phase=to_phase,
+                                    from_phase=from_phase, from_cas_version=stored_version,
+                                    reason="cas_version must be a nonnegative integer")
         loop_count = ls.get("loop_count", 0)
         fuse = ls.get("fuse") if isinstance(ls.get("fuse"), dict) else {}
         max_rounds = fuse.get("max_rounds")
@@ -914,7 +1011,7 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
         if not legal:
             return TransitionResult(
                 status=STATUS_ILLEGAL, unit_id=unit_id, to_phase=to_phase,
-                from_phase=from_phase, from_cas_version=expected_version,
+                from_phase=from_phase, from_cas_version=stored_version,
                 reason=event_type,
             )
 
@@ -927,18 +1024,20 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
         )
         if callable(side_effects):
             try:
-                new_unit = side_effects(new_unit, event)
+                # Gate callbacks may append to nested history. Keep the source
+                # snapshot intact for the subsequent under-lock comparison.
+                new_unit = side_effects(copy.deepcopy(new_unit), event)
             except Exception as exc:  # fail-closed: a side-effect error aborts.
                 return TransitionResult(
                     status=STATUS_ERROR, unit_id=unit_id, to_phase=to_phase,
-                    from_phase=from_phase, from_cas_version=expected_version,
+                    from_phase=from_phase, from_cas_version=stored_version,
                     reason="side_effects callback raised: {0}: {1}".format(
                         type(exc).__name__, exc),
                 )
             if not isinstance(new_unit, dict):
                 return TransitionResult(
                     status=STATUS_ERROR, unit_id=unit_id, to_phase=to_phase,
-                    from_phase=from_phase, from_cas_version=expected_version,
+                    from_phase=from_phase, from_cas_version=stored_version,
                     reason="side_effects callback did not return a dict",
                 )
         new_unit_cas = expected_version + 1
@@ -950,12 +1049,15 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
         # ran unlocked, so two writers that both read version V reach here
         # concurrently; the lock serializes them so exactly one commits V+1 and
         # the other observes the bumped version → CONFLICT (no lost updates).
+        wip = None
+        first_work_receipt = None
+        write_error = None
         with lock, _commit_lock(runtime_path):
             on_disk = _load_runtime(runtime_path)
             if not isinstance(on_disk, dict):
                 return TransitionResult(
                     status=STATUS_ERROR, unit_id=unit_id, to_phase=to_phase,
-                    from_phase=from_phase, from_cas_version=expected_version,
+                    from_phase=from_phase, from_cas_version=stored_version,
                     reason="runtime file became unreadable before commit",
                 )
             if origin := native_origin_issue(on_disk, runtime_path.name):
@@ -964,25 +1066,85 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
             if on_disk_unit is None:
                 return TransitionResult(
                     status=STATUS_ERROR, unit_id=unit_id, to_phase=to_phase,
-                    from_phase=from_phase, from_cas_version=expected_version,
+                    from_phase=from_phase, from_cas_version=stored_version,
                     reason="flow_unit_id {0!r} disappeared before commit".format(unit_id),
                 )
             on_disk_version = _cas_version_of(on_disk_unit)
-            if on_disk_version != expected_version:
+            if on_disk_version != stored_version:
                 # CONFLICT: another writer committed a transition for this unit
                 # between our read and our write. Fail-closed (or retry).
                 if attempt <= max_retries:
                     continue  # re-read fresh state and retry the whole cycle.
                 return TransitionResult(
                     status=STATUS_CONFLICT, unit_id=unit_id, to_phase=to_phase,
-                    from_phase=from_phase, from_cas_version=expected_version,
+                    from_phase=from_phase, from_cas_version=stored_version,
                     reason=(
                         "CAS conflict: on-disk cas_version={0} != expected={1} "
                         "(another writer advanced this unit)".format(
-                            on_disk_version, expected_version)
+                            on_disk_version, stored_version)
                     ),
                 )
-            _replace_unit(runtime_path, on_disk, new_unit)
+            if (_json_value_text({k: v for k, v in on_disk_unit.items() if k != "learning"})
+                    != _json_value_text({k: v for k, v in source.items() if k != "learning"})):
+                if attempt <= max_retries:
+                    continue
+                return TransitionResult(status=STATUS_CONFLICT, unit_id=unit_id, to_phase=to_phase,
+                                        from_phase=from_phase, from_cas_version=stored_version,
+                                        reason="CAS conflict: unit changed before commit")
+            if new_unit.get("flow_unit_id") != unit_id:
+                return TransitionResult(status=STATUS_ILLEGAL, unit_id=unit_id, to_phase=to_phase,
+                                        reason="side_effects changed the transition's unit identity")
+            ordinary = to_phase in (ACT, OBSERVE, REFLECT)
+            if ordinary and callable(side_effects):
+                if issue := _ordinary_callback_issue(on_disk_unit, new_unit, to_phase):
+                    return TransitionResult(status=STATUS_ILLEGAL, unit_id=unit_id, to_phase=to_phase,
+                                            from_phase=from_phase, from_cas_version=stored_version, reason=issue)
+            quota_unit = on_disk_unit if ordinary and not starting_dormant else new_unit
+            if expected_version == 0 and quota_unit.get("runtime_status") == "active":
+                from checks.flow_unit_runtime_v2 import validate_native_loop_payload
+                from loop_admission import evaluate_wip_budget
+                issues = validate_native_loop_payload(on_disk, runtime_path.name)
+                if issues:
+                    return TransitionResult(status=STATUS_ILLEGAL, unit_id=unit_id, to_phase=to_phase,
+                                            from_phase=from_phase, from_cas_version=stored_version,
+                                            reason="; ".join(issues))
+                if first_work_check is not None:
+                    try:
+                        checked = copy.deepcopy(on_disk)
+                        first_work_receipt = first_work_check(checked, _find_unit(checked, unit_id))
+                        if not isinstance(first_work_receipt, dict):
+                            raise ValueError("first-work validation must supply a receipt mapping")
+                    except (OSError, ValueError) as exc:
+                        return TransitionResult(status=STATUS_ILLEGAL, unit_id=unit_id, to_phase=to_phase,
+                                                from_cas_version=stored_version, reason=str(exc))
+                wip = evaluate_wip_budget(on_disk, _loop_state_of(quota_unit).get("active_loop_tier"),
+                                          actor=actor or "loop_paro_engine", unit_id=unit_id)
+            if wip is None or wip.admitted:
+                intended = _updated_runtime_bytes(on_disk, new_unit)
+                try:
+                    _atomic_replace_bytes(runtime_path, intended)
+                except OSError as exc:
+                    write_error = f"{type(exc).__name__}: {exc}"
+                    readback_error = None
+                    committed = None
+                    try:
+                        observed_unit = _readback_unit(runtime_path, unit_id)
+                        observed_text = _json_value_text(observed_unit)
+                        intended_unit = _find_unit(json.loads(intended), unit_id)
+                        if observed_text == _json_value_text(intended_unit):
+                            committed = True
+                        elif observed_text == _json_value_text(on_disk_unit):
+                            committed = False
+                    except (OSError, ValueError, RecursionError) as read_error:
+                        readback_error = f"{type(read_error).__name__}: {read_error}"
+                    if committed is not True:
+                        detail = _transition_diagnostics(unit_id, stored_version, committed, [], write_error)
+                        if readback_error:
+                            detail["readback_error"] = readback_error
+                        return TransitionResult(status=STATUS_ERROR, unit_id=unit_id, to_phase=to_phase,
+                                                from_phase=from_phase, from_cas_version=stored_version,
+                                                reason=write_error, diagnostics=detail)
+                    new_unit = observed_unit
 
         # ── FEAT-007: state-first/event-second (ADR-014 §5.2 point 3). ───────
         # The state file is committed (above) BEFORE the event is appended. A
@@ -990,7 +1152,21 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
         # recover_state detects this (on-disk > last logged) and synthesizes a
         # phase_recovery event (§3.5). Best-effort: a lost event does NOT roll
         # back the committed state.
-        _maybe_append_transition_event(
+        receipts = []
+        if starting_dormant and wip is not None and wip.admitted:
+            receipts.append(_maybe_append_transition_event(
+                event_log, event_log_path, unit_id=unit_id, event_type_label="phase_enter", cas_version=0,
+                from_version=None, from_phase=None, to_phase=PLAN, actor="admission", event={},
+                runtime_path=runtime_path, loop_count=0, tier=unit["entry_tier"], force_event_type="phase_enter"))
+        if wip is not None:
+            sink, path = _resolve_event_log_sink(event_log, event_log_path, runtime_path)
+            if sink is not None and wip.event is not None:
+                receipts.append(_append_with_receipt(sink, path, wip.event))
+            if not wip.admitted:
+                return TransitionResult(status=STATUS_ILLEGAL, unit_id=unit_id, to_phase=to_phase,
+                                        from_phase=from_phase, from_cas_version=stored_version, reason=wip.reason,
+                                        diagnostics=_transition_diagnostics(unit_id, stored_version, False, receipts))
+        phase_receipt = _maybe_append_transition_event(
             event_log, event_log_path,
             unit_id=unit_id, event_type_label=event_type,
             cas_version=new_unit_cas, from_version=expected_version,
@@ -1000,11 +1176,16 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
             tier=_loop_state_of(new_unit).get("active_loop_tier"),
         )
 
+        receipts.append(phase_receipt)
+        if first_work_receipt is not None:
+            first_work_receipt.update(unit=unit_id, from_cas_version=stored_version, new_cas_version=new_unit_cas,
+                                      state_committed=True, events=[r for r in receipts if r])
         return TransitionResult(
             status=STATUS_SUCCESS, unit_id=unit_id, to_phase=to_phase,
-            from_phase=from_phase, from_cas_version=expected_version,
+            from_phase=from_phase, from_cas_version=stored_version,
             new_cas_version=new_unit_cas, event_type=event_type,
             reason="transition committed", unit=new_unit,
+            diagnostics=_transition_diagnostics(unit_id, stored_version, True, receipts, write_error),
         )
 
 
@@ -1088,23 +1269,7 @@ def activate_unit(unit_id, *, runtime_file, tier, fuse_max_rounds,
                 ),
             )
 
-        # Compute the activated unit (canonical §3.2 side effects for entry→plan).
-        new_unit = dict(unit)
-        ls = dict(_loop_state_of(unit))
-        fuse = dict(ls.get("fuse") if isinstance(ls.get("fuse"), dict) else {})
-        gs = dict(_gate_state_of(unit))
-        new_unit["loop_state"] = ls
-        new_unit["gate_state"] = gs
-        ls["fuse"] = fuse
-        ls["agent_phase"] = PLAN
-        ls["loop_count"] = 0
-        ls["active_loop"] = True
-        ls["active_loop_tier"] = tier
-        fuse["tripped"] = False
-        fuse["max_rounds"] = fuse_max_rounds
-        new_unit["runtime_status"] = "active"
-        # cas_version = 0 at activation (§3.3).
-        ls["cas_version"] = 0
+        new_unit = _activated_unit(unit, tier, fuse_max_rounds)
 
         if callable(side_effects):
             try:
@@ -1150,7 +1315,7 @@ def activate_unit(unit_id, *, runtime_file, tier, fuse_max_rounds,
                         "(another writer activated this unit first)".format(on_disk_cas)
                     ),
                 )
-            _replace_unit(runtime_path, on_disk, new_unit)
+            _atomic_replace_bytes(runtime_path, _updated_runtime_bytes(on_disk, new_unit))
 
         # ── FEAT-007: state-first/event-second (ADR-014 §5.2 point 3). ───────
         # Append the phase_enter event AFTER the activation commits.
@@ -1268,16 +1433,17 @@ def recover_state(runtime_file, event_log=None):
     # FEAT-005 passes event_log=None, so this branch is not exercised in
     # FEAT-005 tests except the no-log path. The logic is here so FEAT-007 can
     # drop in a real log without changing this function's signature.
-    events_by_unit = _load_event_log(event_log) if event_log is not None else None
+    events_by_unit = _load_event_log(event_log, result.issues) if event_log is not None else None
     if events_by_unit is not None:
+        from loop_event_log import recovery_log_versions
         for uid, state in state_map.items():
             on_disk_cas = state.get("cas_version")
             log_events = events_by_unit.get(uid, [])
-            last_log_cas = None
-            for ev in log_events:
-                cv = ev.get("cas_version") if isinstance(ev, dict) else None
-                if _is_int(cv):
-                    last_log_cas = cv
+            last_log_cas, recovered, conflicts = recovery_log_versions(log_events, result.issues)
+            # A recovery observation can acknowledge a missing append up to
+            # the current disk version. It cannot conceal a later real commit.
+            if on_disk_cas in recovered and (last_log_cas is None or last_log_cas <= on_disk_cas):
+                continue
             if on_disk_cas is None and last_log_cas is None:
                 continue  # dormant unit, nothing to verify.
             if last_log_cas is None:
@@ -1298,6 +1464,9 @@ def recover_state(runtime_file, event_log=None):
                 # this unit to blocked; do NOT silently replay.
                 state["recovery_status"] = RECOVERY_CONFLICT
                 state["runtime_status"] = "blocked"
+                state["last_logged_version"] = last_log_cas
+                if (on_disk_cas, last_log_cas) in conflicts:
+                    state["recovery_conflict_recorded"] = True
                 result.conflicts.append(uid)
             elif last_log_cas < on_disk_cas:
                 # State ahead of log: trust state, synthesize recovery event.
@@ -1311,7 +1480,7 @@ def recover_state(runtime_file, event_log=None):
     return result
 
 
-def _load_event_log(event_log):
+def _load_event_log(event_log, issues):
     """Normalize an event_log argument to ``{unit_id: [events]}``.
 
     Accepts a list of event dicts or a path to a JSONL file. Returns None if
@@ -1321,19 +1490,12 @@ def _load_event_log(event_log):
     if isinstance(event_log, (list, tuple)):
         events = [e for e in event_log if isinstance(e, dict)]
     elif isinstance(event_log, (str, Path)):
+        from loop_event_log import _read_event_file
         try:
-            path = Path(event_log)
-            if path.is_file():
-                for line in path.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        events.append(json.loads(line))
-                    except json.JSONDecodeError:
-                        continue
-        except OSError:
-            events = []
+            events = _read_event_file(Path(event_log), errors=issues)
+        except (OSError, UnicodeError) as exc:
+            issues.append(f"cannot read event log {event_log}: {exc}")
+            return None
     else:
         return None
     by_unit = {}

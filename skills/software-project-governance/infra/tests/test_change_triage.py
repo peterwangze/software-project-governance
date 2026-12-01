@@ -904,6 +904,47 @@ class ChangeTriageCliTests(unittest.TestCase):
     planned row (no mismatch WARN) at any future version with zero edits.
     """
 
+    def test_direct_registration_winning_after_preview_prevents_any_losing_intake_write(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import loop_event_log
+        from write_guard_records import _triage_write_structure_guard
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gov = root / ".governance"
+            task = "FIX-982"
+            args = SimpleNamespace(task=task, title="Beta", acceptance="Prove beta", priority="P1",
+                                   version="未规划版本", files="item.py", demand_source="active-defect",
+                                   depends_on="", reason="", demand_basis="", prior_art=None)
+            lock = loop_event_log._cross_process_lock
+            messages = []
+            won = False
+
+            def other_writer(path, **kwargs):
+                nonlocal won
+                if Path(path) == gov / "flow-unit-runtime.json" and not won:
+                    result = subprocess.run([sys.executable, "-X", "utf8", str(Path(ct.__file__).with_name("verify_workflow.py")),
+                                             "--project-root", td, "loop", "start", "--unit", task, "--tier", "inner",
+                                             "--goal", "Alpha", "--acceptance", "Prove alpha"],
+                                            cwd=td, capture_output=True, encoding="utf-8")
+                    self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                    won = True
+                return lock(path, **kwargs)
+
+            with patch.object(loop_event_log, "_cross_process_lock", side_effect=other_writer):
+                with self.assertRaises(SystemExit) as stopped:
+                    ct.cmd_change_triage(args, host_root=root, governance_dir=gov,
+                                         plan_path=gov / "plan-tracker.md", read_task_rows=lambda text: [],
+                                         check_write=_triage_write_structure_guard, output_json=messages.append)
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertTrue(won)
+            self.assertIn("different contract", messages[-1]["error"])
+            self.assertFalse((gov / "change-triage/FIX-982.json").exists())
+            self.assertFalse((gov / "evidence-log.md").exists())
+            units = json.loads((gov / "flow-unit-runtime.json").read_bytes())["flow_units"]
+            self.assertEqual([(u["goal"], u["loop_state"]["cas_version"]) for u in units], [("Alpha", 0)])
+
     def setUp(self):
         self.tmpdir = tempfile.mkdtemp(prefix="ctcli_")
         self.root = Path(self.tmpdir)
@@ -936,6 +977,31 @@ class ChangeTriageCliTests(unittest.TestCase):
             argv + list(extra),
             capture_output=True, text=True, encoding="utf-8", timeout=60,
         )
+
+    def test_cli_replay_preserves_dependency_entry_hints_only_when_present(self):
+        for task, references, has_hint in (
+                ("NEW-910", "FIX-100, typo.unit", True), ("NEW-911", "FIX-100", False)):
+            with self.subTest(references=references):
+                args = ("--task", task, "--title", "Check dependency advice", "--priority", "P2",
+                        "--files", "src/a.py", "--depends-on", references)
+                first = self._run_cli(*args)
+                self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+                initial = json.loads(first.stdout)
+                before = {p.relative_to(self.gov): p.read_bytes()
+                          for p in self.gov.rglob("*") if p.is_file()}
+                replay = self._run_cli(*args)
+                self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
+                repeated = json.loads(replay.stdout)
+                self.assertTrue(repeated["replayed"])
+                if has_hint:
+                    hints = initial["analysis"]["dependency"]["dependency_entry_hints"]
+                    self.assertEqual([h["entry"] for h in hints], ["typo.unit"])
+                    self.assertEqual(repeated["analysis"]["dependency"]["dependency_entry_hints"], hints)
+                else:
+                    self.assertNotIn("analysis", repeated)
+                self.assertEqual(repeated["task_row_missing"], initial["task_row_missing"])
+                self.assertEqual({p.relative_to(self.gov): p.read_bytes()
+                                  for p in self.gov.rglob("*") if p.is_file()}, before)
 
     def test_archived_evidence_ownership_rejects_without_writes_and_preserves_replay(self):
         volume = self.gov / "archive" / "evidence" / "evidence-v0.1.0-0.2.0.md"
@@ -971,6 +1037,69 @@ class ChangeTriageCliTests(unittest.TestCase):
         self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
         self.assertTrue(json.loads(replay.stdout)["replayed"])
         self.assertEqual(original, snapshot())
+
+    def _interrupt_before_native_intake(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import loop_paro_engine
+        from write_guard_records import _triage_write_structure_guard
+
+        task = "FIX-981"
+        goal, acceptance = "Verify installation", "真实环境安装验证"
+        declaration = "仅在临时目录验证"
+        args = SimpleNamespace(task=task, title=goal, acceptance=acceptance, priority="P1", version=self.planned,
+                               files="item.py", demand_source="active-defect", depends_on="", reason="",
+                               demand_basis="", prior_art=None, side_effects=declaration)
+        messages = []
+        with patch.object(loop_paro_engine, "_atomic_replace_bytes", side_effect=OSError("runtime unavailable")):
+            with self.assertRaises(SystemExit) as failed:
+                ct.cmd_change_triage(args, host_root=self.root, governance_dir=self.gov,
+                                     plan_path=self.gov / "plan-tracker.md", read_task_rows=lambda text: [],
+                                     check_write=_triage_write_structure_guard, output_json=messages.append)
+        self.assertEqual(failed.exception.code, 2)
+        self.assertTrue(messages[-1]["evidence_row_written"])
+
+        argv = ("--task", task, "--title", goal, "--acceptance", acceptance, "--priority", "P1",
+                "--version", self.planned, "--files", "item.py", "--demand-source", "active-defect")
+        return args, argv
+
+    def _intake_files(self):
+        return {p.relative_to(self.gov): p.read_bytes() for p in self.gov.rglob("*") if p.is_file()}
+
+    def test_interrupted_intake_reserves_its_case_insensitive_unit_id(self):
+        from loop_workflow import start
+
+        original, argv = self._interrupt_before_native_intake()
+        task, owner = original.task, "FIX-983"
+        goal, acceptance = original.title, original.acceptance
+        start(self.root, unit_id="other", task=owner, tier="inner", goal=goal, acceptance=acceptance)
+        before = self._intake_files()
+        for unit_id in (task, task.lower()):
+            with self.subTest(unit_id=unit_id):
+                with self.assertRaisesRegex(ValueError, "original intake"):
+                    start(self.root, unit_id=unit_id, task=owner, tier="inner", goal=goal, acceptance=acceptance)
+                self.assertEqual(self._intake_files(), before)
+        recovered = self._run_cli(*argv, "--side-effects", original.side_effects)
+        self.assertEqual(recovered.returncode, 0, recovered.stdout)
+        runtime = json.loads((self.gov / "flow-unit-runtime.json").read_bytes())
+        self.assertEqual([u["task_id"] for u in runtime["flow_units"] if u["flow_unit_id"] == task], [task])
+
+    def test_interrupted_intake_requires_original_side_effects_only_for_recovery(self):
+        original, argv = self._interrupt_before_native_intake()
+        task, declaration = original.task, original.side_effects
+        before = self._intake_files()
+        changed = self._run_cli(*argv, "--side-effects", "写入用户目录配置")
+        self.assertEqual(changed.returncode, 2, changed.stdout)
+        self.assertIn("side-effects", json.loads(changed.stdout)["error"])
+        self.assertEqual(self._intake_files(), before)
+        recovered = self._run_cli(*argv, "--side-effects", "  " + declaration + " ")
+        self.assertEqual(recovered.returncode, 0, recovered.stdout)
+        self.assertTrue(json.loads(recovered.stdout)["replayed"])
+        runtime = json.loads((self.gov / "flow-unit-runtime.json").read_bytes())
+        self.assertEqual([u["task_id"] for u in runtime["flow_units"] if u["flow_unit_id"] == task], [task])
+        registered = self._intake_files()
+        self.assertEqual(self._run_cli(*argv, "--side-effects", "写入用户目录配置").returncode, 0)
+        self.assertEqual(self._intake_files(), registered)
 
     def test_cli_missing_demand_source_exits_two(self):
         # FEAT-080 (B3): the window is CLOSED — no flag, no intake

@@ -76,9 +76,68 @@ def task_lock_remedy(task_id, registered_tasks):
             f"agent-locks-acquire --task {target} --files <项目相对路径>。")
 
 
-def loop_state(root, *, latest_learning_only=False):
+def _project_wip(view, runtime):
+    """Describe capacity using only the snapshot this status query has already validated."""
+    from functools import lru_cache
+    from loop_admission import WIP_BUDGET_DEFAULTS, occupied_tier, wip_occupants
+
+    @lru_cache(maxsize=None)
+    def capacity(tier, parent=None):
+        budget = WIP_BUDGET_DEFAULTS.get(tier)
+        holders = [] if view["state"] == "empty" else None
+        issue = None
+        if budget is None:
+            issue = "No current tier is recorded for this unit."
+        elif runtime is not None:
+            try:
+                holders = wip_occupants(runtime, tier, enclosing_unit=parent)
+            except ValueError as exc:
+                issue = str(exc)
+        count = len(holders) if holders is not None else None
+        return {"budget": budget, "occupied": count, "occupants": holders,
+                "available": max(0, budget - count) if count is not None else None,
+                **({"reason": issue} if issue else {})}
+
+    levels = {tier: capacity(tier) for tier in WIP_BUDGET_DEFAULTS}
+    view["summary"]["wip_by_tier"] = levels
+    if runtime is None:
+        return
+    for unit, item in zip(runtime["flow_units"], view["units"]):
+        tier = unit["loop_state"]["active_loop_tier"]
+        # The native validator has checked the parent relation; siblings share a view.
+        slots = capacity(tier, unit["parent_unit_id"])
+        try:
+            owns_slot = occupied_tier(unit) is not None
+        except ValueError:
+            owns_slot = None
+        status = item["runtime_status"]
+        if status in ("unverified", "blocked", "withdrawn", "completed"):
+            reason = item["next_action"]
+        elif item.get("dependency_evidence_issue"):
+            status, reason = "unverified_dependency", item["dependency_evidence_issue"]
+        elif item["waiting_on"]:
+            status, reason = "waiting_on_dependencies", "Unresolved dependencies: " + ", ".join(item["waiting_on"])
+        elif slots["available"] is None:
+            status, reason = "unknown", slots["reason"]
+        elif owns_slot:
+            status, reason = "occupying", "This unit already holds a slot for continued work."
+        elif slots["available"] == 0:
+            status, reason = "budget_full", "No slot is available for this unit in the current tier."
+        elif unit.get("recheck"):
+            status, reason = "waiting_for_recheck", "The historical recheck can request a slot to resume."
+        else:
+            status, reason = "waiting_for_first_work", "Waiting to request a slot at the first work step."
+        item["wip"] = dict(slots, tier=tier, occupies_slot=owns_slot, state=status, reason=reason)
+
+
+def loop_state(root, *, latest_learning_only=False, include_wip=False):
     """Read and validate one committed snapshot for every unit in this project."""
     from checks.flow_unit_runtime_v2 import missing_runtime_issue, validate_native_loop_payload
+
+    def result(report, runtime=None):
+        if include_wip:
+            _project_wip(report, runtime)
+        return report
 
     root = Path(root)
     path = root / ".governance" / "flow-unit-runtime.json"
@@ -90,11 +149,11 @@ def loop_state(root, *, latest_learning_only=False):
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         if issue := missing_runtime_issue(path):
-            return dict(view, state="invalid", message=issue, issues=[issue])
+            return result(dict(view, state="invalid", message=issue, issues=[issue]))
         view["message"] = "No work units recorded. Start a unit with loop start."
-        return view
+        return result(view)
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
-        return dict(view, state="invalid", runtime_found=True, message=f"Cannot read {path.name}: {exc}")
+        return result(dict(view, state="invalid", runtime_found=True, message=f"Cannot read {path.name}: {exc}"))
 
     view["runtime_found"] = True
     try:
@@ -102,16 +161,23 @@ def loop_state(root, *, latest_learning_only=False):
     except (TypeError, ValueError, KeyError, RecursionError) as exc:
         issues = [f"Invalid loop runtime: {exc}"]
     if issues:
-        return dict(view, state="invalid", message=issues[0], issues=issues)
+        return result(dict(view, state="invalid", message=issues[0], issues=issues))
 
     units = state["flow_units"]
     registered_tasks = registered_lock_tasks(root)
-    from loop_alignment import root_unit, scope_successors, acceptance_successors, view as contract_view
+    from loop_alignment import StatusProductFrontiers, root_unit, scope_successors, acceptance_successors, view as contract_view
     from loop_revalidation import exit_issue
     by_id = {unit["flow_unit_id"]: unit for unit in units}
     successors = scope_successors(units)
     historical = acceptance_successors(units)
     issues_by_id = {}
+    receipt_errors = {}
+    exit_errors = {}
+    product_scopes = {}
+    children = defaultdict(list)
+    for unit in units:
+        if unit.get("parent_unit_id"):
+            children[unit["parent_unit_id"]].append(unit["flow_unit_id"])
     receipts = {}
     ledger = None
     from checks.loop_receipts import PublishedReceiptScan, verify_attempt
@@ -122,16 +188,57 @@ def loop_state(root, *, latest_learning_only=False):
             continue
         key, latest = unit["flow_unit_id"], history[-1]
         receipts[key] = latest
+        receipt_verified = False
         try:
             if ledger is None and latest["evidence_ref"].startswith("review-"):
                 from authority_ledger import LedgerWriter
                 ledger = LedgerWriter(path.parent)
             verify_attempt(root, unit, latest, len(history) - 1, ledger=ledger, published_scan=published_scan)
+            receipt_verified = True
             if unit["runtime_status"] == "completed" and key not in historical:
-                if issue := exit_issue(root, unit, root_unit(unit, by_id)):
+                scan = StatusProductFrontiers(units) if include_wip else None
+                issue = exit_issue(root, unit, root_unit(unit, by_id),
+                                   prerequisites=scan if scan is not None else True)
+                if scan is not None and scan.frontiers:
+                    product_scopes[key] = scan.frontiers
+                if issue:
                     issues_by_id[key] = f"{key}: {issue}. Reopen the stale exit with loop recheck --unit {key}."
         except (ValueError, OSError, TypeError, KeyError, AttributeError) as exc:
             issues_by_id[key] = f"{key}: restore or verify {latest['evidence_ref']} ({exc})"
+        if include_wip and key in issues_by_id:
+            # A historical link may consume its signed receipt even if its current exit is stale.
+            errors = exit_errors if receipt_verified else receipt_errors
+            errors[key] = issues_by_id[key]
+
+    def check_receipt(required, history):
+        if issue := receipt_errors.get(required["flow_unit_id"]):
+            raise ValueError(issue)
+
+    def check_exit(required):
+        if issue := exit_errors.get(required["flow_unit_id"]):
+            raise ValueError(issue)
+
+    def dependency_waits(unit, *, include_children=False):
+        from loop_workflow import _dependency_waits
+        return _dependency_waits(unit, by_id, historical, children, check_receipt, check_exit,
+                                 children=include_children)
+
+    # Keep the overall warning for a product with incomplete prerequisites. A
+    # dependent consumes each signed exit separately and then follows its graph.
+    for key, frontiers in product_scopes.items():
+        if key in issues_by_id:
+            continue
+        for frontier in frontiers.values():
+            try:
+                waiting = dependency_waits(frontier, include_children=True)
+                if not waiting:
+                    continue
+                issue = "unresolved work: " + ", ".join(waiting)
+            except ValueError as exc:
+                issue = str(exc)
+            issues_by_id[key] = f"{key}: delivery scope: {issue}."
+            break
+
     if issues_by_id:
         # An exit consumes the exit receipts of its dependencies and children.
         # Propagate missing trust through those links without rereading receipts.
@@ -153,13 +260,8 @@ def loop_state(root, *, latest_learning_only=False):
                     issues_by_id[dependent] = f"{dependent}: prerequisite evidence is unverified. {issues_by_id[original]}"
                     pending.append((dependent, original))
     unfinished = {unit["flow_unit_id"] for unit in units if unit["runtime_status"] != "completed"} | set(issues_by_id)
-    children = defaultdict(list)
     selected = {(unit.get("previous_unit_id"), unit["source_learning"])
                 for unit in units if unit.get("source_learning")}
-    for unit in units:
-        if unit.get("parent_unit_id") and unit["flow_unit_id"] in unfinished:
-            children[unit["parent_unit_id"]].append(unit["flow_unit_id"])
-
     for unit in units:
         loop = unit["loop_state"]
         gate = unit["gate_state"]
@@ -170,7 +272,13 @@ def loop_state(root, *, latest_learning_only=False):
             summary["by_tier"][tier] += 1
         waiting = [key for key in unit["dependencies"] if key in unfinished and not (
             key == unit.get("continues_contract") and by_id[key]["runtime_status"] == "completed")]
-        open_children = children[unit["flow_unit_id"]]
+        dependency_issue = None
+        if include_wip and unit["dependencies"]:
+            try:
+                waiting = dependency_waits(unit)
+            except ValueError as exc:
+                dependency_issue = str(exc)
+        open_children = [child for child in children[unit["flow_unit_id"]] if child in unfinished]
         returns = loop.get("return_to") or []
         unit_id = unit["flow_unit_id"]
         previous = unit.get("previous_unit_id")
@@ -221,6 +329,7 @@ def loop_state(root, *, latest_learning_only=False):
             "evidence_refs": gate["evidence_refs"], "blockers": unit["blockers"],
             "dependencies": unit["dependencies"], "waiting_on": waiting,
             "open_children": open_children,
+            **({"dependency_evidence_issue": dependency_issue} if dependency_issue else {}),
             "next_action": next_action,
             **learning,
             **({"state": "invalid", "recorded_runtime_status": unit["runtime_status"],
@@ -234,7 +343,7 @@ def loop_state(root, *, latest_learning_only=False):
         view["message"] = "No work units recorded. Start a unit with loop start."
     if latest_learning_only:
         _summarize_materials(view)
-    return view
+    return result(view, state)
 
 
 def _pending_unit_action(unit, waiting, open_children):

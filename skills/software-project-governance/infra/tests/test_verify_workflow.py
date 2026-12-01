@@ -17636,6 +17636,73 @@ class LoopWiringCallSiteTests(unittest.TestCase):
         self.assertEqual({site["function"] for site in result["consumers"]},
                          {"gate_review", "verify_command", "accept_delivery"})
 
+    def test_default_scan_requires_registration_at_the_product_path(self):
+        from checks import review_domain
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            infra = root / "skills/software-project-governance/infra"
+            infra.mkdir(parents=True)
+            workflow = infra / "loop_workflow.py"
+            registration = infra / "review_record.py"
+            for target in (workflow, registration):
+                target.write_bytes((_INFRA_DIR / target.name).read_bytes())
+
+            with patch.object(review_domain._sources, "product_root", return_value=root):
+                complete = review_domain.check_loop_wiring_call_sites()
+                self.assertEqual(complete["verdict"], "PASS", complete)
+
+                misplaced = infra / "copy" / registration.name
+                misplaced.parent.mkdir()
+                registration.rename(misplaced)
+                missing = review_domain.check_loop_wiring_call_sites()
+                self.assertEqual(missing["verdict"], "FAIL", missing)
+                self.assertEqual(len(missing["issues"]), 1, missing)
+                self.assertIn(str(registration), missing["issues"][0])
+
+                partial = review_domain.check_loop_wiring_call_sites([workflow])
+                self.assertEqual(partial["verdict"], "PASS", partial)
+
+    def test_review_delegation_requires_live_receipt_edges(self):
+        import ast
+
+        direct = "return _apply_receipt(*args)"
+        delegate = "return _gate_review_locked(*args)"
+        registration = "from loop_workflow import _gate_review_locked\ndef write_review_record(*args):\n    " + delegate
+        workflow = (
+            "from loop_gate_processor import process_gate_result\n"
+            "def _apply_receipt(*args):\n    return process_gate_result(*args, verified_native_review=True)\n"
+            f"def gate_review(*args):\n    {delegate}\n"
+            f"def _gate_review_locked(*args):\n    {direct}\n"
+            f"def verify_command(*args):\n    {direct}\n"
+            f"def accept_delivery(*args):\n    {direct}\n"
+        )
+        for label, code, record, expected in (
+            ("legacy direct", workflow.replace(delegate, direct),
+             registration.replace("_gate_review_locked", "gate_review"), "PASS"),
+            ("locked review", workflow, registration, "PASS"),
+            ("missing public edge", workflow.replace(delegate, "return None"), registration, "FAIL"),
+            ("quoted edge", workflow.replace(delegate, repr(delegate)), registration, "FAIL"),
+            ("dead branch", workflow.replace(delegate, "if False:\n        " + delegate), registration, "FAIL"),
+            ("after return", workflow.replace(delegate, "return None\n    " + delegate), registration, "FAIL"),
+            ("constant exit", workflow.replace(delegate, "if True:\n        return None\n    " + delegate),
+             registration, "FAIL"),
+            ("no receipt consumption", workflow.replace(direct, "return None", 1), registration, "FAIL"),
+            ("unwired registration", workflow, registration.replace(delegate, "return None"), "FAIL"),
+            ("registration has no writer", workflow.replace(direct, "return None", 1).replace(delegate, direct),
+             registration, "FAIL"),
+            ("unapproved caller", workflow, registration.replace("write_review_record", "other"), "FAIL"),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ast.parse(code)
+                ast.parse(record)
+                (root / "loop_workflow.py").write_text(code, encoding="utf-8")
+                if record:
+                    (root / "review_record.py").write_text(record, encoding="utf-8")
+                result = vw.check_loop_wiring_call_sites([root])
+                self.assertEqual(result["verdict"], expected, result)
+
     def test_missing_duplicate_or_unverified_authority_fails_even_when_text_still_names_it(self):
         import ast
 

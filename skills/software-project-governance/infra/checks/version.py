@@ -319,10 +319,10 @@ STATIC_PIN_EXEMPTIONS = {
         # 995->997 and 1141->1143; the disclosure's tail clause was also
         # rewritten (the BLOCK mechanism is delivered, not "left to 0.87")
         # — the "0.86.0" posture-origin token is unchanged on the same rows.
-        # pins re-anchor op-8a567928c93447efb3c4f9d46e9af907 (FIX-462): 997->1004 via machine writer (token unchanged)
-        (1004, "0.86.0", _REASON_FIXTURE_ROW_TEXT),
-        # pins re-anchor op-5d1478abb2854a35a2d46a95fc27aa5b (FIX-462): 1143->1150 via machine writer (token unchanged)
-        (1150, "0.86.0", _REASON_GUARD_OUTPUT_ASSERT),
+        # pins re-anchor op-02d6f10fa288497fa89b512ed64af90c (FIX-462): 1004->972 via machine writer (token unchanged)
+        (972, "0.86.0", _REASON_FIXTURE_ROW_TEXT, "RowFamilyReconciliationTests", "\"| **P1** | FEAT-057 | 行族对账夹具票 | — | 0.86.0 | closure | \""),
+        # pins re-anchor op-275db2c2726841f7b18fbe6c3496793f (FIX-462): 1150->1118 via machine writer (token unchanged)
+        (1118, "0.86.0", _REASON_GUARD_OUTPUT_ASSERT, "RowFamilyReconciliationTests.test_bare_row_changes_warn_loudly_with_writer_guidance", "self.assertIn(\"WARN 姿态 0.86.0\", by_key[row_id][\"detail\"])"),
     ],
     "skills/software-project-governance/infra/tests/test_static_version_pins.py": [
         # FIX-411 re-anchor: the sandbox-fixture hardening import additions

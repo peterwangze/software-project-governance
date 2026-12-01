@@ -14,6 +14,7 @@ if str(INFRA) not in sys.path:
 
 import closure_chain
 import loop_workflow
+from resolve_entry import read_active_version
 from checks.gate_domain import release_unit_issues
 from checks.loop_receipts import receipt_issues, require_task_exit
 
@@ -30,6 +31,116 @@ class NativeReceiptTests(unittest.TestCase):
         return loop_workflow.start(self.root, unit_id=unit, goal="Verify ledger", acceptance="Rows total seven",
                                    tier="inner", check_command=[sys.executable, "-c", "print(3+4)"],
                                    expect_output="7", **kwargs)
+
+    def test_gate_and_published_review_use_all_machine_blocker_fields(self):
+        from unittest.mock import patch
+        from review_record import write_review_record
+
+        task = "FIX-9212"
+        loop_workflow.start(self.root, unit_id=task, tier="inner", goal="Check notes", acceptance="Signed review")
+        (self.root / "report.md").write_text(
+            "Independent review of the delivered result.\n审查结论：APPROVED_WITH_NOTES\n"
+            "unresolved_blockers=0, P0=0/P1=0\n", encoding="utf-8")
+        with patch.object(loop_workflow, "_gate_review_locked", side_effect=OSError("after registration")):
+            recorded = write_review_record(root=self.root, task_id=task, unit_id=task, gate_id="G6",
+                                           round_n=0, result="APPROVED_WITH_NOTES", report_path="report.md",
+                                           reviewer="independent-reviewer")
+        self.assertEqual(recorded["code"], "loop_gate_pending")
+        rid = recorded["review_id"]
+        machine = self.gov / "review-FIX-9212-R0.md"
+        original = machine.read_bytes()
+        annotated = original.replace(b"unresolved_blockers=0", b"unresolved_blockers=0, P0=0/P1=0")
+        for consumed in (False, True):
+            if consumed:
+                machine.write_bytes(annotated)
+                self.assertTrue(loop_workflow.gate_review(self.root, task, "G6", rid)["wired"])
+                self.assertEqual(receipt_issues(self.root), [])
+                hot = self.gov / "evidence-log.md"
+                cold = self.gov / "archive/evidence/evidence-review-v0.40.0-0.102.0.md"
+                cold.parent.mkdir(parents=True)
+                hot.replace(cold)
+            for additional in (b"unresolved_blockers: 2", b"| unresolved_blockers | 2 |"):
+                machine.write_bytes(original + b"\n" + additional + b"\n")
+                with self.assertRaisesRegex(ValueError, "zero-blocker"):
+                    loop_workflow.gate_review(self.root, task, "G6", rid)
+                if consumed:
+                    self.assertTrue(receipt_issues(self.root))
+        machine.write_bytes(annotated)
+        self.assertTrue(loop_workflow.gate_review(self.root, task, "G6", rid)["replayed"])
+        self.assertEqual(receipt_issues(self.root), [])
+
+    def test_review_evidence_must_have_one_matching_hot_or_archived_original(self):
+        from review_record import write_review_record
+
+        unit_id = "Fix-native"
+        loop_workflow.start(self.root, unit_id=unit_id, goal="Check original", acceptance="Review the report",
+                            gate="G6", tier="inner")
+        # A new review uses the current writer; its artifact cell must round-trip.
+        report = self.root / "report[R2].md"
+        report.write_text("Full original assessment of the reviewed goal.\n审查结论：APPROVED\n", encoding="utf-8")
+        result = write_review_record(root=self.root, task_id=unit_id, round_n=0, result="APPROVED",
+                                     report_path=report.name, reviewer="independent-reviewer",
+                                     unit_id=unit_id, gate_id="G6")
+        self.assertNotIn("error", result, result)
+        rid = result["review_id"]
+        row = self.gov / "evidence-log.md"
+        original = row.read_bytes()
+        version = read_active_version()
+        self.assertIsNotNone(version)
+        cold = self.gov / f"archive/evidence/evidence-review-v0.40.0-{version}-incremental-20261130-1.md"
+        cold.parent.mkdir(parents=True)
+        cold.write_bytes(original)
+        for misplaced in (original, original.replace(rid.encode(), (rid + "-OTHER").encode()), b""):
+            row.write_bytes(misplaced)
+            if misplaced == original:
+                self.assertIn("found 2", str(receipt_issues(self.root)))
+                with self.assertRaisesRegex(ValueError, "found 2"):
+                    loop_workflow.gate_review(self.root, unit_id, "G6", rid)
+            else:
+                self.assertEqual([], receipt_issues(self.root))
+                self.assertTrue(loop_workflow.gate_review(self.root, unit_id, "G6", rid)["replayed"])
+        for invalid in (b"\xff", original.replace(b"report_sha256=", b"wrong_sha256="), b""):
+            cold.write_bytes(invalid)
+            self.assertTrue(receipt_issues(self.root))
+            with self.assertRaisesRegex(ValueError, "formal evidence"):
+                loop_workflow.gate_review(self.root, unit_id, "G6", rid)
+        self.assertEqual(1, len(loop_workflow._payload(loop_workflow.runtime_path(self.root))["flow_units"][0]["gate_history"]))
+
+    def test_formal_review_requires_the_original_gate_in_hot_and_cold_rows(self):
+        from checks.loop_receipts import formal_review
+        from review_record import write_review_record
+
+        task = "FIX-9215"
+        loop_workflow.start(self.root, unit_id=task, tier="inner", gate="G6",
+                            goal="Retain the original review", acceptance="Certify the signed G6 row")
+        report = self.root / "assessment[review].md"
+        report.write_text("Independent assessment of the original evidence.\n审查结论：APPROVED\n", encoding="utf-8")
+        registered = write_review_record(root=self.root, task_id=task, round_n=0, result="APPROVED",
+                                         reviewer="independent-reviewer", report_path=report.name,
+                                         unit_id=task, gate_id="G6")
+        self.assertNotIn("error", registered, registered)
+        unit = next(u for u in loop_workflow._payload(loop_workflow.runtime_path(self.root))["flow_units"]
+                    if u["flow_unit_id"] == task)
+        rid = registered["review_id"]
+        hot = self.gov / "evidence-log.md"
+        original = hot.read_bytes()
+        self.assertEqual(original.count(b" | G6 | "), 1)
+        changed = original.replace(b" | G6 | ", b" | G11 | ")
+        version = read_active_version()
+        self.assertIsNotNone(version)
+        cold = self.gov / f"archive/evidence/evidence-review-v0.40.0-{version}.md"
+        for path in (hot, cold):
+            if path == cold:
+                cold.parent.mkdir(parents=True)
+                hot.replace(cold)
+            with self.subTest(evidence=path.name):
+                self.assertEqual(formal_review(self.root, unit, "G6", rid)[2]["review_id"], rid)
+                path.write_bytes(changed)
+                with self.assertRaisesRegex(ValueError, "formal evidence row disagrees"):
+                    formal_review(self.root, unit, "G6", rid)
+                path.write_bytes(original)
+                self.assertEqual(formal_review(self.root, unit, "G6", rid)[2]["review_id"], rid)
+
 
     def test_dormant_original_without_any_certified_exit_refuses_both_writers(self):
         from task_row_update import execute_update

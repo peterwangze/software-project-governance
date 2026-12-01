@@ -111,13 +111,24 @@ def adopt(root, declaration, previous, intent, source):
                                         source_sha256=digest, source="confirmed at adoption")
 
 
+class StatusProductFrontiers:
+    """Capture the matching product frontiers while status checks the product's own evidence."""
+    def __init__(self, units):
+        self.units = units
+        self.frontiers = {}
+
+
 def product_context(root, goal, digest, artifact, *, release=False, prerequisites=True):
     """Discover amendments to this exact product when a host uses a preflight directly."""
     from loop_workflow import _payload, runtime_path
-    path = runtime_path(root)
-    if not path.is_file():
-        return None
-    units = _payload(path)["flow_units"]
+    scan = prerequisites if isinstance(prerequisites, StatusProductFrontiers) else None
+    if scan is None:
+        path = runtime_path(root)
+        if not path.is_file():
+            return None
+        units = _payload(path)["flow_units"]
+    else:
+        units = scan.units
     owners = [u for u in units if u.get("product_goal") == goal and u.get("root_contract")]
     matching = [u for u in owners if u.get("product_contract_sha256") == digest]
     if not matching and any(release or u.get("contract_revisions") or u.get("product_contract_sha256") is None
@@ -155,7 +166,9 @@ def product_context(root, goal, digest, artifact, *, release=False, prerequisite
                     covered.update(key for entry in active_decisions(predecessor) for key in entry["criteria"])
                 # The same iterative prerequisite walk is used by native acceptance.
                 # Only product frontiers start it; their dependencies include history.
-                if prerequisites and not child:
+                if scan is not None and not child:
+                    scan.frontiers[unit["flow_unit_id"]] = unit
+                elif prerequisites and not child:
                     if waiting := _unfinished(root, {"flow_units": units}, unit, children=True):
                         raise ValueError(f"unresolved work: {', '.join(waiting)}")
     return contexts[0] if contexts else None
@@ -332,25 +345,37 @@ def evidence_issue(root, owner):
     return None
 
 
-def activate_recheck(path, unit):
+def activate_recheck(path, unit, *, for_work=False, reopening=None):
     """Reopen an existing exit at its next CAS version, preserving every prior receipt."""
-    import loop_event_log
+    from copy import deepcopy
     import loop_paro_engine
-    from loop_workflow import _payload, _unit
+    from loop_workflow import _assert_open, _commit_reopening, _payload, _require_dependencies, _unit
 
     with loop_paro_engine._commit_lock(path):
         state = _payload(path)
-        unit = _unit(state, unit["flow_unit_id"])
-        loop = unit["loop_state"]
-        previous = loop["cas_version"]
-        loop.update(active_loop=True, agent_phase="plan", cas_version=previous + 1)
-        unit["runtime_status"] = "active"
-        loop_paro_engine._atomic_replace_bytes(path, loop_paro_engine._serialize(state))
-        event = loop_event_log.build_event(unit["flow_unit_id"], "phase_enter", cas_version=previous + 1,
-                                           from_version=previous, actor="contract-recheck", to_phase="plan",
-                                           evidence_ref=unit["recheck"]["evidence"])
-        loop_event_log.append_event(event, log_path=path.with_name("loop-event-log.jsonl"))
-        return unit
+        current = _unit(state, unit["flow_unit_id"])
+        marker = current.get("recheck")
+        if (not isinstance(marker, dict) or not isinstance(marker.get("evidence"), str)
+                or not marker["evidence"].strip()
+                or loop_paro_engine._json_value_text(marker) != loop_paro_engine._json_value_text(unit.get("recheck"))):
+            raise ValueError("historical recheck evidence changed before activation")
+        if current["runtime_status"] == "active":
+            if for_work:
+                _assert_open(current)
+                _require_dependencies(path.parent.parent, state, current)
+            return current
+        version = current["loop_state"].get("cas_version")
+        if (current["runtime_status"] != "dormant" or type(version) is not int or version <= 0
+                or version != unit["loop_state"].get("cas_version") or not current["gate_history"]
+                or type(marker.get("attempt")) is not int or marker["attempt"] != len(current["gate_history"])
+                or current["gate_history"][-1]["decision"] != "exit"):
+            raise ValueError("historical recheck state changed before activation")
+        _require_dependencies(path.parent.parent, state, current)
+        candidate = deepcopy(current)
+        candidate["loop_state"].update(active_loop=True, agent_phase="plan", cas_version=version + 1)
+        candidate["runtime_status"] = "active"
+        return _commit_reopening(path, state, current, candidate, actor="contract-recheck",
+                                 evidence=marker["evidence"], reopening=reopening)
 
 
 def _reopen(unit, evidence):

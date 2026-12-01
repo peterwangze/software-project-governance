@@ -662,14 +662,36 @@ class ExistingExitBehaviourTest(unittest.TestCase):
             self.assertEqual(record.returncode, 2, record.stdout + record.stderr)
             self.assertIn("requires its declared acceptance evidence",
                           json.loads(record.stdout)["error"])
-            runtime_path = root / ".governance" / "flow-unit-runtime.json"
-            runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
-            runtime["flow_units"][0]["loop_state"]["loop_count"] = 1
-            runtime_path.write_text(json.dumps(runtime, ensure_ascii=False, indent=2),
-                                    encoding="utf-8")
+            from unittest.mock import patch
+            from authority_ledger import LedgerWriter
+            import loop_workflow
+            from review_record import write_review_record
+
+            governance = root / ".governance"
+            self.assertFalse(LedgerWriter(governance).state["reviews"])
+            self.assertFalse((governance / "review-FEAT-001-R0.md").exists())
+            self.assertFalse((governance / "evidence-log.md").exists())
+            self.assertEqual(0, loop_workflow._payload(governance / "flow-unit-runtime.json")
+                             ["flow_units"][0]["loop_state"]["cas_version"])
+
+            # Register a real eligible review. Interrupt only its final gate call;
+            # a second review then advances the same unit to its next iteration.
+            self.assertEqual(_run_cli(["loop", "start", "--unit", "FEAT-002", "--tier", "inner",
+                                       "--goal", "Review", "--acceptance", "Signed assessment"],
+                                      cwd=root).returncode, 0)
+            with patch.object(loop_workflow, "_gate_review_locked", side_effect=OSError("after registration")):
+                pending = write_review_record(root=root, task_id="FEAT-002", unit_id="FEAT-002", gate_id="G6",
+                                              round_n=0, reviewer="code-reviewer", result="APPROVED",
+                                              report_path="report.md")
+            self.assertEqual(pending["code"], "loop_gate_pending")
+            (root / "repair.md").write_text("Review found unfinished work.\n审查结论：NEEDS_CHANGE\n", encoding="utf-8")
+            other = _run_cli(["review-record", "--task", "FEAT-002", "--round", "1", "--result", "NEEDS_CHANGE",
+                              "--report", "repair.md", "--reviewer", "code-reviewer", "--unit", "FEAT-002",
+                              "--gate", "G6"], cwd=root)
+            self.assertEqual(other.returncode, 0, other.stdout + other.stderr)
             gate = _run_cli(
-                ["loop", "gate", "--unit", "FEAT-001", "--gate", "G6",
-                 "--review", "REVIEW-FEAT-001-R0"], cwd=root)
+                ["loop", "gate", "--unit", "FEAT-002", "--gate", "G6",
+                 "--review", "REVIEW-FEAT-002-R0"], cwd=root)
             self.assertEqual(gate.returncode, 2, gate.stderr)
             self.assertNotIn("Traceback", gate.stderr)
             payload = _envelope_from(gate.stdout, gate.stderr)
@@ -1129,7 +1151,7 @@ class RendererBypassGuardTest(unittest.TestCase):
     dict has no constant ``code`` key; every subscript assignment,
     ``setdefault`` and ``update``-carried ``error`` is a hit (static code
     cannot see whether the mutated dict has a ``code``).  The hit set must
-    EQUAL the registration set (fourteen exemptions + one deferred item), and
+    EQUAL the registration set (fifteen exemptions + one deferred item), and
     every entry carries its file, enclosing function, the hit's ordinal
     inside that function (identical digests in one function are separate
     entries), the ``ast.dump`` digest of the ``error`` value, and a reason
@@ -1152,12 +1174,14 @@ class RendererBypassGuardTest(unittest.TestCase):
     registration equality.
     """
 
-    #: The fourteen exemptions (design-addendum §2.4 table, as amended by
+    #: The fifteen exemptions (design-addendum §2.4 table, as amended by
     #: ADR1R1-01/02 and the Architect's R2 classification of the nine
     #: first-run out-of-list hits).  Reasons use one of the three kinds.
     EXEMPT_SITES = {
         ("write_guard_state.py", "consume_violations", 1, "ccadad73636cf968"):
             "进程内返回值且不到任何 CLI 出口（reconcile_violation_state 转成 issue）",
+        ("loop_paro_engine.py", "_append_with_receipt", 1, "1c92b937423cab51"):
+            "不是拒绝的载荷形状（逐笔事件回执的原始异常，与 event_type、event_id、status 一起置于统一拒绝信封的 details.events 中）",
         ("loop_workflow.py", "verify_command", 1, "840e42a4bdef8052"):
             "不是拒绝的载荷形状（读它的键：command、error、output、expected_output）",
         ("loop_workflow.py", "verify_command", 2, "ed91e0e2c4feb43a"):

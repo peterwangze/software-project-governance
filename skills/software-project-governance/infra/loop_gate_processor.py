@@ -211,6 +211,7 @@ class GateOutcome:
             on non-success).
         mapped_status: the §4.1 step-3 mapped status (``passed``/``failed``/
             ``blocked``) — recorded for observability.
+        diagnostics: opt-in state and per-event receipts when a gate write reported an error.
     """
     unit_id: str
     decision: str
@@ -223,6 +224,7 @@ class GateOutcome:
     status: str = ""
     reason: str = ""
     mapped_status: str = ""
+    diagnostics: dict = field(default=None, repr=False, compare=False)
 
     @property
     def success(self):
@@ -410,6 +412,8 @@ def process_gate_result(
     event_log=None,
     event_log_path=None,
     verified_native_review=False,
+    collect_diagnostics=False,
+    expected_cas_version=None,
 ):
     """Process a flow-unit gate result and drive the PARO state machine (§4.1).
 
@@ -454,6 +458,8 @@ def process_gate_result(
         plugin_home: optional plugin-home override forwarded to registry reads.
         runtime_file: explicit path to ``flow-unit-runtime.json`` (used by
             tests; takes precedence over ``root``).
+        expected_cas_version: optional reflect CAS that qualified this acceptance evidence.
+            An intervening transition invalidates this submission, including on engine retry.
         max_retries: CAS retry budget on CONFLICT (forwarded to
             :func:`apply_transition`). Default 0 = fail-closed on first
             conflict.
@@ -540,6 +546,14 @@ def process_gate_result(
             ),
             events=events,
         )
+
+    if expected_cas_version is not None and (
+            loop_paro_engine._cas_version_of(unit) != expected_cas_version
+            or _loop_state_of(unit).get("agent_phase") != REFLECT
+            or _gate_state_of(unit).get("status") == "passed"):
+        return GateOutcome(unit_id=unit_id, decision=DECISION_ESCALATE,
+                           status=loop_paro_engine.STATUS_CONFLICT,
+                           reason=f"{unit_id}: acceptance no longer matches the open reflect step at CAS {expected_cas_version}")
 
     # ── Step 2: LOOKUP gate_semantics + fuse. ────────────────────────────────
     tier, on_fail, fuse_ref, sem_issue = _gate_semantics(gate_id, plugin_home)
@@ -773,6 +787,10 @@ def process_gate_result(
         reason += "; work unit requires an escalation decision"
 
     def _side_effects(new_unit, ev):
+        # The engine has not bumped its source CAS yet. It checks that source again
+        # under the commit lock, so the qualified gate cannot be applied to a later round.
+        if expected_cas_version is not None and loop_paro_engine._cas_version_of(new_unit) != expected_cas_version:
+            raise ValueError(f"{unit_id}: acceptance no longer matches CAS {expected_cas_version}")
         # 4(a): gate_state.evidence_refs append (the evidence pointer).
         gs = _gate_state_of(new_unit)
         if isinstance(gs, dict):
@@ -861,11 +879,15 @@ def process_gate_result(
         # events; FEAT-005's writer would double-record a bare back_edge).
         # Best-effort: a lost event is recoverable via the §3.5 phase_recovery
         # path; it does NOT roll back the committed state.
-        if events:
-            _append_gate_events(
-                events, event_log=event_log, event_log_path=event_log_path,
-                runtime_path=runtime_path, actor=actor,
-            )
+        receipts = _append_gate_events(
+            events, event_log=event_log, event_log_path=event_log_path,
+            runtime_path=runtime_path, actor=actor, collect_diagnostics=collect_diagnostics,
+        )
+        diagnostics = None
+        if collect_diagnostics:
+            diagnostics = loop_paro_engine._transition_diagnostics(
+                unit_id, transition.from_cas_version, True, receipts,
+                (transition.diagnostics or {}).get("write_error"))
         # new_agent_phase / new_loop_count from the committed unit (authoritative).
         final_phase = _loop_state_of(committed_unit).get("agent_phase") if committed_unit else target_phase
         final_count = _loop_state_of(committed_unit).get("loop_count") if committed_unit else None
@@ -875,7 +897,7 @@ def process_gate_result(
             escalation_payload=escalation, cas_version=committed_cas,
             events=events, status=loop_paro_engine.STATUS_SUCCESS,
             reason=reason,
-            mapped_status=mapped,
+            mapped_status=mapped, diagnostics=diagnostics,
         )
 
     # Non-success: illegal / conflict / error. No state mutation, no events stamped.
@@ -884,7 +906,7 @@ def process_gate_result(
         new_loop_count=None, fuse_tripped=fuse_tripped,
         escalation_payload=escalation, cas_version=None,
         events=events, status=transition.status, reason=transition.reason,
-        mapped_status=mapped,
+        mapped_status=mapped, diagnostics=transition.diagnostics if collect_diagnostics else None,
     )
 
 
@@ -933,10 +955,12 @@ def _event(unit_id, event_type, gate_id, tier, actor, evidence_ref, *,
     return ev
 
 
-def _append_gate_events(events, *, event_log, event_log_path, runtime_path, actor):
+def _append_gate_events(events, *, event_log, event_log_path, runtime_path, actor, collect_diagnostics=False):
     """Append FEAT-006 gate events to the FEAT-007 log (state-first/event-second).
 
-    Best-effort: invoked AFTER the CAS write committed (§5.2 point 3). A lost
+    Invoked AFTER the CAS write committed (§5.2 point 3). Native acceptance
+    can collect independent receipts for every event; other callers retain
+    the existing best-effort stop on the first append failure. A lost
     event is recoverable via the §3.5 phase_recovery path on restart; it does
     NOT roll back the committed state. Never raises.
 
@@ -947,32 +971,12 @@ def _append_gate_events(events, *, event_log, event_log_path, runtime_path, acto
       - a str/Path → that explicit path.
       - a callable → custom sink (one event dict per call).
     """
+    receipts = []
     if not events:
-        return
-    # Resolve the sink.
-    sink = None
-    if event_log is None and event_log_path is None:
-        return
-    if callable(event_log):
-        sink = event_log
-    else:
-        try:
-            import loop_event_log  # deferred: FEAT-007 peer module
-        except Exception:  # pragma: no cover - defensive
-            return
-        if event_log is True:
-            host_root = Path(runtime_path).resolve().parent
-            log_path = host_root / loop_event_log.EVENT_LOG_FILENAME
-        elif isinstance(event_log, (str, Path)):
-            log_path = Path(event_log)
-        elif event_log_path is not None:
-            log_path = Path(event_log_path)
-        else:
-            return
-
-        def _sink(ev):
-            loop_event_log.append_event(ev, log_path=log_path)
-        sink = _sink
+        return receipts
+    sink, log_path = loop_paro_engine._resolve_event_log_sink(event_log, event_log_path, runtime_path)
+    if sink is None:
+        return receipts
 
     for ev in events:
         # Ensure generated-default fields (event_id/timestamp) are present.
@@ -985,10 +989,14 @@ def _append_gate_events(events, *, event_log, event_log_path, runtime_path, acto
                     ev["timestamp"] = _lel.now_timestamp()
             except Exception:  # pragma: no cover - defensive
                 pass
-        try:
-            sink(ev)
-        except Exception:  # pragma: no cover - best-effort; never roll back state
-            return
+        if collect_diagnostics:
+            receipts.append(loop_paro_engine._append_with_receipt(sink, log_path, ev))
+        else:
+            try:
+                sink(ev)
+            except Exception:  # pragma: no cover - best-effort; never roll back state
+                break
+    return receipts
 
 
 # ═══════════════════════════════════════════════════════════════════════════

@@ -971,7 +971,7 @@ def _evidence_row(task_id, round_n, result, reviewer, report_path,
     return "| " + " | ".join(cells) + " |\n", cells
 
 
-def _review_ledger_transaction(evidence_dir, *, task_id, round_n,
+def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
                                result_norm, review_id, reviewer,
                                report_path, report_sha256, binding,
                                scope_norm, review_file_name, today, gate_id,
@@ -984,7 +984,7 @@ def _review_ledger_transaction(evidence_dir, *, task_id, round_n,
     double-registered or phantom-cleared; the writer's batch contract
     enforces both).
 
-    Returns the ledger receipt, obligation summary, and checked row. Raises
+    Returns the writer, pending events, obligation summary, and checked row. Raises
     ``authority_ledger.LedgerError`` on refusal (caller converts to the
     structured error dict — the whole five-step transaction is refused,
     nothing written).
@@ -1063,6 +1063,10 @@ def _review_ledger_transaction(evidence_dir, *, task_id, round_n,
     from governance_store import validate_machine_evidence_row
     validate_machine_evidence_row(row, with_notes=result_norm == "APPROVED_WITH_NOTES",
                                   source_cells=cells)
+    return writer, batch, obligations, row
+
+
+def _commit_review_ledger(evidence_dir, writer, batch):
     evidence_dir.mkdir(parents=True, exist_ok=True)
     outcome = writer.transact(batch)
     ledger_face = {
@@ -1071,11 +1075,114 @@ def _review_ledger_transaction(evidence_dir, *, task_id, round_n,
         "event_count": outcome.get("event_count"),
         "last_seq": outcome.get("last_seq"),
     }
-    return ledger_face, obligations, row
+    return ledger_face
+
+
+def _interrupted_gate_review(root, unit, review_id, binding, error):
+    from checks.loop_receipts import checked_review_ledger, formal_review, review_events
+    txn = []
+    try:
+        ledger = checked_review_ledger(root)
+        txn = [e.get("transaction_id") for e in review_events(ledger, review_id)]
+        formal_review(root, unit, binding["gate"], review_id, ledger=ledger)
+        proof = "the three original registration faces can be verified"
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        proof = str(exc)
+    return refused(f"{error}; {proof}", code="loop_gate_pending", details=getattr(error, "details", {}),
+                   review_id=review_id, transactions=txn,
+                   unit=binding["unit"], gate=binding["gate"], attempt=binding["attempt"],
+                   cas_version=unit["loop_state"].get("cas_version"),
+                   remedy="Preserve the original transaction and restore any missing verified originals; "
+                          f"then run loop gate --unit {binding['unit']} --gate {binding['gate']} --review {review_id}")
+
+
+def _require_original_delta_base(root, recorded, requested):
+    """Opaque diff anchors keep their spelling. Existing files can have equivalent paths."""
+    if not recorded:
+        raise ValueError(f"the original receipt has no delta_base to confirm {requested!r}")
+    if len(recorded) != 1:
+        raise ValueError("the original receipt contains ambiguous delta_base fields")
+    anchor = recorded[0]
+    if anchor == str(requested):
+        return
+    original_path = Path(root) / anchor
+    try:
+        if original_path.is_file() and original_path.samefile(Path(root) / requested):
+            return
+    except (OSError, ValueError):
+        pass
+    raise ValueError(f"requested delta_base {str(requested)!r} does not match the original {anchor!r}")
+
+
+def _review_summary_artifacts(report, record, review_id, wiring):
+    return {
+        "artifacts": {
+            "report": str(report),
+            "record": str(record),
+            "evidence_id": review_id,
+            "gate_applied": wiring["wired"],
+        },
+        "notes": [
+            f"Inspect the unit's next action with loop status --unit {wiring['unit']} --json."
+            if wiring["wired"] else
+            f"Find this observation under {review_id} in the evidence log."
+        ],
+    }
+
+
+def _existing_gate_review(root, units, events, review_id, task, rnd, reviewer, result, report_path,
+                          unit_id, gate_id, scope, record_only, ledger, bind_files, bind_tree, delta_base):
+    from loop_workflow import _review_receipt
+    txns = [e.get("transaction_id") for e in events]
+    try:
+        if len(events) != 1 or events[0].get("actor") != "review_record":
+            raise ValueError("expected exactly one original review registration")
+        original = events[0]["payload"]
+        binding = original["loop_binding"]
+        unit = next((u for u in units if u["flow_unit_id"] == binding["unit"]), None)
+        if unit is None:
+            raise ValueError(f"original unit {binding['unit']} is missing")
+        name, _, _ = _review_receipt(root, unit, binding["gate"], review_id, ledger=ledger,
+                                     expected_delta_base=delta_base)
+        face = _resolve_report_face(report_path, root)
+        if (record_only or (task, rnd, reviewer, result, str(report_path), scope) !=
+                (original["task_id"], original["round"], original["reviewer"], original["verdict"],
+                 original["report_path"], original["scope"])
+                or (unit_id and unit_id != binding["unit"]) or (gate_id and gate_id != binding["gate"])
+                or face is None or hashlib.sha256(face[1]).hexdigest() != original["report_sha256"]
+                or (bind_tree and bind_tree != original.get("tree"))
+                or (bind_files and _snapshot_binding(root, bind_files, bind_tree)["bindings"] != original["bindings"])):
+            raise ValueError("registration conflicts with the original reviewer, scope, report, result or candidate")
+        history = unit.get("gate_history", [])
+        attempt = binding["attempt"]
+        consumed = attempt < len(history)
+        if consumed:
+            entry = history[attempt]
+            if (entry["evidence_ref"], entry["result"], entry["gate"], entry["iteration"]) != (
+                    name, result, binding["gate"], binding["iteration"]):
+                raise ValueError("another receipt already consumed the original attempt")
+        elif (len(history), unit["gate_state"]["gate_id"], unit["loop_state"]["loop_count"]) != (
+                attempt, binding["gate"], binding["iteration"]):
+            raise ValueError("original attempt no longer matches the open gate")
+        record = Path(root) / ".governance" / name
+        wiring = {"wired": consumed, "replayed": consumed, "unit": binding["unit"], "gate": binding["gate"]}
+        return {"review_id": review_id, "review_file": str(record),
+                **_review_summary_artifacts(face[0], record, review_id, wiring),
+                "ledger": {"transaction_id": txns[0]}, "evidence_row_written": True,
+                "wiring": wiring,
+                "remedy": f"loop gate --unit {binding['unit']} --gate {binding['gate']} --review {review_id}"}
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        return refused(f"{review_id} original transaction(s) {txns}: {exc}", code="loop_gate_pending",
+                       review_id=review_id, transactions=txns,
+                       remedy="Preserve the original registration and restore its verified originals before gate consumption.")
+
+
+_REQUIRE_RUNTIME_LOCK = object()
 
 
 def _serialize_native_review(writer):
     from functools import wraps
+    from contextlib import ExitStack
     @wraps(writer)
     def guarded(**kwargs):
         root = kwargs.get("root")
@@ -1083,8 +1190,18 @@ def _serialize_native_review(writer):
         if evidence and (kwargs.get("require_loop") or (Path(evidence) / "flow-unit-runtime.json").is_file()):
             from loop_event_log import _cross_process_lock
             try:
-                with _cross_process_lock(Path(evidence) / "review-record"):
-                    return writer(**kwargs)
+                with _cross_process_lock(Path(evidence) / "review-record"), ExitStack() as locks:
+                    if not kwargs.get("record_only"):
+                        runtime = Path(evidence) / "flow-unit-runtime.json"
+                        if not runtime.exists():
+                            # Legacy hosts may have no runtime or lock artifact at all. Complete
+                            # the read-only validation before creating their first native lock.
+                            result = writer(**kwargs, _preflight=True)
+                            if result is not _REQUIRE_RUNTIME_LOCK:
+                                return result
+                        locks.enter_context(_cross_process_lock(runtime))
+                    with ExitStack() as registration:
+                        return writer(**kwargs, _registration=registration)
             except OSError as exc:
                 return refused(str(exc), code="review_io")
         return writer(**kwargs)
@@ -1114,6 +1231,8 @@ def write_review_record(
     abort_reason=None,
     require_loop=False,
     record_only=False,
+    _registration=None,
+    _preflight=False,
 ):
     """Persist one review conclusion + Wire A (FIX-236.1) — as the FEAT-094
     five-step indivisible review transaction (提交报告→验证结构与修订→登记
@@ -1284,14 +1403,35 @@ def write_review_record(
     # (REL-076 M-3) never overwrite each other.
     canonical_name, review_id = _record_names(task_id, round_n)
     review_file = evidence_dir / canonical_name
+    reviewer_slug = None
+    original_ledger = None
+    canonical_id = f"REVIEW-{task_id}-R{round_n}"
+    ledger_path = evidence_dir / "authority-ledger/events.jsonl"
+    if (runtime_path.is_file() or require_loop) and ledger_path.is_file():
+        from checks.loop_receipts import checked_review_ledger, review_events
+        try:
+            original_ledger = checked_review_ledger(evidence_dir.parent)
+        except ValueError as exc:
+            return refused_exc(exc, code="ledger_refused")
+    canonical_events = review_events(original_ledger, canonical_id) if original_ledger else []
+    canonical_bound = [e for e in canonical_events if e["payload"].get("loop_binding")]
+    if canonical_bound and (len(canonical_events) != 1 or canonical_bound[0].get("actor") != "review_record"
+                            or canonical_bound[0]["payload"].get("task_id") != task_id
+                            or canonical_bound[0]["payload"].get("round") != round_n):
+        return refused(f"ambiguous original review {canonical_id} in {ledger_path}", code="loop_gate_pending",
+                       transactions=[e["transaction_id"] for e in canonical_events])
     if reviewer:
         reviewer_slug = _reviewer_slug(reviewer)
         if not reviewer_slug:
             return refused("reviewer does not normalize to a filename-safe slug "
                 "(ASCII alnum runs joined by dashes): {0!r}".format(reviewer))
-        if review_file.exists():
+        if review_file.exists() or canonical_bound:
             try:
-                owner = _read_record_reviewer(review_file)
+                owner = (_read_record_reviewer(review_file) if review_file.exists()
+                         else canonical_bound[0]["payload"]["reviewer"])
+                if canonical_bound and owner != canonical_bound[0]["payload"]["reviewer"]:
+                    return refused(f"machine receipt {review_file} disagrees with its original reviewer",
+                                   code="loop_gate_pending")
             except (OSError, UnicodeDecodeError) as exc:
                 # UnicodeDecodeError is a ValueError, NOT an OSError: a
                 # non-UTF-8 record (the Windows GBK/ANSI mojibake family)
@@ -1312,6 +1452,14 @@ def write_review_record(
     # replaced (REL-073 same-number overwrite near-miss). force=True opts in
     # with an audit trail.
     file_preexisted = review_file.exists()
+    prior_events = review_events(original_ledger, review_id) if original_ledger else []
+    if any(e["payload"].get("loop_binding") for e in prior_events):
+        if force:
+            return refused("the existing review record is bound to a unit or gate and is immutable; --force does not overwrite it",
+                           code="loop_binding", cause_key="force_on_bound_existing_record", remedy=_NEW_ROUND_REMEDY)
+        return _existing_gate_review(evidence_dir.parent, units, prior_events, review_id, task_id, round_n,
+                                     reviewer, result_norm, report_path, unit_id, gate_id, scope_norm,
+                                     record_only, original_ledger, bind_files, bind_tree, delta_base)
     if file_preexisted and not force:
         return refused(
             "review record already exists: {0} — refusing to overwrite "
@@ -1429,7 +1577,7 @@ def write_review_record(
     except ValueError as exc:
         return refused_exc(exc, code="tree_binding")
 
-    # review_binding may activate a newly eligible dormant unit and append its event.
+    # Select and validate the prospective gate without activating dormant work.
     if not record_only and (unit_id or gate_id or assigned):
         try:
             if not reviewer:
@@ -1437,7 +1585,7 @@ def write_review_record(
             from loop_engine import reviewer_gates
             allowed = reviewer_gates(reviewer)
             native_binding = review_binding(root or evidence_dir.parent, task_id, unit_id, gate_id,
-                                            allowed_gates=allowed)
+                                            allowed_gates=allowed, prepare_only=True)
             if native_binding.get("release_reviewer") and reviewer != native_binding["release_reviewer"]:
                 raise ValueError("this version requires its designated release reviewer")
         except (ValueError, OSError) as exc:
@@ -1496,12 +1644,8 @@ def write_review_record(
                 remedy=_BLOCKER_DECLARATION_REMEDIES[reason],
                 conflict={"report_lines": lines, "reason": reason,
                           "claimed": result_norm})
-
-    # ── FEAT-094 steps 3+4 — the atomic ledger core (登记发现 event +
-    # 自动生成后续义务, one transact batch; anti-evaporation ordering:
-    # the ledger commits FIRST, files follow) ──
     try:
-        ledger_face, obligations, row = _review_ledger_transaction(
+        writer, batch, obligations, row = _prepare_review_ledger(
             evidence_dir, task_id=task_id, round_n=round_n,
             result_norm=result_norm, review_id=review_id, reviewer=reviewer,
             report_path=report_path, report_sha256=report_sha256,
@@ -1509,7 +1653,52 @@ def write_review_record(
             today=today, gate_id=gate_id, native_binding=native_binding, observed_loop=observed_loop)
     except Refusal as exc:
         return refused_exc(exc)
+    except Exception as exc:
+        return refused("authority ledger refused the review transaction — the five-step transaction is refused wholesale (nothing written; FEAT-094 fail-closed): {0}".format(exc), code="ledger_refused", ledger_detail=str(exc))
+    if _preflight:
+        return _REQUIRE_RUNTIME_LOCK
+    gate_action = bool(native_binding and result_norm not in ("ABORTED", "UNKNOWN"))
+    if gate_action:
+        from loop_workflow import start_review_work, _require_dependencies, _unit, _validate_review_inputs
+        import loop_paro_engine
+
+        def confirm_review():
+            face = _resolve_report_face(report_path, repo_root)
+            latest = _snapshot_binding(repo_root, bind_files, bind_tree)
+            if (face is None or hashlib.sha256(face[1]).hexdigest() != report_sha256
+                    or any(latest[k] != binding[k] for k in ("commit", "bindings"))):
+                raise ValueError("the reviewed report or candidate changed before registration")
+
+        started = None
+        try:
+            from checks.loop_receipts import _formal_rows
+            if prior_events or _formal_rows(repo_root).get(review_id):
+                raise ValueError(f"{review_id} already has an original ledger or evidence entry; preserve it")
+            started = start_review_work(repo_root, task_id, native_binding, result_norm, binding["bindings"], confirm_review)
+            _registration.enter_context(loop_paro_engine._commit_lock(runtime_path))
+            current_state = _payload(runtime_path)
+            current = _unit(current_state, native_binding["unit"])
+            if loop_paro_engine._json_value_text(current) != loop_paro_engine._json_value_text(started):
+                raise ValueError("unit changed after admitting the review; inspect its current attempt and CAS")
+            confirm_review()
+            _require_dependencies(repo_root, current_state, current)
+            _validate_review_inputs(repo_root, current_state, current, native_binding["gate"], native_binding,
+                                    result_norm, binding["bindings"])
+        except (ValueError, OSError) as exc:
+            if started:
+                return _interrupted_gate_review(repo_root, started, review_id, native_binding, exc)
+            return refused_exc(exc, code="loop_gate_pending")
+
+    # ── FEAT-094 steps 3+4 — the atomic ledger core (登记发现 event +
+    # 自动生成后续义务, one transact batch; anti-evaporation ordering:
+    # the ledger commits FIRST, files follow) ──
+    try:
+        ledger_face = _commit_review_ledger(evidence_dir, writer, batch)
+    except Refusal as exc:
+        return refused_exc(exc)
     except Exception as exc:  # LedgerError family — structured, never raise
+        if gate_action:
+            return _interrupted_gate_review(repo_root, started, review_id, native_binding, exc)
         return refused("authority ledger refused the review transaction — the "
                 "five-step transaction is refused wholesale (nothing "
                 "written; FEAT-094 fail-closed): {0}".format(exc), code="ledger_refused", ledger_detail=str(exc))
@@ -1566,6 +1755,8 @@ def write_review_record(
     try:
         review_file.write_text(review_text, encoding="utf-8")
     except OSError as exc:
+        if gate_action:
+            return _interrupted_gate_review(repo_root, started, review_id, native_binding, exc)
         return refused("cannot write review file: {0} (ledger transaction "
                      "{1} already committed — the review events are "
                      "durable; re-running this command converges: the "
@@ -1573,10 +1764,15 @@ def write_review_record(
                      "registers)".format(
                          exc, ledger_face.get("transaction_id")), code="review_file_unwritable", ledger=ledger_face)
 
+    from contextlib import nullcontext
+    from governance_store import _TargetLock, StoreError
     try:
-        with evidence_path.open("a", encoding="utf-8") as fh:
-            fh.write("\n" + row)
-    except OSError as exc:
+        with (_TargetLock(evidence_path) if gate_action else nullcontext()):
+            with evidence_path.open("a", encoding="utf-8") as fh:
+                fh.write("\n" + row)
+    except (OSError, StoreError) as exc:
+        if gate_action:
+            return _interrupted_gate_review(repo_root, started, review_id, native_binding, exc)
         # Compensation (five-step atomicity, no half-commit window): a
         # review file THIS transaction created is removed again; a forced
         # overwrite keeps the new record + backup (the previous record is
@@ -1597,13 +1793,17 @@ def write_review_record(
                     ledger_face.get("transaction_id")), code="evidence_row_unwritable", ledger=ledger_face)
 
     wiring = {"wired": False, "decision": "recorded", "reason": "independent or interrupted observation"}
-    if native_binding and not record_only and result_norm not in ("ABORTED", "UNKNOWN"):
-        from loop_workflow import gate_review
+    if gate_action:
+        _registration.close()
+        from loop_workflow import _gate_review_locked
         try:
-            wiring = gate_review(root or evidence_dir.parent, native_binding["unit"], native_binding["gate"], review_id)
+            wiring = _gate_review_locked(root or evidence_dir.parent, native_binding["unit"], native_binding["gate"], review_id)
         except (ValueError, OSError) as exc:
-            return refused(str(exc), code="loop_gate_pending", review_id=review_id,
-                           review_file=str(review_file), evidence_row_written=True)
+            try:
+                actual = _unit(_payload(runtime_path), native_binding["unit"])
+            except (ValueError, OSError):
+                actual = {**started, "loop_state": {"cas_version": None}}
+            return _interrupted_gate_review(repo_root, actual, review_id, native_binding, exc)
 
     summary = {
         "review_id": review_id,
@@ -1614,17 +1814,7 @@ def write_review_record(
         "review_file": str(review_file),
         "evidence_row_written": True,
         "wiring": wiring,
-        "artifacts": {
-            "report": str(report_resolved),
-            "record": str(review_file),
-            "evidence_id": review_id,
-            "gate_applied": wiring["wired"],
-        },
-        "notes": [
-            f"Inspect the unit's next action with loop status --unit {wiring['unit']} --json."
-            if wiring["wired"] else
-            f"Find this observation under {review_id} in the evidence log."
-        ],
+        **_review_summary_artifacts(report_resolved, review_file, review_id, wiring),
         "revisit_required": result_norm == "NEEDS_CHANGE",
         "scope": scope_norm,
         "trust": {

@@ -5,6 +5,8 @@ import json
 import os
 import subprocess
 import re
+from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 
 import loop_admission
@@ -80,20 +82,26 @@ def _assert_open(unit):
                             f"Run loop status --unit {unit_id} --json and follow its next_action.")
 
 
-def _admit(path, unit):
-    if unit["runtime_status"] == "dormant":
-        waiting = _unfinished(path.parent.parent, _payload(path), unit)
-        if waiting:
-            raise ValueError(f"unresolved dependencies: {', '.join(waiting)}")
+def _pending_recheck(unit):
+    return unit["runtime_status"] == "dormant" and bool(unit.get("recheck"))
+
+
+def _require_dependencies(root, state, unit):
+    if waiting := _unfinished(root, state, unit):
+        raise ValueError(f"unresolved dependencies: {', '.join(waiting)}")
+
+
+def _admit(path, unit, *, reopening=None):
+    if _pending_recheck(unit):
+        from loop_alignment import activate_recheck
+        return activate_recheck(path, unit, for_work=True, reopening=reopening)
     if unit["runtime_status"] != "dormant":
         return unit
+    _require_dependencies(path.parent.parent, _payload(path), unit)
     unit_id = unit["flow_unit_id"]
     decision = loop_admission.check_admission(unit_id, runtime_file=path, log_path=path.with_name("loop-event-log.jsonl"))
     if not decision.admitted:
         raise ValueError(decision.reason)
-    if unit.get("recheck") and unit["loop_state"].get("cas_version") is not None:
-        from loop_alignment import activate_recheck
-        return activate_recheck(path, unit)
     outcome = loop_paro_engine.activate_unit(unit_id, runtime_file=path, tier=unit["entry_tier"],
                                             fuse_max_rounds=unit["loop_state"]["fuse"]["max_rounds"],
                                             event_log=True, actor="admission")
@@ -125,6 +133,19 @@ def _unfinished(root, state, unit, children=False, *, published_scan=None):
     child_ids = {}
     for u in units.values():
         child_ids.setdefault(u.get("parent_unit_id"), []).append(u["flow_unit_id"])
+    def verify_receipt(required, history):
+        verify_attempt(Path(root), required, history[-1], len(history) - 1, published_scan=published_scan)
+
+    def verify_exit(required):
+        if issue := loop_revalidation.exit_issue(
+                root, required, loop_revalidation.owner_for(state, required), prerequisites=False):
+            raise ValueError(issue)
+
+    return _dependency_waits(unit, units, successors, child_ids, verify_receipt, verify_exit, children=children)
+
+
+def _dependency_waits(unit, units, successors, child_ids, verify_receipt, verify_exit, *, children=False):
+    """Follow the same receipt lineage with live writer checks or this reader's verified facts."""
     pending = list(unit["dependencies"])
     if children:
         pending.extend(child_ids.get(unit["flow_unit_id"], ()))
@@ -141,15 +162,14 @@ def _unfinished(root, state, unit, children=False, *, published_scan=None):
             continue
         history = required["gate_history"]
         try:
-            verify_attempt(Path(root), required, history[-1], len(history) - 1, published_scan=published_scan)
+            verify_receipt(required, history)
             historical = uid == unit.get("continues_contract") and unit.get("previous_evidence_ref") == history[-1]["evidence_ref"]
             if uid == unit.get("continues_scope") or uid in successors:
                 historical = True
                 if uid not in (unit.get("continues_scope"), unit.get("continues_contract")):
                     pending.extend(successors.get(uid, []))
-            if not historical and (issue := loop_revalidation.exit_issue(
-                    root, required, loop_revalidation.owner_for(state, required), prerequisites=False)):
-                raise ValueError(issue)
+            if not historical:
+                verify_exit(required)
         except (ValueError, KeyError, TypeError, AttributeError, OSError) as exc:
             raise ValueError(f"{uid}: completion evidence unavailable: {exc}") from exc
         pending.extend(required["dependencies"])
@@ -212,15 +232,24 @@ def _intake_intent(task, intake, explicit, delivery_goal, goal, enclosing, previ
     return parent_intent or prior_intent
 
 
-def _check_archived_task(root, path, unit_id, task, *, shared, after, goal, acceptance):
+def _check_archived_task(root, path, unit_id, task, *, shared, after, goal, acceptance, state=None,
+                         defer_intake_error=False):
+    """Return True only when the formal writer needs to reread a disputed intake under its locks."""
     if not TASK_ID.fullmatch(task) or not os.path.lexists(path.parent / "archive"):
         return
-    state = _payload(path)
+    if state is None:
+        state = _payload(path)
     for unit in state["flow_units"]:
         if unit["flow_unit_id"] == unit_id or (unit["task_id"] == task and
                 (shared or unit["flow_unit_id"] == after)):
             return
-    intake = _triage_intake(root, task)
+    try:
+        intake = _triage_intake(root, task)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+        # The intake writer fills this file in place. A direct writer can recheck it under its locks.
+        if defer_intake_error:
+            return True
+        raise
     original = intake.get("loop_intake") or {}
     if original and (not goal or goal == original.get("goal")) and (
             not acceptance or acceptance == original.get("acceptance")):
@@ -248,177 +277,261 @@ def _existing_contract_remedy(state, unit):
     return remedy
 
 
+def _start_identity(unit_id, task, tier, gate, after=None, from_learning=None):
+    if not UNIT_ID.fullmatch(unit_id) or (task and not UNIT_ID.fullmatch(task)) or tier not in TIERS:
+        raise ValueError("invalid unit id or loop tier")
+    entry_gate = _validate_gate(gate, tier)
+    if from_learning is not None and not after:
+        raise ValueError("--from-learning requires --after to identify its source unit")
+    return dict(unit_id=unit_id, task=task or unit_id, tier=tier, gate=entry_gate, requested_gate=gate)
+
+
+@contextmanager
+def _start_transaction(root):
+    """Hold the two native writer locks across contract verification, publication and activation."""
+    path = runtime_path(root)
+    with loop_event_log._cross_process_lock(path), loop_paro_engine._commit_lock(path):
+        state = _payload(path)
+        open_transaction = True
+
+        def commit(unit, candidate):
+            nonlocal open_transaction
+            if not open_transaction:
+                raise ValueError("the native intake transaction is closed")
+            open_transaction = False
+            if candidate is not None:
+                _commit_start_locked(path, candidate, unit)
+            return unit
+
+        try:
+            yield state, commit
+        finally:
+            open_transaction = False
+
+
 def start(root, *, unit_id, goal, tier, gate=None, acceptance=None, parent=None, task=None,
           dependencies=(), release_version=None, release_reviewer=None, after=None, check_command=None,
           expect_output=None, delivery_goal=None, delivery_contract_sha256=None, dry_run=False,
           intent=None, from_learning=None, criteria=None, scope=(), product_goal=None, authority=None, scope_artifact=None,
           adopt_legacy=None, intent_source=None, explain_replay=False):
     """Declare exactly one unit. Replaying the same declaration preserves its progress."""
-    if not UNIT_ID.fullmatch(unit_id) or (task and not UNIT_ID.fullmatch(task)) or tier not in TIERS:
-        raise ValueError("invalid unit id or loop tier")
-    requested_gate = gate
-    gate = _validate_gate(gate, tier)
-    shared = task is not None
-    task = task or unit_id
-    if from_learning is not None and not after:
-        raise ValueError("--from-learning requires --after to identify its source unit")
+    identity = _start_identity(unit_id, task, tier, gate, after, from_learning)
     path = runtime_path(root)
-    # Reject a reused identity before the first lock or runtime file is created.
-    _check_archived_task(root, path, unit_id, task, shared=shared, after=after, goal=goal, acceptance=acceptance)
-    with loop_event_log._cross_process_lock(path), loop_paro_engine._commit_lock(path):
-        state = _payload(path)
+    ownership = dict(shared=task is not None, after=after, goal=goal, acceptance=acceptance)
+    options = dict(**identity, goal=goal, acceptance=acceptance, parent=parent, dependencies=dependencies,
+                   release_version=release_version, release_reviewer=release_reviewer, after=after,
+                   check_command=check_command, expect_output=expect_output, delivery_goal=delivery_goal,
+                   delivery_contract_sha256=delivery_contract_sha256, intent=intent, from_learning=from_learning,
+                   criteria=criteria, scope=scope, product_goal=product_goal, authority=authority,
+                   scope_artifact=scope_artifact, adopt_legacy=adopt_legacy, intent_source=intent_source,
+                   explain_replay=explain_replay)
+    state = _payload(path) if dry_run else None
+    retry_intake = _check_archived_task(root, path, unit_id, identity["task"], **ownership, state=state,
+                                        defer_intake_error=not dry_run)
+    if dry_run:
+        unit, _ = _prepare_direct_start(root, state, options)
+        return deepcopy(unit)
+    with _start_transaction(root) as (state, commit):
+        if retry_intake:
+            _check_archived_task(root, path, unit_id, identity["task"], **ownership, state=state)
+        return commit(*_prepare_direct_start(root, state, options))
+
+
+def _prepare_direct_start(root, state, options):
+    intake = _triage_intake(root, options["task"])
+    unit, candidate = _prepare_start(root, state, intake, **options)
+    # Native IDs are case-insensitive. Published formal records use uppercase ticket IDs.
+    # Check the ID this registration would occupy, including when the caller names another owner.
+    task = options["unit_id"].upper()
+    if candidate is None or not TASK_ID.fullmatch(task):
+        return unit, candidate
+    if task != options["task"]:
         intake = _triage_intake(root, task)
-        previous = _unit(state, after) if after else {}
-        continuing_child = previous.get("parent_unit_id") and not from_learning
-        if continuing_child:
-            from loop_alignment import continue_child
-            parent, scope, scope_artifact, gate, acceptance, check_command, expect_output = continue_child(
-                previous, parent=parent, scope=scope, candidate=scope_artifact, tier=tier, gate=requested_gate,
-                acceptance=acceptance or intake.get("acceptance"), command=check_command, expected=expect_output)
-        enclosing = _unit(state, parent) if parent else {}
-        if after:
-            if previous["runtime_status"] != "completed":
-                raise ValueError("the previous iteration must have completed with evidence")
-            dependencies = [*dependencies, after]
-        if from_learning is not None:
-            from loop_learning import opportunity
-            selected = opportunity(root, previous, from_learning)
-            if ((goal is not None and goal != selected["action"]) or
-                    (acceptance is not None and acceptance != selected["validation"])):
-                raise ValueError("goal and acceptance must match the selected opportunity")
-            if intake.get("acceptance") and intake["acceptance"] != selected["validation"]:
-                raise ValueError(f"opportunity validation differs from the registered acceptance for {task}")
-            goal, acceptance = selected["action"], selected["validation"]
-        else:
-            goal = goal or previous.get("goal")
-            acceptance = acceptance or intake.get("acceptance") or previous.get("acceptance")
-        if not isinstance(goal, str) or not goal.strip() or not isinstance(acceptance, str) or not acceptance.strip():
-            raise _LoopDiagnostic("command_refused", "incomplete_contract",
-                                "a goal and verifiable acceptance condition are required",
-                                f'按 `cause` 补全契约后重试：loop start --unit {unit_id} --tier {tier} '
-                                '--goal "<目标>" --acceptance "<可验证条件>"')
-        if release_version and (tier != "middle" or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", release_version)):
-            raise ValueError("release certification requires a middle unit and X.Y.Z version")
-        if release_reviewer and not release_version:
-            raise ValueError("a release reviewer requires a versioned release unit")
-        if release_version:
-            release_reviewer = release_reviewer or "Release Reviewer"
-        if check_command is not None or expect_output is not None:
-            if (tier != "inner" or gate != "G6" or not isinstance(check_command, list) or not check_command
-                    or not all(isinstance(a, str) and a for a in check_command)
-                    or not isinstance(expect_output, str) or not expect_output.strip()):
-                raise ValueError("command acceptance requires inner/G6, a JSON argument array and expected output")
-        delivery_hash = None
-        if delivery_goal:
-            from delivery_acceptance import contract_for_goal
-            if delivery_goal != task or gate != "G9" or release_version:
-                raise ValueError("goal acceptance requires its own G9 delivery unit")
-            delivery_hash = contract_for_goal(Path(root), delivery_goal)["contract_sha256"]
-        if delivery_contract_sha256 and delivery_hash != delivery_contract_sha256:
-            raise ValueError("the original goal contract changed during intake")
-        definition = {
-            "flow_unit_id": unit_id, "goal": goal, "acceptance": acceptance,
-            "parent_unit_id": parent, "task_id": task,
-            "dependencies": list(dict.fromkeys(dependencies)),
-            "release_version": release_version, "release_reviewer": release_reviewer, "previous_unit_id": after,
-            "acceptance_command": check_command, "expected_output": expect_output,
-            "delivery_goal": delivery_goal, "delivery_contract_sha256": delivery_hash,
-        }
-        if after:
-            definition["previous_evidence_ref"] = previous["gate_history"][-1]["evidence_ref"]
-        if continuing_child:
-            definition["continues_scope"] = after
-        if from_learning is not None:
-            definition["source_learning"] = from_learning
-        context = _intake_intent(task, intake, intent, delivery_goal, goal, enclosing, previous)
-        from loop_alignment import declaration
-        if product_goal and (tier != "middle" or (delivery_goal and product_goal != delivery_goal)):
-            raise ValueError("a product contract requires its own middle delivery or release")
-        if criteria and not (product_goal or delivery_goal):
-            product_goal = unit_id
-            if tier != "middle":
-                raise ValueError("a multi-criterion product requires a middle delivery")
-        existing_unit = next((u for u in state["flow_units"] if u["flow_unit_id"] == unit_id), {})
-        if previous and not parent and not from_learning and previous.get("product_goal"):
-            following = next((u["flow_unit_id"] for u in state["flow_units"]
-                              if u.get("continues_contract") == after and u["flow_unit_id"] != unit_id), None)
-            if following:
-                raise ValueError(f"{after} already continues in {following}; resume that product unit")
-            owner = loop_revalidation.owner_for(state, previous)
-            frozen = owner["root_contract"]
-            if (tier != "middle" or product_goal not in (None, previous["product_goal"])
-                    or criteria not in (None, loop_revalidation.current_criteria(owner))
-                    or acceptance != previous["acceptance"] or intent not in (None, frozen["intent"])
-                    or authority not in (None, frozen.get("authority")) or scope or scope_artifact):
-                raise ValueError("continue the frozen product contract or explicitly start a separately authorized goal")
-            definition.update(continues_contract=after, product_goal=previous["product_goal"],
-                              product_contract_sha256=previous["product_contract_sha256"])
-        elif (not existing_unit or any(k in existing_unit for k in ("root_contract", "criterion_scope"))
-                or criteria is not None or scope or product_goal or authority or scope_artifact or adopt_legacy or intent_source):
-            definition.update(declaration(root, definition, context, intake, criteria, scope, enclosing,
-                              {u["flow_unit_id"]: u for u in state["flow_units"]}, product_goal or delivery_goal, authority, scope_artifact))
-        if adopt_legacy or intent_source:
-            from loop_alignment import adopt
-            adopt(root, definition, _unit(state, adopt_legacy), intent, intent_source)
-        for existing in state["flow_units"]:
-            if existing["flow_unit_id"].casefold() == unit_id.casefold():
-                if (any(existing.get(k) != v for k, v in definition.items())
-                        or existing.get("source_learning") != from_learning
-                        or (("intent" in existing or intent is not None) and existing.get("intent") != context)
-                        or existing.get("entry_gate") != gate or existing.get("entry_tier") != tier):
-                    raise _LoopDiagnostic(
-                        "unit_already_exists", "different_contract",
-                        f"unit {unit_id} already exists with a different contract",
-                        _existing_contract_remedy(state, existing))
-                if after:
-                    _unfinished(root, state, existing)
-                if explain_replay:
-                    unit_name = existing["flow_unit_id"]
-                    return dict(existing, note="unit_already_exists",
-                                remedy=f"Continue with loop status --unit {unit_name} --json and follow "
-                                       f"next_action (loop step when indicated). "
-                                       + _existing_contract_remedy(state, existing))
-                return existing
-        if context:
-            definition["intent"] = context
-        if parent:
-            _assert_open(enclosing)
-            ranks = {"outer": 2, "middle": 1, "inner": 0}
-            parent_tier = enclosing["loop_state"]["active_loop_tier"]
-            if (tier != parent_tier and
-                    (tier == "setup" or parent_tier == "setup" or ranks[tier] > ranks[parent_tier])):
-                raise ValueError(f"{tier} cannot be nested in {parent_tier}")
-        if gate == "G1" and (parent or any(u["entry_gate"] == "G1" for u in state["flow_units"])):
-            raise ValueError("G1 is the one-time initiation decision")
-        for dependency in definition["dependencies"]:
-            _unit(state, dependency)
-        unit = loop_engine.activate_loop_state({
-            **definition, "entry_gate": gate, "entry_tier": tier,
-            "blockers": [], "runtime_status": "active",
-            "gate_state": {"gate_id": gate, "status": "pending", "last_result": None, "evidence_refs": []},
-        }, tier)
-        if unit["loop_state"]["fuse"]["tripped"]:
-            raise ValueError(f"missing {tier} loop policy")
-        budget = loop_admission.check_wip_budget(tier, runtime_file=path, unit_id=unit_id, enclosing_unit=parent)
-        waiting = _unfinished(root, state, unit)
-        if waiting or not budget.admitted:
-            unit["runtime_status"] = "dormant"
-            unit["loop_state"]["active_loop"] = False
-        else:
-            unit["loop_state"]["cas_version"] = 0
-        state["flow_units"].append(unit)
-        issues = validate_native_loop_payload(state)
+    from change_triage import _require_intake_row
+    gov = runtime_path(root).parent
+    if not intake:
+        _require_intake_row(gov, task, None)
+    elif "loop_intake" in intake:
+        from write_guard_records import _triage_write_structure_guard
+        _require_intake_row(gov, task, intake)
+        issues = _triage_write_structure_guard(gov / "evidence-log.md", gov / "change-triage" / (task + ".json"),
+                                               record_id="TRIAGE-" + task)
         if issues:
             raise ValueError("; ".join(issues))
-        if dry_run:
-            return unit
-        loop_paro_engine._atomic_replace_bytes(path, loop_paro_engine._serialize(state))
-        if unit["runtime_status"] == "dormant":
-            return unit
-        event = loop_event_log.build_event(unit_id, "phase_enter", cas_version=0, from_version=None,
-                                          actor="intake", to_phase="plan", tier=tier, gate_id=gate)
+        original = intake["loop_intake"]
+        if (not isinstance(original, dict) or original.get("unit_id") != task
+                or set(original) - {"unit_id", "goal", "acceptance", "tier", "gate", "parent", "dependencies"}
+                or not isinstance(original.get("goal"), str) or not isinstance(original.get("acceptance"), str)
+                or not isinstance(original.get("tier"), str)
+                or original.get("gate") is not None and not isinstance(original["gate"], str)
+                or original.get("parent") is not None and not isinstance(original["parent"], str)
+                or not isinstance(original.get("dependencies", []), list)
+                or not all(isinstance(dep, str) for dep in original.get("dependencies", []))):
+            raise ValueError(f"invalid original intake declaration for {task}")
+        identity = _start_identity(task, None, original.get("tier"), original.get("gate"))
+        expected, _ = _prepare_start(root, state, intake, **{**original, **identity})
+        if expected != unit:
+            raise ValueError(f"unit {task} differs from its original intake contract")
+    return unit, candidate
+
+
+def _prepare_start(root, state, intake, *, unit_id, task, tier, gate, requested_gate, goal, acceptance, parent=None,
+                   dependencies=(), release_version=None, release_reviewer=None, after=None, check_command=None,
+                   expect_output=None, delivery_goal=None, delivery_contract_sha256=None, intent=None,
+                   from_learning=None, criteria=None, scope=(), product_goal=None, authority=None,
+                   scope_artifact=None, adopt_legacy=None, intent_source=None, explain_replay=False):
+    """Return the unit and optional replacement runtime. Leave the source snapshot intact."""
+    previous = _unit(state, after) if after else {}
+    continuing_child = previous.get("parent_unit_id") and not from_learning
+    if continuing_child:
+        from loop_alignment import continue_child
+        parent, scope, scope_artifact, gate, acceptance, check_command, expect_output = continue_child(
+            previous, parent=parent, scope=scope, candidate=scope_artifact, tier=tier, gate=requested_gate,
+            acceptance=acceptance or intake.get("acceptance"), command=check_command, expected=expect_output)
+    enclosing = _unit(state, parent) if parent else {}
+    if after:
+        if previous["runtime_status"] != "completed":
+            raise ValueError("the previous iteration must have completed with evidence")
+        dependencies = [*dependencies, after]
+    if from_learning is not None:
+        from loop_learning import opportunity
+        selected = opportunity(root, previous, from_learning)
+        if ((goal is not None and goal != selected["action"]) or
+                (acceptance is not None and acceptance != selected["validation"])):
+            raise ValueError("goal and acceptance must match the selected opportunity")
+        if intake.get("acceptance") and intake["acceptance"] != selected["validation"]:
+            raise ValueError(f"opportunity validation differs from the registered acceptance for {task}")
+        goal, acceptance = selected["action"], selected["validation"]
+    else:
+        goal = goal or previous.get("goal")
+        acceptance = acceptance or intake.get("acceptance") or previous.get("acceptance")
+    if not isinstance(goal, str) or not goal.strip() or not isinstance(acceptance, str) or not acceptance.strip():
+        raise _LoopDiagnostic("command_refused", "incomplete_contract",
+                            "a goal and verifiable acceptance condition are required",
+                            f'按 `cause` 补全契约后重试：loop start --unit {unit_id} --tier {tier} '
+                            '--goal "<目标>" --acceptance "<可验证条件>"')
+    if release_version and (tier != "middle" or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", release_version)):
+        raise ValueError("release certification requires a middle unit and X.Y.Z version")
+    if release_reviewer and not release_version:
+        raise ValueError("a release reviewer requires a versioned release unit")
+    if release_version:
+        release_reviewer = release_reviewer or "Release Reviewer"
+    if check_command is not None or expect_output is not None:
+        if (tier != "inner" or gate != "G6" or not isinstance(check_command, list) or not check_command
+                or not all(isinstance(a, str) and a for a in check_command)
+                or not isinstance(expect_output, str) or not expect_output.strip()):
+            raise ValueError("command acceptance requires inner/G6, a JSON argument array and expected output")
+    delivery_hash = None
+    if delivery_goal:
+        from delivery_acceptance import contract_for_goal
+        if delivery_goal != task or gate != "G9" or release_version:
+            raise ValueError("goal acceptance requires its own G9 delivery unit")
+        delivery_hash = contract_for_goal(Path(root), delivery_goal)["contract_sha256"]
+    if delivery_contract_sha256 and delivery_hash != delivery_contract_sha256:
+        raise ValueError("the original goal contract changed during intake")
+    definition = {
+        "flow_unit_id": unit_id, "goal": goal, "acceptance": acceptance,
+        "parent_unit_id": parent, "task_id": task,
+        "dependencies": list(dict.fromkeys(dependencies)),
+        "release_version": release_version, "release_reviewer": release_reviewer, "previous_unit_id": after,
+        "acceptance_command": check_command, "expected_output": expect_output,
+        "delivery_goal": delivery_goal, "delivery_contract_sha256": delivery_hash,
+    }
+    if after:
+        definition["previous_evidence_ref"] = previous["gate_history"][-1]["evidence_ref"]
+    if continuing_child:
+        definition["continues_scope"] = after
+    if from_learning is not None:
+        definition["source_learning"] = from_learning
+    context = _intake_intent(task, intake, intent, delivery_goal, goal, enclosing, previous)
+    from loop_alignment import declaration
+    if product_goal and (tier != "middle" or (delivery_goal and product_goal != delivery_goal)):
+        raise ValueError("a product contract requires its own middle delivery or release")
+    if criteria and not (product_goal or delivery_goal):
+        product_goal = unit_id
+        if tier != "middle":
+            raise ValueError("a multi-criterion product requires a middle delivery")
+    existing_unit = next((u for u in state["flow_units"] if u["flow_unit_id"] == unit_id), {})
+    if previous and not parent and not from_learning and previous.get("product_goal"):
+        following = next((u["flow_unit_id"] for u in state["flow_units"]
+                          if u.get("continues_contract") == after and u["flow_unit_id"] != unit_id), None)
+        if following:
+            raise ValueError(f"{after} already continues in {following}; resume that product unit")
+        owner = loop_revalidation.owner_for(state, previous)
+        frozen = owner["root_contract"]
+        if (tier != "middle" or product_goal not in (None, previous["product_goal"])
+                or criteria not in (None, loop_revalidation.current_criteria(owner))
+                or acceptance != previous["acceptance"] or intent not in (None, frozen["intent"])
+                or authority not in (None, frozen.get("authority")) or scope or scope_artifact):
+            raise ValueError("continue the frozen product contract or explicitly start a separately authorized goal")
+        definition.update(continues_contract=after, product_goal=previous["product_goal"],
+                          product_contract_sha256=previous["product_contract_sha256"])
+    elif (not existing_unit or any(k in existing_unit for k in ("root_contract", "criterion_scope"))
+            or criteria is not None or scope or product_goal or authority or scope_artifact or adopt_legacy or intent_source):
+        definition.update(declaration(root, definition, context, intake, criteria, scope, enclosing,
+                          {u["flow_unit_id"]: u for u in state["flow_units"]}, product_goal or delivery_goal, authority, scope_artifact))
+    if adopt_legacy or intent_source:
+        from loop_alignment import adopt
+        adopt(root, definition, _unit(state, adopt_legacy), intent, intent_source)
+    for existing in state["flow_units"]:
+        if existing["flow_unit_id"].casefold() == unit_id.casefold():
+            if (any(existing.get(k) != v for k, v in definition.items())
+                    or existing.get("source_learning") != from_learning
+                    or (("intent" in existing or intent is not None) and existing.get("intent") != context)
+                    or existing.get("entry_gate") != gate or existing.get("entry_tier") != tier):
+                raise _LoopDiagnostic(
+                    "unit_already_exists", "different_contract",
+                    f"unit {unit_id} already exists with a different contract",
+                    _existing_contract_remedy(state, existing))
+            if after:
+                _unfinished(root, state, existing)
+            if explain_replay:
+                unit_name = existing["flow_unit_id"]
+                return dict(existing, note="unit_already_exists",
+                            remedy=f"Continue with loop status --unit {unit_name} --json and follow "
+                                   f"next_action (loop step when indicated). "
+                                   + _existing_contract_remedy(state, existing)), None
+            return existing, None
+    if context:
+        definition["intent"] = context
+    if parent:
+        _assert_open(enclosing)
+        ranks = {"outer": 2, "middle": 1, "inner": 0}
+        parent_tier = enclosing["loop_state"]["active_loop_tier"]
+        if (tier != parent_tier and
+                (tier == "setup" or parent_tier == "setup" or ranks[tier] > ranks[parent_tier])):
+            raise ValueError(f"{tier} cannot be nested in {parent_tier}")
+    if gate == "G1" and (parent or any(u["entry_gate"] == "G1" for u in state["flow_units"])):
+        raise ValueError("G1 is the one-time initiation decision")
+    for dependency in definition["dependencies"]:
+        _unit(state, dependency)
+    unit = loop_engine.activate_loop_state({
+        **definition, "entry_gate": gate, "entry_tier": tier,
+        "blockers": [], "runtime_status": "active",
+        "gate_state": {"gate_id": gate, "status": "pending", "last_result": None, "evidence_refs": []},
+    }, tier)
+    if unit["loop_state"]["fuse"]["tripped"]:
+        raise ValueError(f"missing {tier} loop policy")
+    if _unfinished(root, state, unit):
+        unit["runtime_status"] = "dormant"
+        unit["loop_state"]["active_loop"] = False
+    else:
+        unit["loop_state"]["cas_version"] = 0
+    candidate = {**state, "flow_units": [*state["flow_units"], unit]}
+    issues = validate_native_loop_payload(candidate)
+    if issues:
+        raise ValueError("; ".join(issues))
+    return unit, candidate
+
+
+def _commit_start_locked(path, candidate, unit):
+    """Publish a new registration while the caller holds the runtime and CAS locks."""
+    loop_paro_engine._atomic_replace_bytes(path, loop_paro_engine._serialize(candidate))
+    if unit["runtime_status"] != "dormant":
+        event = loop_event_log.build_event(
+            unit["flow_unit_id"], "phase_enter", cas_version=0, from_version=None, actor="intake",
+            to_phase="plan", tier=unit["entry_tier"], gate_id=unit["entry_gate"])
         loop_event_log.append_event(event, log_path=path.with_name("loop-event-log.jsonl"))
-        return unit
 
 
 def release_issues(root, unit_id, version):
@@ -583,7 +696,7 @@ def _run(root, args):
     if args.action == "gate":
         return gate_review(root, args.unit, args.gate, args.review)
     from governance_readers import loop_state
-    report = loop_state(root)
+    report = loop_state(root, include_wip=True)
     if args.unit:
         for unit in report["units"]:
             if unit["flow_unit_id"] == args.unit:
@@ -594,20 +707,113 @@ def _run(root, args):
     return report
 
 
+def _continue_recheck(path, unit, phase, reopening):
+    """Pin the second CAS to the activation and report both commits on a partial failure."""
+    from cli_diagnostics import Refusal
+
+    unit_id = unit["flow_unit_id"]
+    try:
+        transition = loop_paro_engine.apply_transition(unit_id, phase, runtime_file=path, event_log=True,
+                                                       actor="executor", side_effects=_open_work_guard(unit, action="reopened"))
+    except (OSError, ValueError, RecursionError) as exc:
+        detail = {"unit": unit_id, "state_committed": None, "new_cas_version": None,
+                  "recovery": "Re-read the unit CAS and its phase events before continuing."}
+        if reopening:
+            detail["reopening"] = reopening
+        raise Refusal("command_refused", str(exc), details=detail) from exc
+    if transition.success and not transition.diagnostics:
+        return transition.unit
+    detail = dict(transition.diagnostics or {"unit": unit_id, "state_committed": False,
+                                             "from_cas_version": transition.from_cas_version,
+                                             "new_cas_version": None, "events": []})
+    if reopening:
+        detail["reopening"] = reopening
+    message = "historical step committed with a runtime or event write error" if transition.success else transition.reason
+    raise Refusal("command_refused", message, details=detail)
+
+
+def _open_work_guard(unit, *, action="expected"):
+    unit_id = unit["flow_unit_id"]
+    version = unit["loop_state"]["cas_version"]
+
+    def require_version(candidate, event):
+        # The engine has applied the new phase but has not bumped the source CAS yet.
+        # It compares that source again under the commit lock before any runtime write.
+        _assert_open(candidate)
+        observed = candidate["loop_state"]["cas_version"]
+        if observed != version:
+            raise ValueError(f"CAS conflict: {action} {unit_id} at {version}, observed {observed}")
+        return candidate
+
+    return require_version
+
+
+def _step_recovery(detail):
+    committed = detail["state_committed"]
+    if committed is True:
+        return detail["recovery"]
+    if committed is False:
+        if any(event["event_type"] == "wip_deny" for event in detail["events"]):
+            return ("Wait for a slot to be released, then make a new step attempt. Check the original "
+                    "event ID in the log and preserve any gap in the denial history.")
+        return "Resolve the reported write error, then retry the original step."
+    return ("Read the unit phase in .governance/flow-unit-runtime.json and compare its current CAS with the "
+            "original and candidate CAS before deciding whether to retry. Preserve both runtime and log if still unknown.")
+
+
+def _start_dormant_step(path, state, unit, phase):
+    """Admit a previously unstarted unit and perform its first step in one CAS."""
+    root = path.parent.parent
+    _require_dependencies(root, state, unit)
+    if unit["gate_state"]["status"] == "passed":
+        raise ValueError(f"{unit['flow_unit_id']} is dormant, gate passed")
+    if phase not in ("act", "observe", "reflect"):
+        raise ValueError("step requires act, observe or reflect")
+    legal, reason = loop_paro_engine.validate_transition(loop_paro_engine.PLAN, phase)
+    if not legal:
+        raise ValueError(reason)
+
+    def check(current, actual):
+        if loop_paro_engine._json_value_text(actual) != loop_paro_engine._json_value_text(unit):
+            raise ValueError("work unit changed before its first step; repeat the check")
+        _require_dependencies(root, current, actual)
+        return {}
+
+    return loop_paro_engine.apply_transition(unit["flow_unit_id"], phase, runtime_file=path,
+                                             event_log=True, actor="executor", first_work_check=check)
+
+
 def step(root, unit_id, phase):
     path = runtime_path(root)
     with loop_event_log._cross_process_lock(path):
         state = _payload(path)
-        unit = _admit(path, _unit(state, unit_id))
-        _assert_open(unit)
-        if waiting := _unfinished(root, state, unit):
-            raise ValueError(f"unresolved dependencies: {', '.join(waiting)}")
-        if unit["loop_state"]["agent_phase"] == phase:
-            return unit
-        if phase not in ("act", "observe", "reflect"):
-            raise ValueError("step requires act, observe or reflect")
-        transition = loop_paro_engine.apply_transition(unit_id, phase, runtime_file=path,
-                                                       event_log=True, actor="executor")
+        initial = _unit(state, unit_id)
+        reopening = {} if _pending_recheck(initial) else None
+        if (initial["runtime_status"] == "dormant" and reopening is None
+                and "cas_version" not in initial["loop_state"]):
+            transition = _start_dormant_step(path, state, initial, phase)
+        else:
+            unit = _admit(path, initial, reopening=reopening)
+            _assert_open(unit)
+            # Historical activation checked the actual dependencies under its CAS lock.
+            if reopening is None:
+                _require_dependencies(root, state, unit)
+            if unit["loop_state"]["agent_phase"] == phase:
+                return unit
+            if phase not in ("act", "observe", "reflect"):
+                if reopening:
+                    from cli_diagnostics import Refusal
+                    raise Refusal("command_refused", "step requires act, observe or reflect", details={"reopening": reopening})
+                raise ValueError("step requires act, observe or reflect")
+            if reopening is not None:
+                return _continue_recheck(path, unit, phase, reopening)
+            transition = loop_paro_engine.apply_transition(unit_id, phase, runtime_file=path,
+                                                           event_log=True, actor="executor")
+        if transition.diagnostics:
+            from cli_diagnostics import Refusal
+            message = "step committed with a runtime or event write error" if transition.success else transition.reason
+            raise Refusal("command_refused", message, remedy=_step_recovery(transition.diagnostics),
+                          details=transition.diagnostics)
         if not transition.success:
             raise ValueError(transition.reason)
         return transition.unit
@@ -753,7 +959,7 @@ def _binding_refusal(state, task, unit_id, gate, allowed_gates, candidates):
     return refusal("unit_scope_mismatch", cause, remedy, open_units)
 
 
-def review_binding(root, task, unit_id=None, gate=None, *, allowed_gates=None):
+def review_binding(root, task, unit_id=None, gate=None, *, allowed_gates=None, prepare_only=False):
     """Select a real unit and capture its iteration before recording a review."""
     state = _payload(runtime_path(root))
     candidates = _open_binding_candidates(
@@ -761,9 +967,12 @@ def review_binding(root, task, unit_id=None, gate=None, *, allowed_gates=None):
     if len(candidates) != 1:
         raise _binding_refusal(state, task, unit_id, gate, allowed_gates, candidates)
     path = runtime_path(root)
-    with loop_event_log._cross_process_lock(path):
-        unit = _admit(path, _unit(_payload(path), candidates[0]["flow_unit_id"]))
-    _assert_open(unit)
+    unit = _unit(state, candidates[0]["flow_unit_id"])
+    if not prepare_only:
+        with loop_event_log._cross_process_lock(path):
+            unit = _admit(path, _unit(_payload(path), unit["flow_unit_id"]))
+    if not prepare_only or unit["runtime_status"] != "dormant":
+        _assert_open(unit)
     binding = {"unit": unit["flow_unit_id"], "gate": unit["gate_state"]["gate_id"],
             "iteration": unit["loop_state"]["loop_count"], "attempt": len(unit.get("gate_history", []))}
     if binding["gate"] == "G9" and unit.get("release_version"):
@@ -778,49 +987,68 @@ def review_binding(root, task, unit_id=None, gate=None, *, allowed_gates=None):
 
 
 def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None, review_objects=None,
-                    published_scan=None):
+                    published_scan=None, expected_delta_base=None):
     """Match the machine record to its committed review transaction and pinned report."""
-    from authority_ledger import LedgerWriter
+    from checks.loop_receipts import checked_review_ledger, formal_review
     from review_record import verify_review_trust
-    match = REVIEW_ID.fullmatch(review_id)
-    if not match:
+    if not REVIEW_ID.fullmatch(review_id):
         raise ValueError("expected a recorded review id")
-    task, rnd, slug = match.groups()
-    if task != unit["task_id"]:
-        raise ValueError("review does not belong to the requested task")
-    name = f"review-{task}-R{rnd}" + (f"-{slug.lower()}" if slug else "") + ".md"
-    evidence_dir = runtime_path(root).parent
-    review = evidence_dir / name
-    text = review.read_text(encoding="utf-8")
-    fields = dict(re.findall(r"^- ([a-z_0-9]+): (.+)$", text, re.MULTILINE))
-    verdict = re.search(r"^\*\*审查结论\*\*: \*\*([A-Z_]+)\*\*$", text, re.MULTILINE)
-    writer = ledger if ledger is not None else LedgerWriter(evidence_dir)
-    if not writer.integrity["ok"]:
-        raise ValueError("review ledger integrity failure")
-    receipts = [r for r in writer.state["reviews"] if r.get("review_id") == review_id]
-    if len(receipts) != 1 or not verdict:
+    writer = ledger if ledger is not None else checked_review_ledger(root)
+    name, text, receipt = formal_review(root, unit, gate, review_id, ledger=writer, scan=published_scan)
+    review = runtime_path(root).parent / name
+    task, rnd = receipt["task_id"], receipt["round"]
+    field_lines = re.findall(r"^- ([a-z_0-9]+): (.+)$", text, re.MULTILINE)
+    fields = dict(field_lines)
+    for key in ("unit", "gate", "task", "round", "report", "report_sha256", "snapshot_commit", "snapshot_worktree",
+                "snapshot_tree", "reviewer", "iteration", "attempt", "date", "scope", "outcome_check",
+                "release_reviewer", "release_version"):
+        if sum(name == key for name, value in field_lines) > 1:
+            raise ValueError(f"duplicate review receipt field {key}")
+    verdicts = re.findall(r"^\*\*审查结论\*\*: \*\*([A-Z_]+)\*\*$", text, re.MULTILINE)
+    if len(verdicts) != 1:
         raise ValueError("expected one machine-recorded ledger review and verdict")
-    receipt = receipts[0]
     binding = receipt.get("loop_binding", {})
     expected = {"unit": unit["flow_unit_id"], "gate": gate, "task": task, "round": f"R{rnd}",
                 "report": receipt["report_path"], "report_sha256": receipt["report_sha256"],
                 "snapshot_commit": receipt["commit"], "snapshot_worktree": receipt["worktree"],
                 "reviewer": receipt["reviewer"], "iteration": str(binding.get("iteration")),
-                "attempt": str(binding.get("attempt"))}
+                "attempt": str(binding.get("attempt")), "scope": receipt["scope"]}
     if (any(fields.get(k) != v for k, v in expected.items()) or
             binding.get("unit") != unit["flow_unit_id"] or binding.get("gate") != gate or
-            receipt["verdict"] != verdict.group(1) or receipt["task_id"] != task):
+            receipt["verdict"] != verdicts[0] or receipt["task_id"] != task):
         raise _LoopDiagnostic(
             "loop_binding", "review_receipt_mismatch",
             "review scope, evidence or verdict disagrees with its ledger transaction",
             f"Run loop status --unit {unit['flow_unit_id']} --json and check the recorded review's unit, "
             "gate, report and verdict. Use the receipt registered for that unit and gate.")
+    if expected_delta_base is not None:
+        from review_record import _require_original_delta_base
+        _require_original_delta_base(root, [value for key, value in field_lines if key == "delta_base"],
+                                     expected_delta_base)
+    if receipt["verdict"] == "APPROVED_WITH_NOTES":
+        from checks.review_domain import _blocker_evidence_provably_zero, _parse_unresolved_blockers_fields
+        facts = _parse_unresolved_blockers_fields(text.splitlines())
+        if not ((facts["status"] == "valid" and facts["value"] == 0) or _blocker_evidence_provably_zero(facts)):
+            raise ValueError("review receipt lacks its unambiguous zero-blocker declaration")
+    if "outcome_check" in binding or "outcome_check" in fields:
+        from ast import literal_eval
+        try:
+            recorded_outcome = literal_eval(fields.get("outcome_check", ""))
+        except (ValueError, SyntaxError, RecursionError) as exc:
+            raise ValueError("invalid review outcome binding") from exc
+        if loop_paro_engine._json_value_text(recorded_outcome) != loop_paro_engine._json_value_text(binding.get("outcome_check")):
+            raise ValueError("review outcome binding disagrees with its original transaction")
+    if binding.get("release_reviewer") and binding["release_reviewer"] != receipt["reviewer"]:
+        raise ValueError("review identity differs from the designated release reviewer")
+    if any(fields.get(key) != binding.get(key) for key in ("release_reviewer", "release_version")):
+        raise ValueError("release binding disagrees with the original receipt")
     if fields.get("snapshot_tree") != receipt.get("tree"):
         raise ValueError("review tree differs from its ledger transaction")
-    expected_pins = {(b["path"], b["hash"]) for b in receipt.get("bindings", [])}
-    actual_pins = set(re.findall(r"^- snapshot_bind: (.+)=([^=\s]+)$", text, re.MULTILINE))
-    if actual_pins != expected_pins:
-        raise ValueError("review snapshot file bindings disagree with ledger")
+    for field, value in (("snapshot_bind", "hash"), ("snapshot_mode", "mode")):
+        expected_pins = sorted((b["path"], b[value]) for b in receipt.get("bindings", []) if b.get(value))
+        actual_pins = sorted(re.findall(r"^- " + field + r": (.+)=([^=\s]+)$", text, re.MULTILINE))
+        if actual_pins != expected_pins:
+            raise ValueError("review snapshot file bindings disagree with ledger")
     if published and published_scan is not None:
         review_objects = published_scan.objects_for(root, writer)
     if published and review_objects is not None:
@@ -832,67 +1060,167 @@ def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None
     return name, binding, receipt
 
 
-def gate_review(root, unit_id, gate, review_id):
-    """Consume a verified, scoped review once, including after a retry or restart."""
+def _validate_review_inputs(root, state, unit, gate, binding, verdict, bindings):
+    """The same eligibility and candidate proof is required before registration and consumption."""
+    if (unit.get("delivery_goal") and gate == "G9") or unit.get("acceptance_command"):
+        raise ValueError("this unit requires its declared acceptance evidence")
+    result = verdict
+    if result in ("APPROVED", "APPROVED_WITH_NOTES"):
+        if waiting := _unfinished(root, state, unit, children=loop_engine.gate_requires_children(gate)):
+            raise ValueError(f"unresolved child work or dependency: {', '.join(waiting)}")
+        if gate in ("G6", "G7", "G9", "G11") and (not unit.get("product_goal") or gate == "G9"):
+            product = loop_revalidation.product_result(root, unit) if gate == "G9" and unit.get("product_goal") else None
+            if product and not product["pass"]:
+                raise ValueError("product acceptance requires repair: " + ", ".join(product["issues"]))
+            proof = loop_revalidation.snapshot(root, unit, loop_revalidation.owner_for(state, unit), product=product)
+            if proof != binding.get("outcome_check"):
+                raise ValueError("the reviewed scope, candidate or current receipt changed; obtain a new review")
+            if proof and not product:
+                pins = {pin["path"] for pin in bindings if pin.get("hash") != "unavailable"}
+                required_pins = set(proof["candidates"])
+                if pin := proof.get("scoped_artifact"):
+                    required_pins.add(pin["path"])
+                if not required_pins <= pins:
+                    raise ValueError("bind the reviewed candidate using review-record --bind-file")
+    elif result not in ("NEEDS_CHANGE", "BLOCKED"):
+        raise ValueError(f"{result} does not certify a gate decision")
+
+
+def start_review_work(root, task, binding, verdict, pins, confirm_review):
     path = runtime_path(root)
-    with loop_event_log._cross_process_lock(path):
-        state = _payload(path)
-        unit = _unit(state, unit_id)
-        name, binding, receipt = _review_receipt(root, unit, gate, review_id)
-        history = unit.get("gate_history", [])
-        for entry in history:
-            if entry["evidence_ref"] == name:
-                return {"wired": True, "replayed": True, "review": review_id, "unit": unit_id,
-                        "gate": gate, "decision": entry["decision"], "reason": entry.get("reason"),
-                        "gate_status": unit["gate_state"]["status"]}
-        _assert_open(unit)
-        if (gate != unit["gate_state"]["gate_id"] or binding.get("attempt") != len(history) or
-                binding.get("iteration") != unit["loop_state"]["loop_count"]):
-            raise _LoopDiagnostic(
-                "loop_gate_pending", "gate_iteration_mismatch", "review belongs to another gate or iteration",
-                f"Run loop status --unit {unit_id} --json to check the current gate and iteration. "
-                "Use a review registered for the current attempt; run review-record after the new review.")
-        if (unit.get("delivery_goal") and gate == "G9") or unit.get("acceptance_command"):
-            raise ValueError("this unit requires its declared acceptance evidence")
-        result = receipt["verdict"]
-        if result in ("APPROVED", "APPROVED_WITH_NOTES"):
-            if waiting := _unfinished(root, state, unit, children=loop_engine.gate_requires_children(gate)):
-                raise ValueError(f"unresolved child work or dependency: {', '.join(waiting)}")
-            if gate in ("G6", "G7", "G9", "G11") and (not unit.get("product_goal") or gate == "G9"):
-                product = loop_revalidation.product_result(root, unit) if gate == "G9" and unit.get("product_goal") else None
-                if product and not product["pass"]:
-                    raise ValueError("product acceptance requires repair: " + ", ".join(product["issues"]))
-                proof = loop_revalidation.snapshot(root, unit, loop_revalidation.owner_for(state, unit), product=product)
-                if proof != binding.get("outcome_check"):
-                    raise ValueError("the reviewed scope, candidate or current receipt changed; obtain a new review")
-                if proof and not product:
-                    pins = {pin["path"] for pin in receipt.get("bindings", []) if pin.get("hash") != "unavailable"}
-                    required_pins = set(proof["candidates"])
-                    if pin := proof.get("scoped_artifact"):
-                        required_pins.add(pin["path"])
-                    if not required_pins <= pins:
-                        raise ValueError("bind the reviewed candidate using review-record --bind-file")
-        elif result not in ("NEEDS_CHANGE", "BLOCKED"):
-            raise ValueError(f"{result} does not certify a gate decision")
-        return _apply_receipt(path, unit, result, name, receipt["reviewer"])
+    state = _payload(path)
+    unit = _unit(state, binding["unit"])
+    def validate(current, actual):
+        if (actual["task_id"] != task or actual["gate_state"]["gate_id"] != binding["gate"]
+                or actual["loop_state"]["loop_count"] != binding["iteration"]
+                or len(actual.get("gate_history", [])) != binding["attempt"]):
+            raise ValueError("the review no longer matches the selected gate or attempt")
+        _require_dependencies(root, current, actual)
+        confirm_review()
+        _validate_review_inputs(root, current, actual, binding["gate"], binding, verdict, pins)
+        return binding
+    actual, _, _ = _start_acceptance(path, state, unit, "review_record", validate)
+    return actual
 
 
-def _apply_receipt(path, unit, result, name, actor):
+def gate_review(root, unit_id, gate, review_id):
+    """Consume a verified review in the same runtime transaction as any other gate."""
+    with loop_event_log._cross_process_lock(runtime_path(root)):
+        return _gate_review_locked(root, unit_id, gate, review_id)
+
+
+def _gate_review_locked(root, unit_id, gate, review_id):
+    path = runtime_path(root)
+    state = _payload(path)
+    unit = _unit(state, unit_id)
+    name, binding, receipt = _review_receipt(root, unit, gate, review_id)
+    history = unit.get("gate_history", [])
+    for index, entry in enumerate(history):
+        if entry["evidence_ref"] == name:
+            if (entry["gate"] != gate or entry["iteration"] != binding.get("iteration")
+                    or index != binding.get("attempt") or entry["result"] != receipt["verdict"]
+                    or entry["actor"] != receipt["reviewer"]):
+                raise ValueError("review conflicts with the consumed gate attempt")
+            return {"wired": True, "replayed": True, "review": review_id, "unit": unit_id,
+                    "gate": gate, "decision": entry["decision"], "reason": entry.get("reason"),
+                    "gate_status": unit["gate_state"]["status"]}
+    if (gate != unit["gate_state"]["gate_id"] or binding.get("attempt") != len(history) or
+            binding.get("iteration") != unit["loop_state"]["loop_count"]):
+        from cli_diagnostics import Refusal
+        attempt = binding["attempt"]
+        competing = history[attempt].get("evidence_ref") if type(attempt) is int and 0 <= attempt < len(history) else None
+        raise Refusal("loop_gate_pending", "review belongs to another gate or iteration",
+                      remedy=f"Run loop status --unit {unit_id} --json to check the current gate and iteration. "
+                             "Use a review registered for the current attempt; run review-record after the new review.",
+                      details={"cause_key": "gate_iteration_mismatch", "review_id": review_id, "unit": unit_id, "gate": gate, "attempt": attempt,
+                               "current_attempt": len(history), "cas_version": unit["loop_state"]["cas_version"],
+                               "consumed_by": competing})
+    _assert_open(unit)
+    _validate_review_inputs(root, state, unit, gate, binding, receipt["verdict"], receipt.get("bindings", []))
+    return _apply_receipt(path, unit, receipt["verdict"], name, receipt["reviewer"], acceptance=True)
+
+
+def _apply_receipt(path, unit, result, name, actor, *, acceptance=False):
     unit_id = unit["flow_unit_id"]
     gate = unit["gate_state"]["gate_id"]
     phases = ("plan", "act", "observe", "reflect")
     phase = unit["loop_state"]["agent_phase"]
     for next_phase in phases[phases.index(phase) + 1:]:
         transition = loop_paro_engine.apply_transition(
-            unit_id, next_phase, {"evidence_ref": name}, runtime_file=path, event_log=True, actor=actor)
-        if not transition.success:
+            unit_id, next_phase, {"evidence_ref": name}, runtime_file=path, event_log=True, actor=actor,
+            side_effects=_open_work_guard(unit) if acceptance else None)
+        if acceptance:
+            _require_acceptance_transition(transition)
+        elif not transition.success:
             raise ValueError(transition.reason)
+        unit = transition.unit
     outcome = process_gate_result(unit_id, gate, result, actor=actor, evidence_ref=name,
-                                  runtime_file=path, event_log=True, verified_native_review=True)
-    if not outcome.success:
+                                  runtime_file=path, event_log=True, verified_native_review=True,
+                                  collect_diagnostics=acceptance,
+                                  expected_cas_version=unit["loop_state"]["cas_version"] if acceptance else None)
+    if acceptance:
+        _require_acceptance_transition(outcome)
+    elif not outcome.success:
         raise ValueError(outcome.reason)
     return {"wired": True, "unit": unit_id, "gate": gate, "decision": outcome.decision,
             "status": outcome.status, "reason": outcome.reason, "loop_count": outcome.new_loop_count}
+
+
+def _commit_reopening(path, state, source, candidate, *, actor, evidence, payload=None, reopening=None):
+    """Commit under the caller's CAS lock; a composite caller may validate here and supply its receipt mapping."""
+    from cli_diagnostics import Refusal
+
+    unit_id = source["flow_unit_id"]
+    previous = source["loop_state"]["cas_version"]
+    tier = source["loop_state"]["active_loop_tier"]
+    if callable(reopening):
+        # A composite acceptance validates eligibility here and collects its confirmed receipt.
+        reopening = reopening(state, source)
+    budget = loop_admission.evaluate_wip_budget(state, tier, unit_id=unit_id, actor=actor)
+    if budget.event is None:
+        raise ValueError(budget.reason)
+    sink, log = loop_paro_engine._resolve_event_log_sink(True, None, path)
+    if not budget.admitted:
+        receipt = loop_paro_engine._append_with_receipt(sink, log, budget.event)
+        detail = loop_paro_engine._transition_diagnostics(unit_id, previous, False, [receipt])
+        if detail:
+            raise Refusal("command_refused", budget.reason, details=detail)
+        raise ValueError(budget.reason)
+
+    phase = loop_event_log.build_event(unit_id, "phase_enter", cas_version=previous + 1, from_version=previous,
+                                       actor=actor, to_phase="plan", evidence_ref=evidence, payload=payload)
+    intended = loop_paro_engine._updated_runtime_bytes(state, candidate)
+    write_error = None
+    try:
+        loop_paro_engine._atomic_replace_bytes(path, intended)
+    except OSError as exc:
+        write_error = f"{type(exc).__name__}: {exc}"
+        as_json = loop_paro_engine._json_value_text
+        committed = None
+        readback_error = None
+        try:
+            observed = as_json(loop_paro_engine._readback_unit(path, unit_id))
+            if observed == as_json(_unit(json.loads(intended), unit_id)):
+                committed = True
+            elif observed == as_json(source):
+                committed = False
+        except (OSError, ValueError, RecursionError) as read_error:
+            readback_error = f"{type(read_error).__name__}: {read_error}"
+        if committed is not True:
+            detail = loop_paro_engine._transition_diagnostics(unit_id, previous, committed, [], write_error)
+            if readback_error:
+                detail["readback_error"] = readback_error
+            raise Refusal("command_refused", write_error, details=detail) from exc
+
+    receipts = [loop_paro_engine._append_with_receipt(sink, log, event) for event in (budget.event, phase)]
+    detail = loop_paro_engine._transition_diagnostics(unit_id, previous, True, receipts, write_error)
+    if detail:
+        # Interrupt a compound step before it can conceal a partial audit or move past a missing phase.
+        raise Refusal("command_refused", "reopening committed with a runtime or event write error", details=detail)
+    if reopening is not None:
+        reopening.update(unit=unit_id, state_committed=True, from_cas_version=previous,
+                         new_cas_version=previous + 1, events=receipts)
+    return candidate
 
 
 def resume(root, unit_id, evidence, actor):
@@ -912,20 +1240,18 @@ def resume(root, unit_id, evidence, actor):
             if prior == resolution and unit["runtime_status"] == "active":
                 return unit
             raise ValueError("only a blocked unit can resume from a resolution")
-        admission = loop_admission.check_admission(unit_id, runtime_file=path)
-        if not admission.admitted:
-            raise ValueError(admission.reason)
-        loop = unit["loop_state"]
+        completed = {u["flow_unit_id"] for u in state["flow_units"] if u["runtime_status"] == "completed"}
+        blocking = [dep for dep in unit["dependencies"] if dep not in completed]
+        if blocking:
+            raise ValueError(f"blocked by {len(blocking)} unpassed dependencies: {blocking}")
+        candidate = deepcopy(unit)
+        loop = candidate["loop_state"]
         version = loop["cas_version"]
         loop.update(active_loop=True, agent_phase="plan", cas_version=version + 1, loop_count=0)
         loop["fuse"]["tripped"] = False
-        unit.update(runtime_status="active", resolution=resolution)
-        unit["gate_state"]["status"] = "pending"
-        loop_paro_engine._atomic_replace_bytes(path, loop_paro_engine._serialize(state))
-        event = loop_event_log.build_event(unit_id, "phase_enter", cas_version=version + 1, from_version=version,
-                                          actor=actor, to_phase="plan", evidence_ref=evidence, payload=resolution)
-        loop_event_log.append_event(event, log_path=path.with_name("loop-event-log.jsonl"))
-        return unit
+        candidate.update(runtime_status="active", resolution=resolution)
+        candidate["gate_state"]["status"] = "pending"
+        return _commit_reopening(path, state, unit, candidate, actor=actor, evidence=evidence, payload=resolution)
 
 
 def _observation(path, unit, data):
@@ -938,91 +1264,196 @@ def _observation(path, unit, data):
     return name
 
 
+def _start_acceptance(path, state, unit, actor, inspect):
+    """Validate before any write, then verify the same request in its first-work commit."""
+    prepared = inspect(state, unit)
+    if prepared.get("replayed"):
+        return unit, prepared, None
+    receipt = {}
+
+    def check(current, actual):
+        if (loop_paro_engine._json_value_text(actual) != loop_paro_engine._json_value_text(unit)
+                or inspect(current, actual) != prepared):
+            raise ValueError("work or acceptance evidence changed before first work; repeat the check")
+        return receipt
+
+    if unit["runtime_status"] == "active" and unit["loop_state"]["cas_version"] > 0:
+        with loop_paro_engine._commit_lock(path):
+            current = _payload(path)
+            actual = _unit(current, unit["flow_unit_id"])
+            check(current, actual)
+        return actual, prepared, None
+    if _pending_recheck(unit):
+        active = _admit(path, unit, reopening=check)
+        if not receipt:
+            raise ValueError("another writer reopened the historical attempt; repeat the check")
+        return active, prepared, receipt
+    transition = loop_paro_engine.apply_transition(
+        unit["flow_unit_id"], "act", runtime_file=path, event_log=True, actor=actor, first_work_check=check)
+    _require_acceptance_transition(transition)
+    return transition.unit, prepared, receipt
+
+
+def _require_acceptance_transition(transition):
+    from cli_diagnostics import Refusal
+    if transition.diagnostics:
+        message = ("acceptance work committed with a runtime or event write error"
+                   if transition.success else transition.reason)
+        raise Refusal("command_refused", message, details=transition.diagnostics)
+    if not transition.success:
+        raise ValueError(transition.reason)
+
+
+@contextmanager
+def _after_acceptance_start(receipt):
+    """Preserve a confirmed start when a later operation reports failure."""
+    try:
+        yield
+    except (OSError, ValueError, RecursionError) as exc:
+        if not receipt:
+            raise
+        from cli_diagnostics import Refusal
+        if isinstance(exc, Refusal):
+            exc.details.setdefault("first_work", receipt)
+            raise
+        raise Refusal("command_refused", str(exc), details={"first_work": receipt}) from exc
+
+
+def _verify_inputs(root, state, unit):
+    if unit["runtime_status"] == "dormant":
+        _require_dependencies(root, state, unit)
+    else:
+        _assert_open(unit)
+    command = unit.get("acceptance_command")
+    if not command:
+        raise ValueError("this unit has no declared executable acceptance")
+    if waiting := _unfinished(root, state, unit, children=True):
+        raise ValueError(f"unresolved work: {', '.join(waiting)}")
+    return {"command": command, "expected_output": unit["expected_output"],
+            "gate": unit["gate_state"]["gate_id"], "attempt": len(unit.get("gate_history", [])),
+            "proof": loop_revalidation.snapshot(root, unit, loop_revalidation.owner_for(state, unit))}
+
+
 def verify_command(root, unit_id):
     from checks.loop_receipts import command_observation_passes
 
     path = runtime_path(root)
+    actor = "acceptance-command"
+    if not path.exists():
+        _unit(_payload(path), unit_id)
     with loop_event_log._cross_process_lock(path):
         state = _payload(path)
-        unit = _admit(path, _unit(state, unit_id))
-        _assert_open(unit)
-        command = unit.get("acceptance_command")
-        if not command:
-            raise ValueError("this unit has no declared executable acceptance")
-        if waiting := _unfinished(root, state, unit, children=True):
-            raise ValueError(f"unresolved work: {', '.join(waiting)}")
-        attempt = len(unit.get("gate_history", []))
-        proof = loop_revalidation.snapshot(root, unit, loop_revalidation.owner_for(state, unit))
-    # Execute outside the project transaction lock; independent units remain usable.
-    try:
-        run = subprocess.run(command, cwd=root, shell=False, capture_output=True, timeout=120)
-        observation = {"command": command, "returncode": run.returncode, "stderr": run.stderr.decode("utf-8", errors="replace")}
+        started, inputs, receipt = _start_acceptance(
+            path, state, _unit(state, unit_id), actor, lambda state, unit: _verify_inputs(root, state, unit))
+    # Independent units may run after this real admission while the external check executes.
+    command = inputs["command"]
+    with _after_acceptance_start(receipt):
         try:
-            observation["stdout"] = run.stdout.decode("utf-8")
-        except UnicodeDecodeError as exc:
-            observation["error"] = f"stdout is not valid UTF-8: {exc}"
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        observation = {"command": command, "error": str(exc)}
-    observation["expected_output"] = unit["expected_output"]
-    with loop_event_log._cross_process_lock(path):
-        state = _payload(path)
-        unit = _admit(path, _unit(state, unit_id))
+            run = subprocess.run(command, cwd=root, shell=False, capture_output=True, timeout=120)
+            observation = {"command": command, "returncode": run.returncode,
+                           "stderr": run.stderr.decode("utf-8", errors="replace")}
+            try:
+                observation["stdout"] = run.stdout.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                observation["error"] = f"stdout is not valid UTF-8: {exc}"
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            observation = {"command": command, "error": str(exc)}
+        observation["expected_output"] = inputs["expected_output"]
+        with loop_event_log._cross_process_lock(path):
+            with loop_paro_engine._commit_lock(path):
+                state = _payload(path)
+                unit = _unit(state, unit_id)
+                _assert_open(unit)
+                current = _verify_inputs(root, state, unit)
+                if inputs["proof"] != current["proof"]:
+                    raise ValueError("candidate or scope changed during acceptance; rerun the declared check")
+                if inputs != current or started["loop_state"]["cas_version"] != unit["loop_state"]["cas_version"]:
+                    raise ValueError("work changed during acceptance; repeat the check on the current attempt")
+                if inputs["proof"]:
+                    observation["outcome_check"] = inputs["proof"]
+                name = _observation(path, unit, observation)
+            result = "APPROVED" if command_observation_passes(observation) else "NEEDS_CHANGE"
+            return _apply_receipt(path, unit, result, name, actor, acceptance=True)
+
+
+def _delivery_inputs(root, state, unit, ordinary_only):
+    from checks.loop_receipts import verify_attempt
+    from delivery_acceptance import evaluate_delivery_acceptance
+    unit_id = unit["flow_unit_id"]
+    path = runtime_path(root)
+    history = unit.get("gate_history", [])
+    pending = unit["runtime_status"] == "dormant"
+    can_replay = any(row["actor"] == "delivery-acceptance" for row in history)
+    if pending and not can_replay:
+        _require_dependencies(root, state, unit)
+    gate = unit["gate_state"]["gate_id"]
+    if ordinary_only and unit.get("delivery_goal"):
+        raise ValueError("bound goals must use their authorized host acceptance action")
+    if not (unit.get("product_goal") or unit.get("delivery_goal")):
+        raise ValueError("unit is not bound to a delivery goal")
+    if gate not in ("G6", "G7", "G9"):
+        raise ValueError(f"{unit_id}: product is registered; complete the current {gate} review first. "
+                         f"Use loop status --unit {unit_id} --json to see the next action.")
+    result = (loop_revalidation.product_result(root, unit) if unit.get("product_goal") else
+              evaluate_delivery_acceptance(Path(root), goal_id=unit["delivery_goal"], required=True))
+    verdict = result.get("receipt_verdict")
+    if unit.get("release_version") and gate == "G9" and verdict == "PASS":
+        raise ValueError("a release requires its independent designated review")
+    if verdict not in ("PASS", "FAIL") or result.get("contract_sha256") != (
+            unit.get("product_contract_sha256") or unit.get("delivery_contract_sha256")):
+        raise ValueError("delivery acceptance: " + ", ".join(result["issues"] or ["goal contract changed"]))
+    if proof := loop_revalidation.snapshot(root, unit, loop_revalidation.owner_for(state, unit), product=result):
+        result["outcome_check"] = proof
+    for attempt, prior in reversed(list(enumerate(history))):
+        if prior["actor"] != "delivery-acceptance":
+            continue
+        verify_attempt(Path(root), unit, prior, attempt)
+        evidence = json.loads((path.parent / prior["evidence_ref"]).read_bytes())
+        if evidence["receipt_sha256"] == result["receipt_sha256"] and (
+            verdict == "FAIL" or unit["runtime_status"] == "completed"
+        ):
+            return {"unit": unit_id, "gate": prior["gate"], "decision": prior["decision"], "replayed": True}
+    if pending:
+        if can_replay:
+            _require_dependencies(root, state, unit)
+    else:
         _assert_open(unit)
-        if attempt != len(unit.get("gate_history", [])) or _unfinished(root, state, unit, children=True):
-            raise ValueError("work changed during acceptance; repeat the check on the current attempt")
-        if proof != loop_revalidation.snapshot(root, unit, loop_revalidation.owner_for(state, unit)):
-            raise ValueError("candidate or scope changed during acceptance; rerun the declared check")
-        if proof:
-            observation["outcome_check"] = proof
-        receipt = _observation(path, unit, observation)
-        result = "APPROVED" if command_observation_passes(observation) else "NEEDS_CHANGE"
-        return _apply_receipt(path, unit, result, receipt, "acceptance-command")
+    if verdict == "PASS" and (waiting := _unfinished(root, state, unit, children=True)):
+        raise ValueError(f"unresolved work: {', '.join(waiting)}")
+    return result
 
 
 def accept_delivery(root, unit_id, *, ordinary_only=False):
     """Apply witnessed product acceptance and route failures back to the responsible loop."""
-    from checks.loop_receipts import verify_attempt
-    from delivery_acceptance import evaluate_delivery_acceptance
     path = runtime_path(root)
+    actor = "delivery-acceptance"
+    if not path.exists():
+        _unit(_payload(path), unit_id)
+    first_work = None
     with loop_event_log._cross_process_lock(path):
         while True:
-            state = _payload(path)
-            unit = _admit(path, _unit(state, unit_id))
-            gate = unit["gate_state"]["gate_id"]
-            if ordinary_only and unit.get("delivery_goal"):
-                raise ValueError("bound goals must use their authorized host acceptance action")
-            if not (unit.get("product_goal") or unit.get("delivery_goal")):
-                raise ValueError("unit is not bound to a delivery goal")
-            if gate not in ("G6", "G7", "G9"):
-                raise ValueError(f"{unit_id}: product is registered; complete the current {gate} review first. "
-                                 f"Use loop status --unit {unit_id} --json to see the next action.")
-            result = (loop_revalidation.product_result(root, unit) if unit.get("product_goal") else
-                      evaluate_delivery_acceptance(Path(root), goal_id=unit["delivery_goal"], required=True))
-            verdict = result.get("receipt_verdict")
-            if unit.get("release_version") and gate == "G9" and verdict == "PASS":
-                raise ValueError("a release requires its independent designated review")
-            if verdict not in ("PASS", "FAIL") or result.get("contract_sha256") != (
-                    unit.get("product_contract_sha256") or unit.get("delivery_contract_sha256")):
-                raise ValueError("delivery acceptance: " + ", ".join(result["issues"] or ["goal contract changed"]))
-            if proof := loop_revalidation.snapshot(root, unit, loop_revalidation.owner_for(state, unit), product=result):
-                result["outcome_check"] = proof
-            history = unit.get("gate_history", [])
-            for attempt, prior in reversed(list(enumerate(history))):
-                if prior["actor"] != "delivery-acceptance":
-                    continue
-                verify_attempt(Path(root), unit, prior, attempt)
-                evidence = json.loads((path.parent / prior["evidence_ref"]).read_bytes())
-                if evidence["receipt_sha256"] == result["receipt_sha256"] and (
-                    verdict == "FAIL" or unit["runtime_status"] == "completed"
-                ):
-                    return {"unit": unit_id, "gate": prior["gate"], "decision": prior["decision"], "replayed": True}
-            _assert_open(unit)
-            if verdict == "PASS" and (waiting := _unfinished(root, state, unit, children=True)):
-                raise ValueError(f"unresolved work: {', '.join(waiting)}")
-            receipt = _observation(path, unit, result)
-            outcome = _apply_receipt(path, unit, "APPROVED" if verdict == "PASS" else "NEEDS_CHANGE",
-                                     receipt, "delivery-acceptance")
-            if outcome["decision"] != "advance":
-                return outcome
-            # A verified repair returns to its saved gate. Check the independent
-            # product bytes and evidence again in that gate's own scope.
+            with _after_acceptance_start(first_work):
+                state = _payload(path)
+                unit, result, receipt = _start_acceptance(
+                    path, state, _unit(state, unit_id), actor,
+                    lambda state, unit: _delivery_inputs(root, state, unit, ordinary_only))
+                if result.get("replayed"):
+                    return result
+            first_work = first_work or receipt
+            with _after_acceptance_start(first_work):
+                with loop_paro_engine._commit_lock(path):
+                    state = _payload(path)
+                    current = _unit(state, unit_id)
+                    fresh = _delivery_inputs(root, state, current, ordinary_only)
+                    if fresh.get("replayed"):
+                        return fresh
+                    _assert_open(current)
+                    if (unit["loop_state"]["cas_version"] != current["loop_state"]["cas_version"]
+                            or fresh != result):
+                        raise ValueError("work or delivery evidence changed before observation; repeat the check")
+                    name = _observation(path, current, fresh)
+                verdict = "APPROVED" if result["receipt_verdict"] == "PASS" else "NEEDS_CHANGE"
+                outcome = _apply_receipt(path, unit, verdict, name, actor, acceptance=True)
+                if outcome["decision"] != "advance":
+                    return outcome
+                # Revalidate the actual repair gate and product bytes on the next pass.

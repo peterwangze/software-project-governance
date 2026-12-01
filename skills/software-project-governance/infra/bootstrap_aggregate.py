@@ -508,7 +508,7 @@ class _Builder:
             raise _BudgetExhausted()
 
 
-def _build_payload(host_root, envelope, budget_ms, profile, started, *, include_session_closure=True):
+def _build_payload(host_root, envelope, budget_ms, profile, started, *, include_session_closure=True, include_wip=False):
     caps = PROFILE_CAPS[profile]
     payload = {
         "schema": REPORT_SCHEMA,
@@ -529,7 +529,7 @@ def _build_payload(host_root, envelope, budget_ms, profile, started, *, include_
     try:
         from governance_readers import loop_state, project_name
         builder.check_budget("loops")
-        loops = loop_state(host_root, latest_learning_only=True)
+        loops = loop_state(host_root, latest_learning_only=True, include_wip=include_wip)
         payload["loops"] = loops
         has_open_units = any(unit["runtime_status"] != "completed" for unit in loops["units"])
         builder.check_budget("project")
@@ -1102,9 +1102,10 @@ def cmd_governance_bootstrap(args):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         sys.exit(1)
 
+    status_fast_path = getattr(args, "_status_fast_path", False)
     payload = _build_payload(Path(envelope["host_project_root"]), envelope,
                              budget_ms, profile, started,
-                             include_session_closure=not getattr(args, "_status_fast_path", False))
+                             include_session_closure=not status_fast_path, include_wip=status_fast_path)
     payload = _enforce_projection_budget(payload)
 
     if getattr(args, "format", "json") == "json":

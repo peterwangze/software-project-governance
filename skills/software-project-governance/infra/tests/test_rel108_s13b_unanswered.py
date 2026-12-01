@@ -49,7 +49,7 @@ class UnansweredProtocolTests(unittest.TestCase):
             (3, ("不能带 `--gate`", "不用 `loop resume`")),
             (4, ("取新的一轮次号（已有回执里 R{n} 的最大值加 1）并带 `--unit <ID>`", "不与停放回执同一轮次")),
             (5, ("直接读 plan-tracker `## 项目配置` 的那一行", "C9「热路径单源」的明示例外")),
-            (6, ("同样算未取得回答，计时从该次调用起算",)),
+            (6, ("同样算未取得回答，但不等时限",)),
         ):
             with self.subTest(parking_rule=index + 1):
                 for phrase in phrases:

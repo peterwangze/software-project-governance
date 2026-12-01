@@ -38,7 +38,7 @@ Claude 选 `CLAUDE.md`，Codex 和读取 AGENTS 指引的宿主选 `AGENTS.md`�
 
 复用同次启动、同一项目的结果。首次运行时把 `<plugin_home>` 换成本次宿主技能清单中主技能 `software-project-governance` 的 `SKILL.md` 所在绝对目录；仅给插件包根时取其 `skills/software-project-governance` 子目录。确认技能名和脚本存在，从用户项目根运行 `python "<plugin_home>/infra/verify_workflow.py" governance-bootstrap --format json`。须成功退出、JSON 有效且 `resolve.resolved_root_ok == true`，否则 MUST STOP 并显示诊断。 仅当旧 CLI 明报未知子命令才用 `resolve_entry.py --json` 定位安装根。根或运行记录无效时停止并显示诊断。 从 `loops` 找到本次目标、单元及父单元、层级、轮次、最新裁决和证据。无单元时从用户的第一项交付登记工作；数据损坏或目标有歧义时保留原件并报告。
 
-always-on 显示本次目标、工作单元、循环层、轮次及尚需的验收或裁决；on-demand 按用户请求展开；silent-track 仅在阻塞、权限边界或风险到期时打断。 从 `project` 读取权限模式。已授权的日常执行沿同一单元继续。关键方向、范围、用户可见行为、风险接受及发布决策使用 AskUserQuestion。既有事务全部收尾或被阻断时按行为协议 M5.8 做下一步导航。`health.state="deferred"` 显示「待检查」；会话摘要用 `check-governance --summary-only --scope quick`，实质推进前按主技能执行 full 深检。
+always-on 显示本次目标、工作单元、循环层、轮次及尚需的验收或裁决；on-demand 按用户请求展开；silent-track 仅在阻塞、权限边界或风险到期时打断。 从 `project` 读取权限模式。已授权的日常执行沿同一单元继续。要什么、哪些结果不可反悔、愿不愿担风险、给不给授权四类事项使用 AskUserQuestion，每问带推荐与得失（要您提供事实的开放题除外），提问单先过 question-batch check。既有事务全部收尾或被阻断时按行为协议 M5.8 做下一步导航。`health.state="deferred"` 显示「待检查」；会话摘要用 `check-governance --summary-only --scope quick`，实质推进前按主技能执行 full 深检。
 
 ### 干活前检查
 
@@ -95,7 +95,7 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 
 ## 提问规则（强制）
 
-已授权的可逆执行沿当前单元推进。范围、用户可见行为、发布、风险接受或外部权限发生变化时使用 AskUserQuestion。
+已授权的可逆执行沿当前单元推进。要什么、哪些结果不可反悔、愿不愿担风险、给不给授权四类事项使用 AskUserQuestion，每问带推荐与得失（要您提供事实的开放题除外），提问单先过 question-batch check。
 
 ## 收工前检查（session 结束前）
 
@@ -136,7 +136,7 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 
 ### SELF-CHECK
 
-核对本轮对象、证据和可执行动作。待用户的关键决策使用 AskUserQuestion。既有事务全部收尾或被阻断时按行为协议 M5.8 做下一步导航。`GOVERNANCE_LEGACY_BEHAVIOR=1` 仅调整性能。always-on 显示本次目标、工作单元、循环层、轮次及尚需的验收或裁决；on-demand 按用户请求展开；silent-track 仅在阻塞、权限边界或风险到期时打断。
+核对本轮对象、证据和可执行动作。待用户的关键决策使用 AskUserQuestion。只问要什么、哪些结果不可反悔、愿不愿担风险、给不给授权四类，每问带推荐与得失（要您提供事实的开放题除外），提问单先过 question-batch check。既有事务全部收尾或被阻断时按行为协议 M5.8 做下一步导航。`GOVERNANCE_LEGACY_BEHAVIOR=1` 仅调整性能。always-on 显示本次目标、工作单元、循环层、轮次及尚需的验收或裁决；on-demand 按用户请求展开；silent-track 仅在阻塞、权限边界或风险到期时打断。
 
 ### 治理状态快速入口
 

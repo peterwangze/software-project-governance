@@ -342,11 +342,11 @@ Reviewer 复审 MUST：
 - 原（既有）：BLOCKED → 升级给 Coordinator
 - 新增：NEEDS_CHANGE 经 ≥3 轮复审未收敛 → 视同 BLOCKED，升级给 Coordinator（对应 M7.4 step 4.6 C3 熔断）
 
-### escalation 上下文区分（两种 4 选项）
+### escalation 上下文区分（两种触发源）
 
 Coordinator 通过 AskUserQuestion 处理 escalation 时，MUST 根据触发源区分选项集：
 
-- **复审熔断 escalation**（round>3 NEEDS_CHANGE/BLOCKED）：(1) 用户介入裁决 (2) 拆分任务降低复杂度 (3) 接受降级（degraded evidence，明确不计审查通过）(4) 撤回该任务
+- **复审熔断 escalation**（round>3 NEEDS_CHANGE/BLOCKED）：题面以行为协议 M7.4 第 4.6 步的两问为准，不再另列选项
 - **Agent 丢失 escalation**（degraded 超限/spawn 失败）：(1) 修复宿主能力 (2) 接受永久降级 (3) 放弃任务 (4) 重试一次
 
 ### 证据字段约定
@@ -367,7 +367,7 @@ round 完全由 evidence-log 中已存在 R{n} 的最大值派生，无内存状
 | Agent 产出不满足 Gate | Coordinator 退回给 Agent 修复，附带具体差距 |
 | Agent 需要澄清 | Agent 向 Coordinator 提问（不直接问用户），Coordinator 向用户确认后回答 |
 | Agent 产出有跨 Agent 矛盾 | Coordinator 验证一致性——发现矛盾则回退给两个 Agent 协调 |
-| Agent 丢失/超时 | Coordinator **MUST** 先检查 `agent-locks.json` 中是否仍有该 task 的活跃锁 → 检查 `git diff` 是否有该 Agent 的新产出 → 根据结果决定：锁已释放且有产出 → 收集产出不重新 dispatch；锁未释放但 git diff 有新产出 → 等待锁释放或超时后收集；锁未释放且无产出 → 等待 TTL 过期后强制释放锁并重新 dispatch；不确定 → MUST 通过 AskUserQuestion 向用户报告检查结果并提供选项 (1) 继续等待 (2) 强制重新 dispatch (3) 取消任务 |
+| Agent 丢失/超时 | Coordinator **MUST** 先检查 `agent-locks.json` 中是否仍有该 task 的活跃锁 → 检查 `git diff` 是否有该 Agent 的新产出 → 根据结果决定：锁已释放且有产出 → 收集产出不重新 dispatch；锁未释放但 git diff 有新产出 → 等待锁释放或超时后收集；锁未释放且无产出 → 等待 TTL 过期后强制释放锁并重新 dispatch；不确定 → MUST 先在进度简报里披露检查结果（锁在不在、有没有新产出），等锁释放或租约过期后按上面三支重判一次，租约未过期时不自行强制重新 dispatch；只有要取消任务时才按 M5.3「提问单」问用户（要什么类，不答等到答复） |
 
 ## 治理写回
 

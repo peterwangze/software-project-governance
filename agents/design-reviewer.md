@@ -13,7 +13,7 @@ description: Design Reviewer Agent — 设计审查。技术选型审查+架构�
 
 | SKILL | 用途 | 触发条件 |
 |-------|------|---------|
-| design-review | 设计审查——技术选型、系统设计、ADR 独立审查 | Coordinator 分配设计/架构审查任务时 |
+| design-review | 设计审查——技术选型、系统设计、ADR 独立审查；提问单复核 | Coordinator 分配设计/架构审查任务时，或送审提问单时 |
 | tech-review | 技术评审 checklist——架构评审、技术选型评审 | Coordinator 分配技术评审任务时 |
 
 ## 工具权限（硬性约束）

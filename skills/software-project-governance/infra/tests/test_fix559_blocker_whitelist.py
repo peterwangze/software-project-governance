@@ -538,7 +538,9 @@ def _review_repository(root):
 
 
 def _reread_record_round(date_line, report_body):
-    """Minimal record + report pair for ``_record`` (T ``run``, R9 use)."""
+    """Resolve a historical receipt and re-read the report under its recorded date."""
+    from review_identity import ReviewIdentities
+
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         gov = root / ".governance"
@@ -558,16 +560,24 @@ def _reread_record_round(date_line, report_body):
             "", "**审查结论**: **APPROVED_WITH_NOTES**", "",
             "unresolved_blockers=0", "",
         ]
-        (gov / "review-ARCH-140-R0.md").write_text(
-            "\n".join(lines), encoding="utf-8")
-        event = {
-            "task_id": "ARCH-140", "round": 0,
+        filename, review_id = rr._record_names("ARCH-140", 0)
+        (gov / filename).write_text("\n".join(lines), encoding="utf-8")
+        payload = {
+            "review_id": review_id, "task_id": "ARCH-140", "round": 0,
             "reviewer": "Code Reviewer",
             "report_path": ".governance/report.md",
             "report_sha256": digest, "commit": "0" * 40,
             "verdict": "APPROVED_WITH_NOTES",
         }
-        return _record(root, "ARCH-140", "REVIEW-ARCH-140-R0", event)
+        # The formal row still carries its date when the machine file has lost its own.
+        row, _ = rr._evidence_row(
+            payload["task_id"], payload["round"], payload["verdict"], payload["reviewer"],
+            payload["report_path"], filename, date_line or rd.BLOCKER_WHITELIST_EFFECTIVE_DATE.isoformat(),
+            review_id=review_id, pins=rr._evidence_pins(digest, payload["commit"]))
+        (gov / "evidence-log.md").write_text(row, encoding="utf-8")
+        events = [{"kind": "review_recorded", "actor": "review_record", "payload": payload}]
+        resolved = ReviewIdentities(root, events).resolve(review_id, task=payload["task_id"])
+        return _record(root, review_id, resolved)
 
 
 class BlockedWhitelistRegistrationMessageTests(unittest.TestCase):
@@ -729,12 +739,15 @@ class BlockedWhitelistTransitionTests(unittest.TestCase):
 
         early = (rd.BLOCKER_WHITELIST_EFFECTIVE_DATE
                  - timedelta(days=1)).isoformat()
-        run(early)  # pre-whitelist record: the re-read keeps today's judgment
-        for date_line in (rd.BLOCKER_WHITELIST_EFFECTIVE_DATE.isoformat(),
-                          None):
-            with self.assertRaisesRegex(
+        origin, _, _ = run(early)
+        self.assertEqual(origin["conclusion"], "APPROVED_WITH_NOTES")
+        effective = rd.BLOCKER_WHITELIST_EFFECTIVE_DATE
+        for day in (effective, effective + timedelta(days=1)):
+            with self.subTest(day=day), self.assertRaisesRegex(
                     ValueError, "report contradicts its recorded verdict"):
-                run(date_line)
+                run(day.isoformat())
+        with self.assertRaisesRegex(ValueError, "missing or ambiguous date"):
+            run(None)
 
     _R9_WINDOW_REPORTS = (
         # CR1-01 family 1: a line that is only the key, plus a bare zero.

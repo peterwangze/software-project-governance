@@ -24,7 +24,7 @@ class ProgressBriefTests(unittest.TestCase):
         body = protocol._unfenced(protocol._find_section(self.lines, "M5.7 ", 3))
         paragraphs = [line for line in body if line.startswith("**")]
         self.assertEqual([line.split("**")[1].split("（")[0] for line in paragraphs],
-                         ["触发", "内容", "与 M7.4 第 6 步的先后", "之后"])
+                         ["触发", "内容", "与 M7.4 第 6 步、M5.8 的先后", "之后"])
         trigger, contents, order, after = paragraphs
         for requirement in ("用户询问进度、全貌或现状", "会话恢复", "任务收口（进入 M7.4 第 6 步时）",
                             "MUST 先给进度简报", "不含问号、不含选项", "MUST NOT 把进度包装成决策问题"):
@@ -35,7 +35,8 @@ class ProgressBriefTests(unittest.TestCase):
         inquiry, closure = order.split("任务自然收口")
         for requirement in ("简报在前", "用户主动询问进度时，只给简报", "写进第四行", "不发起 AskUserQuestion"):
             self.assertIn(requirement, inquiry)
-        for requirement in ("按第 6 步呈现候选并提问", "只有转入另一项未获授权的工作才呈现候选",
+        for requirement in ("到了静止点，同一条简报加一个下一步推荐即导航简报", "按 M5.8 确认或继续",
+                            "没到静止点，只写第 6 步 a 的机器快照",
                             "6c 不变", "提问无应答按 M5.6 处置"):
             self.assertIn(requirement, closure)
         self.assertIn("状态查询是只读动作", after)
@@ -46,9 +47,12 @@ class ProgressBriefTests(unittest.TestCase):
         brief = protocol._find_section(self.lines, "M5.7 ", 3)
         trigger = protocol._unique_line(brief, "**触发**")
         completion = protocol._unfenced(protocol._find_section(self.lines, "M7.4 任务完成协议", 3))
-        opening = protocol._unique_line(completion, "6. **回父目标或选择新工作**")
+        opening = protocol._unique_line(completion, "6. **回父目标；静止点导航**")
         analysis = protocol._unique_line(completion, "- **a. 依赖分析")
-        self.assertIn("只有打算从已收口目标转入另一项未获授权的工作时", opening)
+        self.assertIn("静止点未到的收口只写 6a 的机器快照，不交互", opening)
+        navigation = protocol._find_section(self.lines, "下一步导航（静止点交互）", 3)
+        permission = protocol._unique_line(navigation, "需要新授权的候选")
+        self.assertIn("任何模式下都不得默认执行", permission)
         labels = [line.strip() for line in completion]
         continuation = completion[labels.index(opening) + 1:labels.index(analysis)]
         matches = [line for line in continuation if line.strip() == trigger]

@@ -14,7 +14,7 @@
 
 ### C2
 
-2. **完成必推荐的适用条件（M7.4 step 6）**：当前目标完成后如要开启未授权的新目标，先用 `task-priority-analysis`（fail-closed）核实依赖，保留证据快照。用三要素推荐卡说明服务目标、解决问题、方案要点及依赖理由，再通过 AskUserQuestion 取得授权。已授权子项直接回父目标，原目标悉数完成时交付结果。
+2. **完成必推荐与下一步导航（M7.4 step 6、M5.8）**：每次任务收口先用 `task-priority-analysis --evidence-task`（fail-closed）核实依赖并留机器快照。向用户呈现下一步只在静止点（本 session 的既有事务全部收尾或被阻断）：推进与演进两类候选，加本 session 继续或先收工换 session 的建议；default-confirm 下通过 AskUserQuestion 确认下一步，maximum-autonomy 下有真选择才问；用三要素推荐卡说明服务目标、解决问题、方案要点及依赖理由。已授权子项直接回父目标，原目标悉数完成时交付结果。
 
 <a id="c3"></a>
 

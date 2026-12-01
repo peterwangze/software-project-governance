@@ -106,7 +106,29 @@ def _formal_rows(root):
     return rows
 
 
-def _obligation_proof(ledger, event):
+def _awaiting_user_mode(record, text):
+    marked = "awaiting_user" in record
+    if marked and (record["awaiting_user"] is not True or record["verdict"] != "BLOCKED"):
+        raise ValueError("invalid awaiting_user mode in the original review transaction")
+    if text is not None:
+        # Use the complete, unique verdict line required by loop_workflow._review_receipt.
+        verdicts = list(re.finditer(r"^\*\*审查结论\*\*: \*\*[A-Z_]+\*\*$", text, re.MULTILINE))
+        if len(verdicts) != 1:
+            raise ValueError("expected one machine-recorded ledger review and verdict")
+        lines = text[:verdicts[0].start()].splitlines()
+        fields = [i for i, line in enumerate(lines) if re.match(
+            r"^[ \t]*[-*+][ \t]*awaiting_user(?=[ \t:=：]|$)", line, re.IGNORECASE)]
+        if fields:
+            pos = fields[0]
+            if (len(fields) != 1 or lines[pos] != "- awaiting_user: true" or pos == 0
+                    or lines[pos - 1] != f"- scope: {record['scope']}"):
+                raise ValueError("invalid awaiting_user field in the machine review receipt")
+        if marked != bool(fields):
+            raise ValueError("awaiting_user differs between the machine receipt and its original transaction")
+    return marked
+
+
+def _obligation_proof(ledger, event, *, awaiting_user):
     from authority_ledger import fold_state, obligation_key
     from review_record import _OBLIGATION_DISCHARGING_RESULTS
 
@@ -119,7 +141,7 @@ def _obligation_proof(ledger, event):
     prior = fold_state(ledger.events[:event["seq"] - 1])["open_recheck_obligations"]
     expected = [("review_recorded", record)]
     existing = next((obligation_key(item) for item in prior if item.get("gate_scope") == scope), None)
-    if existing and record["verdict"] in _OBLIGATION_DISCHARGING_RESULTS:
+    if not awaiting_user and existing and record["verdict"] in _OBLIGATION_DISCHARGING_RESULTS:
         expected.append(("recheck_obligation_cleared", {"obligation_id": existing, "task_id": task,
                          "round": rnd, "cleared_by": rid, "verdict": record["verdict"]}))
     obligation = None
@@ -192,7 +214,8 @@ def formal_review(root, unit, gate, review_id, *, ledger=None, scan=None):
             rows = _formal_rows(root).get(review_id, [])
         if len(rows) != 1:
             raise ValueError(f"expected one formal evidence row, found {len(rows)}: {[r['file'] for r in rows]}")
-        obligation = _obligation_proof(ledger, event)
+        awaiting_user = _awaiting_user_mode(record, text)
+        obligation = _obligation_proof(ledger, event, awaiting_user=awaiting_user)
         if text is not None:
             dates = re.findall(r"^- date: ([^\r\n]+)$", text, re.MULTILINE)
             if len(dates) != 1 or date.fromisoformat(dates[0]).isoformat() != dates[0]:

@@ -878,7 +878,7 @@ def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed)
 def _review_file_text(task_id, round_n, result, reviewer, report_path,
                       date_str, wiring_note, force_note=None,
                       scope="full", delta_base=None, trust_fields=None,
-                      abort_reason=None):
+                      abort_reason=None, awaiting_user=False):
     """Machine-written review record markdown (Check 30 file-scan parseable).
 
     ``force_note`` (FIX-289⑤) is the backup filename when this write is a
@@ -904,6 +904,8 @@ def _review_file_text(task_id, round_n, result, reviewer, report_path,
         "- wiring: {0}".format(wiring_note),
         "- scope: {0}".format(scope),
     ]
+    if awaiting_user:
+        lines.append("- awaiting_user: true")
     if delta_base:
         lines.append("- delta_base: {0}".format(delta_base))
     if trust_fields:
@@ -975,7 +977,7 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
                                result_norm, review_id, reviewer,
                                report_path, report_sha256, binding,
                                scope_norm, review_file_name, today, gate_id,
-                               native_binding=None, observed_loop=None):
+                               native_binding=None, observed_loop=None, awaiting_user=False):
     """FEAT-094 steps 3+4 — the ATOMIC ledger core of the review
     transaction: the ``review_recorded`` event and the recheck-obligation
     lifecycle events land in ONE ``transact`` batch (validation atomicity,
@@ -1021,18 +1023,20 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
         review_payload["tree"] = binding["tree"]
     if native_binding:
         review_payload["loop_binding"] = native_binding
+    if awaiting_user:
+        review_payload["awaiting_user"] = True
     batch = [("review_recorded", review_payload)]
     obligations = []
-    if result_norm in _OBLIGATION_DISCHARGING_RESULTS \
-            and this_key in open_keys:
-        batch.append(("recheck_obligation_cleared", {
-            "obligation_id": this_key,
-            "task_id": task_id,
-            "round": round_n,
-            "cleared_by": review_id,
-            "verdict": result_norm,
-        }))
-        obligations.append({"id": this_key, "state": "cleared",
+    if result_norm in _OBLIGATION_DISCHARGING_RESULTS and this_key in open_keys:
+        if not awaiting_user:
+            batch.append(("recheck_obligation_cleared", {
+                "obligation_id": this_key,
+                "task_id": task_id,
+                "round": round_n,
+                "cleared_by": review_id,
+                "verdict": result_norm,
+            }))
+        obligations.append({"id": this_key, "state": "kept_open" if awaiting_user else "cleared",
                             "by": review_id})
     if result_norm == "NEEDS_CHANGE":
         if next_key in open_keys:
@@ -1131,7 +1135,8 @@ def _review_summary_artifacts(report, record, review_id, wiring):
 
 
 def _existing_gate_review(root, units, events, review_id, task, rnd, reviewer, result, report_path,
-                          unit_id, gate_id, scope, record_only, ledger, bind_files, bind_tree, delta_base):
+                          unit_id, gate_id, scope, record_only, ledger, bind_files, bind_tree, delta_base,
+                          awaiting_user):
     from loop_workflow import _review_receipt
     txns = [e.get("transaction_id") for e in events]
     try:
@@ -1142,8 +1147,10 @@ def _existing_gate_review(root, units, events, review_id, task, rnd, reviewer, r
         unit = next((u for u in units if u["flow_unit_id"] == binding["unit"]), None)
         if unit is None:
             raise ValueError(f"original unit {binding['unit']} is missing")
-        name, _, _ = _review_receipt(root, unit, binding["gate"], review_id, ledger=ledger,
-                                     expected_delta_base=delta_base)
+        name, _, receipt = _review_receipt(root, unit, binding["gate"], review_id, ledger=ledger,
+                                           expected_delta_base=delta_base)
+        if awaiting_user != (receipt.get("awaiting_user") is True):
+            raise ValueError("requested --awaiting-user mode differs from the original registration")
         face = _resolve_report_face(report_path, root)
         if (record_only or (task, rnd, reviewer, result, str(report_path), scope) !=
                 (original["task_id"], original["round"], original["reviewer"], original["verdict"],
@@ -1169,6 +1176,7 @@ def _existing_gate_review(root, units, events, review_id, task, rnd, reviewer, r
         return {"review_id": review_id, "review_file": str(record),
                 **_review_summary_artifacts(face[0], record, review_id, wiring),
                 "ledger": {"transaction_id": txns[0]}, "evidence_row_written": True,
+                **({"awaiting_user": True} if awaiting_user else {}),
                 "wiring": wiring,
                 "remedy": f"loop gate --unit {binding['unit']} --gate {binding['gate']} --review {review_id}"}
     except (ValueError, KeyError, TypeError, OSError) as exc:
@@ -1185,6 +1193,14 @@ def _serialize_native_review(writer):
     from contextlib import ExitStack
     @wraps(writer)
     def guarded(**kwargs):
+        awaiting_user = kwargs.get("awaiting_user", False)
+        if type(awaiting_user) is not bool:
+            return refused("awaiting_user must be a boolean")
+        if awaiting_user:
+            if str(kwargs.get("result") or "").strip().upper() != "BLOCKED":
+                return refused("--awaiting-user requires result BLOCKED")
+            if kwargs.get("record_only") and kwargs.get("gate_id"):
+                return writer(**kwargs, _preflight=True)
         root = kwargs.get("root")
         evidence = kwargs.get("evidence_dir") or (Path(root) / ".governance" if root else None)
         if evidence and (kwargs.get("require_loop") or (Path(evidence) / "flow-unit-runtime.json").is_file()):
@@ -1231,6 +1247,7 @@ def write_review_record(
     abort_reason=None,
     require_loop=False,
     record_only=False,
+    awaiting_user=False,
     _registration=None,
     _preflight=False,
 ):
@@ -1258,6 +1275,8 @@ def write_review_record(
             ``REVIEW-{task}-R{n}-{SLUG}``). A name that does not normalize
             to an ASCII slug fails closed.
         unit_id / gate_id: bind the observation to the current unit and its own gate.
+        awaiting_user: mark a BLOCKED registration as waiting for a user decision
+            and preserve the matching open recheck obligation.
         root: host project root for evidence storage and revision binding.
         evidence_dir: explicit governance directory; defaults to root/.governance.
         runtime_file: when supplied, it must point to the same host's runtime file.
@@ -1459,7 +1478,8 @@ def write_review_record(
                            code="loop_binding", cause_key="force_on_bound_existing_record", remedy=_NEW_ROUND_REMEDY)
         return _existing_gate_review(evidence_dir.parent, units, prior_events, review_id, task_id, round_n,
                                      reviewer, result_norm, report_path, unit_id, gate_id, scope_norm,
-                                     record_only, original_ledger, bind_files, bind_tree, delta_base)
+                                     record_only, original_ledger, bind_files, bind_tree, delta_base,
+                                     awaiting_user)
     if file_preexisted and not force:
         return refused(
             "review record already exists: {0} — refusing to overwrite "
@@ -1650,7 +1670,8 @@ def write_review_record(
             result_norm=result_norm, review_id=review_id, reviewer=reviewer,
             report_path=report_path, report_sha256=report_sha256,
             binding=binding, scope_norm=scope_norm, review_file_name=review_file.name,
-            today=today, gate_id=gate_id, native_binding=native_binding, observed_loop=observed_loop)
+            today=today, gate_id=gate_id, native_binding=native_binding, observed_loop=observed_loop,
+            awaiting_user=awaiting_user)
     except Refusal as exc:
         return refused_exc(exc)
     except Exception as exc:
@@ -1751,7 +1772,7 @@ def write_review_record(
         task_id, round_n, result_norm, reviewer, report_path, today, "pending",
         force_note=force_note, scope=scope_norm, delta_base=delta_base,
         trust_fields=trust_fields,
-        abort_reason=str(abort_reason) if abort_reason else None)
+        abort_reason=str(abort_reason) if abort_reason else None, awaiting_user=awaiting_user)
     try:
         review_file.write_text(review_text, encoding="utf-8")
     except OSError as exc:
@@ -1829,6 +1850,8 @@ def write_review_record(
         "ledger": ledger_face,
         "obligations": obligations,
     }
+    if awaiting_user:
+        summary["awaiting_user"] = True
     if delta_base is not None:
         summary["delta_base"] = str(delta_base)
     if result_norm == "NEEDS_CHANGE":
@@ -1888,7 +1911,7 @@ def cmd_review_record(args, *, host_root):
             abort_reason=getattr(args, "abort_reason", None),
             root=host_root,
             require_loop=True, record_only=record_only,
-            force=force,
+            awaiting_user=getattr(args, "awaiting_user", False), force=force,
         )
     from cli_diagnostics import with_command_remedy
     print(json.dumps(with_command_remedy("review-record", summary),

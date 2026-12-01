@@ -522,6 +522,60 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
         kwargs.update(overrides)
         return review_record.write_review_record(**kwargs)
 
+
+    def test_awaiting_user_invalid_inputs_do_not_create_a_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "report.md"
+            report.write_text("Waiting for a real decision.\n", encoding="utf-8")
+            for invalid in ("true", 1, 0, None):
+                with self.subTest(value=invalid):
+                    result = self._write(root=root, report_path=report, result="BLOCKED",
+                                         require_loop=True, awaiting_user=invalid)
+                    self.assertEqual(result["code"], "command_refused")
+                    self.assertIn("boolean", result["error"])
+                    self.assertEqual(list(root.iterdir()), [report])
+            result = self._write(root=root, report_path=report, result="APPROVED",
+                                 require_loop=True, awaiting_user=True)
+            self.assertEqual(result["code"], "command_refused")
+            self.assertIn("BLOCKED", result["error"])
+            self.assertEqual(list(root.iterdir()), [report])
+
+    def test_awaiting_user_observation_preserves_both_recheck_scopes(self):
+        from authority_ledger import LedgerWriter, obligation_key
+        from loop_workflow import start
+
+        gov = self.root / ".governance"
+        start(self.root, unit_id="FIX-236", tier="inner", goal="Review the artifact",
+              acceptance="Inspect the pinned revision")
+        bound = self._write(result="NEEDS_CHANGE", unit_id="FIX-236", bind_files=["subject.txt"])
+        unbound = self._write(result="NEEDS_CHANGE", reviewer="Observer", unit_id="FIX-236",
+                              record_only=True)
+        self.assertTrue(bound["wiring"]["wired"])
+        self.assertFalse(unbound["wiring"]["wired"])
+        task_key = unbound["obligations"][0]["id"]
+        gate_key = bound["obligations"][0]["id"]
+        runtime = gov / "flow-unit-runtime.json"
+        journal = gov / "loop-event-log.jsonl"
+        before = runtime.read_bytes(), journal.read_bytes()
+        parked = self._write(result="BLOCKED", round_n=1, reviewer="Coordinator",
+                             unit_id="FIX-236", record_only=True, awaiting_user=True)
+        self.assertFalse(parked["artifacts"]["gate_applied"])
+        self.assertIs(parked["awaiting_user"], True)
+        self.assertEqual(parked["obligations"],
+                         [{"id": task_key, "state": "kept_open", "by": parked["review_id"]}])
+        self.assertEqual((runtime.read_bytes(), journal.read_bytes()), before)
+        reread = LedgerWriter(gov)
+        self.assertEqual({obligation_key(item) for item in reread.state["open_recheck_obligations"]},
+                         {task_key, gate_key})
+        txn = [event for event in reread.events if event["transaction_id"] == parked["ledger"]["transaction_id"]]
+        self.assertEqual([event["kind"] for event in txn], ["review_recorded"])
+        record = txn[0]["payload"]
+        self.assertIs(record["awaiting_user"], True)
+        self.assertNotIn("loop_binding", record)
+        self.assertEqual(record["observed_loop"]["unit"], "FIX-236")
+        self.assertNotIn("awaiting_user", (gov / "evidence-log.md").read_text(encoding="utf-8"))
+
     def test_approved_writes_file_and_evidence_row(self):
         summary = self._write()
         self.assertFalse(summary.get("error"))

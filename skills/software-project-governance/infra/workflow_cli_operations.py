@@ -73,6 +73,8 @@ def register_task_review(subparsers):
     rr_p.add_argument("--reviewer", default=None,
                       help="Reviewer/agent name")
     rr_p.add_argument("--record-only", action="store_true", help="Archive an independent review without a gate decision")
+    rr_p.add_argument("--awaiting-user", action="store_true",
+                      help="With BLOCKED, wait for a user decision and keep the matching recheck obligation open")
     rr_p.add_argument("--force", action="store_true",
                       help="Overwrite an existing record, with the previous "
                            "record backed up beside it. A record that names a "

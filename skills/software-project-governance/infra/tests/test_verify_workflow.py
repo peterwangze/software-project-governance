@@ -23709,6 +23709,159 @@ class FEAT093AuthorityLedgerReworkR0Tests(unittest.TestCase):
         self.assertEqual(bad["source"], "plan-tracker")
 
 
+
+class AwaitingUserReviewCliTests(unittest.TestCase):
+    TASK = "FEAT-8970"
+
+    def cli(self, root, *args, status=0):
+        command = [sys.executable, "-B", "-X", "utf8", str(_INFRA_DIR / "verify_workflow.py"),
+                   "--project-root", str(root), *args]
+        run = subprocess.run(command, cwd=root, capture_output=True, encoding="utf-8", timeout=30)
+        self.assertEqual(run.returncode, status, run.stdout + run.stderr)
+        return json.loads(run.stdout)
+
+    def start(self, root):
+        self.cli(root, "loop", "start", "--unit", self.TASK, "--tier", "inner",
+                 "--goal", "Prepare a reviewed change", "--acceptance", "Observe the intended result")
+
+    def review_args(self, root, round_n, result, reviewer, *flags):
+        report = root / f"report-{round_n}-{reviewer}.md"
+        report.write_text(f"# Fixture\n\n**审查结论**: **{result}**\n", encoding="utf-8")
+        return ("review-record", "--task", self.TASK, "--unit", self.TASK,
+                "--round", str(round_n), "--result", result, "--reviewer", reviewer,
+                "--report", report.name, *flags)
+
+    def snapshot(self, root):
+        gov = root / ".governance"
+        return {path.relative_to(gov): path.read_bytes() for path in gov.rglob("*") if path.is_file()}
+
+    def test_awaiting_user_parks_and_only_next_review_clears_scoped_debt(self):
+        from authority_ledger import LedgerWriter, obligation_key
+
+        with _governance_temp_dir("s29-parking-") as path:
+            root = Path(path)
+            gov = root / ".governance"
+            self.start(root)
+            needs_change = self.cli(root, *self.review_args(root, 0, "NEEDS_CHANGE", "code-reviewer"))
+            key = needs_change["obligations"][0]["id"]
+            args = self.review_args(root, 0, "BLOCKED", "coordinator", "--gate", "G6")
+            parked = self.cli(root, *args, "--awaiting-user")
+            self.assertIs(parked["awaiting_user"], True)
+            self.assertEqual(parked["wiring"]["decision"], "escalate")
+            self.assertTrue(parked["artifacts"]["gate_applied"])
+            self.assertEqual(parked["ledger"]["events"], ["review_recorded"])
+            self.assertEqual(parked["obligations"],
+                             [{"id": key, "state": "kept_open", "by": parked["review_id"]}])
+            machine = Path(parked["review_file"])
+            self.assertIn("- scope: full\n- awaiting_user: true\n", machine.read_text(encoding="utf-8"))
+            before = self.snapshot(root)
+            replay = self.cli(root, *args, "--awaiting-user")
+            self.assertIs(replay["awaiting_user"], True)
+            self.assertEqual(replay["ledger"]["transaction_id"], parked["ledger"]["transaction_id"])
+            self.assertTrue(replay["wiring"]["replayed"])
+            self.assertIn("--awaiting-user", self.cli(root, *args, status=2)["error"])
+            self.assertEqual(self.snapshot(root), before)
+
+            (root / "decision.md").write_text("The decision owner selected the proposal.\n", encoding="utf-8")
+            self.cli(root, "loop", "resume", "--unit", self.TASK, "--evidence", "decision.md",
+                     "--actor", "coordinator")
+            after_resume = LedgerWriter(gov)
+            self.assertEqual([obligation_key(item) for item in after_resume.state["open_recheck_obligations"]], [key])
+            original = next(e for e in after_resume.events if e["transaction_id"] == parked["ledger"]["transaction_id"])
+            self.assertIs(original["payload"]["awaiting_user"], True)
+            approved = self.cli(root, *self.review_args(root, 1, "APPROVED", "code-reviewer"))
+            self.assertEqual(approved["obligations"],
+                             [{"id": key, "state": "cleared", "by": approved["review_id"]}])
+            self.assertNotIn("awaiting_user", approved)
+            self.assertEqual(LedgerWriter(gov).state["open_recheck_obligations"], [])
+            self.assertEqual(self.cli(root, "loop", "status", "--unit", self.TASK, "--json")["runtime_status"], "completed")
+            after_approval = self.snapshot(root)
+            self.assertIs(self.cli(root, *args, "--awaiting-user")["awaiting_user"], True)
+            self.assertEqual(self.snapshot(root), after_approval)
+
+    def test_awaiting_user_flag_and_source_disagreements_are_read_only(self):
+        with _governance_temp_dir("s29-modes-") as path:
+            root = Path(path)
+            self.start(root)
+            args = self.review_args(root, 0, "BLOCKED", "coordinator")
+            ordinary = self.cli(root, *args)
+            self.assertNotIn("awaiting_user", ordinary)
+            self.assertEqual(ordinary["obligations"], [])
+            before = self.snapshot(root)
+            self.assertIn("--awaiting-user", self.cli(root, *args, "--awaiting-user", status=2)["error"])
+            self.assertNotIn("awaiting_user", self.cli(root, *args))
+            self.assertEqual(self.snapshot(root), before)
+            machine = Path(ordinary["review_file"])
+            text = machine.read_text(encoding="utf-8")
+            machine.write_text(text.replace("- scope: full\n", "- scope: full\n- awaiting_user: true\n"),
+                               encoding="utf-8")
+            damaged = self.snapshot(root)
+            self.assertIn("awaiting_user", self.cli(root, *args, status=2)["error"])
+            self.assertEqual(self.snapshot(root), damaged)
+
+    def test_awaiting_user_rejects_invalid_reserved_metadata(self):
+        from authority_ledger import LedgerWriter, obligation_key
+        from review_record import write_review_record
+
+        for parked in (False, True):
+            with self.subTest(parked=parked), _governance_temp_dir("s29-metadata-") as path:
+                root = Path(path)
+                self.start(root)
+                seed = self.cli(root, *self.review_args(root, 0, "NEEDS_CHANGE", "code-reviewer"))
+                key = seed["obligations"][0]["id"]
+                report = root / "awaiting_user-review.md"
+                report.write_text("# Fixture\n\n**审查结论**: **BLOCKED**\n", encoding="utf-8")
+                with mock.patch("loop_workflow._gate_review_locked", side_effect=OSError("gate interrupted")):
+                    pending = write_review_record(
+                        task_id=self.TASK, round_n=0, result="BLOCKED", reviewer="coordinator",
+                        report_path=report.name, root=root, unit_id=self.TASK, gate_id="G6",
+                        require_loop=True, awaiting_user=parked)
+                self.assertEqual(pending["code"], "loop_gate_pending")
+                self.assertIn("the three original registration faces can be verified", pending["error"])
+                gov = root / ".governance"
+                machine = gov / "review-FEAT-8970-R0-coordinator.md"
+                original = machine.read_text(encoding="utf-8")
+                anchor = "- awaiting_user: true\n" if parked else "- scope: full\n"
+                malformed = "- awaiting_user false\n" if parked else "- awaiting_user true\n"
+                prefixed = ("**审查结论**: preceding prose is not the verdict\n"
+                            + ("- awaiting_user: false\n" if parked else "- awaiting_user: yes\n"))
+                duplicate_verdict = "**审查结论**: **BLOCKED**\n"
+                self.assertEqual(original.count(anchor), 1)
+                args = ("loop", "gate", "--unit", self.TASK, "--gate", "G6", "--review", pending["review_id"])
+                for insertion, error in ((malformed, "invalid awaiting_user field"),
+                                         (prefixed, "invalid awaiting_user field"),
+                                         (duplicate_verdict, "expected one machine-recorded ledger review and verdict")):
+                    machine.write_text(original.replace(anchor, anchor + insertion), encoding="utf-8")
+                    before = self.snapshot(root)
+                    refusal = self.cli(root, *args, status=2)
+                    self.assertIn(error, refusal["error"])
+                    self.assertEqual(self.snapshot(root), before)
+
+                # A similarly named field and body text do not make a reserved declaration.
+                prose = original.replace("- scope: full\n", "- awaiting_user_context: notes\n- scope: full\n")
+                prose += "\n- awaiting_user is described here for readers.\n"
+                machine.write_bytes(prose.replace("\n", "\r\n").encode("utf-8"))
+                self.assertEqual(self.cli(root, *args)["decision"], "escalate")
+                self.assertEqual(self.cli(root, "loop", "status", "--unit", self.TASK, "--json")
+                                 ["runtime_status"], "blocked")
+                final = LedgerWriter(gov)
+                self.assertEqual({obligation_key(item) for item in final.state["open_recheck_obligations"]},
+                                 {key} if parked else set())
+
+    def test_awaiting_user_rejects_illegal_cli_pairs_without_producing_artifacts(self):
+        with _governance_temp_dir("s29-reject-") as path:
+            root = Path(path)
+            args = self.review_args(root, 0, "APPROVED", "code-reviewer")
+            refusal = self.cli(root, *args, "--awaiting-user", status=2)
+            self.assertEqual(refusal["code"], "command_refused")
+            self.assertIn("BLOCKED", refusal["error"])
+            self.assertFalse((root / ".governance").exists())
+            flags = ("--record-only", "--gate", "G6", "--awaiting-user")
+            args = self.review_args(root, 0, "BLOCKED", "coordinator", *flags)
+            self.assertIn("independent observation", self.cli(root, *args, status=2)["error"])
+            self.assertFalse((root / ".governance").exists())
+
+
 class FEAT094ReviewTrustChainTests(unittest.TestCase):
     """FEAT-094 — 审查可信链: the five-step indivisible review transaction.
 

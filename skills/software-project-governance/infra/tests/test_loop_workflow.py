@@ -46,6 +46,98 @@ class NativeWorkflowTest(unittest.TestCase):
     def state(self, uid):
         return loop_workflow._unit(loop_workflow._payload(loop_workflow.runtime_path(self.root)), uid)
 
+    def test_start_replay_explains_existing_contract_without_writing(self):
+        args = ("loop", "start", "--unit", "sample", "--tier", "inner",
+                "--goal", "Repair output", "--acceptance", "Expected output observed")
+        opened = self.cli(*args)
+        self.assertNotIn("note", opened)
+
+        def snapshot():
+            return {p.relative_to(self.root): p.read_bytes() if p.is_file() else None
+                    for p in self.root.rglob("*")}
+
+        before = snapshot()
+        replay = self.cli(*args)
+        self.assertEqual(before, snapshot())
+        self.assertEqual(replay.get("note"), "unit_already_exists")
+        self.assertIn("loop status --unit sample --json", replay["remedy"])
+        self.assertIn("loop revise", replay["remedy"])
+        self.assertEqual({k: v for k, v in replay.items() if k not in ("note", "remedy")}, opened)
+        for flag in ("--goal", "--acceptance"):
+            changed = list(args)
+            changed[changed.index(flag) + 1] = "Changed contract"
+            refusal = self.cli(*changed, ok=False)
+            self.assertEqual(refusal["code"], "unit_already_exists")
+            self.assertEqual(refusal["details"]["cause_key"], "different_contract")
+            self.assertIn("loop revise", refusal["remedy"])
+            self.assertEqual(before, snapshot())
+
+    def test_nested_start_remedies_identify_the_owner_of_the_original_criteria(self):
+        import re
+
+        root_id = "spec"
+        original = "Original behavior can be observed"
+        self.cli("loop", "start", "--unit", root_id, "--tier", "middle", "--goal", "Validate behavior",
+                 "--acceptance", original)
+        parent = root_id
+        for child in ("implementation", "verification"):
+            args = ("loop", "start", "--unit", child, "--tier", "inner", "--parent", parent,
+                    "--criterion", "acceptance", "--goal", "Verify local scope", "--acceptance", original)
+            self.cli(*args)
+            for response in (self.cli(*args), self.cli(*args[:-1], "A different local target", ok=False)):
+                command = re.search(r"loop revise --unit ([\w.-]+)", response["remedy"])
+                self.assertIsNotNone(command)
+                self.assertEqual(command.group(1), root_id)
+            parent = child
+
+        evidence = {"id": "sample", "kind": "counterevidence", "unit": command.group(1),
+                    "base_revision": 0, "actor": "QA", "reason": "A second run disagreed",
+                    "criteria": {"acceptance": original}}
+        (self.root / "observation.json").write_text(json.dumps(evidence), encoding="utf-8")
+        result = self.cli("loop", "revise", "--unit", evidence["unit"], "--evidence", "observation.json")
+        self.assertEqual((result["unit"], result["kind"]), (root_id, "counterevidence"))
+
+    def test_gate_distinguishes_wrong_receipt_from_a_stale_attempt(self):
+        self.start("build", "middle")
+        self.start("leaf", "inner", parent="build")
+        self.assertTrue(self.review("build", "APPROVED", gate="G5")["wiring"]["wired"])
+        pending = self.review("build", "APPROVED", gate="G7")
+        self.assertEqual(pending["code"], "loop_gate_pending")
+        review = pending["review_id"]
+
+        def gate(gate_id):
+            return self.cli("loop", "gate", "--unit", "build", "--gate", gate_id,
+                            "--review", review, ok=False)
+
+        mismatch = gate("G6")
+        self.assertEqual((mismatch["code"], mismatch["details"].get("cause_key")),
+                         ("loop_binding", "review_receipt_mismatch"))
+        self.assertIn("loop status", mismatch["remedy"])
+        waiting = gate("G7")
+        self.assertIn("leaf", waiting["cause"])
+        self.assertNotEqual(waiting["details"].get("cause_key"), "gate_iteration_mismatch")
+        self.assertTrue(self.review("build", "NEEDS_CHANGE", gate="G7")["wiring"]["wired"])
+        stale = gate("G7")
+        self.assertEqual((stale["code"], stale["details"].get("cause_key")),
+                         ("loop_gate_pending", "gate_iteration_mismatch"))
+        self.assertIn("loop status", stale["remedy"])
+
+    def test_start_and_gate_help_explain_the_public_arguments(self):
+        def help_text(action):
+            return subprocess.check_output(
+                [sys.executable, "-X", "utf8", str(INFRA / "verify_workflow.py"),
+                 "--project-root", str(self.root), "loop", action, "--help"],
+                cwd=self.root, encoding="utf-8")
+        start_help = help_text("start")
+        for option in ("unit", "tier", "parent", "task", "depends-on"):
+            with self.subTest(option=option):
+                self.assertRegex(start_help, rf"(?m)^  --{option} [^\r\n]+?\s{{2,}}[A-Za-z]")
+        gate_help = " ".join(help_text("gate").lower().split())
+        self.assertIn("receipt id", gate_help)
+        self.assertIn("once", gate_help)
+        self.assertIn("--round", gate_help)
+        self.assertIn("rework", gate_help)
+
     def test_nested_rework_then_exit(self):
         self.start("product", "outer")
         self.start("delivery", "middle", parent="product")
@@ -196,6 +288,78 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertIn("error", record("Code Reviewer"))
         self.assertNotIn("error", record("Design Reviewer"))
         self.assertEqual("G7", self.state("delivery")["gate_state"]["gate_id"])
+
+    def test_resume_and_ready_status_consult_current_dispatch_task_locks(self):
+        task, unit = "FIX-701", "pilot"
+        loop_workflow.start(self.root, unit_id=unit, task=task, tier="setup", gate="G1",
+                            goal="Authorize work", acceptance="The sponsor authorizes scope")
+        (self.root / "work.txt").write_text("Observed scope", encoding="utf-8")
+        (self.root / "report.md").write_text("Observed blocker. **NEEDS_CHANGE**", encoding="utf-8")
+        (self.root / "resolution.md").write_text("Sponsor agreed scope.", encoding="utf-8")
+        record = write_review_record(task_id=task, unit_id=unit, round_n=0, result="NEEDS_CHANGE",
+                                     report_path="report.md", reviewer="independent-reviewer",
+                                     root=self.root, require_loop=True)
+        self.assertTrue(record["wiring"]["wired"])
+        resume = ("loop", "resume", "--unit", unit, "--evidence", "resolution.md", "--actor", "sponsor")
+        status = ("loop", "status", "--unit", unit, "--json")
+        gov = self.root / ".governance"
+        def snapshot():
+            return {p.relative_to(gov): p.read_bytes() if p.is_file() else None for p in gov.rglob("*")}
+
+        acquire = ("agent-locks-acquire", "--task", task, "--files", "work.txt")
+        self.cli(*acquire)
+        self.cli("locks-release", "--task", task)
+        self.assertNotIn("agent-locks-acquire", self.cli(*status)["next_action"])
+        resolved = self.cli(*resume)
+        self.assertEqual(resolved.get("note"), "task_locks_not_held")
+        remedy = resolved["remedy"]
+        self.assertIn("agent-locks-acquire --task FIX-701", remedy)
+        before = snapshot()
+        self.assertEqual(self.cli(*resume), resolved)
+        warned_action = self.cli(*status)["next_action"]
+        self.assertTrue(warned_action.startswith(remedy))
+        self.assertEqual(snapshot(), before)
+        self.assertNotIn("note", self.state(unit))
+
+        self.cli(*acquire)
+        before = snapshot()
+        held = self.cli(*resume)
+        self.assertNotIn("note", held)
+        self.assertNotIn("remedy", held)
+        action = self.cli(*status)["next_action"]
+        self.assertEqual(warned_action[len(remedy):].strip(), action)
+        self.assertEqual(snapshot(), before)
+        self.cli("locks-release", "--task", task)
+        self.cli("agent-locks-acquire", "--task", "OTHER-1", "--files", "work.txt")
+        self.assertEqual(self.cli(*resume), resolved)
+        self.assertEqual(self.cli(*status)["next_action"], warned_action)
+
+        registry = gov / "agent-locks.json"
+        registry.unlink()
+        for shape in ("missing", "bad json", "missing registration", "unreadable"):
+            with self.subTest(shape=shape):
+                if shape == "bad json":
+                    registry.write_bytes(b"{")
+                elif shape == "missing registration":
+                    registry.write_bytes(b'{"file_locks": {}}')
+                elif shape == "unreadable":
+                    registry.unlink()
+                    registry.mkdir()
+                before = snapshot()
+                self.assertEqual(self.cli(*resume), held)
+                self.assertEqual(self.cli(*status)["next_action"], action)
+                self.assertEqual(snapshot(), before)
+
+    def test_status_reacquire_guidance_follows_readiness_before_first_dispatch(self):
+        self.start("prerequisite", "inner", task="FIX-701")
+        self.start("dependent", "inner", task="FIX-702", dependencies=["prerequisite"])
+        (self.root / "work.txt").write_text("Work planned.", encoding="utf-8")
+        self.cli("agent-locks-acquire", "--task", "OTHER-1", "--files", "work.txt")
+        report = self.cli("loop", "status", "--json")
+        actions = {unit["flow_unit_id"]: unit for unit in report["units"]}
+        self.assertIn("agent-locks-acquire --task FIX-701", actions["prerequisite"]["next_action"])
+        self.assertEqual(actions["dependent"]["waiting_on"], ["prerequisite"])
+        self.assertNotIn("agent-locks-acquire", actions["dependent"]["next_action"])
 
     def test_g1_escalation_requires_observed_resolution_and_new_review(self):
         loop_workflow.start(self.root, unit_id="init", tier="setup", gate="G1",

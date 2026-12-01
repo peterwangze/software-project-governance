@@ -755,6 +755,8 @@ class ReviewRecordWiringTests(unittest.TestCase):
         self.assertTrue(wiring["wired"])
         self.assertEqual(wiring["decision"], "exit")
         self.assertEqual(wiring["status"], "success")
+        self.assertTrue(summary["artifacts"]["gate_applied"])
+        self.assertTrue(any("loop status --unit " + unit_id in note for note in summary["notes"]))
         payload = json.loads(runtime_path.read_text(encoding="utf-8"))
         unit = [u for u in payload["flow_units"] if u["flow_unit_id"] == unit_id][0]
         self.assertEqual(unit["gate_state"]["status"], "passed")
@@ -814,6 +816,13 @@ class ReviewRecordCliTests(unittest.TestCase):
             self.assertFalse(payload["wiring"]["wired"])
             self.assertFalse((root / ".governance" / "flow-unit-runtime.json").exists())
             self.assertEqual(payload["review_id"], "REVIEW-FIX-236-R0")
+            self.assertEqual(payload["artifacts"], {
+                "report": str(report),
+                "record": payload["review_file"],
+                "evidence_id": payload["review_id"],
+                "gate_applied": False,
+            })
+            self.assertTrue(any(payload["review_id"] in note for note in payload["notes"]))
             self.assertTrue((root / ".governance" / "review-FIX-236-R0.md").is_file())
             self.assertIn(
                 "REVIEW-FIX-236-R0",

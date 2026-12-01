@@ -46,6 +46,36 @@ def _summarize_materials(loops):
             ]
 
 
+def registered_lock_tasks(root):
+    """Read one dispatch registry. An unavailable or inconsistent ledger cannot prove absence."""
+    path = Path(root) / ".governance" / "agent-locks.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or not all(isinstance(data.get(key), dict)
+                                             for key in ("active_tasks", "file_locks")):
+        return None
+    from governance_store import _validate_locks_schema
+    if _validate_locks_schema(data):
+        return None
+    tasks = data["active_tasks"]
+    for lock in data["file_locks"].values():
+        owner = lock["locked_by"]
+        if not isinstance(owner, str) or owner not in tasks:
+            return None
+    return frozenset(tasks)
+
+
+def task_lock_remedy(task_id, registered_tasks):
+    if not task_id or registered_tasks is None or task_id in registered_tasks:
+        return None
+    from governance_store import _TASK_ID_RE
+    target = task_id if _TASK_ID_RE.fullmatch(task_id) else "<任务编号>"
+    return ("停放时释放的锁不恢复；派发前按 M7.6a 重新取锁："
+            f"agent-locks-acquire --task {target} --files <项目相对路径>。")
+
+
 def loop_state(root, *, latest_learning_only=False):
     """Read and validate one committed snapshot for every unit in this project."""
     from checks.flow_unit_runtime_v2 import missing_runtime_issue, validate_native_loop_payload
@@ -75,6 +105,7 @@ def loop_state(root, *, latest_learning_only=False):
         return dict(view, state="invalid", message=issues[0], issues=issues)
 
     units = state["flow_units"]
+    registered_tasks = registered_lock_tasks(root)
     from loop_alignment import root_unit, scope_successors, acceptance_successors, view as contract_view
     from loop_revalidation import exit_issue
     by_id = {unit["flow_unit_id"]: unit for unit in units}
@@ -154,7 +185,8 @@ def loop_state(root, *, latest_learning_only=False):
                 learning["criterion_scope"] = unit["criterion_scope"]
         else:
             learning["root_provenance"] = "legacy: original root contract not recorded; historical goal and receipts retained"
-        next_action = issue or _unit_action(unit, waiting, open_children, return_to)
+        waiting_action = issue or _pending_unit_action(unit, waiting, open_children)
+        next_action = waiting_action or _active_unit_action(unit, return_to)
         if not issue and unit_id in successors:
             learning["scope_successors"] = successors[unit_id]
             next_action = "Historical scoped exit. Continue with " + ", ".join(successors[unit_id]) + "."
@@ -163,6 +195,9 @@ def loop_state(root, *, latest_learning_only=False):
             gaps, next_action = recovery(root, unit, owner, learning, next_action)
             if gaps:
                 learning["criterion_gaps"] = gaps
+        if not waiting_action and unit_id not in successors and unit["runtime_status"] == "active":
+            if remedy := task_lock_remedy(unit.get("task_id"), registered_tasks):
+                next_action = f"{remedy} {next_action}"
         if not issue and unit["runtime_status"] == "completed":
             opportunity = next((entry for entry in reversed(learning.get("learning", []))
                                 if entry["kind"] == "opportunity"), None)
@@ -202,7 +237,7 @@ def loop_state(root, *, latest_learning_only=False):
     return view
 
 
-def _unit_action(unit, waiting, open_children, return_to):
+def _pending_unit_action(unit, waiting, open_children):
     loop, gate = unit["loop_state"], unit["gate_state"]
     if loop["fuse"]["tripped"] or gate["status"] == "escalated":
         return "Resolve the escalation before continuing this unit."
@@ -222,6 +257,11 @@ def _unit_action(unit, waiting, open_children, return_to):
         if unit.get("contract_revisions"):
             return "Recheck the affected root criteria against the recorded revision and original sample."
         return "Activate the unit when its prerequisites are met."
+    return None
+
+
+def _active_unit_action(unit, return_to):
+    loop, gate = unit["loop_state"], unit["gate_state"]
     if unit.get("delivery_goal") and gate["gate_id"] == "G9":
         return "Verify the delivered product on the user’s path. Have the host check its independent acceptance receipt and open work."
     if unit.get("release_version") and gate["gate_id"] == "G9":

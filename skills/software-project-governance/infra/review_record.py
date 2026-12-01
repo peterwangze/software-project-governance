@@ -1614,6 +1614,17 @@ def write_review_record(
         "review_file": str(review_file),
         "evidence_row_written": True,
         "wiring": wiring,
+        "artifacts": {
+            "report": str(report_resolved),
+            "record": str(review_file),
+            "evidence_id": review_id,
+            "gate_applied": wiring["wired"],
+        },
+        "notes": [
+            f"Inspect the unit's next action with loop status --unit {wiring['unit']} --json."
+            if wiring["wired"] else
+            f"Find this observation under {review_id} in the evidence log."
+        ],
         "revisit_required": result_norm == "NEEDS_CHANGE",
         "scope": scope_norm,
         "trust": {

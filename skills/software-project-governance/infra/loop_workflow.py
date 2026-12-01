@@ -50,16 +50,34 @@ def _payload(path):
     return state
 
 
+class _LoopDiagnostic(ValueError):
+    """An actionable loop error. Shared Python callers retain the original message."""
+
+    def __init__(self, code, cause_key, message, remedy):
+        super().__init__(message)
+        self.code = code
+        self.cause_key = cause_key
+        self.remedy = remedy
+
+
+def _unknown_unit(unit_id):
+    return _LoopDiagnostic("command_refused", "unknown_unit", f"unknown work unit: {unit_id}",
+                         "Use loop status --json to find the registered work unit, then retry with its ID.")
+
+
 def _unit(state, unit_id):
     for unit in state["flow_units"]:
         if unit["flow_unit_id"] == unit_id:
             return unit
-    raise ValueError(f"unknown work unit: {unit_id}")
+    raise _unknown_unit(unit_id)
 
 
 def _assert_open(unit):
     if unit["runtime_status"] != "active" or unit["gate_state"]["status"] == "passed":
-        raise ValueError(f"{unit['flow_unit_id']} is {unit['runtime_status']}, gate {unit['gate_state']['status']}")
+        unit_id = unit["flow_unit_id"]
+        raise _LoopDiagnostic("command_refused", "unit_not_open",
+                            f"{unit_id} is {unit['runtime_status']}, gate {unit['gate_state']['status']}",
+                            f"Run loop status --unit {unit_id} --json and follow its next_action.")
 
 
 def _admit(path, unit):
@@ -217,11 +235,24 @@ def _check_archived_task(root, path, unit_id, task, *, shared, after, goal, acce
     raise ValueError(f"{task} already belongs to archived work in {origin}. Use a new task ID or resume the original task.")
 
 
+def _existing_contract_remedy(state, unit):
+    remedy = "Use loop start with another --unit ID for a different local goal or acceptance."
+    owner = loop_revalidation.owner_for(state, unit)
+    contract = owner.get("root_contract")
+    if contract:
+        remedy += (f" To record counterevidence for the original criteria, use loop revise "
+                   f"--unit {owner['flow_unit_id']} --evidence <revision-file>.")
+        if contract.get("authority") and not owner.get("acceptance_command"):
+            remedy += (" To change those criteria, reference the designated authority's original response "
+                       "in the revision evidence and supply its registered --decision <DEC-id>.")
+    return remedy
+
+
 def start(root, *, unit_id, goal, tier, gate=None, acceptance=None, parent=None, task=None,
           dependencies=(), release_version=None, release_reviewer=None, after=None, check_command=None,
           expect_output=None, delivery_goal=None, delivery_contract_sha256=None, dry_run=False,
           intent=None, from_learning=None, criteria=None, scope=(), product_goal=None, authority=None, scope_artifact=None,
-          adopt_legacy=None, intent_source=None):
+          adopt_legacy=None, intent_source=None, explain_replay=False):
     """Declare exactly one unit. Replaying the same declaration preserves its progress."""
     if not UNIT_ID.fullmatch(unit_id) or (task and not UNIT_ID.fullmatch(task)) or tier not in TIERS:
         raise ValueError("invalid unit id or loop tier")
@@ -262,7 +293,10 @@ def start(root, *, unit_id, goal, tier, gate=None, acceptance=None, parent=None,
             goal = goal or previous.get("goal")
             acceptance = acceptance or intake.get("acceptance") or previous.get("acceptance")
         if not isinstance(goal, str) or not goal.strip() or not isinstance(acceptance, str) or not acceptance.strip():
-            raise ValueError("a goal and verifiable acceptance condition are required")
+            raise _LoopDiagnostic("command_refused", "incomplete_contract",
+                                "a goal and verifiable acceptance condition are required",
+                                f'按 `cause` 补全契约后重试：loop start --unit {unit_id} --tier {tier} '
+                                '--goal "<目标>" --acceptance "<可验证条件>"')
         if release_version and (tier != "middle" or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", release_version)):
             raise ValueError("release certification requires a middle unit and X.Y.Z version")
         if release_reviewer and not release_version:
@@ -332,9 +366,18 @@ def start(root, *, unit_id, goal, tier, gate=None, acceptance=None, parent=None,
                         or existing.get("source_learning") != from_learning
                         or (("intent" in existing or intent is not None) and existing.get("intent") != context)
                         or existing.get("entry_gate") != gate or existing.get("entry_tier") != tier):
-                    raise ValueError(f"unit {unit_id} already exists with a different contract")
+                    raise _LoopDiagnostic(
+                        "unit_already_exists", "different_contract",
+                        f"unit {unit_id} already exists with a different contract",
+                        _existing_contract_remedy(state, existing))
                 if after:
                     _unfinished(root, state, existing)
+                if explain_replay:
+                    unit_name = existing["flow_unit_id"]
+                    return dict(existing, note="unit_already_exists",
+                                remedy=f"Continue with loop status --unit {unit_name} --json and follow "
+                                       f"next_action (loop step when indicated). "
+                                       + _existing_contract_remedy(state, existing))
                 return existing
         if context:
             definition["intent"] = context
@@ -416,7 +459,7 @@ def release_issues(root, unit_id, version):
 def add_arguments(parser):
     actions = parser.add_subparsers(dest="action", required=True)
     new = actions.add_parser("start", help="Open one goal and its acceptance condition")
-    new.add_argument("--unit", required=True)
+    new.add_argument("--unit", required=True, help="Stable ID of the work unit to open or replay")
     new.add_argument("--goal", help="Defaults to the previous unit goal with --after")
     new.add_argument("--intent", help="Exact original user request that this unit serves")
     new.add_argument("--authority", help="Project-designated person authorized to revise the root intent")
@@ -427,21 +470,21 @@ def add_arguments(parser):
     new.add_argument("--criteria", type=json.loads, help="Frozen product criteria as a JSON map, matching the named product contract")
     new.add_argument("--criterion", dest="scope", action="append", default=[], help="Root criterion served by a child")
     new.add_argument("--candidate", dest="scope_artifact", help="Specific component checked by a scoped child")
-    new.add_argument("--tier", required=True, choices=TIERS)
+    new.add_argument("--tier", required=True, choices=TIERS, help="Loop tier driving this unit")
     new.add_argument("--gate", help="Defaults to the entry condition of the selected loop tier")
     new.add_argument("--after", help="Continue from a completed unit and its acceptance")
     new.add_argument("--from-learning", help="Use this opportunity from --after as the new goal and acceptance")
     new.add_argument("--check-command", type=json.loads, help="JSON argument array for a scoped inner-loop acceptance")
     new.add_argument("--expect-output", help="Exact UTF-8 stdout (LF/CRLF equivalent; one final newline optional)")
-    new.add_argument("--parent")
-    new.add_argument("--task")
-    new.add_argument("--depends-on", action="append", default=[])
+    new.add_argument("--parent", help="Existing parent work unit ID")
+    new.add_argument("--task", help="Task ID that owns this unit (defaults to --unit)")
+    new.add_argument("--depends-on", action="append", default=[], help="Existing prerequisite unit ID; repeat for each prerequisite")
     new.add_argument("--release-reviewer", help="Identified release signatory (defaults to Release Reviewer)")
     new.add_argument("--release-version", help="Version certified by a release work unit")
     learn = actions.add_parser("learn", help="Record an observed decision or a proposed follow-up")
-    learn.add_argument("--unit", required=True)
-    learn.add_argument("--id", dest="learning_id", required=True)
-    learn.add_argument("--kind", choices=("decision", "opportunity", "note"), required=True)
+    learn.add_argument("--unit", required=True, help="Work unit receiving this learning")
+    learn.add_argument("--id", dest="learning_id", required=True, help="ID of this learning entry within the unit")
+    learn.add_argument("--kind", choices=("decision", "opportunity", "note"), required=True, help="Type of learning entry")
     learn.add_argument("--observation", required=True, help="What the evidence showed")
     learn.add_argument("--action", dest="action_text", required=True, help="The chosen approach or proposed next goal")
     learn.add_argument("--validation", required=True, help="How to check the result")
@@ -450,21 +493,21 @@ def add_arguments(parser):
     learn.add_argument("--candidate", help="Project-relative artifact evaluated by the next acceptance receipt")
     learn.add_argument("--supersedes", help="ID of the previous selected candidate for the same criteria")
     revision = actions.add_parser("revise", help="Import scoped counterevidence or a recorded authorization")
-    revision.add_argument("--unit", required=True)
+    revision.add_argument("--unit", required=True, help="Work unit whose contract is being revised")
     revision.add_argument("--evidence", required=True)
     revision.add_argument("--decision", help="Registered decision approving the exact revision evidence digest")
     recheck = actions.add_parser("recheck", help="Reopen a previously certified unit whose current acceptance is stale")
-    recheck.add_argument("--unit", required=True)
+    recheck.add_argument("--unit", required=True, help="Previously certified work unit to recheck")
     bind = actions.add_parser("bind-product", help="Bind a product whose root criteria were registered before the artifact existed")
-    bind.add_argument("--unit", required=True)
+    bind.add_argument("--unit", required=True, help="Work unit whose product artifact is now available")
     reopen = actions.add_parser("resume", help="Resume rework after a documented blocker resolution")
-    reopen.add_argument("--unit", required=True)
+    reopen.add_argument("--unit", required=True, help="Blocked work unit to resume")
     reopen.add_argument("--evidence", required=True, help="Project-relative resolution evidence file")
     reopen.add_argument("--actor", required=True, help="Person or executor recording the resolution")
     verify = actions.add_parser("verify", help="Run the predeclared acceptance check from the project root")
-    verify.add_argument("--unit", required=True)
+    verify.add_argument("--unit", required=True, help="Work unit whose declared command is to be verified")
     accept = actions.add_parser("accept", help="Apply the independent product receipt to an ordinary delivery")
-    accept.add_argument("--unit", required=True)
+    accept.add_argument("--unit", required=True, help="Delivery work unit whose receipt is to be applied")
     read = actions.add_parser("status", help="Resume from current results and evidence")
     materials = actions.add_parser("materials", help="Find material for this unit without opening original content")
     materials.add_argument("--unit", required=True)
@@ -474,18 +517,32 @@ def add_arguments(parser):
     choice.add_argument("--check", action="store_true", help="Check registered material and its original references for this unit")
     materials.add_argument("--json", action="store_true", help="JSON output (default)")
     materials.add_argument("--offset", type=int, help="Start at this zero-based location in the selected --ref")
-    read.add_argument("--unit")
-    read.add_argument("--json", action="store_true")
+    read.add_argument("--unit", help="Show only the named work unit")
+    read.add_argument("--json", action="store_true", help="Print the status as JSON (default)")
     phase = actions.add_parser("step", help="Record an executor observation")
-    phase.add_argument("--unit", required=True)
-    phase.add_argument("--phase", required=True, choices=("act", "observe", "reflect"))
-    check = actions.add_parser("gate", help="Apply the recorded review to its work unit")
-    check.add_argument("--unit", required=True)
-    check.add_argument("--gate", required=True)
-    check.add_argument("--review", required=True)
+    phase.add_argument("--unit", required=True, help="Work unit taking this step")
+    phase.add_argument("--phase", required=True, choices=("act", "observe", "reflect"), help="Next execution phase for this work unit")
+    check = actions.add_parser(
+        "gate", help="Apply an existing review receipt to its work unit",
+        description="Apply an existing review receipt once. An exact retry returns its recorded decision. "
+                    "The receipt binds the unit's gate and iteration at registration; after the unit advances, "
+                    "use a receipt for the new attempt. review-record --round counts rework reviews, starting "
+                    "at R0 for the initial review.")
+    check.add_argument("--unit", required=True, help="Work unit named by the receipt")
+    check.add_argument("--gate", required=True, help="Gate bound when the review was registered (for example G6)")
+    check.add_argument("--review", required=True, help="Recorded review receipt ID (for example REVIEW-FIX-123-R0)")
 
 
 def run(root, args):
+    try:
+        return _run(root, args)
+    except _LoopDiagnostic as exc:
+        from cli_diagnostics import Refusal
+        raise Refusal(exc.code, str(exc), remedy=exc.remedy,
+                      details={"cause_key": exc.cause_key}) from exc
+
+
+def _run(root, args):
     if args.action == "materials":
         from loop_materials import lookup
         return lookup(root, args.unit, query=args.query, ref=args.ref, check=args.check, offset=args.offset)
@@ -496,7 +553,8 @@ def run(root, args):
                      intent=args.intent, from_learning=args.from_learning,
                      criteria=args.criteria, scope=args.scope, product_goal=args.product_goal, authority=args.authority,
                      scope_artifact=args.scope_artifact, adopt_legacy=args.adopt_legacy, intent_source=args.intent_source,
-                     check_command=args.check_command, expect_output=args.expect_output, release_reviewer=args.release_reviewer)
+                     check_command=args.check_command, expect_output=args.expect_output, release_reviewer=args.release_reviewer,
+                     explain_replay=True)
     if args.action == "learn":
         from loop_learning import record
         return record(root, args.unit, args.learning_id, args.kind, args.observation,
@@ -512,7 +570,10 @@ def run(root, args):
         from loop_alignment import bind_product
         return bind_product(root, args.unit)
     if args.action == "resume":
-        return resume(root, args.unit, args.evidence, args.actor)
+        from governance_readers import registered_lock_tasks, task_lock_remedy
+        unit = resume(root, args.unit, args.evidence, args.actor)
+        remedy = task_lock_remedy(unit.get("task_id"), registered_lock_tasks(root))
+        return dict(unit, note="task_locks_not_held", remedy=remedy) if remedy else unit
     if args.action == "verify":
         return verify_command(root, args.unit)
     if args.action == "accept":
@@ -527,7 +588,9 @@ def run(root, args):
         for unit in report["units"]:
             if unit["flow_unit_id"] == args.unit:
                 return unit
-        raise ValueError(report.get("message") or f"unknown work unit: {args.unit}")
+        if report.get("message"):
+            raise ValueError(report["message"])
+        raise _unknown_unit(args.unit)
     return report
 
 
@@ -747,7 +810,11 @@ def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None
     if (any(fields.get(k) != v for k, v in expected.items()) or
             binding.get("unit") != unit["flow_unit_id"] or binding.get("gate") != gate or
             receipt["verdict"] != verdict.group(1) or receipt["task_id"] != task):
-        raise ValueError("review scope, evidence or verdict disagrees with its ledger transaction")
+        raise _LoopDiagnostic(
+            "loop_binding", "review_receipt_mismatch",
+            "review scope, evidence or verdict disagrees with its ledger transaction",
+            f"Run loop status --unit {unit['flow_unit_id']} --json and check the recorded review's unit, "
+            "gate, report and verdict. Use the receipt registered for that unit and gate.")
     if fields.get("snapshot_tree") != receipt.get("tree"):
         raise ValueError("review tree differs from its ledger transaction")
     expected_pins = {(b["path"], b["hash"]) for b in receipt.get("bindings", [])}
@@ -781,7 +848,10 @@ def gate_review(root, unit_id, gate, review_id):
         _assert_open(unit)
         if (gate != unit["gate_state"]["gate_id"] or binding.get("attempt") != len(history) or
                 binding.get("iteration") != unit["loop_state"]["loop_count"]):
-            raise ValueError("review belongs to another gate or iteration")
+            raise _LoopDiagnostic(
+                "loop_gate_pending", "gate_iteration_mismatch", "review belongs to another gate or iteration",
+                f"Run loop status --unit {unit_id} --json to check the current gate and iteration. "
+                "Use a review registered for the current attempt; run review-record after the new review.")
         if (unit.get("delivery_goal") and gate == "G9") or unit.get("acceptance_command"):
             raise ValueError("this unit requires its declared acceptance evidence")
         result = receipt["verdict"]

@@ -57,7 +57,8 @@ def register_task_review(subparsers):
     rr_p.add_argument("--task", required=True,
                       help="Reviewed task id (PREFIX-NNN, e.g. FIX-236)")
     rr_p.add_argument("--round", type=review_round_arg, default=0,
-                      help="Review round number (e.g. 3 = R3; default 0 = R0)")
+                      help="Review round number (e.g. 3 = R3; default 0 = R0). "
+                           "Advance for a genuine re-review after rework.")
     rr_p.add_argument("--result", required=True,
                       choices=["APPROVED", "APPROVED_WITH_NOTES",
                                "NEEDS_CHANGE", "BLOCKED",

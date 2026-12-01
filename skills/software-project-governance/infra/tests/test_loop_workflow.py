@@ -153,24 +153,44 @@ class NativeWorkflowTest(unittest.TestCase):
         original_record, original_hot = record.read_bytes(), hot.read_bytes()
         storage.unlink()
         events.unlink()
+
+        def snapshot():
+            return {p.relative_to(gov): p.read_bytes() if p.is_file() else None for p in gov.rglob("*")}
+
         for missing in (record, hot):
             saved = missing.read_bytes()
             missing.unlink()
+            before = snapshot()
             for command in (direct, triage):
-                self.cli(*command, ok=False)
-                self.assertFalse(missing.exists())
-                self.assertFalse(storage.exists())
-                self.assertFalse(events.exists())
+                with self.subTest(missing=missing.name, entry=command[0]):
+                    self.cli(*command, ok=False)
+                    self.assertEqual(snapshot(), before)
             missing.write_bytes(saved)
+        before = snapshot()
         self.cli("loop", "start", "--unit", task, "--tier", "inner", "--goal", "Different",
                  "--acceptance", "Different outcome", ok=False)
-        self.assertFalse(storage.exists())
-        self.cli(*direct)
+        self.assertEqual(snapshot(), before)
+        refused = self.cli(*direct, ok=False)
+        self.assertIn("original change-triage", refused["cause"])
+        self.assertEqual(snapshot(), before)
+
+        other_intake = list(triage)
+        other_intake[other_intake.index("--acceptance") + 1] = "Different outcome"
+        self.cli(*other_intake, ok=False)
+        self.assertEqual(snapshot(), before)
+
         self.assertTrue(self.cli(*triage)["replayed"])
         self.assertEqual(record.read_bytes(), original_record)
         self.assertEqual(hot.read_bytes(), original_hot)
-        self.assertEqual(self.state(task)["goal"], "Formal beta")
-        self.assertEqual(len(events.read_bytes().splitlines()), 1)
+        units = json.loads(storage.read_bytes())["flow_units"]
+        self.assertEqual([(unit["flow_unit_id"], unit["goal"]) for unit in units], [(task, "Formal beta")])
+        self.assertEqual([(event["unit_id"], event["event_type"])
+                          for event in map(json.loads, events.read_bytes().splitlines())],
+                         [(task, "phase_enter")])
+        restored = snapshot()
+        self.assertTrue(self.cli(*triage)["replayed"])
+        self.assertEqual(snapshot(), restored)
+
 
     def test_delta_registration_retry_matches_the_original_anchor(self):
         from unittest.mock import patch
@@ -682,36 +702,132 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_start_rechecks_partial_archived_intake_under_the_write_locks(self):
         from contextlib import contextmanager
+        from queue import Queue
+        from textwrap import dedent
+        from threading import Thread
         from unittest.mock import patch
-        from change_triage import TRIAGE_SCHEMA_VERSION
+
+        task = "FIX-811"
         path = loop_workflow.runtime_path(self.root)
         (path.parent / "archive").mkdir(parents=True)
-        record = path.parent / "change-triage" / "FIX-811.json"
+        record = path.parent / "change-triage" / f"{task}.json"
         record.parent.mkdir()
+
+        def snapshot():
+            return {p.relative_to(path.parent): p.read_bytes() if p.is_file() else None
+                    for p in path.parent.rglob("*")}
+
         record.write_bytes(b'{}')
+        before = snapshot()
         with self.assertRaisesRegex(ValueError, "incompatible triage record"):
-            self.start("FIX-811", "inner")
-        self.assertEqual(record.read_bytes(), b'{}')
-        self.assertEqual(list(path.parent.glob("*.lock")), [])
+            self.start(task, "inner")
+        self.assertEqual(snapshot(), before)
         record.write_bytes(b'{"task_id":')
-        with self.assertRaises(json.JSONDecodeError):
-            self.start("FIX-811", "inner", dry_run=True)
-        self.assertEqual(record.read_bytes(), b'{"task_id":')
-        self.assertEqual(list(path.parent.glob("*.lock")), [])
-        real_lock = loop_workflow.loop_paro_engine._commit_lock
+        before = snapshot()
+        for preview in (True, False):
+            with self.subTest(dry_run=preview), self.assertRaises(json.JSONDecodeError):
+                self.start(task, "inner", dry_run=preview)
+            self.assertEqual(snapshot(), before)
 
-        @contextmanager
-        def finish_intake_before_reread(runtime):
-            with real_lock(runtime):
-                intake = {"schema_version": TRIAGE_SCHEMA_VERSION, "task_id": "FIX-811",
-                          "acceptance": "The specified behavior is observed"}
-                record.write_text(json.dumps(intake), encoding="utf-8")
-                yield
+        # A real change-triage writer owns both native locks when its new JSON is
+        # visible but incomplete. Pause only the file write in a separate process.
+        live = self.root / "live"
+        runtime = loop_workflow.runtime_path(live)
+        (runtime.parent / "archive").mkdir(parents=True)
+        (live / "item.py").write_text("pass\n", encoding="utf-8")
+        original = runtime.parent / "change-triage" / f"{task}.json"
+        goal, acceptance = "Deliver " + task, "The specified behavior is observed"
+        writer_code = dedent("""\
+            import runpy
+            import sys
+            from pathlib import Path
 
-        with patch.object(loop_workflow.loop_paro_engine, "_commit_lock", finish_intake_before_reread):
-            result = self.start("FIX-811", "inner")
-        self.assertEqual(result["flow_unit_id"], "FIX-811")
-        self.assertEqual(self.state("FIX-811"), result)
+            cli, record, *options = sys.argv[1:]
+            original_open = Path.open
+
+            class PausedIntake:
+                def __init__(self, stream):
+                    self.stream = stream
+
+                def __getattr__(self, name):
+                    return getattr(self.stream, name)
+
+                def __enter__(self):
+                    self.stream.__enter__()
+                    return self
+
+                def __exit__(self, *exc):
+                    return self.stream.__exit__(*exc)
+
+                def write(self, text):
+                    prefix = 14
+                    self.stream.write(text[:prefix])
+                    self.stream.flush()
+                    print("intake partially written", flush=True)
+                    if not sys.stdin.readline():
+                        raise RuntimeError("reader did not reach the registration lock")
+                    self.stream.write(text[prefix:])
+                    return len(text)
+
+            def open_record(path, mode="r", *args, **kwargs):
+                stream = original_open(path, mode, *args, **kwargs)
+                if mode == "x" and path == Path(record):
+                    return PausedIntake(stream)
+                return stream
+
+            Path.open = open_record
+            sys.argv = [cli, *options]
+            runpy.run_path(cli, run_name="__main__")
+            """)
+        argv = [sys.executable, "-B", "-X", "utf8", "-c", writer_code, str(INFRA / "verify_workflow.py"),
+                str(original), "--project-root", str(live), "change-triage", "--task", task, "--priority", "P1",
+                "--files", "item.py", "--title", goal, "--acceptance", acceptance, "--demand-source", "active-defect"]
+        real_lock = loop_workflow.loop_event_log._cross_process_lock
+        with subprocess.Popen(argv, cwd=live, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, encoding="utf-8") as writer:
+            ready = Queue()
+            Thread(target=lambda: ready.put(writer.stdout.readline()), daemon=True).start()
+            try:
+                if ready.get(timeout=30).strip() != "intake partially written":
+                    stdout, stderr = writer.communicate(timeout=10)
+                    self.fail("change-triage did not reach the partial write:\n" + stdout + stderr)
+                self.assertTrue(runtime.with_name(runtime.name + ".lock").is_file())
+                self.assertTrue(runtime.with_suffix(".cas.lock").is_file())
+                reader_entered = False
+
+                @contextmanager
+                def release_writer_at_registration_lock(target, *args, **kwargs):
+                    nonlocal reader_entered
+                    if target == runtime:
+                        with self.assertRaises(json.JSONDecodeError):
+                            json.loads(original.read_bytes())
+                        reader_entered = True
+                        writer.stdin.write("continue\n")
+                        writer.stdin.flush()
+                    with real_lock(target, *args, **kwargs):
+                        yield
+
+                with patch.object(loop_workflow.loop_event_log, "_cross_process_lock",
+                                  release_writer_at_registration_lock):
+                    result = loop_workflow.start(live, unit_id=task, tier="inner",
+                                                 goal=goal, acceptance=acceptance)
+                self.assertTrue(reader_entered)
+                stdout, stderr = writer.communicate(timeout=30)
+                self.assertEqual(writer.returncode, 0, stdout + stderr)
+            finally:
+                if writer.poll() is None:
+                    writer.kill()
+
+        intake = json.loads(original.read_bytes())
+        self.assertEqual(intake["loop_intake"]["unit_id"], task)
+        self.assertEqual(result["flow_unit_id"], task)
+        self.assertEqual(json.loads(runtime.read_bytes())["flow_units"], [result])
+        evidence = (runtime.parent / "evidence-log.md").read_text(encoding="utf-8")
+        self.assertEqual(evidence.count(f"| TRIAGE-{task} |"), 1)
+        events = (runtime.parent / "loop-event-log.jsonl").read_bytes().splitlines()
+        self.assertEqual([(event["unit_id"], event["event_type"]) for event in map(json.loads, events)],
+                         [(task, "phase_enter")])
+
 
     def test_start_preserves_stored_dormant_contract_and_refuses_foreign_state(self):
         self.start("prior", "inner")

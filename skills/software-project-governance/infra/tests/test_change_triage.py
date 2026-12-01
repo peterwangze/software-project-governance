@@ -1503,6 +1503,47 @@ class DispatchLockAcquireTests(unittest.TestCase):
     def _locks_path(self):
         return self.gov / "agent-locks.json"
 
+    def test_write_permission_refusal_resolves_the_actual_governance_path(self):
+        from cli_diagnostics import refused
+
+        # The override, rather than the original repo root, is what failed.
+        root = self.root.resolve() / "separate-project"
+        path = root / ".governance" / "custom-locks.json"
+        exc = PermissionError(13, "Permission denied", str(path))
+        with patch.object(Path, "write_text", autospec=True, side_effect=exc) as write:
+            payload = self._acquire(locks_path=path)
+        write.assert_called_once()
+        self.assertEqual(write.call_args.args[0], path)
+        expected = refused(f"cannot write agent-locks.json: {exc}")
+        expected["details"] = {"root": str(root), "root_source": "project_root"}
+        expected["remedy"] = "从用户项目根运行，或传 --project-root <项目根>"
+        self.assertEqual(payload, expected)
+        self.assertFalse(path.parent.exists())
+
+    def test_write_refusal_for_custom_path_outside_the_governance_directory(self):
+        from cli_diagnostics import refused
+
+        path = self.root / "missing" / "override.json"
+        with self.assertRaises(FileNotFoundError) as failure:
+            path.write_text("unused", encoding="utf-8")
+        self.assertEqual(
+            self._acquire(locks_path=path),
+            refused(f"cannot write agent-locks.json: {failure.exception}"),
+        )
+        self.assertFalse(path.parent.exists())
+
+    def test_write_refusal_survives_root_hint_failure(self):
+        from cli_diagnostics import refused
+        import governance_store
+
+        path = self.root / "unavailable-project" / ".governance" / "agent-locks.json"
+        with self.assertRaises(FileNotFoundError) as failure:
+            path.write_text("unused", encoding="utf-8")
+        with patch.object(governance_store, "_root_hint", side_effect=OSError("cwd unavailable")):
+            payload = self._acquire(locks_path=path)
+        self.assertEqual(payload, refused(f"cannot write agent-locks.json: {failure.exception}"))
+        self.assertFalse(path.parent.exists())
+
     def test_missing_path_rejected_no_write(self):
         """Face 1: a lock target that is not an existing file is rejected
         with the path + remediation hint; NOTHING is written."""
@@ -1772,6 +1813,37 @@ class AgentLocksAcquireCliTests(unittest.TestCase):
             + list(extra),
             capture_output=True, text=True, encoding="utf-8", timeout=60,
         )
+
+    def test_cli_write_refusal_names_explicit_or_default_root(self):
+        with tempfile.TemporaryDirectory(prefix="ctlock-root-") as directory:
+            base = Path(directory).resolve()
+            root = base / "project"
+            root.mkdir()
+            original = b"keep this product file\r\n"
+            (root / "target.txt").write_bytes(original)
+            for cwd, explicit, source in ((base, True, "project_root"),
+                                          (root, False, "cwd"),
+                                          (root, True, "cwd")):
+                with self.subTest(cwd=cwd, explicit=explicit):
+                    argv = [sys.executable, str(_INFRA_DIR / "verify_workflow.py"),
+                            "agent-locks-acquire", "--task", "FIX-615", "--files", "target.txt"]
+                    if explicit:
+                        argv.extend(("--project-root", str(root)))
+                    done = subprocess.run(argv, cwd=cwd, capture_output=True, timeout=60)
+                    self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+                    self.assertEqual(done.stderr, b"")
+                    payload = json.loads(done.stdout)
+                    self.assertEqual(list(payload), ["error", "code", "disposition", "cause",
+                                                     "remedy", "details"])
+                    self.assertEqual(payload["code"], "command_refused")
+                    self.assertEqual(payload["disposition"], "validation")
+                    self.assertEqual(payload["error"], payload["cause"])
+                    self.assertIn("cannot write agent-locks.json: [Errno 2]", payload["cause"])
+                    self.assertIn(repr(str(root / ".governance" / "agent-locks.json")), payload["cause"])
+                    self.assertEqual(payload["details"], {"root": str(root), "root_source": source})
+                    self.assertEqual(payload["remedy"], "从用户项目根运行，或传 --project-root <项目根>")
+                    self.assertEqual(list(root.iterdir()), [root / "target.txt"])
+                    self.assertEqual((root / "target.txt").read_bytes(), original)
 
     def test_cli_rejects_missing_path_exit_2_no_write(self):
         """Live-shape refusal record: a nonexistent lock target exits 2

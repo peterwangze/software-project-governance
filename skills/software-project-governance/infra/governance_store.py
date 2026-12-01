@@ -489,6 +489,14 @@ def _root_hint(path: Path, *, check_missing=False):
     }
 
 
+def root_hint_for_refusal(path, *, check_missing=False):
+    """Return the root hint without obscuring the original refusal."""
+    try:
+        return _root_hint(path, check_missing=check_missing)
+    except Exception:  # noqa: BLE001 — the hint never breaks the refusal
+        return None
+
+
 def _apply_root_hint(payload, path, *, check_missing=False):
     """Attach the root-resolution hint to a refusal payload, best effort.
 
@@ -497,10 +505,7 @@ def _apply_root_hint(payload, path, *, check_missing=False):
     or raises — an unavailable cwd included), the original payload comes
     back unchanged: no ``details``, no ``remedy``, the old ``detail``.
     """
-    try:
-        hint = _root_hint(path, check_missing=check_missing)
-    except Exception:  # noqa: BLE001 — the hint never breaks the refusal
-        hint = None
+    hint = root_hint_for_refusal(path, check_missing=check_missing)
     if hint is None:
         return payload
     payload["detail"] += hint["detail"]

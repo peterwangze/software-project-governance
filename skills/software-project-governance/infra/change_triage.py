@@ -1639,7 +1639,14 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
             json.dumps(data, ensure_ascii=False, indent=4) + "\n",
             encoding="utf-8")
     except OSError as exc:
-        return refused("cannot write agent-locks.json: {0}".format(exc))
+        from governance_store import root_hint_for_refusal
+
+        payload = refused("cannot write agent-locks.json: {0}".format(exc))
+        hint = root_hint_for_refusal(locks_path)
+        if hint is not None:
+            payload["details"].update(hint["details"])
+            payload["remedy"] = hint["remedy"]
+        return payload
 
     return {
         "task_id": task_id,

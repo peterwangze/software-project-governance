@@ -101,6 +101,8 @@
 
 ---
 
+提问前用 `question-batch check` 检查草稿，`new` 登记并冻结，`ask --id <事项编号>` 核对后出题；收到宿主结果后用 `record` 原样登记。需改写时用 `revise`，待处理事项用 `list --json` 查看。向用户使用可读题面，内部编号放在引用中。参数与逐问复核示例见主技能 `infra/TOOLS.md` 的 question-batch 小节。
+
 ## 错误码（按需 Read）
 
 GOV-ERR-001~006（初始化拒绝 / plan-tracker 损坏 / hooks 不可装 / 版本降级 / bootstrap 超时缺失 / 引导段陈旧）的条件-动作表见 `commands/governance/bootstrap.md`——报错时 MUST Read 该文件按表处置。

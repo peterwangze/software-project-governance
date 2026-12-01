@@ -31,7 +31,7 @@ if str(_INFRA_DIR) not in sys.path:
 from contract_matrix import generator as cmg  # noqa: E402
 
 # Independently pin the public size when the snapshot is regenerated.
-FROZEN_CLI_KEY_COUNT = 105
+FROZEN_CLI_KEY_COUNT = 106
 FROZEN_CHECK_SEGMENT_COUNT = 72
 
 
@@ -145,7 +145,7 @@ class CliDispatchFaceTests(unittest.TestCase):
             "import sys; sys.path.insert(0, sys.argv[1]); "
             "from contract_matrix.generator import extract_cli_dispatch; "
             "face = extract_cli_dispatch(); "
-            "assert face['key_count'] == 105 and 'verify_workflow' not in sys.modules; "
+            f"assert face['key_count'] == {FROZEN_CLI_KEY_COUNT} and 'verify_workflow' not in sys.modules; "
             "from workflow_cli import build_runtime_parser; "
             "import verify_workflow; assert verify_workflow._build_cli_parser is build_runtime_parser"
         )

@@ -15,7 +15,138 @@ def review_round_arg(text):
     return int(match.group(1)) if match else text
 
 
+def _register_question_actions(parser):
+    actions = parser.add_subparsers(dest="question_action", required=True)
+    for action, help_text in (("check", "Check a draft without writing"),
+                              ("new", "Freeze and register a draft"),
+                              ("revise", "Replace a registered draft and restart its review")):
+        draft = actions.add_parser(action, help=help_text)
+        draft.add_argument("--sheet", metavar="FILE", default="-",
+                           help="UTF-8 JSON draft relative to the project root; '-' reads stdin (default)")
+        draft.add_argument("--allow-term", dest="allowed_terms", action="append", default=[],
+                           metavar="NAME", help="Allow this complete term in user-facing text (repeatable)")
+        if action == "new":
+            draft.add_argument("--blocking", action="store_true", help="This decision blocks work in progress")
+        elif action == "revise":
+            draft.add_argument("--id", required=True, metavar="Q-ID")
+
+    ask = actions.add_parser("ask", help="Issue frozen questions after checking each item's review")
+    ask.add_argument("--id", dest="ids", required=True, action="append", metavar="Q-ID",
+                     help="Include this item in one host call (repeatable)")
+    ask.add_argument("--user-requested", action="store_true", help="The user explicitly requested another attempt")
+
+    listing = actions.add_parser("list", help="List items oldest first with blocking and ghost flags")
+    listing.add_argument("--json", action="store_true", help="Emit the JSON report (also the default)")
+    listing.add_argument("--state", help="Only list items in this state")
+
+    record = actions.add_parser("record", help="Persist the outcome, review or disposition")
+    results = record.add_subparsers(dest="result", required=True)
+    for result in ("review", "provisional", "answered", "conflicting", "unanswered", "host_cannot_ask",
+                   "not_sent", "ratified", "parked", "withdrawn", "batch"):
+        outcome = results.add_parser(result)
+        if result == "batch":
+            outcome.add_argument("--records", required=True, metavar="FILE",
+                                 help="UTF-8 JSON array of item outcomes; '-' reads stdin")
+        else:
+            outcome.add_argument("--id", required=True, metavar="Q-ID")
+        if result in ("answered", "conflicting"):
+            outcome.add_argument("--answers", metavar="FILE",
+                                 help="JSON object keyed by question number; '-' reads stdin")
+        if result in ("answered", "conflicting", "unanswered", "host_cannot_ask", "ratified", "batch"):
+            raw = outcome.add_mutually_exclusive_group(required=True)
+            raw.add_argument("--raw-reply", help="The host's complete, unmodified reply")
+            raw.add_argument("--raw-reply-file", metavar="FILE", help="Read the exact UTF-8 reply from a file")
+        if result in ("unanswered", "host_cannot_ask"):
+            outcome.add_argument("--error", help="Original host error text, if any")
+        if result == "review":
+            outcome.add_argument("--review", required=True, help="Review receipt relative to the project root")
+            outcome.add_argument("--conclusion", dest="conclusions", required=True, action="append",
+                                 metavar="N=RESULT", help="Per-question verdict (通过 / 属技术取法 / 需修改)")
+        if result == "provisional":
+            for field in ("assumption", "basis", "reversibility", "validation", "rollback"):
+                outcome.add_argument("--" + field, required=True)
+            link = outcome.add_mutually_exclusive_group()
+            link.add_argument("--decision", metavar="DEC-ID")
+            link.add_argument("--evidence", metavar="EVD-ID")
+
+
+def _question_cli_json(root, name):
+    import json
+    import sys
+
+    def unique_fields(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError(f"Duplicate JSON field: {key}")
+            result[key] = value
+        return result
+
+    def invalid_constant(value):
+        raise ValueError(f"Invalid JSON number: {value}")
+
+    raw = sys.stdin.buffer.read() if name == "-" else (root / name).read_bytes()
+    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+
+
+def _question_wait_minutes(plan_path):
+    from governance_readers import project_config
+
+    try:
+        value = project_config(plan_path.read_text(encoding="utf-8")).get("无人值守等待时限")
+    except FileNotFoundError:
+        return 30
+    if value is None:
+        return 30
+    match = re.fullmatch(r"([0-9]+)\s*分钟", value.strip())
+    if not match:
+        raise ValueError("项目配置的无人值守等待时限须为非负整数分钟")
+    return int(match.group(1))
+
+
+def run_question_batch(args, *, root, plan_path):
+    """Decode CLI inputs once, then submit one operation to the question register."""
+    import json
+    from cli_diagnostics import refused
+    from question_batch import question_batch
+
+    action = args.question_action
+    fields = ("id", "ids", "state", "blocking", "allowed_terms", "user_requested",
+              "result", "review", "decision", "evidence", "raw_reply", "error")
+    values = {key: getattr(args, key) for key in fields if getattr(args, key, None) is not None}
+    try:
+        for key in ("sheet", "answers", "records"):
+            name = getattr(args, key, None)
+            if name is not None:
+                values[key] = _question_cli_json(root, name)
+        if getattr(args, "raw_reply_file", None) is not None:
+            values["raw_reply"] = (root / args.raw_reply_file).read_bytes().decode("utf-8")
+        if getattr(args, "conclusions", None) is not None:
+            conclusions = {}
+            for entry in args.conclusions:
+                number, separator, outcome = entry.partition("=")
+                if not separator or number in conclusions:
+                    raise ValueError("每个问号须有唯一的 问号=结论")
+                conclusions[number] = outcome
+            values["conclusions"] = conclusions
+        if getattr(args, "result", None) == "provisional":
+            values["assumption"] = {key: getattr(args, key) for key in
+                                    ("assumption", "basis", "reversibility", "validation", "rollback")}
+        if action == "list":
+            values["wait_minutes"] = _question_wait_minutes(plan_path)
+    except (OSError, ValueError) as exc:
+        code, result = 2, refused(str(exc), cause_key="question_input_invalid",
+                                  remedy="核对输入原件、逐问结论与项目配置后重试。")
+    else:
+        code, result = question_batch(root, action, **values)
+    print(json.dumps(result, ensure_ascii=False))
+    return code
+
+
 def register_task_review(subparsers):
+    questions = subparsers.add_parser("question-batch", help="Check, review and record questions for the user")
+    _register_question_actions(questions)
+
     # task-priority-analysis (FIX-226 / AUDIT-141 / DEC-134)
     tpa_p = subparsers.add_parser(
         "task-priority-analysis",

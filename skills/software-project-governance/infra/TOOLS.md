@@ -537,6 +537,20 @@
 - 操作者用 `loop step --unit <id> --phase act|observe|reflect` 记录当前尝试。独立审查者用 `review-record` 登记工件和裁决。待用户决定时，`review-record --result BLOCKED --awaiting-user` 保留本次匹配的未清复审义务。使用 `loop gate --unit <id> --gate <Gx> --review <review-id>` 消费对应回执，得到允许的动作或返工原因。参见 [运行协议](../core/lifecycle.md)。
 - 超过 bootstrap 的时间预算会保留 `deferred` 项。`resolve.resolved_root_ok` 为假时先处理根路径诊断。
 
+#### question-batch 提问单
+
+以项目为根运行 `verify_workflow.py --project-root <项目> question-batch <动作>`。输出为 JSON；成功退出 0，拒绝退出 2。提问单草稿是 UTF-8 JSON，用 `--sheet <文件>` 指定，省略或传 `-` 时读标准输入。相对文件路径从项目根解析。
+
+| 动作 | 操作与回读 |
+|---|---|
+| `check`、`new` | 检查草稿，或登记并冻结题面。专名可用重复的 `--allow-term` 明确放行。登记返回事项编号及带专名说明的复核用题面。 |
+| `ask --id Q-0001` | 核对冻结题面与逐问复核，返回主持人可发出的题面及归属。重复 `--id` 合并一次提问。用户明确要求重问时加 `--user-requested`。 |
+| `record review --id Q-0001 --review 复核.md --conclusion 1=通过` | 每个需复核的问题提供一份结论。临时事项须逐问通过。固定形状和静止点确认沿各自的免复核条件。 |
+| `revise --id Q-0001 --sheet 修改.json` | 重新冻结题面，重开复核轮。新增专名随本次改写冻结。 |
+| `record answered --id Q-0001 --raw-reply-file 原文.txt --answers 逐问.json` | 保存宿主原文与逐问结果。逐问文件以问号为键，值为选项、自填内容或 null。一次问出多个事项用 `record batch --records 事项结果.json --raw-reply-file 原文.txt`，每项含 id、result 及对应答案。 |
+| `record provisional --id Q-0001` | 需同时给出 `--assumption`、`--basis`、`--reversibility`、`--validation`、`--rollback` 五个字段，可选带一个关联决定或证据编号。其他处置见 `record --help`。 |
+| `list --json` | 按首次登记时间列出事项、阻断标记及超出等待时间仍无结果的标记。用 `--state` 筛选。 |
+
 ### TOOL-055：注入面体积预算门禁（FEAT-039 / AUDIT-154 切片 A-8）
 
 - **文件**：`infra/checks/injection_budget.py`（`check_injection_budget` / `load_injection_surface` / `estimate_surface_tokens` / `cmd_check_injection_budget`——handler 在 leaf，`infra/verify_workflow.py` 只做 dispatch 接线 + Check 33 内联同报；`check-injection-contract` 同块扩展）；`infra/tests/test_verify_workflow.py::Feat039InjectionBudgetTests`

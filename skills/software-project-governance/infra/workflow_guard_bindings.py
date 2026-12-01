@@ -162,6 +162,11 @@ def cmd_task_priority_analysis(args):
     return run(args, inputs=_recommendation_command_inputs)
 
 
+def cmd_question_batch(args):
+    from workflow_cli_operations import run_question_batch
+    return run_question_batch(args, root=paths.HOST_PROJECT_ROOT, plan_path=paths.SAMPLE_PATH)
+
+
 def cmd_review_record(args):
     from review_record import cmd_review_record as run
     return run(args, host_root=paths.HOST_PROJECT_ROOT)

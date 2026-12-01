@@ -420,6 +420,7 @@ _COMMANDS: Tuple[Tuple[CommandKey, str], ...] = (
     ("release-ledger", "release_validation_cli.cmd_release_ledger"),
     ("release-projection", "release_validation_cli.cmd_release_projection"),
     ("resolve-entry", "workflow_runtime_bindings.cmd_resolve_entry"),
+    ("question-batch", "workflow_guard_bindings.cmd_question_batch"),
     ("review-record", "workflow_guard_bindings.cmd_review_record"),
     ("stage", "workflow_gate_bindings.cmd_stage"),
     ("stages", "workflow_gate_bindings.cmd_stages"),

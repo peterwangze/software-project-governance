@@ -205,7 +205,7 @@ _FAMILY_EXPORTS = {
         'cmd_isolation_capability_engine cmd_isolation_lease_reclaim cmd_isolation_lease_reclaim_engine '
         'cmd_isolation_snapshot cmd_isolation_snapshot_engine cmd_isolation_status '
         'cmd_isolation_status_engine cmd_isolation_write cmd_isolation_write_engine cmd_next_candidates '
-        'cmd_review_record cmd_task_priority_analysis cmd_write_guard_bootstrap pin_ledger '
+        'cmd_question_batch cmd_review_record cmd_task_priority_analysis cmd_write_guard_bootstrap pin_ledger '
         'run_release_bootstrap_converge state_path_seen '
     ).split(),
     'workflow_policy_bindings': (

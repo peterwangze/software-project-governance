@@ -172,11 +172,11 @@ def register_change_requests(subparsers):
                              "the unit IDs to use when the task has units, the "
                              "command that creates them when it has none, or that "
                              "the ID is unknown. Non-task refs like RISK-/DEC- are "
-                             "dropped and listed as hints. An entry is read only "
-                             "as the PREFIX-123 ID it contains; anything else in "
-                             "the entry is ignored, and an entry containing no "
-                             "such ID (for example a unit ID without a number) "
-                             "is not read and not listed.")
+                             "dropped and listed as hints. An entry is read as the "
+                             "PREFIX-123 ID it contains; an entry that exactly matches "
+                             "an existing unit ID is kept and judged by that unit's own status; "
+                             "any other entry that yields no such ID is not a dependency "
+                             "and is listed in the output as a hint.")
     ctri_p.add_argument("--files", required=True,
                         help="Comma-separated product files the task will "
                              "modify (quick lane covers .governance/ only)")

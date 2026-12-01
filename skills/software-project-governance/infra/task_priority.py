@@ -826,13 +826,12 @@ class TaskDep:
 
 @dataclass(frozen=True)
 class BlockedTask:
-    """A task that is blocked by at least one incomplete task-family dependency.
+    """A task blocked by an incomplete task or a required flow unit.
 
     Attributes:
         task: the blocked :class:`TaskDep`.
-        blocking_dependencies: the task-family dependency IDs that are NOT
-            completed (these are the specific unresolved blockers, e.g.
-            ``["FIX-212", "FIX-202"]``). A dependency that is missing from the
+        blocking_dependencies: IDs of incomplete tasks or required flow
+            units. A task dependency that is missing from the
             table entirely (unknown ID) is also listed here — an unknown
             task-family ID cannot be proven complete, so it blocks
             fail-closed (matches the FIX-171 conservative default).
@@ -1248,15 +1247,20 @@ def compute_registered_task_report(tasks, records, flow_units, *, archive_comple
     task_ids = {task.task_id for task in tasks}
     archived = frozenset(archive_completed_ids or ())
     owners = {}
+    unit_statuses = {}
     unit_edges = {}
-    record_edges = {}
+    internal_by_unit = {}
+    internal_by_owner = {}
 
+    # Validate intake references in their established order before reading unit edges.
+    readable_records = []
     for record in records:
         owner = record.get("task_id") if isinstance(record, dict) else None
         if isinstance(owner, str) and owner in task_ids:
             values = _registered_dependency_values(record, "depends_on", f"受理记录 {owner}", warnings)
             if values is not None:
-                record_edges.setdefault(owner, []).extend(values)
+                readable_records.append((owner, record, values))
+
     readable_units = []
     for unit in flow_units:
         if not isinstance(unit, dict) or not isinstance(unit.get("flow_unit_id"), str):
@@ -1270,6 +1274,7 @@ def compute_registered_task_report(tasks, records, flow_units, *, archive_comple
             owners[unit_id] = None
         else:
             owners[unit_id] = owner
+            unit_statuses[unit_id] = unit.get("runtime_status")
         if owner in task_ids:
             readable_units.append((unit_id, owner, unit))
     aliases = {unit_id: owner for unit_id, owner in owners.items() if owner and unit_id not in task_ids}
@@ -1283,16 +1288,38 @@ def compute_registered_task_report(tasks, records, flow_units, *, archive_comple
             continue
         edges = unit_edges.setdefault(owner, [])
         for ref in values:
+            target = mapped(ref)
             if ref == unit_id:
-                # This record establishes a unit self-edge even if a different hot task shares its ID.
+                # A real unit self-edge wins even if a different hot task shares its ID.
                 edges.append(owner)
+            elif target != owner or owners.get(ref) != owner:
+                edges.append(target)
+            elif (owners.get(unit_id) == owner and ref not in task_ids
+                  and unit_statuses.get(ref) in ("active", "dormant", "blocked", "withdrawn", "completed")):
+                # A unique sibling edge can prove an exact intake/plan reference.
+                internal_by_unit.setdefault(unit_id, set()).add(ref)
+                internal_by_owner.setdefault(owner, set()).add(ref)
+
+    record_edges = {}
+    record_unit_refs = {}
+    for owner, record, values in readable_records:
+        edges = record_edges.setdefault(owner, [])
+        declaration = record.get("loop_intake")
+        source = declaration.get("unit_id") if isinstance(declaration, dict) else None
+        confirmed = ()
+        if isinstance(source, str) and owners.get(source) == owner:
+            declared_refs = declaration.get("dependencies")
+            if isinstance(declared_refs, list):
+                confirmed = {ref for ref in declared_refs
+                             if isinstance(ref, str) and ref in internal_by_unit.get(source, ())}
+        for ref in values:
+            if ref in confirmed:
+                record_unit_refs.setdefault(owner, []).append(ref)
             else:
-                target = mapped(ref)
-                # Different units of one task only order its own work.
-                if target != owner or owners.get(ref) != owner:
-                    edges.append(target)
+                edges.append(ref)
 
     resolved = []
+    unit_waits = {}
     missing = 0
     for task in tasks:
         owner = task.task_id
@@ -1303,13 +1330,21 @@ def compute_registered_task_report(tasks, records, flow_units, *, archive_comple
             warnings.append(f"[WARN] {owner} 受理前置 {sorted(intake)} 与单元前置 {sorted(units)} 不一致")
         if task.dependency_cell is None and owner not in record_edges and owner not in unit_edges:
             missing += 1
-        edges = tuple(dict.fromkeys((*map(mapped, declared), *intake, *units)))
+        internal = internal_by_owner.get(owner, ())
+        declared_units = (ref for ref in declared if ref in internal)
+        waiting = tuple(dict.fromkeys(
+            ref for ref in (*declared_units, *record_unit_refs.get(owner, ()))
+            if unit_statuses[ref] != "completed"))
+        if waiting:
+            unit_waits[owner] = waiting
+        declared_tasks = (mapped(ref) for ref in declared if ref not in internal)
+        edges = tuple(dict.fromkeys((*declared_tasks, *intake, *units)))
         for ref in edges:
             if ref not in task_ids and ref not in archived:
                 warnings.append(f"[WARN] {owner} 的未知前置 {ref}，按未完成处理")
         resolved.append(replace(task, dependencies=edges, cross_entity_refs=cross_refs))
     report = compute_unblocked_tasks(resolved, archive_completed_ids=archived,
-                                     collapsed_premises=collapsed_premises)
+                                     collapsed_premises=collapsed_premises, unit_waits=unit_waits)
     return replace(report, no_dependency_source=missing, dependency_warnings=tuple(warnings),
                    dependency_aliases=aliases)
 
@@ -2428,6 +2463,7 @@ def demand_source_distribution(report) -> dict:
 _ROOT_KIND_STATUS = "non_executable_status"
 _ROOT_KIND_UNKNOWN = "unknown_dependency"
 _ROOT_KIND_CYCLE = "cycle"
+_ROOT_KIND_FLOW_UNIT = "flow_unit_pending"
 
 # Degenerate-chain guard: a blocker walk deeper than this is treated as a
 # cycle-style unresolvable chain (defensive — real governance chains are
@@ -2449,7 +2485,7 @@ _MAX_ROOT_WALK_VISITS = 10_000
 
 
 def _walk_blocker_roots(origin_id: str, blocked_map: dict, task_index: dict,
-                        roots: dict) -> bool:
+                        roots: dict, unit_waits=None) -> bool:
     """Attribute one blocked task to the ROOT blockers of its chain (FIX-254).
 
     Starting from ``origin_id``'s blocking dependencies, walk each in-table
@@ -2458,6 +2494,7 @@ def _walk_blocker_roots(origin_id: str, blocked_map: dict, task_index: dict,
 
       - ``unknown_dependency`` — a task-family ID with no row in the table
         (fail-closed: it cannot be proven complete);
+      - ``flow_unit_pending`` — a known flow unit that still needs to complete;
       - ``non_executable_status`` — an in-table, not-completed,
         dependency-satisfied row (its terminal status marker is what stops
         the chain — e.g. a ⛔/⏸ row like the live FIX-155 停滞链);
@@ -2493,8 +2530,9 @@ def _walk_blocker_roots(origin_id: str, blocked_map: dict, task_index: dict,
 
     visits = 0
     budget_exhausted = False
+    unit_waits = unit_waits or {}
 
-    def _visit(dep: str, path: set, depth: int) -> None:
+    def _visit(owner: str, dep: str, path: set, depth: int) -> None:
         nonlocal visits, budget_exhausted
         visits += 1
         if dep in path or depth > _MAX_ROOT_WALK_DEPTH:
@@ -2508,6 +2546,9 @@ def _walk_blocker_roots(origin_id: str, blocked_map: dict, task_index: dict,
             budget_exhausted = True
             roots.setdefault((dep, _ROOT_KIND_CYCLE), set()).add(origin_id)
             return
+        if dep in unit_waits.get(owner, ()):
+            roots.setdefault((dep, _ROOT_KIND_FLOW_UNIT), set()).add(origin_id)
+            return
         blocker = task_index.get(dep)
         if blocker is None:
             roots.setdefault((dep, _ROOT_KIND_UNKNOWN), set()).add(origin_id)
@@ -2520,7 +2561,7 @@ def _walk_blocker_roots(origin_id: str, blocked_map: dict, task_index: dict,
             # In-table, itself blocked → extend the chain through its blockers.
             extended = path | {dep}
             for d in blocked_map[dep]:
-                _visit(d, extended, depth + 1)
+                _visit(dep, d, extended, depth + 1)
             return
         # In-table, not completed, not blocked → dependency-satisfied stop.
         # (On the empty-unblocked path such a row is non-executable by
@@ -2528,7 +2569,7 @@ def _walk_blocker_roots(origin_id: str, blocked_map: dict, task_index: dict,
         roots.setdefault((dep, _ROOT_KIND_STATUS), set()).add(origin_id)
 
     for d in blocked_map.get(origin_id, ()):
-        _visit(d, {origin_id}, 0)
+        _visit(origin_id, d, {origin_id}, 0)
     return budget_exhausted
 
 
@@ -2541,6 +2582,9 @@ def _unblock_reason(root_id: str, kind: str, root_task) -> str:
             f"the plan-tracker (fail-closed — it cannot be proven complete); "
             f"verify or record its completion to reopen the chain"
         )
+    if kind == _ROOT_KIND_FLOW_UNIT:
+        return (f"flow unit `{root_id}` is registered and awaits completion; "
+                f"check its status with `loop status --unit {root_id}`")
     if kind == _ROOT_KIND_CYCLE:
         return (
             f"dependency cycle: `{root_id}` sits on a blocker cycle; resolve "
@@ -2690,7 +2734,7 @@ def _build_empty_reason(blocked: list, non_executable: list,
 
 
 def _build_empty_recommendation_fallback(blocked: list, non_executable: list,
-                                         completed: list, total: int) -> tuple:
+                                         completed: list, total: int, *, unit_waits=None) -> tuple:
     """Build the REQ-110 / FIX-254 fallback for an empty ``recommended_next``.
 
     Orchestrator (F-9, FIX-258): builds the indexes, walks every blocked
@@ -2725,7 +2769,7 @@ def _build_empty_recommendation_fallback(blocked: list, non_executable: list,
     truncated = False
     for bt in blocked:
         truncated = (_walk_blocker_roots(bt.task.task_id, blocked_map,
-                                         task_index, roots) or truncated)
+                                         task_index, roots, unit_waits) or truncated)
 
     recommendation = _pick_unblock_recommendation(
         roots, task_index, {bt.task.task_id: bt for bt in blocked}, truncated)
@@ -2735,7 +2779,7 @@ def _build_empty_recommendation_fallback(blocked: list, non_executable: list,
 
 
 def compute_unblocked_tasks(tasks: list, archive_completed_ids=None,
-                            collapsed_premises=()) -> PriorityReport:
+                            collapsed_premises=(), *, unit_waits=None) -> PriorityReport:
     """Compute the dependency-based priority report from parsed tasks.
 
     Args:
@@ -2750,6 +2794,9 @@ def compute_unblocked_tasks(tasks: list, archive_completed_ids=None,
             contains its ID); an ID in neither layer still blocks (FIX-171
             conservative default kept). Omitting the parameter (or passing
             an empty set) reproduces the pre-FIX-341 behavior exactly.
+
+        unit_waits: optional incomplete registered flow units by task.
+            They affect readiness independently of the task graph and the archive.
 
     Algorithm:
       1. Build a status lookup: ``{task_id: is_completed}``.
@@ -2806,6 +2853,7 @@ def compute_unblocked_tasks(tasks: list, archive_completed_ids=None,
     blocked: list = []
     unblocked: list = []
     non_executable: list = []
+    unit_waits = unit_waits or {}
 
     for t in tasks:
         if task_row_is_completed(t.status):
@@ -2828,6 +2876,7 @@ def compute_unblocked_tasks(tasks: list, archive_completed_ids=None,
             # everywhere (missing from table and archive index). Either way
             # it blocks fail-closed.
             blocking.append(dep)
+        blocking.extend(ref for ref in unit_waits.get(t.task_id, ()) if ref not in blocking)
         if blocking:
             blocked.append(BlockedTask(task=t, blocking_dependencies=tuple(blocking)))
             continue
@@ -2855,7 +2904,7 @@ def compute_unblocked_tasks(tasks: list, archive_completed_ids=None,
             blocked=blocked,
             non_executable=non_executable,
             completed=completed,
-            total=len(tasks),
+            total=len(tasks), unit_waits=unit_waits,
         )
 
     return PriorityReport(
@@ -3165,6 +3214,8 @@ _BARE_DATE_CELL_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # The last-run cache sidecar filename (inside .governance/).
 TPA_STATE_FILENAME = "tpa-last-run.json"
+# Invalidate reports computed before registered flow-unit waits had their own semantics.
+_TPA_REPORT_SCHEMA_VERSION = 1
 
 
 def should_reuse_cached_analysis(state, today, plan_tracker_mtime):
@@ -3416,6 +3467,7 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
     except OSError:
         runtime_mtime = None
     reuse = (should_reuse_cached_analysis(state, today, tracker_mtime)
+             and state.get("report_schema_version") == _TPA_REPORT_SCHEMA_VERSION
              and "runtime_mtime_ns" in state and state["runtime_mtime_ns"] == runtime_mtime)
     # FIX-341 cache guard: the report is a pure function of the plan-tracker
     # text AND the archive index, so a cached analysis written before an
@@ -3483,6 +3535,7 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
             print(warning)
         write_last_run_state(governance_dir, {
             "date": today, "plan_tracker_mtime": tracker_mtime,
+            "report_schema_version": _TPA_REPORT_SCHEMA_VERSION,
             "archive_index_mtime": _archive_index_mtime(governance_dir),
             "triage_records_mtime": triage_fingerprint,
             "runtime_mtime_ns": runtime_mtime,

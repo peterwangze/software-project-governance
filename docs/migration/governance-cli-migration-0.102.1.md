@@ -402,3 +402,94 @@ loop budget --reset inner --actor Coordinator --reason "专项审查完成，恢
 `loop budget` 显示每层的有效预算、来源和已提交的历史。只修改点名的层；相同层不能重复设置或同时设置与重置。正式变更须给出非空操作者和理由，核对已保存的前后覆盖值和生效值可再次执行 `loop budget`。写者和首次占额使用同一把运行文件 CAS 锁。降额保留已取得的占用，直到实际状态释放名额。设为零仍可登记，尚未取名额的本层工作须等待重新分配。
 
 坏值或重复层在读取时按该层默认值显示诊断。未知键不进入四层计量。需要修复时，显式设置或重置对应层；损坏的历史需先恢复原件。项目及单元状态先检查配置与占用是否来自相容的读数；持续变化时重试查询。结束时从各次 `wip_admit` 与 `wip_deny` 的 `effective_budget`、`budget_source` 查当时真实采用值。
+
+## 受理时解析并固定依赖单元（FIX-562／FIX-579）
+
+### 范围
+
+`change-triage --depends-on` 接受逗号分隔的编号。0.102.0 的依赖声明应使用具体单元号。0.102.1 新受理时先匹配完整单元号，匹配成功就只绑定该单元。没有同名单元时，完整任务号可绑定当时归属该任务的所有现有单元。换用任务号前要确认这些成员都应成为前置。详见[声明分类](../../skills/software-project-governance/infra/change_triage.py#L243)与[绑定与重放](../../skills/software-project-governance/infra/loop_workflow.py#L438)。
+
+### 行为
+
+任务号展开的成员保存在原生受理的 `record_path` 文件和单元的 `dependency_bindings` 中。运行态的 `dependencies` 是实际等待的单元号；展开时 `declared_dependencies` 保留原声明。成员全部满足时才解除等待。存有原绑定的请求按原声明重放，即使后来增加成员，或出现和任务号相同的单元，也继续使用原成员。旧受理记录若没有绑定字段，则沿用原有具体单元号。同样条件下的重放保持旧记录字节，不为它补写绑定字段。新一笔受理会按当时的精确单元和成员匹配。详见[原生受理与重放](../../skills/software-project-governance/infra/change_triage.py#L2541)。
+
+以下拒绝在登记受理记录前发生，退出 2。stdout JSON 的 `code` 为 `command_refused`，`disposition` 为 `validation`，`details.cause_key` 为 `dependency_without_unit`，`details.dependency` 给出所提交编号。详见[拒绝分支](../../skills/software-project-governance/infra/change_triage.py#L2445)。
+
+| `details.dependency_kind` | 例子与处置 |
+| --- | --- |
+| `task_without_unit` | 任务 `DATA-010` 已登记但还没有流程单元。对尚需完成的前置，先用 `loop start` 建立单元，再重新受理。若已完成且无需等待，可从参数中去除。 |
+| `unknown_id` | `FIX-999` 在任务表、归档和运行单元中都找不到。核对后换成可定位的编号；若确无此依赖，去掉该号。 |
+
+用 `loop start` 补建单元时，没有 `--after` 仍须给出 `--goal`。只有受理记录里已有验收时，才能单独省去 `--acceptance`。两项都省略会退出 2，报 `a goal and verifiable acceptance condition are required`。详见[开工入口](../../skills/software-project-governance/infra/loop_workflow.py#L508)。
+
+### 操作者复验
+
+把 `vw` 设为已安装插件的 `skills/software-project-governance/infra/verify_workflow.py` 绝对路径，`root` 设为隔离测试项目根。以下示例以已登记的 `DATA-002` 为前置，并使用测试项目的任务表及验收契约。
+
+```sh
+python "$vw" --project-root "$root" loop start --unit INTAKE-A --task DATA-002 --tier inner --goal '复验依赖' --acceptance '前置产物可核验'
+python "$vw" --project-root "$root" loop start --unit INTAKE-B --task DATA-002 --tier inner --goal '复验依赖' --acceptance '前置产物可核验'
+python "$vw" --project-root "$root" change-triage --task NEW-001 --title '登记迁移验证' --priority P2 --version '未规划版本' --files src/a.py --reason '复验受理' --demand-source machine-signal --acceptance 'Scoped file reviewed' --depends-on DATA-002
+```
+
+取第三条回包中的 `record_path`，检查原记录里 `DATA-002` 的绑定成员是 `INTAKE-A`、`INTAKE-B`。再在同一项目用 `loop start --unit DATA-002 --tier inner --goal '复验依赖' --acceptance '前置产物可核验'` 登记同名单元。按原参数重放受理命令应返回 `replayed: true`，原成员保持。另建 `NEW-002`（另给任务号、文件和对应验收）依赖 `DATA-002`，其实际前置为精确同名单元。
+
+### 边界
+
+成功回包的 `task_row_missing` 指明任务表是否尚无本行，为 `true` 时同层 `task_row_remedy` 给出补行位置，重放时也会复读。首次受理的 `analysis.dependency` 可用 `unregistered_prefix_deps`、`cross_entity_refs` 和有值时的 `dependency_entry_hints` 提示分类。精确匹配的原生编号按实际绑定；没有任务或原生单元事实的未登记前缀、风险、决定、审查引用等仍可作为提示。热任务表中已登记的自创前缀编号可以成为任务依赖，也可能同时列入 `unregistered_prefix_deps`。仅能从归档证实已完成的自创前缀编号也可被识别为任务引用。受理时仍须按现有流程单元核对并绑定。完整原分析从 `record_path` 读取。证据引用的可解析性可用 `evidence-append --refs … --dry-run` 查看，`resolvable` 表示能定位项目所给引用。详见[分类](../../skills/software-project-governance/infra/change_triage.py#L243)和[任务表提示](../../skills/software-project-governance/infra/change_triage.py#L1787)。
+
+## 项目目录上的清理预演与删除保护（FIX-585／FIX-587）
+
+### 范围
+
+0.102.0 的文本真删可以删掉所选类别中位于清理范围内、清单未声明的文件。0.102.1 按 DEC-521 保留项目上的预演，真删限于插件独占的安装根。 `cleanup.py --target` 指定扫描根，省略时取当前目录。运行时只在所选类别存在待删文件的情况下检查项目证据。详见[清理入口](../../skills/software-project-governance/infra/cleanup.py#L616)和[参数](../../skills/software-project-governance/infra/cleanup.py#L794)。
+
+### 行为
+
+项目证据包括根的 `.git` 或 `.governance`（M1、M2，文件和目录均可）、根下未声明的目录（F1），以及没有整目录归属的清理边界第一层的未声明条目（F2，包括文件、目录和空目录，当前边界为 `skills`）。普通顶层文件本身不触发 F1。列举根或边界失败时也会登记 `X .` 或 `X <目录>`。详见[证据检测](../../skills/software-project-governance/infra/cleanup.py#L497)。
+
+命中后，文本真删先将扫描及分类写到 stdout，再在 stderr 给出 `[CLEANUP-ERR-004]`、项目证据和未删除说明，退出 4。合并两流捕获时，仍是列表在前、拒绝在后。文本 `--dry-run` 仍提供列表，并以 `[NOTE] Target root looks like a project directory` 说明拒绝边界。 `--json` 始终只报告；带或不带 `--dry-run`，命中时都加 `project_evidence` 数组。存在候选的下列预演退出 0。详见[拒绝输出](../../skills/software-project-governance/infra/cleanup.py#L597)和[报告与执行分流](../../skills/software-project-governance/infra/cleanup.py#L700)。
+
+### 操作者复验
+
+把 `cleanup` 设为安装中的 `skills/software-project-governance/infra/cleanup.py`，`plugin_root` 设为插件独占安装根，`project_root` 设为含待核对项目证据的临时项目。确认插件与清单属于同一次安装后，再预演。
+
+```sh
+python "$cleanup" --target "$project_root" --manifest "$plugin_root/skills/software-project-governance/core/manifest.json" --dry-run
+python "$cleanup" --target "$project_root" --manifest "$plugin_root/skills/software-project-governance/core/manifest.json" --json
+python "$cleanup" --target "$plugin_root" --dry-run
+```
+
+前两条分别核对文本提示和 JSON 的 `project_evidence`。第三条只预览插件根。应在插件专用目录确认列表后，才在该目录执行相同命令并去掉 `--dry-run`。
+
+### 边界
+
+默认清单取目标根下的 `skills/software-project-governance/core/manifest.json`。消费项目没有该文件时，须显式传外置清单；否则预演也会退出 2（`CLEANUP-ERR-003`）。扫描确有冗余但所选类别无待删项时，正常返回且无项目证据键；整个扫描无冗余时退出 1。项目预演可能列出用户文件，例如 `skills/desktop.ini`，应把项目证据用于判断根目录归属，切勿把预演列表当作项目上的删除指令。详见[默认清单位置](../../skills/software-project-governance/infra/cleanup.py#L846)。
+
+## Check 13 按项目基线报告存量与增量（FIX-588）
+
+### 范围
+
+`check-sequential-ids` 与 `check-governance` 的第 13 段使用同一个项目基线比较。 `.governance/sequential-id-baseline.json` 保存已核定的孤儿任务引用、未登记前缀引用计数、非任务前缀及 DEC、EVD、RISK 编号缺口。已登记的任务或需求，以及可识别的其他编号族，按各自分类处理。升级前单独检查的孤儿提示不能按基线划分存量和增量。详见[来源分类](../../skills/software-project-governance/infra/ledger_identifiers.py#L95)、[同源计算](../../skills/software-project-governance/infra/ledger_identifiers.py#L276)和[聚合第 13 段](../../skills/software-project-governance/infra/health_governance_sections.py#L299)。
+
+### 行为
+
+引用按记号和当前不同的台账来源行计数。高于已核定计数的净超额会分为增量孤儿任务、增量未登记前缀报告；缩减的存量会列作可修剪。同计数替换仍按计数处理。对展开的每个记号列出当前全部来源行；每类最多列前十个记号，另报其余数量。基线的 `source_witnesses` 包含对应记号完整而可用的旧来源时，可进一步显示见证对照新增行。没有可用见证时报告当前行和净超额，不猜具体哪行后来加入。编号缺口也分别报告增量、存量和可修剪。基线缺失或无法使用时，诊断会说明情况，当前未解引用和缺口按无基线比较。详见[计数比较](../../skills/software-project-governance/infra/ledger_identifiers.py#L229)及[增量与来源输出](../../skills/software-project-governance/infra/ledger_identifiers.py#L404)。
+
+仅有认可存量时，该项不会单独让独立检查失败。新增未解引用会以 `[WARN]` 显示，并使独立命令退出 1。新编号缺口、热表已完成无证据和读坏任务表也可能使独立命令失败。聚合面增量引用告警本身不增加问题计数；`--fail-on-issues` 仍看聚合总数。快速面可把第 13 段列为失败，且它的摘要最多只报告三条明细；`--summary-only --level standard` 最多五条，不保证增量行有显示名额。需要定位时看完整第 13 段或单独命令。详见[两面退出条件](../../skills/software-project-governance/infra/ledger_identifiers.py#L448)和[摘要与退出](../../skills/software-project-governance/infra/governance_check_cli.py#L9)。
+
+### 操作者复验
+
+用当前安装的治理 CLI 指向隔离项目。 `--print-baseline` 将提案 JSON 输出到 stdout，不改项目基线。先写到基线之外的文件，核对计数、缺口、见证及判定依据，得到本项目批准后再安装。新提案可留空 `basis` 和 `notes`，正式基线要求两项皆有有效文本。直接覆盖会改变后续用于识别增量的口径。
+
+```sh
+python "$vw" --project-root "$root" check-sequential-ids --print-baseline > ./sequential-baseline-proposal.json
+python "$vw" --project-root "$root" check-sequential-ids
+python "$vw" --project-root "$root" check-governance --scope quick
+```
+
+例如批准基线记录 `FIX-999` 出现在 `EVD-001`、`RISK-001` 共两处；新加 `EVD-002` 同时引用 `FIX-999` 与 `ZNEW-919` 后，独立检查报告前者净超一处、见证新增 `EVD-002`，后者新增一个未登记前缀，退出 1。如果本项目的既有复核只签了计数，仍可查看全部当前引用行。详见[提案生成](../../skills/software-project-governance/infra/ledger_identifiers.py#L257)和[CLI 出口](../../skills/software-project-governance/infra/governance_fact_cli.py#L175)。
+
+### 边界
+
+提案是当前观察，不能作为审批或将新增告警自动转存量的依据。任务表无法读取时提案命令会给出诊断并退出 1。有效旧基线没有行见证仍可按计数使用；坏见证先核对原始行及热、冷来源。证据、决定、风险与已登记需求只按其语义归类，勿为了消除提示随意换号或人为提高计数。详见[基线验证](../../skills/software-project-governance/infra/ledger_identifiers.py#L130)。

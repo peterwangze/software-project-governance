@@ -1295,7 +1295,7 @@ def _parse_refs(raw) -> list:
     return refs
 
 
-def _validate_ref(ref: EvidenceRef, repo_root: Path, governance_dir: Path):
+def _validate_ref(ref: EvidenceRef, repo_root: Path, governance_dir: Path, *, archive_read_errors=None):
     """Machine-check one typed reference → (state, detail).
 
     Resolvability ONLY (never a sufficiency verdict); URL refs are never
@@ -1338,7 +1338,7 @@ def _validate_ref(ref: EvidenceRef, repo_root: Path, governance_dir: Path):
             return "resolvable", "object parses"
         return "unresolvable", "git rev-parse could not verify the object"
     if kind == "governance_id":
-        return _validate_governance_id(value, governance_dir)
+        return _validate_governance_id(value, governance_dir, archive_read_errors=archive_read_errors)
     if kind == "url":
         parts = urllib.parse.urlsplit(value)
         if (parts.scheme in ("http", "https") and parts.netloc
@@ -1360,7 +1360,7 @@ def _validate_ref(ref: EvidenceRef, repo_root: Path, governance_dir: Path):
     })
 
 
-def _known_task_ids(governance_dir: Path) -> frozenset:
+def _known_task_ids(governance_dir: Path, *, archive_read_errors=None) -> frozenset:
     """REL-108 §K2 rule one input: live task rows ∪ archive-completed IDs.
 
     The live face reads through the single parse source
@@ -1368,25 +1368,21 @@ def _known_task_ids(governance_dir: Path) -> frozenset:
     existing archive readers. A read failure degrades to the empty set — the
     caller then reports the honest "unknown family" refusal (never raises).
     """
+    from governance_archive_data import load_completed_task_index, load_completed_task_rows
+
     ids = set()
     plan = Path(governance_dir) / "plan-tracker.md"
     try:
-        from task_priority import (  # local: keeps this helper self-contained
-            parse_task_dependencies, read_archive_index_completed_ids)
+        from task_priority import parse_task_dependencies
         if plan.is_file():
             ids.update(
                 task.task_id
                 for task in parse_task_dependencies(
                     plan.read_text(encoding="utf-8")))
-        ids.update(read_archive_index_completed_ids(governance_dir))
+        ids.update(load_completed_task_index(governance_dir, archive_read_errors=archive_read_errors))
     except (OSError, ValueError, ImportError):
-        pass
-    try:
-        from governance_archive_data import GovernanceDataSource
-        ids.update(GovernanceDataSource(governance_dir)
-                   .get_all_completed_task_ids())
-    except Exception:  # read-only face: a broken archive never blocks a ref
-        pass
+        pass  # Preserve the existing hot-table failure and its effect on this branch.
+    ids.update(load_completed_task_rows(governance_dir, archive_read_errors=archive_read_errors))
     return frozenset(ids)
 
 
@@ -1425,7 +1421,7 @@ def _resolve_review_receipt(value, match, governance_dir: Path):
             f"{value} not found in the review receipts or the review ledger")
 
 
-def _validate_governance_id(value, governance_dir: Path):
+def _validate_governance_id(value, governance_dir: Path, *, archive_read_errors=None):
     """Mention-level hot+archive search → (state, detail).
 
     P3-3 disclosure (batch-2.0 FEAT-055): the match is a ``\\b``-delimited
@@ -1454,7 +1450,7 @@ def _validate_governance_id(value, governance_dir: Path):
     family = match.group(1)
     files = _GOVERNANCE_ID_FAMILIES.get(family)
     if files is None:
-        if value in _known_task_ids(governance_dir):
+        if value in _known_task_ids(governance_dir, archive_read_errors=archive_read_errors):
             return ("resolvable",
                     f"{value} is a task row in plan-tracker.md or its archive")
         return ("unresolvable",
@@ -1481,7 +1477,11 @@ def _validate_governance_id(value, governance_dir: Path):
 def _validate_refs(refs, repo_root, governance_dir):
     checked = []
     for ref in refs:
-        state, detail = _validate_ref(ref, repo_root, governance_dir)
+        archive_read_errors = []
+        if ref.kind == "governance_id":
+            state, detail = _validate_ref(ref, repo_root, governance_dir, archive_read_errors=archive_read_errors)
+        else:
+            state, detail = _validate_ref(ref, repo_root, governance_dir)
         if state not in REFERENCE_VALIDATION_STATES:
             _refuse({
                 "code": "schema_violation",
@@ -1490,14 +1490,17 @@ def _validate_refs(refs, repo_root, governance_dir):
                           f"{REFERENCE_VALIDATION_STATES} — contract drift",
             })
         if state == "unresolvable":
-            _refuse({
+            refusal = {
                 "code": "cross_record_violation",
                 "detail": f"reference {ref.kind}:{ref.value} is "
                           f"unresolvable ({detail}) — fix or drop the ref "
                           f"(per-kind refusal: machine-checkable kinds must "
                           f"resolve; url is syntax-only; human observation "
                           f"is never machine-refused)",
-            })
+            }
+            if archive_read_errors:
+                refusal["details"] = {"archive_read_errors": archive_read_errors}
+            _refuse(refusal)
         checked.append({"kind": ref.kind, "value": ref.value,
                         "validation": state, "detail": detail})
     return checked

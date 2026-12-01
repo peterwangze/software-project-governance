@@ -1,8 +1,60 @@
 """Read hot and archived governance rows and reconcile the archive index."""
 
 import importlib.util
+import os
 from pathlib import Path
 import re
+
+
+ARCHIVE_INDEX_READER = "read_archive_index_completed_ids"
+ARCHIVE_TASK_READER = "GovernanceDataSource.get_all_completed_task_ids"
+
+
+def record_archive_read_error(errors, governance_dir, reader, path, exc):
+    """Record a source failure once, in encounter order."""
+    if errors is None:
+        return
+    path = Path(path)
+    try:
+        display_path = Path(os.path.relpath(path, Path(governance_dir).parent)).as_posix()
+    except ValueError:  # A caller-supplied archive path can use another Windows drive.
+        display_path = path.as_posix()
+    item = {"reader": reader, "path": display_path,
+            "exception_type": type(exc).__name__, "message": str(exc)}
+    if item not in errors:
+        errors.append(item)
+
+
+def archive_markdown_files(directory):
+    """Enumerate actual volume paths and let directory I/O failures propagate."""
+    return sorted(path for path in directory.iterdir() if path.match("*.md") and path.name != ".gitkeep")
+
+
+def load_completed_task_index(governance_dir, *, archive_read_errors=None):
+    """Load the index contribution, retaining failures outside the reader's own boundary."""
+    from task_priority import read_archive_index_completed_ids
+
+    kwargs = {} if archive_read_errors is None else {"archive_read_errors": archive_read_errors}
+    try:
+        return read_archive_index_completed_ids(governance_dir, **kwargs)
+    except (OSError, ValueError) as exc:
+        path = getattr(exc, "filename", None) or Path(governance_dir) / "archive" / "index.md"
+        record_archive_read_error(archive_read_errors, governance_dir, ARCHIVE_INDEX_READER, path, exc)
+        return frozenset()
+
+
+def load_completed_task_rows(governance_dir, *, plan_path=None, archive_read_errors=None):
+    """Use the data-source contribution only when its whole scan succeeds."""
+    source = GovernanceDataSource(governance_dir, sample_path=plan_path)
+    kwargs = {} if archive_read_errors is None else {"archive_read_errors": archive_read_errors}
+    recorded = len(archive_read_errors or ())
+    try:
+        return source.get_all_completed_task_ids(**kwargs)
+    except Exception as exc:  # Existing read-only consumers fail closed on the whole source.
+        if archive_read_errors is not None and len(archive_read_errors) == recorded:
+            path = getattr(exc, "filename", None) or source.archive_tasks_dir
+            record_archive_read_error(archive_read_errors, governance_dir, ARCHIVE_TASK_READER, path, exc)
+        return set()
 
 
 class GovernanceDataSource:
@@ -59,27 +111,48 @@ class GovernanceDataSource:
         """Check if archive directory exists and has content."""
         return self.archive_index_path.exists()
 
-    def _scan_archive_files(self, dir_path, extract_func):
-        """Scan all .md files in archive directory (excluding .gitkeep),
-        applying extract_func to each, returning aggregated results."""
+    def _scan_archive_files(self, dir_path, extract_func, *, archive_read_errors=None):
+        """Scan .md volumes, optionally recording I/O failures with their paths."""
+        if archive_read_errors is None:
+            if not self._has_archive() or not dir_path.exists():
+                return []
+            return [value for path in sorted(dir_path.glob("*.md")) if path.name != ".gitkeep"
+                    for value in extract_func(path)]
+
+        reader = ARCHIVE_TASK_READER
+        root = self.__default_governance_dir
+        source = self.archive_index_path
+        try:
+            source.stat()  # The data source only tests index existence.
+            source = dir_path
+            files = archive_markdown_files(source)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            record_archive_read_error(archive_read_errors, root, reader, source, exc)
+            raise
+
         results = []
-        if not self._has_archive():
-            return results
-        if not dir_path.exists():
-            return results
-        for f in sorted(dir_path.glob("*.md")):
-            if f.name == ".gitkeep":
-                continue
-            results.extend(extract_func(f))
+        first_error = None
+        for path in files:
+            try:
+                results.extend(extract_func(path))
+            except (OSError, UnicodeError) as exc:
+                record_archive_read_error(archive_read_errors, root, reader, path, exc)
+                if first_error is None:
+                    first_error = exc
+        # A failed scan contributes no rows, even if some volumes were readable.
+        if first_error is not None:
+            raise first_error
         return results
 
     # ── Task data ──
 
-    def get_all_completed_task_ids(self):
+    def get_all_completed_task_ids(self, *, archive_read_errors=None):
         """Return set of completed task IDs from plan-tracker + archive/tasks/*."""
         return {
             entry["id"]
-            for entry in self.get_all_completed_task_entries()
+            for entry in self.get_all_completed_task_entries(archive_read_errors=archive_read_errors)
         }
 
     def _parse_hot_task_rows(self):
@@ -107,7 +180,7 @@ class GovernanceDataSource:
                 self.task_table_parse_error = error
             return [], error
 
-    def get_all_completed_task_entries(self):
+    def get_all_completed_task_entries(self, *, archive_read_errors=None):
         """Return completed task entries with source metadata.
 
         FIX-480: the hot face reads through the SINGLE parse source —
@@ -138,7 +211,8 @@ class GovernanceDataSource:
                     completed.append(
                         {"id": dep.task_id, "status": dep.status,
                          "source": "hot"})
-        for entry in self._scan_archive_files(self.archive_tasks_dir, self._extract_task_ids):
+        for entry in self._scan_archive_files(self.archive_tasks_dir, self._extract_task_ids,
+                                              archive_read_errors=archive_read_errors):
             if task_row_is_completed(str(entry.get("status") or "")):
                 completed.append({**entry, "source": "archive"})
         return completed

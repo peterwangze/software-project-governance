@@ -1110,7 +1110,7 @@ def parse_archive_index_completed_ids(archive_index_text) -> frozenset:
     return frozenset(completed)
 
 
-def read_archive_index_completed_ids(governance_dir) -> frozenset:
+def read_archive_index_completed_ids(governance_dir, *, archive_read_errors=None) -> frozenset:
     """FIX-341 I/O helper — read ``<governance_dir>/archive/index.md`` and
     return its archived-completed ID set.
 
@@ -1120,13 +1120,46 @@ def read_archive_index_completed_ids(governance_dir) -> frozenset:
     set: every dependency then falls back to the fail-closed hot-table
     behavior (never raises).
     """
-    try:
-        path = Path(governance_dir) / "archive" / "index.md"
-        if not path.is_file():
+    path = Path(governance_dir) / "archive" / "index.md"
+    if archive_read_errors is None:
+        try:
+            if not path.is_file():
+                return frozenset()
+            return parse_archive_index_completed_ids(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             return frozenset()
-        return parse_archive_index_completed_ids(
-            path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+
+    import stat
+    from governance_archive_data import ARCHIVE_INDEX_READER, archive_markdown_files, record_archive_read_error
+
+    reader = ARCHIVE_INDEX_READER
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError as exc:
+        # A fresh project, or one with empty archive directories, has no claim to read.
+        for name in ("tasks", "evidence"):
+            directory = path.parent / name
+            try:
+                if archive_markdown_files(directory):
+                    record_archive_read_error(archive_read_errors, governance_dir, reader, path, exc)
+                    break
+            except FileNotFoundError:
+                continue
+            except OSError as scan_error:
+                record_archive_read_error(archive_read_errors, governance_dir, reader, directory, scan_error)
+        return frozenset()
+    except OSError as exc:
+        record_archive_read_error(archive_read_errors, governance_dir, reader, path, exc)
+        return frozenset()
+
+    try:
+        if stat.S_ISDIR(mode):
+            raise IsADirectoryError(f"expected archive index file: {path}")
+        if not stat.S_ISREG(mode):
+            raise OSError(f"expected regular archive index file: {path}")
+        return parse_archive_index_completed_ids(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        record_archive_read_error(archive_read_errors, governance_dir, reader, path, exc)
         return frozenset()
 
 

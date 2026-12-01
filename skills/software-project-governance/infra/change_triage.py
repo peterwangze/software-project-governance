@@ -400,34 +400,45 @@ def _live_completion_rows(plan_tracker_text: str) -> dict:
     return rows
 
 
+def _archive_completion(governance_dir, *, plan_path=None, archive_read_errors=None):
+    """Read sources independently; a failed reader contributes no completion facts."""
+    from governance_archive_data import load_completed_task_index, load_completed_task_rows
+
+    index_ids = load_completed_task_index(governance_dir, archive_read_errors=archive_read_errors)
+    source_ids = load_completed_task_rows(governance_dir, plan_path=plan_path,
+                                         archive_read_errors=archive_read_errors)
+    return index_ids, frozenset(index_ids | source_ids)
+
+
 def _archive_completed_ids(governance_dir, *, plan_path=None) -> frozenset:
-    """The two existing archive readers' completion claim (union).
+    """Return the completion union, including the data source's eligible hot rows."""
+    return _archive_completion(governance_dir, plan_path=plan_path)[1]
 
-    CR1-04: the SECOND reader (``get_all_completed_task_ids``) is not
-    archive-only — it returns the hot table's completed rows PLUS the
-    archived rows. That is harmless here by construction: the extra members
-    are rows the same completion predicate already judged completed, and
-    branch (c) / :func:`status_contradictions` inspect the live table (and
-    its unfinished rows) separately. The name is kept (callers read it as
-    "the archive face of rule two"); the union is what (c) consumes.
-    """
-    done = set()
-    try:
-        done.update(
-            task_priority.read_archive_index_completed_ids(governance_dir))
-    except (OSError, ValueError):
-        pass
-    try:
-        from governance_archive_data import GovernanceDataSource
-        done.update(GovernanceDataSource(governance_dir, sample_path=plan_path)
-                    .get_all_completed_task_ids())
-    except Exception:  # read-only face: a broken archive never blocks triage
-        pass
-    return frozenset(done)
 
+def _intake_archive(governance_dir, plan_path):
+    """Share one lazy archive sample and its diagnostics within an evaluation."""
+    errors = []
+    sample = None
+
+    def read():
+        nonlocal sample
+        if sample is None:
+            sample = _archive_completion(governance_dir, plan_path=plan_path,
+                                         archive_read_errors=errors)
+        return sample
+
+    return read, errors
+
+
+def _with_archive_read_errors(result, errors):
+    if not errors:
+        return result
+    if result.get("error"):
+        return {**result, "details": {**result.get("details", {}), "archive_read_errors": errors}}
+    return {**result, "archive_read_errors": errors}
 
 def completed_task_ids(plan_tracker_text: str, governance_dir,
-                       flow_units=None, *, plan_path=None) -> frozenset:
+                       flow_units=None, *, plan_path=None, archive_completed_ids=None) -> frozenset:
     """REL-108 §K2 rule two — ONE completion predicate for every consumer.
 
     A task is completed when ANY of these three branches holds:
@@ -467,23 +478,26 @@ def completed_task_ids(plan_tracker_text: str, governance_dir,
     done = {task_id for task_id, (completed, _status) in live.items()
             if completed}
     done.update(units_completed_task_ids(flow_units))
-    for task_id in _archive_completed_ids(governance_dir, plan_path=plan_path):
+    if archive_completed_ids is None:
+        archive_completed_ids = _archive_completed_ids(governance_dir, plan_path=plan_path)
+    for task_id in archive_completed_ids:
         if task_id in live and not live[task_id][0]:
             continue  # (c) needs "no unfinished live row"
         done.add(task_id)
     return frozenset(done)
 
 
-def status_contradictions(plan_tracker_text: str, governance_dir, *, plan_path=None) -> frozenset:
+def status_contradictions(plan_tracker_text: str, governance_dir, *,
+                          plan_path=None, archive_completed_ids=None) -> frozenset:
     """Tasks whose live row is unfinished while an archive reader says done.
 
     These stay in flight (unless every unit is closed) and both output faces
     carry one 「状态矛盾」 sentence for them (design S8c case 10/11).
     """
     live = _live_completion_rows(plan_tracker_text)
-    return frozenset(
-        task_id for task_id in _archive_completed_ids(governance_dir, plan_path=plan_path)
-        if task_id in live and not live[task_id][0])
+    if archive_completed_ids is None:
+        archive_completed_ids = _archive_completed_ids(governance_dir, plan_path=plan_path)
+    return frozenset(task_id for task_id in archive_completed_ids if task_id in live and not live[task_id][0])
 
 
 def units_completed_task_ids(flow_units) -> frozenset:
@@ -508,7 +522,7 @@ def units_completed_task_ids(flow_units) -> frozenset:
         if states and all(state == "completed" for state in states))
 
 
-def _in_flight_notes(plan_tracker_text: str, governance_dir, *, plan_path=None) -> dict:
+def _in_flight_notes(plan_tracker_text: str, contradicted_ids) -> dict:
     """``{task_id: {"reason"[, "remedy"]}}`` — why a conflict entry is in flight.
 
     Two classes share the ONE reason column (design S8c/S8d):
@@ -519,7 +533,6 @@ def _in_flight_notes(plan_tracker_text: str, governance_dir, *, plan_path=None) 
         Both texts join into the same reason rather than overwriting.
     """
     notes = {}
-    contradicted = status_contradictions(plan_tracker_text, governance_dir, plan_path=plan_path)
     for task in task_priority.parse_task_dependencies(plan_tracker_text):
         reasons = []
         remedy = None
@@ -528,7 +541,7 @@ def _in_flight_notes(plan_tracker_text: str, governance_dir, *, plan_path=None) 
                            "不算已收口，仍算在途")
             remedy = ("确认已完成时用 `task-row-update --anchor` 补一次"
                       "操作锚；或等该任务的全部流程单元完成")
-        if task.task_id in contradicted:
+        if task.task_id in contradicted_ids:
             reasons.append("状态矛盾：任务表行未完成而归档记为完成")
         if reasons:
             entry = {"reason": "；".join(reasons)}
@@ -2118,12 +2131,12 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
         governance_dir=governance_dir, existing_records=existing_records, records_dir=records_dir,
         evidence_path=evidence_path, native_intake=native_intake, flow_units=flow_units,
         dep_classification=dep_classification, _checked_native_intake=_checked_native_intake)
-    def prepare(state=None):
+
+    def prepare(read_archive, archive_read_errors):
         if native_intake is not None:
-            from loop_workflow import _dependency_definition, _formal_start_options, _original_unit_intake, _prepare_start
-            if state is None:
-                from loop_workflow import _payload
-                state = _payload(runtime)
+            from loop_workflow import (_dependency_definition, _formal_start_options, _original_unit_intake,
+                                       _payload, _prepare_start)
+            state = _payload(runtime)
             units = state["flow_units"]
             native_options = _formal_start_options(task_id, native_intake)
             uid = native_options["unit_id"]
@@ -2134,7 +2147,8 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
                 return refused(f"{uid} belongs to original intake {owner['task_id']}")
 
             known = {row.task_id for row in parse_task_dependencies(plan_tracker_text)}
-            classified = classify_dep_refs(depends_on, known | _archive_completed_ids(governance_dir, plan_path=plan_path),
+            _, archive_completed = read_archive()
+            classified = classify_dep_refs(depends_on, known | archive_completed,
                                            known, unit_ids=(u["flow_unit_id"] for u in units),
                                            native_task_ids=(u["task_id"] for u in units))
             if classified["deps"] != native_intake.get("dependencies", []):
@@ -2143,7 +2157,7 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
             if "dependency_bindings" in result:
                 classified["dependency_bindings"] = result["dependency_bindings"]
             options.update(flow_units=units, dep_classification=classified)
-        prepared = _prepare_triage(**options)
+        prepared = _prepare_triage(**options, read_archive=read_archive, archive_read_errors=archive_read_errors)
         if not isinstance(prepared, dict):
             _require_intake_row(governance_dir, task_id, None)
             if native_intake:
@@ -2155,12 +2169,16 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
     from loop_paro_engine import _commit_lock
     runtime = Path(governance_dir) / "flow-unit-runtime.json"
     try:
-        prepared = prepare()
+        prepared = prepare(*_intake_archive(governance_dir, plan_path))
         if isinstance(prepared, dict):
             return prepared
         with _cross_process_lock(runtime), _commit_lock(runtime):
-            prepared = prepare()
-            return prepared if isinstance(prepared, dict) else _publish_triage(*prepared)
+            read_archive, archive_read_errors = _intake_archive(governance_dir, plan_path)
+            prepared = prepare(read_archive, archive_read_errors)
+            if isinstance(prepared, dict):
+                return prepared
+            result = _publish_triage(*prepared)
+            return result if result.get("error") else _with_archive_read_errors(result, archive_read_errors)
     except (OSError, ValueError) as exc:
         return refused(str(exc))
 
@@ -2173,7 +2191,7 @@ def _prepare_triage(*, task_id: str, title: str = "", priority: str,
                current_version: str = "",
                governance_dir, existing_records=None, records_dir=None,
                evidence_path=None, native_intake=None, flow_units=None,
-               dep_classification=None,
+               dep_classification=None, read_archive, archive_read_errors,
                _checked_native_intake=False):
     """Return either a refusal or the exact record and arguments for its single publication."""
     task_id = str(task_id or "").strip()
@@ -2235,6 +2253,7 @@ def _prepare_triage(*, task_id: str, title: str = "", priority: str,
 
     record_tasks = parse_task_dependencies(plan_tracker_text)
     live_task_ids = frozenset(t.task_id for t in record_tasks)
+    archive_done, archive_completed = read_archive()
     # Classify the raw declaration once. The CLI passes the result of its
     # native unit check; a library caller can supply the units it observed.
     unit_status = {unit.get("flow_unit_id"): unit.get("runtime_status")
@@ -2242,7 +2261,7 @@ def _prepare_triage(*, task_id: str, title: str = "", priority: str,
                    if isinstance(unit, dict) and unit.get("flow_unit_id")}
     if dep_classification is None:
         dep_classification = classify_dep_refs(
-            depends_on, live_task_ids | _archive_completed_ids(governance_dir, plan_path=plan_path),
+            depends_on, live_task_ids | archive_completed,
             live_task_ids, unit_ids=unit_status)
     classified = dep_classification
     depends_on = list(classified["deps"])
@@ -2263,8 +2282,10 @@ def _prepare_triage(*, task_id: str, title: str = "", priority: str,
     # the dependency analysis AND the conflict check. FIX-341's archive-index
     # set is still injected for its dedicated ``archive_resolved_deps`` face;
     # the contradictions face tells both outputs WHY a task stays in flight.
-    completion = completed_task_ids(
-        plan_tracker_text, governance_dir, flow_units=flow_units, plan_path=plan_path)
+    completion = completed_task_ids(plan_tracker_text, governance_dir, flow_units=flow_units,
+                                    plan_path=plan_path, archive_completed_ids=archive_completed)
+    contradicted_ids = status_contradictions(plan_tracker_text, governance_dir, plan_path=plan_path,
+                                            archive_completed_ids=archive_completed)
     source_warnings = []
     records = existing_records
     if records is None:
@@ -2280,7 +2301,6 @@ def _prepare_triage(*, task_id: str, title: str = "", priority: str,
                     pass  # Existence probe only; never replace the verified unit list.
             except OSError as exc:
                 source_warnings.append(f"[WARN] flow-unit-runtime.json 依赖来源不可读：{exc}")
-    archive_done = task_priority.read_archive_index_completed_ids(governance_dir)
     report_tasks, _ = task_priority._resolve_row_demand_sources(
         record_tasks, governance_dir, records)
     dependency = run_dependency_analysis(
@@ -2292,22 +2312,23 @@ def _prepare_triage(*, task_id: str, title: str = "", priority: str,
         unit_status=unit_status, exact_units=classified.get("exact_units", ()),
         dependency_bindings=classified.get("dependency_bindings", ()),
         intake_unit_id=native_intake["unit_id"] if _checked_native_intake and native_intake else None,
-        contradicted_ids=status_contradictions(plan_tracker_text, governance_dir, plan_path=plan_path),
+        contradicted_ids=contradicted_ids,
         unregistered_prefix_deps=classified["unregistered_prefix_deps"],
         cross_entity_refs=classified["cross_entity_refs"])
     dependency["dependency_entry_hints"] = classified.get("dependency_entry_hints", [])
     if dependency["unknown_deps"]:
-        return refused("dependency analysis failed — unknown task-family "
+        result = refused("dependency analysis failed — unknown task-family "
                          "dependency id(s): {0} (fail-closed, FIX-171 "
                          "conservative default)".format(
                              ", ".join(dependency["unknown_deps"])))
+        return _with_archive_read_errors(result, archive_read_errors)
     if dependency["new_task_cycle"]:
         return refused("dependency analysis failed — new task {0} would "
                          "create a dependency cycle".format(task_id))
 
     conflicts = check_conflicts(
         files, records, completion,
-        in_flight_notes=_in_flight_notes(plan_tracker_text, governance_dir, plan_path=plan_path))
+        in_flight_notes=_in_flight_notes(plan_tracker_text, contradicted_ids))
 
     # Step e (FIX-271 / AUDIT-146 §7.2 R2): execution side-effect
     # declaration — purely additive analysis appended AFTER the four
@@ -2576,11 +2597,13 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
     declared_side_effects = str(getattr(args, "side_effects", "") or "").strip()
 
     def evaluate(state, commit=None):
+        # Index rebuilds can finish between preflight and this transaction.
+        read_archive, archive_read_errors = _intake_archive(gov, plan_path)
         plan = plan_path.read_text(encoding="utf-8") if plan_path.is_file() else ""
         title = args.title or next((r["title"] for r in read_task_rows(plan)
                                     if r["id"] == args.task and r.get("title")), "")
         live_ids = frozenset(task.task_id for task in parse_task_dependencies(plan))
-        archived = _archive_completed_ids(gov, plan_path=plan_path)
+        _, archived = read_archive()
         units = state["flow_units"]
         identity = _start_identity(args.task, None, getattr(args, "tier", "inner"), getattr(args, "gate", None))
         reread = _check_archived_task(root, path, args.task, args.task, shared=False, after=None,
@@ -2605,7 +2628,7 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
             if stored.get("loop_intake") != declaration:
                 refusal = _dependency_without_unit(classified["deps"], units, live_ids, archived)
                 if refusal is not None:
-                    return refusal
+                    return _with_archive_read_errors(refusal, archive_read_errors)
             if (stored.get("loop_intake") != declaration or stored.get("files") != split_cli_items(args.files)
                     or stored.get("priority") != args.priority or stored.get("demand_source") != args.demand_source
                     or stored.get("reason") != args.reason or stored.get("target_version") != args.version
@@ -2630,14 +2653,15 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
             hints = _task_row_hints(live_ids, args.task, str(record_path))
             if entry_hints := classified["dependency_entry_hints"]:
                 hints["analysis"] = {"dependency": {"dependency_entry_hints": entry_hints}}
-            return {"record_path": str(record_path), "unit": unit["flow_unit_id"], "replayed": True,
-                    **hints}
+            return _with_archive_read_errors(
+                {"record_path": str(record_path), "unit": unit["flow_unit_id"], "replayed": True, **hints},
+                archive_read_errors)
 
         existing = next((u for u in units if u["flow_unit_id"].casefold() == args.task.casefold()), {})
         if not existing and args.task not in classified["deps"]:
             refusal = _dependency_without_unit(classified["deps"], units, live_ids, archived)
             if refusal is not None:
-                return refusal
+                return _with_archive_read_errors(refusal, archive_read_errors)
         resolved = _dependency_definition(root, state, args.task, classified["deps"], None, existing, {})
         if "dependency_bindings" in resolved:
             classified["dependency_bindings"] = resolved["dependency_bindings"]
@@ -2650,6 +2674,7 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
             prior_art=split_cli_items(getattr(args, "prior_art", None)), plan_tracker_text=plan, plan_path=plan_path,
             current_version=derive_project_current_version(plan), governance_dir=gov, native_intake=declaration,
             flow_units=units, dep_classification=classified,
+            read_archive=read_archive, archive_read_errors=archive_read_errors,
             _checked_native_intake=not any(u["flow_unit_id"] == args.task and u["runtime_status"] == "completed"
                                            for u in units))
         if isinstance(prepared, dict):
@@ -2686,7 +2711,7 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
             commit(unit, candidate)
         except (OSError, ValueError) as exc:
             return {**summary, **refused_exc(exc, remedy=COMMAND_REMEDIES["change-triage"])}
-        return {**summary, "unit": unit["flow_unit_id"]}
+        return _with_archive_read_errors({**summary, "unit": unit["flow_unit_id"]}, archive_read_errors)
 
     try:
         result = evaluate(_payload(path))

@@ -979,5 +979,304 @@ class ExactDependencyEntryTests(unittest.TestCase):
         self.assertEqual(report.cycles, [])
 
 
+class ArchiveReadDiagnosticsTests(unittest.TestCase):
+    def setUp(self):
+        self.root, self.gov = _cli_root(self)
+        self.archive = self.gov / "archive"
+        self.archive.mkdir()
+        self.index = self.archive / "index.md"
+
+    def snapshot(self):
+        return {p.relative_to(self.gov): p.read_bytes() if p.is_file() else None
+                for p in self.gov.rglob("*")}
+
+    def write_index(self):
+        self.index.write_text("# Archive\n\n## Task 索引\n\n"
+                              "| FIX-890 | ✅ 完成 | 0.1.0 |\n"
+                              "| ZZQ-891 | ✅ 完成 | 0.1.0 |\n", encoding="utf-8")
+
+    def triage(self, *args):
+        return _cli(self.root, "--task", "FIX-898", "--priority", "P2", "--files", "src/a.py", *args)
+
+    def assert_errors(self, errors, expected):
+        self.assertEqual([(e["reader"], e["path"], e["exception_type"]) for e in errors], expected)
+        for e in errors:
+            self.assertEqual(set(e), {"reader", "path", "exception_type", "message"})
+            self.assertTrue(e["message"])
+
+    def test_real_intake_refusal_success_and_replay_keep_the_current_diagnostic(self):
+        records = self.gov / "change-triage"
+        records.mkdir()
+        (records / "FIX-890.json").write_text(
+            json.dumps({"task_id": "FIX-890", "files": ["src/a.py"]}), encoding="utf-8")
+        self.index.write_bytes(b"\xff")
+        before = self.snapshot()
+        for ref, kind in (("FIX-890", "unknown_id"), ("DATA-002", "task_without_unit")):
+            with self.subTest(ref=ref):
+                result = self.triage("--depends-on", ref)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                reply = json.loads(result.stdout)
+                self.assertEqual(reply["code"], "command_refused")
+                details = reply["details"]
+                self.assertEqual((details["dependency"], details["dependency_kind"], details["cause_key"]),
+                                 (ref, kind, "dependency_without_unit"))
+                self.assert_errors(details["archive_read_errors"],
+                                   [("read_archive_index_completed_ids", ".governance/archive/index.md",
+                                     "UnicodeDecodeError")])
+                self.assertEqual(self.snapshot(), before)
+
+        request = ("--depends-on", "ZZQ-891")
+        result = self.triage(*request)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        reply = json.loads(result.stdout)
+        self.assertEqual(reply["analysis"]["dependency"]["unregistered_prefix_deps"], ["ZZQ-891"])
+        self.assertEqual([row["task_id"] for row in reply["analysis"]["conflicts"]], ["FIX-890"])
+        first_errors = reply["archive_read_errors"]
+        self.assert_errors(first_errors, [("read_archive_index_completed_ids",
+                                          ".governance/archive/index.md", "UnicodeDecodeError")])
+        self.assertNotIn(b"archive_read_errors", (records / "FIX-898.json").read_bytes())
+        before = self.snapshot()
+        result = self.triage(*request)
+        self.assertEqual(result.returncode, 0, result.stdout)
+        replay = json.loads(result.stdout)
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["archive_read_errors"], first_errors)
+        self.assertEqual(self.snapshot(), before)
+        self.write_index()
+        before = self.snapshot()
+        result = self.triage(*request)
+        # Repairing the index now proves ZZQ-891 is an actual task with no unit.
+        # Preserve the existing classification, since it changes the declaration.
+        self.assertEqual(result.returncode, 2, result.stdout)
+        reply = json.loads(result.stdout)
+        self.assertEqual(reply["details"]["dependency_kind"], "task_without_unit")
+        self.assertNotIn("archive_read_errors", reply["details"])
+        self.assertEqual(self.snapshot(), before)
+
+    def test_same_declaration_replay_reads_the_repaired_index(self):
+        self.index.write_bytes(b"\xff")
+        result = self.triage()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual(len(json.loads(result.stdout)["archive_read_errors"]), 1)
+        self.write_index()
+        before = self.snapshot()
+        result = self.triage()
+        self.assertEqual(result.returncode, 0, result.stdout)
+        reply = json.loads(result.stdout)
+        self.assertTrue(reply["replayed"])
+        self.assertNotIn("archive_read_errors", reply)
+        self.assertEqual(self.snapshot(), before)
+
+    def test_intake_uses_the_archive_published_before_the_write_lock(self):
+        from concurrent.futures import ThreadPoolExecutor
+
+        from loop_event_log import _cross_process_lock
+        from loop_paro_engine import _commit_lock
+
+        # Signal after the public command finishes preflight and reaches the
+        # real writer lock. The rebuilt index must be visible before it enters.
+        observe_lock = """
+import os
+from pathlib import Path
+import runpy
+import sys
+
+def observe(frame, event, arg):
+    if (event == "call" and frame.f_code.co_name == "_cross_process_lock"
+            and Path(frame.f_locals["path"]).name == "flow-unit-runtime.json"):
+        sys.setprofile(None)
+        print(f"preflight-complete {os.getpid()}", flush=True)
+
+sys.argv = sys.argv[1:]
+sys.setprofile(observe)
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        python = [sys.executable, "-I", "-B", "-X", "utf8"]
+        for starting_index in ("healthy", "bad UTF-8"):
+            with self.subTest(starting_index=starting_index):
+                root, gov = _cli_root(self)
+                archive = gov / "archive"
+                archive.mkdir()
+                publisher = [*python, str(_INFRA_DIR / "archive.py"), "--project-root", str(root)]
+                initial = subprocess.run(
+                    [*publisher, "build-index"], cwd=root, capture_output=True, encoding="utf-8", timeout=30,
+                )
+                self.assertEqual(initial.returncode, 0, initial.stdout + initial.stderr)
+                index = archive / "index.md"
+                self.assertNotIn("ZZQ-891", index.read_text(encoding="utf-8"))
+                if starting_index == "bad UTF-8":
+                    index.write_bytes(b"\xff")
+                volume = archive / "tasks/legacy-v0.1.0.md"
+                volume.write_text(
+                    "### v0.1.0 — 完成\n\n| **P2** | ZZQ-891 | 原任务 | — | 0.1.0 | closed | ✅ 完成 |\n",
+                    encoding="utf-8",
+                )
+
+                runtime = gov / "flow-unit-runtime.json"
+                command = [
+                    *python, "-c", observe_lock, str(_VW), "--project-root", str(root), "change-triage",
+                    "--demand-source", "machine-signal", "--task", "FIX-898", "--title", "Archive classification",
+                    "--priority", "P2", "--files", "src/a.py", "--acceptance", "Classification follows the rebuilt index",
+                    "--depends-on", "ZZQ-891",
+                ]
+                with ThreadPoolExecutor(max_workers=1) as reader:
+                    with _cross_process_lock(runtime), _commit_lock(runtime):
+                        intake = subprocess.Popen(command, cwd=root, stdout=subprocess.PIPE,
+                                                  stderr=subprocess.PIPE, text=True, encoding="utf-8")
+                        try:
+                            signal = reader.submit(intake.stdout.readline).result(timeout=15)
+                            self.assertEqual(signal.strip(), f"preflight-complete {intake.pid}")
+                            rebuilt = subprocess.run(
+                                [*publisher, "rebuild-index"], cwd=root, capture_output=True, encoding="utf-8", timeout=30,
+                            )
+                            self.assertEqual(rebuilt.returncode, 0, rebuilt.stdout + rebuilt.stderr)
+                            self.assertIn("ZZQ-891", tp.read_archive_index_completed_ids(gov))
+                            published = _tree(gov)
+                        except BaseException:
+                            intake.kill()
+                            intake.wait(timeout=15)
+                            intake.stdout.close()
+                            intake.stderr.close()
+                            raise
+                    try:
+                        stdout, stderr = intake.communicate(timeout=30)
+                    finally:
+                        if intake.poll() is None:
+                            intake.kill()
+                            intake.communicate()
+                self.assertEqual(intake.returncode, 2, stdout + stderr)
+                reply = json.loads(stdout)
+                details = reply["details"]
+                self.assertEqual((details["dependency"], details["dependency_kind"], details["cause_key"]),
+                                 ("ZZQ-891", "task_without_unit", "dependency_without_unit"))
+                self.assertNotIn("archive_read_errors", details)
+                self.assertEqual(_tree(gov), published)
+
+    def test_real_governance_id_refusal_records_only_its_own_archive_read_errors(self):
+        self.index.write_bytes(b"\xff")
+        before = self.snapshot()
+        common = [sys.executable, "-I", str(_VW), "--project-root", str(self.root), "evidence-append",
+                  "--task", "FIX-890", "--type", "test", "--description",
+                  "目标对齐：验证真实归档读错误属于当前证据引用，并且拒绝不会创建机器证据或写入锁。",
+                  "--basis", "Observed in the fixture", "--artifacts", "report.md",
+                  "--operation-id", "op-11111111111111111111111111111111"]
+        for references, damaged in (("governance_id:ZZQ-891", True),
+                                    ("governance_id:DATA-002;repo_file:absent.md", False)):
+            with self.subTest(references=references):
+                result = subprocess.run([*common, "--refs", references], cwd=self.root, capture_output=True,
+                                        text=True, encoding="utf-8", timeout=45)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                reply = json.loads(result.stdout)
+                self.assertEqual(reply["code"], "cross_record_violation")
+                if damaged:
+                    self.assertIn("unknown governance id family 'ZZQ'", reply["detail"])
+                    self.assert_errors(reply["details"]["archive_read_errors"],
+                                       [("read_archive_index_completed_ids", ".governance/archive/index.md",
+                                         "UnicodeDecodeError")])
+                else:
+                    self.assertIn("repo_file:absent.md", reply["detail"])
+                    self.assertNotIn("archive_read_errors", reply["details"])
+                self.assertEqual(self.snapshot(), before)
+
+    def test_each_archive_reader_keeps_its_own_success_and_error_paths(self):
+        self.write_index()
+        tasks = self.archive / "tasks"
+        tasks.mkdir()
+        (tasks / "a.md").write_text("| FIX-892 | t | v | s | o | w | x | y | z | 已完成 |\n",
+                                    encoding="utf-8")
+        for name in ("b.md", "c.md"):
+            (tasks / name).write_bytes(b"\xff")
+        errors = []
+        index_ids, completed = ct._archive_completion(self.gov, archive_read_errors=errors)
+        self.assertIn("FIX-890", index_ids & completed)
+        self.assertNotIn("FIX-892", completed)
+        self.assert_errors(errors, [("GovernanceDataSource.get_all_completed_task_ids",
+                                    f".governance/archive/tasks/{name}", "UnicodeDecodeError")
+                                   for name in ("b.md", "c.md")])
+        self.index.write_bytes(b"\xff")
+        errors = []
+        index_ids, completed = ct._archive_completion(self.gov, archive_read_errors=errors)
+        self.assertFalse({"FIX-890", "FIX-892"} & completed)
+        self.assertEqual(len(errors), 3)
+        for name in ("b.md", "c.md"):
+            (tasks / name).unlink()
+        errors = []
+        index_ids, completed = ct._archive_completion(self.gov, archive_read_errors=errors)
+        self.assertFalse(index_ids)
+        self.assertIn("FIX-892", completed)
+        self.assert_errors(errors, [("read_archive_index_completed_ids",
+                                    ".governance/archive/index.md", "UnicodeDecodeError")])
+
+    def test_index_absence_empty_content_and_real_io_errors_are_distinguished(self):
+        from unittest.mock import patch
+
+        errors = []
+        tasks = self.archive / "tasks"
+        tasks.mkdir()
+        tp.read_archive_index_completed_ids(self.gov, archive_read_errors=errors)
+        self.assertFalse(errors)
+        (tasks / "a.md").write_text("Archive material\n", encoding="utf-8")
+        tp.read_archive_index_completed_ids(self.gov, archive_read_errors=errors)
+        self.assert_errors(errors, [("read_archive_index_completed_ids",
+                                    ".governance/archive/index.md", "FileNotFoundError")])
+        errors.clear()
+        for valid in ("", "## Evidence 索引\n\n| EVD-903 | 已完成 |\n",
+                      "## Task 索引\n\n| FIX-890 | 待执行 |\n"):
+            self.index.write_text(valid, encoding="utf-8")
+            self.assertEqual(tp.read_archive_index_completed_ids(self.gov, archive_read_errors=errors), frozenset())
+            self.assertFalse(errors)
+        self.index.unlink()
+        self.index.mkdir()
+        tp.read_archive_index_completed_ids(self.gov, archive_read_errors=errors)
+        self.assert_errors(errors, [("read_archive_index_completed_ids",
+                                    ".governance/archive/index.md", "IsADirectoryError")])
+        self.index.rmdir()
+        self.write_index()
+        real_iteration = Path.iterdir
+
+        def unreadable(path):
+            if path == tasks:
+                raise PermissionError("could not list task volumes")
+            return real_iteration(path)
+
+        errors.clear()
+        with patch.object(Path, "iterdir", unreadable):
+            index_ids, completed = ct._archive_completion(self.gov, archive_read_errors=errors)
+        self.assertEqual(index_ids, completed)
+        self.assert_errors(errors, [("GovernanceDataSource.get_all_completed_task_ids",
+                                    ".governance/archive/tasks", "PermissionError")])
+
+        volume = tasks / "a.md"
+        real_read = Path.read_text
+
+        def disappeared(path, *args, **kwargs):
+            if path == volume:
+                raise FileNotFoundError("task volume disappeared after listing")
+            return real_read(path, *args, **kwargs)
+
+        errors.clear()
+        with patch.object(Path, "read_text", disappeared):
+            index_ids, completed = ct._archive_completion(self.gov, archive_read_errors=errors)
+        self.assertEqual(index_ids, completed)
+        self.assert_errors(errors, [("GovernanceDataSource.get_all_completed_task_ids",
+                                    ".governance/archive/tasks/a.md", "FileNotFoundError")])
+
+    def test_library_dependency_refusal_uses_one_archive_read_when_the_index_reader_raises(self):
+        from unittest.mock import patch
+
+        before = self.snapshot()
+        with patch.object(tp, "read_archive_index_completed_ids",
+                          side_effect=OSError(5, "injected I/O failure", str(self.index))) as reader:
+            reply = ct.run_triage(task_id="FIX-898", title="Archive decision", priority="P2",
+                                  target_version="未规划版本", depends_on=["FIX-890"], files=["src/a.py"],
+                                  plan_tracker_text=_CLI_TRACKER, governance_dir=self.gov)
+        reader.assert_called_once()
+        self.assertIn("unknown task-family dependency id(s): FIX-890", reply["error"])
+        self.assert_errors(reply["details"]["archive_read_errors"],
+                           [("read_archive_index_completed_ids", ".governance/archive/index.md", "OSError")])
+        self.assertEqual(self.snapshot(), before)
+
+
+
 if __name__ == "__main__":
     unittest.main()

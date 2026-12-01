@@ -113,9 +113,58 @@ def _unit_learning_issues(unit, unit_by_id):
             yield f"{uid}: source_learning must match the previous unit's opportunity, goal and acceptance"
 
 
+def frozen_dependency_edges(declarations, bindings, units, previous=None):
+    """Validate saved membership against ownership without looking up new members."""
+    if (not _string_list(declarations) or len(set(declarations)) != len(declarations)
+            or not isinstance(bindings, list) or len(bindings) != len(declarations)):
+        raise ValueError("declared_dependencies and dependency_bindings must correspond in order")
+    edges = []
+    for ref, binding in zip(declarations, bindings):
+        if not isinstance(binding, dict) or binding.get("reference") != ref:
+            raise ValueError(f"dependency_bindings: missing or mismatched reference {ref}")
+        ids = binding.get("unit_ids")
+        if not _string_list(ids) or len(set(ids)) != len(ids):
+            raise ValueError(f"dependency_bindings: invalid or duplicate members for {ref}")
+        kind = binding.get("kind")
+        if kind == "unit":
+            if ids != [ref] or ref not in units:
+                raise ValueError(f"dependency_bindings: missing exact unit {ref}")
+        elif kind == "task":
+            if any(uid not in units or units[uid].get("task_id") != ref for uid in ids):
+                raise ValueError(f"dependency_bindings: {ref} does not own every saved member")
+        else:
+            raise ValueError(f"dependency_bindings: unknown reference kind for {ref}")
+        edges.extend(ids)
+    if previous is not None:
+        if not isinstance(previous, str) or not previous.strip():
+            raise ValueError("invalid previous_unit_id for frozen dependencies")
+        edges.append(previous)
+    return list(dict.fromkeys(edges))
+
+
+def _binding_issue(unit, unit_by_id):
+    if "declared_dependencies" not in unit and "dependency_bindings" not in unit:
+        return None
+    try:
+        edges = frozen_dependency_edges(unit.get("declared_dependencies"), unit.get("dependency_bindings"),
+                                        unit_by_id, unit.get("previous_unit_id"))
+        if edges != unit.get("dependencies"):
+            raise ValueError("dependencies differ from the frozen binding and previous unit")
+    except ValueError as exc:
+        return f"{unit.get('flow_unit_id')}: {exc}"
+    return None
+
+
 def native_origin_issue(state, display="flow-unit-runtime.json"):
     if not isinstance(state, dict) or state.get("origin") != "native-loop":
         return f"{display}: expected origin=native-loop; the existing file cannot authorize current work"
+    units = state.get("flow_units")
+    if isinstance(units, list) and any(isinstance(u, dict) and
+            ("dependency_bindings" in u or "declared_dependencies" in u) for u in units):
+        by_id = {u["flow_unit_id"]: u for u in units if isinstance(u, dict) and isinstance(u.get("flow_unit_id"), str)}
+        for unit in units:
+            if isinstance(unit, dict) and (issue := _binding_issue(unit, by_id)):
+                return f"{display}: {issue}"
     return None
 
 
@@ -131,9 +180,8 @@ def missing_runtime_issue(path):
 
 
 def validate_native_loop_payload(state, display="flow-unit-runtime.json", plugin_home=None):
-    origin = native_origin_issue(state, display)
-    if origin:
-        return [origin]
+    if not isinstance(state, dict) or state.get("origin") != "native-loop":
+        return [native_origin_issue(state, display)]
     return validate_flow_unit_runtime_payload_v2(state, display, plugin_home)
 
 
@@ -497,6 +545,8 @@ def validate_flow_unit_runtime_payload_v2(state, display=".governance/flow-unit-
         except CycleError as exc:
             failures.append(f"{display}: cyclic child/dependency waits: {' -> '.join(exc.args[1])}")
         for unit_id, unit in unit_by_id.items():
+            if issue := _binding_issue(unit, unit_by_id):
+                failures.append(f"{display}: {issue}")
             failures.extend(f"{display}: {issue}" for issue in _unit_learning_issues(unit, unit_by_id))
             for key in ("goal", "acceptance", "task_id"):
                 if not isinstance(unit.get(key), str) or not unit[key].strip():

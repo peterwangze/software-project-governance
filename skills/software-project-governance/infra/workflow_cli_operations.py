@@ -168,18 +168,12 @@ def register_change_requests(subparsers):
     ctri_p.add_argument("--version", default="未规划版本",
                         help="Target version (semver X.Y.Z or 未规划版本)")
     ctri_p.add_argument("--depends-on", default="",
-                        help="Comma-separated unit IDs of existing work units "
-                             "this task depends on, in PREFIX-123 form (e.g. "
-                             "--depends-on FIX-123). A task ID that is not a unit "
-                             "ID is refused before any write; the refusal names "
-                             "the unit IDs to use when the task has units, the "
-                             "command that creates them when it has none, or that "
-                             "the ID is unknown. Non-task refs like RISK-/DEC- are "
-                             "dropped and listed as hints. An entry is read as the "
-                             "PREFIX-123 ID it contains; an entry that exactly matches "
-                             "an existing unit ID is kept and judged by that unit's own status; "
-                             "any other entry that yields no such ID is not a dependency "
-                             "and is listed in the output as a hint.")
+                        help="Comma-separated prerequisite references (e.g. --depends-on FIX-123). An exact unit ID takes priority. "
+                             "Otherwise an exact task ID binds all of its current units. Every bound unit must complete. "
+                             "If a task shares a unit ID, list individual unit IDs to wait for the other units. "
+                             "Replaying an intake keeps its original members. Tasks without a unit and unknown task IDs are refused. "
+                             "Non-task references such as RISK-/DEC- are listed as hints. Other text is checked for task IDs; "
+                             "unmatched or partial entries are reported as hints.")
     ctri_p.add_argument("--files", required=True,
                         help="Comma-separated product files the task will "
                              "modify (quick lane covers .governance/ only)")

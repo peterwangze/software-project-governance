@@ -253,8 +253,7 @@ def _tree(root):
 
 
 class DependencyUnitRefusalTests(unittest.TestCase):
-    """CR0-02/design S8d: a dependency that is not an existing unit id is
-    refused before any write, with the three-way cause and remedy."""
+    """Bind native dependencies, preserve immutable declarations, and refuse missing sources."""
 
     def setUp(self):
         self.root, self.gov = _cli_root(self)
@@ -263,6 +262,73 @@ class DependencyUnitRefusalTests(unittest.TestCase):
         return _cli(self.root, "--task", "NEW-001", "--priority", "P2",
                     "--version", "未规划版本", "--reason", "reading",
                     "--files", "src/a.py", *extra)
+
+    def test_saved_hint_does_not_become_a_dependency_when_a_task_alias_appears(self):
+        self.assertEqual(_start_unit(self.root, "first.work").returncode, 0)
+        args = ("--depends-on", "first.work,side.project")
+        original = self._triage(*args)
+        self.assertEqual(original.returncode, 0, original.stdout)
+        saved = json.loads(original.stdout)["analysis"]["dependency"]["dependency_entry_hints"]
+        self.assertEqual(_start_unit(self.root, "later.member", "--task", "side.project").returncode, 0)
+        before = _tree(self.root)
+        replay = self._triage(*args)
+        self.assertEqual(replay.returncode, 0, replay.stdout)
+        self.assertEqual(json.loads(replay.stdout)["analysis"]["dependency"]["dependency_entry_hints"], saved)
+        self.assertEqual(self._triage("--depends-on", "first.work").returncode, 0)
+        self.assertEqual(self._triage("--depends-on", "side.project").returncode, 2)
+        self.assertEqual(self._triage("--depends-on", "first.work,later.member").returncode, 2)
+        self.assertEqual(_tree(self.root), before)
+
+    def test_partial_hint_cannot_replace_an_explicit_cross_entity_unit_dependency(self):
+        self.assertEqual(_start_unit(self.root, "RISK-731").returncode, 0)
+        original = self._triage("--depends-on", "RISK-731,note.RISK-731")
+        self.assertEqual(original.returncode, 0, original.stdout)
+        self.assertEqual(_start_unit(self.root, "later.member", "--task", "note.RISK-731").returncode, 0)
+        before = _tree(self.root)
+        self.assertEqual(self._triage("--depends-on", "RISK-731,note.RISK-731").returncode, 0)
+        self.assertEqual(self._triage("--depends-on", "note.RISK-731").returncode, 2)
+        self.assertEqual(_tree(self.root), before)
+
+    def test_competing_formal_registration_between_json_and_row_reads(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        import loop_workflow
+        from write_guard_records import _triage_write_structure_guard
+
+        for direct in (True, False):
+            with self.subTest(direct=direct):
+                root, gov = _cli_root(self)
+                (gov / "archive/evidence").mkdir(parents=True)
+                self.assertEqual(_start_unit(root, "first.work", "--task", "UX-002").returncode, 0)
+                task = "NEW-301"
+                elected = []
+                verify_row = ct._require_intake_row
+
+                def publish_then_verify(governance_dir, task_id, record):
+                    if task_id == task and record is None and not elected:
+                        result = _cli(root, "--task", task, "--title", "g", "--acceptance", "a",
+                                      "--priority", "P2", "--version", "未规划版本", "--files", "item.py",
+                                      "--reason", "r", "--depends-on", "UX-002")
+                        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                        elected.append(_tree(root))
+                    return verify_row(governance_dir, task_id, record)
+
+                with patch.object(ct, "_require_intake_row", publish_then_verify):
+                    if direct:
+                        result = loop_workflow.start(root, unit_id=task, goal="g", acceptance="a",
+                                                     tier="inner", dependencies=["UX-002"], explain_replay=True)
+                        self.assertEqual(result["note"], "unit_already_exists")
+                    else:
+                        args = SimpleNamespace(task=task, title="g", acceptance="a", priority="P2",
+                                               reason="r", version="未规划版本", files="item.py",
+                                               demand_source="machine-signal", depends_on="UX-002",
+                                               demand_basis="", prior_art=None)
+                        output = []
+                        ct.cmd_change_triage(args, host_root=root, governance_dir=gov, plan_path=gov / "plan-tracker.md",
+                                             read_task_rows=lambda text: [], check_write=_triage_write_structure_guard,
+                                             output_json=lambda payload, **kwargs: output.append(payload))
+                        self.assertTrue(output[0]["replayed"])
+                self.assertEqual(elected, [_tree(root)])
 
     def test_task_without_unit_refused_then_accepted_after_unit_exists(self):
         before = _tree(self.root)
@@ -284,23 +350,183 @@ class DependencyUnitRefusalTests(unittest.TestCase):
         again = self._triage("--depends-on", "DATA-002")
         self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
 
-    def test_task_with_units_under_other_ids_refused_then_unit_id_accepted(self):
-        made = _start_unit(self.root, "FIX-200", "--task", "UX-002")
-        self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+    def test_task_reference_freezes_all_original_members_and_replays(self):
+        for name in ("followup.work", "FIX-200"):
+            made = _start_unit(self.root, name, "--task", "UX-002")
+            self.assertEqual(made.returncode, 0, made.stdout + made.stderr)
+        result = self._triage("--depends-on", "UX-002,FIX-200")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("UX-002", json.loads(result.stdout)["analysis"]["dependency"]["blocked_by"])
+        record_path = self.gov / "change-triage" / "NEW-001.json"
+        original = record_path.read_bytes()
+        bindings = [{"reference": "UX-002", "kind": "task", "unit_ids": ["FIX-200", "followup.work"]},
+                    {"reference": "FIX-200", "kind": "unit", "unit_ids": ["FIX-200"]}]
+        self.assertEqual(json.loads(original)["dependency_bindings"], bindings)
+        for name in ("third.work", "UX-002"):
+            self.assertEqual(_start_unit(self.root, name, "--task", "UX-002").returncode, 0)
+        replay = self._triage("--depends-on", "UX-002,FIX-200")
+        self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
+        self.assertTrue(json.loads(replay.stdout)["replayed"])
+        self.assertEqual(record_path.read_bytes(), original)
+        unit = next(u for u in json.loads((self.gov / "flow-unit-runtime.json").read_bytes())["flow_units"]
+                    if u["flow_unit_id"] == "NEW-001")
+        self.assertEqual(unit["dependencies"], ["FIX-200", "followup.work"])
+        self.assertEqual(unit["declared_dependencies"], ["UX-002", "FIX-200"])
+        self.assertEqual(unit["dependency_bindings"], bindings)
+        changed = self._triage("--depends-on", "FIX-200,followup.work")
+        self.assertEqual(changed.returncode, 2, changed.stdout + changed.stderr)
+        exact = _start_unit(self.root, "exact.work", "--depends-on", "UX-002")
+        self.assertEqual(exact.returncode, 0, exact.stdout + exact.stderr)
+        self.assertEqual(json.loads(exact.stdout)["dependencies"], ["UX-002"])
+
+    def test_direct_start_rejects_unknown_dependencies_without_creating_lock_files(self):
+        before = sorted(p.relative_to(self.root) for p in self.root.rglob("*"))
+        result = _start_unit(self.root, "direct", "--depends-on", "FIX-999")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(json.loads(result.stdout)["details"]["dependency_kind"], "unknown_id")
+        self.assertEqual(sorted(p.relative_to(self.root) for p in self.root.rglob("*")), before)
+
+    def test_short_cold_orphan_reports_its_location_and_preserves_files(self):
+        cold = self.gov / "archive" / "evidence" / "evidence-log-001.md"
+        cold.parent.mkdir(parents=True)
+        cold.write_text("# Archive\n| TRIAGE-NEW-001\n", encoding="utf-8")
         before = _tree(self.root)
+        for result in (self._triage(), _start_unit(self.root, "NEW-001", "--task", "OTHER-001")):
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            cause = json.loads(result.stdout)["cause"]
+            self.assertIn("evidence-log-001.md:2", cause)
+            self.assertIn("NEW-001.json", cause)
+            self.assertEqual(_tree(self.root), before)
+
+    def test_full_cold_orphan_reserves_its_unit_only_and_preserves_all_locations(self):
+        cold = self.gov / "archive/evidence/original.md"
+        cold.parent.mkdir(parents=True)
+        line, _ = ct._evidence_row("NEW-001", "NEW-001.json", "2026-01-02", "机器信号")
+        cold.write_text(line, encoding="utf-8")
+        before = _tree(self.root)
+        for result in (self._triage(), _start_unit(self.root, "NEW-001")):
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertIn("original.md:1", json.loads(result.stdout)["cause"])
+            self.assertIn("NEW-001.json", json.loads(result.stdout)["cause"])
+            self.assertEqual(_tree(self.root), before)
+        sibling = _start_unit(self.root, "new.round", "--task", "NEW-001")
+        self.assertEqual(sibling.returncode, 0, sibling.stdout + sibling.stderr)
+        self.assertEqual(cold.read_text(encoding="utf-8"), line)
+
+    def test_direct_and_formal_freeze_even_after_an_exact_id_is_registered(self):
+        for uid in ("first.work", "other.work"):
+            self.assertEqual(_start_unit(self.root, uid, "--task", "alias.work").returncode, 0)
+        direct = _start_unit(self.root, "NEW-001", "--depends-on", "alias.work")
+        self.assertEqual(direct.returncode, 0, direct.stdout + direct.stderr)
+        original = json.loads(direct.stdout)
+        self.assertEqual(original["dependencies"], ["first.work", "other.work"])
+        self.assertEqual(_start_unit(self.root, "third.work", "--task", "alias.work").returncode, 0)
+        middle = _start_unit(self.root, "between.work", "--depends-on", "alias.work")
+        self.assertEqual(json.loads(middle.stdout)["dependencies"], ["first.work", "other.work", "third.work"])
+        self.assertEqual(_start_unit(self.root, "alias.work").returncode, 0)
+        before = _tree(self.root)
+        same = _start_unit(self.root, "NEW-001", "--depends-on", "alias.work")
+        self.assertEqual(json.loads(same.stdout)["dependency_bindings"], original["dependency_bindings"])
+        self.assertEqual(_tree(self.root), before)
+        different = _start_unit(self.root, "NEW-001", "--depends-on", "first.work", "--depends-on", "other.work")
+        self.assertEqual(json.loads(different.stdout)["details"]["cause_key"], "different_contract")
+        self.assertEqual(_tree(self.root), before)
+        formal = self._triage("--title", "g", "--acceptance", "a", "--depends-on", "alias.work")
+        self.assertEqual(formal.returncode, 0, formal.stdout + formal.stderr)
+        record = json.loads((self.gov / "change-triage/NEW-001.json").read_bytes())
+        self.assertEqual(record["dependency_bindings"], original["dependency_bindings"])
+        self.assertEqual(record["loop_intake"]["dependencies"], ["alias.work"])
+
+    def test_expanded_parent_cycle_mixed_invalid_batch_and_changed_original_are_zero_write(self):
+        self.assertEqual(_start_unit(self.root, "parent.work", "--task", "UX-002").returncode, 0)
+        before = _tree(self.root)
+        for args in (("--depends-on", "UX-002", "--parent", "parent.work"),
+                     ("--depends-on", "parent.work", "--depends-on", "FIX-999")):
+            result = _start_unit(self.root, "child", *args)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertEqual(_tree(self.root), before)
+        accepted = self._triage("--title", "g", "--acceptance", "a", "--depends-on", "UX-002")
+        self.assertEqual(accepted.returncode, 0, accepted.stdout)
+        path = self.gov / "change-triage/NEW-001.json"
+        original = json.loads(path.read_bytes())
+        original["loop_intake"]["goal"] = "A different previously recorded goal"
+        path.write_text(json.dumps(original), encoding="utf-8")
+        before = _tree(self.root)
+        result = _start_unit(self.root, "NEW-001", "--depends-on", "UX-002")
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertEqual(_tree(self.root), before)
+
+    def test_missing_native_unit_recovers_only_via_its_original_cold_intake(self):
+        self.assertEqual(_start_unit(self.root, "only.work", "--task", "UX-002").returncode, 0)
+        runtime = self.gov / "flow-unit-runtime.json"
+        source = runtime.read_bytes()
+        target = self._triage("--depends-on", "UX-002")
+        self.assertEqual(target.returncode, 0, target.stdout + target.stderr)
+        record = self.gov / "change-triage/NEW-001.json"
+        original = record.read_bytes()
+        # The target was dormant and generated no event. Restore the real pre-intake runtime.
+        runtime.write_bytes(source)
+        self.assertEqual(_start_unit(self.root, "late.work", "--task", "UX-002").returncode, 0)
+        hot = self.gov / "evidence-log.md"
+        cold = self.gov / "archive/evidence/prior.md"
+        cold.parent.mkdir(parents=True)
+        row = next(line for line in hot.read_text(encoding="utf-8").splitlines() if line.startswith("| TRIAGE-"))
+        cold.write_text(row + "\n", encoding="utf-8")
+        hot.write_text("# Evidence Log\n", encoding="utf-8")
+        before = _tree(self.root)
+        attempt = _start_unit(self.root, "NEW-001", "--depends-on", "UX-002")
+        self.assertEqual(attempt.returncode, 2, attempt.stdout)
+        self.assertIn("original change-triage", json.loads(attempt.stdout)["cause"])
+        self.assertEqual(_tree(self.root), before)
+        for malformed in (row.replace("NEW-001.json | change-triage", "incorrect.json | change-triage"),
+                          row + "\n" + row):
+            cold.write_text(malformed + "\n", encoding="utf-8")
+            broken = _tree(self.root)
+            result = self._triage("--depends-on", "UX-002")
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertIn("prior.md:", json.loads(result.stdout)["cause"])
+            self.assertEqual(_tree(self.root), broken)
+        cold.write_text(row + "\n", encoding="utf-8")
         done = self._triage("--depends-on", "UX-002")
-        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
-        payload = json.loads(done.stdout)
-        details = payload["details"]
-        self.assertEqual(payload["code"], "command_refused")
-        self.assertEqual(details["cause_key"], "dependency_without_unit")
-        self.assertEqual(details["dependency_kind"], "task_with_units_under_other_ids")
-        self.assertEqual(details["dependency"], "UX-002")
-        self.assertIn("FIX-200", json.loads(done.stdout)["cause"])
-        self.assertIn("换成单元号", json.loads(done.stdout)["remedy"])
-        self.assertEqual(before, _tree(self.root))
-        ok = self._triage("--depends-on", "FIX-200")
-        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertTrue(json.loads(done.stdout)["replayed"])
+        self.assertEqual(record.read_bytes(), original)
+        self.assertNotIn("TRIAGE", hot.read_text(encoding="utf-8"))
+        unit = next(u for u in json.loads(runtime.read_bytes())["flow_units"] if u["flow_unit_id"] == "NEW-001")
+        self.assertEqual(unit["dependencies"], ["only.work"])
+
+    def test_corrupt_bindings_block_full_and_lightweight_native_readers(self):
+        import copy
+        from checks.flow_unit_runtime_v2 import native_origin_issue, validate_native_loop_payload
+
+        for uid in ("first.work", "other.work"):
+            self.assertEqual(_start_unit(self.root, uid, "--task", "UX-002").returncode, 0)
+        self.assertEqual(_start_unit(self.root, "target", "--depends-on", "UX-002").returncode, 0)
+        runtime = self.gov / "flow-unit-runtime.json"
+        original = json.loads(runtime.read_bytes())
+        for mutation in ("missing edge", "extra edge", "wrong owner", "missing declaration", "null binding"):
+            with self.subTest(mutation=mutation):
+                state = copy.deepcopy(original)
+                target = state["flow_units"][-1]
+                if mutation == "missing edge":
+                    target["dependencies"].pop()
+                elif mutation == "extra edge":
+                    target["dependencies"].append("target")
+                elif mutation == "wrong owner":
+                    state["flow_units"][0]["task_id"] = "wrong"
+                elif mutation == "missing declaration":
+                    del target["declared_dependencies"]
+                else:
+                    target["dependency_bindings"] = None
+                self.assertIn("target", native_origin_issue(state))
+                self.assertTrue(any("target" in issue for issue in validate_native_loop_payload(state)))
+                runtime.write_text(json.dumps(state), encoding="utf-8")
+                before = _tree(self.root)
+                call = [sys.executable, "-I", str(_VW), "loop", "step",
+                        "--project-root", str(self.root), "--unit", "target", "--phase", "act"]
+                result = subprocess.run(call, capture_output=True, text=True, encoding="utf-8", timeout=30)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertEqual(_tree(self.root), before)
 
     def test_unknown_id_refused_without_triage_guidance(self):
         before = _tree(self.root)
@@ -489,15 +715,12 @@ class KnownTaskIdsCallGuardTests(unittest.TestCase):
 
 
 _HELP_EXPECTED = (
-    "Comma-separated unit IDs of existing work units this task depends on, "
-    "in PREFIX-123 form (e.g. --depends-on FIX-123). A task ID that is not a "
-    "unit ID is refused before any write; the refusal names the unit IDs to "
-    "use when the task has units, the command that creates them when it has "
-    "none, or that the ID is unknown. Non-task refs like RISK-/DEC- are "
-    "dropped and listed as hints. An entry is read as the PREFIX-123 ID it "
-    "contains; an entry that exactly matches an existing unit ID is kept and "
-    "judged by that unit's own status; any other entry that yields no such ID "
-    "is not a dependency and is listed in the output as a hint.")
+    "Comma-separated prerequisite references (e.g. --depends-on FIX-123). An exact unit ID takes priority. "
+    "Otherwise an exact task ID binds all of its current units. Every bound unit must complete. "
+    "If a task shares a unit ID, list individual unit IDs to wait for the other units. "
+    "Replaying an intake keeps its original members. Tasks without a unit and unknown task IDs are refused. "
+    "Non-task references such as RISK-/DEC- are listed as hints. Other text is checked for task IDs; "
+    "unmatched or partial entries are reported as hints.")
 
 
 class DependsOnHelpTests(unittest.TestCase):

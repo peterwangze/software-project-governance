@@ -55,11 +55,12 @@ def _payload(path):
 class _LoopDiagnostic(ValueError):
     """An actionable loop error. Shared Python callers retain the original message."""
 
-    def __init__(self, code, cause_key, message, remedy):
+    def __init__(self, code, cause_key, message, remedy, details=None):
         super().__init__(message)
         self.code = code
         self.cause_key = cause_key
         self.remedy = remedy
+        self.details = details or {}
 
 
 def _unknown_unit(unit_id):
@@ -251,13 +252,30 @@ def _check_archived_task(root, path, unit_id, task, *, shared, after, goal, acce
             return True
         raise
     original = intake.get("loop_intake") or {}
+    if not isinstance(original, dict):
+        raise ValueError(f"{task}: invalid original intake declaration")
+    if original and str(original.get("unit_id", "")).casefold() == unit_id.casefold():
+        # The formal record owns this concrete unit. Its recovery checks also consult the cold row.
+        return
     if original and (not goal or goal == original.get("goal")) and (
             not acceptance or acceptance == original.get("acceptance")):
         return
-    from change_triage import archived_task_origin, planned_task_matches
-    origin = archived_task_origin(path.parent, task)
+    from change_triage import _require_intake_row, archived_task_origin, planned_task_matches
+    if not intake and unit_id.upper() == task:
+        try:
+            _require_intake_row(path.parent, task, None)
+        except ValueError:
+            # A cooperating writer can publish both originals after our first JSON read.
+            # Only the locked generation can identify an orphan in that case.
+            if defer_intake_error and _registration_locks_exist(path):
+                return True
+            raise
+    origin = archived_task_origin(path.parent, task, skip_own_intake=bool(shared and not intake and unit_id.upper() != task))
     if not origin:
         return
+    if (defer_intake_error and not intake and _registration_locks_exist(path)
+            and os.path.lexists(path.parent / "change-triage" / (task + ".json"))):
+        return True
     plan = path.parent / "plan-tracker.md"
     if plan.is_file() and planned_task_matches(plan.read_text(encoding="utf-8"), task, goal, acceptance):
         return
@@ -309,6 +327,10 @@ def _start_transaction(root):
             open_transaction = False
 
 
+def _registration_locks_exist(path):
+    return path.with_name(path.name + ".lock").is_file() and path.with_suffix(".cas.lock").is_file()
+
+
 def start(root, *, unit_id, goal, tier, gate=None, acceptance=None, parent=None, task=None,
           dependencies=(), release_version=None, release_reviewer=None, after=None, check_command=None,
           expect_output=None, delivery_goal=None, delivery_contract_sha256=None, dry_run=False,
@@ -325,54 +347,162 @@ def start(root, *, unit_id, goal, tier, gate=None, acceptance=None, parent=None,
                    criteria=criteria, scope=scope, product_goal=product_goal, authority=authority,
                    scope_artifact=scope_artifact, adopt_legacy=adopt_legacy, intent_source=intent_source,
                    explain_replay=explain_replay)
-    state = _payload(path) if dry_run else None
+    state = _payload(path)
     retry_intake = _check_archived_task(root, path, unit_id, identity["task"], **ownership, state=state,
                                         defer_intake_error=not dry_run)
     if dry_run:
         unit, _ = _prepare_direct_start(root, state, options)
         return deepcopy(unit)
+    if not _registration_locks_exist(path):
+        _prepare_direct_start(root, state, options)
     with _start_transaction(root) as (state, commit):
         if retry_intake:
             _check_archived_task(root, path, unit_id, identity["task"], **ownership, state=state)
         return commit(*_prepare_direct_start(root, state, options))
 
 
+def _original_unit_intake(root, uid, task, intake):
+    """Find a formal declaration for the specific native ID, including library registrations."""
+    from change_triage import TRIAGE_SUBDIR
+    from delivery_acceptance import _project_path, _regular_stat
+    gov = runtime_path(root).parent
+    claims = []
+    directory = gov / TRIAGE_SUBDIR
+    if os.path.lexists(directory):
+        _project_path(Path(root), directory.relative_to(root).as_posix())
+        if not directory.is_dir():
+            raise ValueError(f"expected intake directory: {directory}")
+        for record_path in sorted(directory.glob("*.json")):
+            owner = record_path.stem
+            if not TASK_ID.fullmatch(owner):
+                continue
+            if owner == task:
+                record = intake
+            elif owner == uid.upper():
+                record = _triage_intake(root, owner)
+            else:
+                # An unrelated legacy record has no claim on this unit. Inspect its explicit unit identity only.
+                try:
+                    _regular_stat(_project_path(Path(root), record_path.relative_to(root).as_posix()))
+                    raw = json.loads(record_path.read_text(encoding="utf-8"))
+                except (ValueError, OSError):
+                    continue
+                original = raw.get("loop_intake") if isinstance(raw, dict) else None
+                if not isinstance(original, dict) or str(original.get("unit_id", "")).casefold() != uid.casefold():
+                    continue
+                record = _triage_intake(root, owner)
+            original = record.get("loop_intake")
+            if original is not None and not isinstance(original, dict):
+                raise ValueError(f"{record_path}: invalid original intake declaration")
+            if original and str(original.get("unit_id", "")).casefold() == uid.casefold():
+                claims.append(record)
+    if len(claims) > 1:
+        raise ValueError(f"{uid}: competing original intake records: {[r['task_id'] for r in claims]}")
+    return claims[0] if claims else None
+
+
+def _formal_start_options(task, declaration):
+    if (not isinstance(declaration, dict)
+            or set(declaration) - {"unit_id", "goal", "acceptance", "tier", "gate", "parent", "dependencies"}
+            or not all(isinstance(declaration.get(k), str) for k in ("unit_id", "goal", "acceptance", "tier"))
+            or any(declaration.get(k) is not None and not isinstance(declaration[k], str) for k in ("gate", "parent"))
+            or not isinstance(declaration.get("dependencies", []), list)
+            or not all(isinstance(ref, str) and ref for ref in declaration.get("dependencies", []))):
+        raise ValueError(f"{task}: invalid original intake declaration")
+    identity = _start_identity(declaration["unit_id"], task, declaration["tier"], declaration.get("gate"))
+    return {**declaration, **identity}
+
+
 def _prepare_direct_start(root, state, options):
     intake = _triage_intake(root, options["task"])
-    unit, candidate = _prepare_start(root, state, intake, **options)
-    # Native IDs are case-insensitive. Published formal records use uppercase ticket IDs.
-    # Check the ID this registration would occupy, including when the caller names another owner.
-    task = options["unit_id"].upper()
-    if candidate is None or not TASK_ID.fullmatch(task):
-        return unit, candidate
-    if task != options["task"]:
-        intake = _triage_intake(root, task)
-    from change_triage import _require_intake_row
+    uid = options["unit_id"]
+    task = uid.upper()
     gov = runtime_path(root).parent
-    if not intake:
+    from change_triage import _require_intake_row, TRIAGE_SUBDIR
+    existing = next((u for u in state["flow_units"] if u["flow_unit_id"].casefold() == uid.casefold()), None)
+    record = _original_unit_intake(root, uid, options["task"], intake)
+    directory = gov / TRIAGE_SUBDIR
+    if record:
+        _require_intake_row(gov, record["task_id"], record)
+        if not existing:
+            raise ValueError(f"{uid} belongs to original intake {record['task_id']}; retry the original change-triage to recover it")
+        if record["task_id"] != options["task"]:
+            raise ValueError(f"{uid}: original intake belongs to {record['task_id']}")
+        # The caller's current contract and the independently saved original must both describe this unit.
+        _prepare_start(root, state, record, **_formal_start_options(record["task_id"], record["loop_intake"]))
+    if not existing and TASK_ID.fullmatch(task) and not os.path.lexists(directory / (task + ".json")):
         _require_intake_row(gov, task, None)
-    elif "loop_intake" in intake:
-        from write_guard_records import _triage_write_structure_guard
-        _require_intake_row(gov, task, intake)
-        issues = _triage_write_structure_guard(gov / "evidence-log.md", gov / "change-triage" / (task + ".json"),
-                                               record_id="TRIAGE-" + task)
-        if issues:
-            raise ValueError("; ".join(issues))
-        original = intake["loop_intake"]
-        if (not isinstance(original, dict) or original.get("unit_id") != task
-                or set(original) - {"unit_id", "goal", "acceptance", "tier", "gate", "parent", "dependencies"}
-                or not isinstance(original.get("goal"), str) or not isinstance(original.get("acceptance"), str)
-                or not isinstance(original.get("tier"), str)
-                or original.get("gate") is not None and not isinstance(original["gate"], str)
-                or original.get("parent") is not None and not isinstance(original["parent"], str)
-                or not isinstance(original.get("dependencies", []), list)
-                or not all(isinstance(dep, str) for dep in original.get("dependencies", []))):
-            raise ValueError(f"invalid original intake declaration for {task}")
-        identity = _start_identity(task, None, original.get("tier"), original.get("gate"))
-        expected, _ = _prepare_start(root, state, intake, **{**original, **identity})
-        if expected != unit:
-            raise ValueError(f"unit {task} differs from its original intake contract")
-    return unit, candidate
+    return _prepare_start(root, state, intake, **options)
+
+
+def _dependency_definition(root, state, unit_id, declarations, previous, existing, intake):
+    """Resolve a new declaration or reproduce the original binding exactly."""
+    from checks.flow_unit_runtime_v2 import frozen_dependency_edges
+
+    declared = list(dict.fromkeys(declarations))
+    by_id = {u["flow_unit_id"]: u for u in state["flow_units"]}
+    registered = intake.get("loop_intake") or {}
+    formal = registered.get("unit_id") == unit_id
+    if formal and intake.get("depends_on", []) != registered.get("dependencies", []):
+        raise ValueError(f"{unit_id}: intake depends_on differs from loop_intake.dependencies")
+
+    def different_contract():
+        raise _LoopDiagnostic("unit_already_exists", "different_contract",
+                              f"unit {unit_id} already exists with a different contract",
+                              _existing_contract_remedy(state, existing) if existing else
+                              "Retry change-triage with the original dependency declaration.")
+
+    original = None
+    if existing:
+        if "dependency_bindings" in existing:
+            original = existing["declared_dependencies"]
+        if formal and ("dependency_bindings" in intake) != ("dependency_bindings" in existing):
+            raise ValueError(f"{unit_id}: intake and native dependency_bindings differ")
+    if formal:
+        if existing and existing.get("dependency_bindings") != intake.get("dependency_bindings"):
+            raise ValueError(f"{unit_id}: intake and native dependency_bindings differ")
+        original = registered.get("dependencies", [])
+    if original is not None and declared != original:
+        different_contract()
+    if existing or formal:
+        source = existing if existing else intake
+        if "dependency_bindings" in source:
+            bindings = source["dependency_bindings"]
+            edges = frozen_dependency_edges(declared, bindings, by_id, previous)
+            return dict(dependencies=edges, declared_dependencies=declared, dependency_bindings=bindings)
+        # Original declarations without a binding consist of concrete unit IDs.
+        edges = list(dict.fromkeys([*declared, *([previous] if previous else [])]))
+        if existing and edges != existing.get("dependencies"):
+            different_contract()
+        return {"dependencies": edges}
+
+    bindings = []
+    edges = []
+    expanded = False
+    for ref in declared:
+        if ref == unit_id:
+            raise ValueError(f"cyclic child/dependency waits: {unit_id} -> {ref}")
+        if ref in by_id:
+            kind, members = "unit", [ref]
+        else:
+            members = sorted(uid for uid, unit in by_id.items() if unit["task_id"] == ref)
+            if not members:
+                from change_triage import _archive_completed_ids, _dependency_without_unit, parse_task_dependencies
+                gov = runtime_path(root).parent
+                plan = gov / "plan-tracker.md"
+                live = {t.task_id for t in parse_task_dependencies(plan.read_text(encoding="utf-8"))} if plan.is_file() else set()
+                failure = _dependency_without_unit([ref], (), live, _archive_completed_ids(gov, plan_path=plan))
+                raise _LoopDiagnostic(failure["code"], failure["details"]["cause_key"], failure["cause"],
+                                      failure["remedy"], failure["details"])
+            kind, expanded = "task", True
+        bindings.append({"reference": ref, "kind": kind, "unit_ids": members})
+        edges.extend(members)
+    if previous:
+        edges.append(previous)
+    result = {"dependencies": list(dict.fromkeys(edges))}
+    if expanded:
+        result.update(declared_dependencies=declared, dependency_bindings=bindings)
+    return result
 
 
 def _prepare_start(root, state, intake, *, unit_id, task, tier, gate, requested_gate, goal, acceptance, parent=None,
@@ -392,7 +522,6 @@ def _prepare_start(root, state, intake, *, unit_id, task, tier, gate, requested_
     if after:
         if previous["runtime_status"] != "completed":
             raise ValueError("the previous iteration must have completed with evidence")
-        dependencies = [*dependencies, after]
     if from_learning is not None:
         from loop_learning import opportunity
         selected = opportunity(root, previous, from_learning)
@@ -429,10 +558,11 @@ def _prepare_start(root, state, intake, *, unit_id, task, tier, gate, requested_
         delivery_hash = contract_for_goal(Path(root), delivery_goal)["contract_sha256"]
     if delivery_contract_sha256 and delivery_hash != delivery_contract_sha256:
         raise ValueError("the original goal contract changed during intake")
+    existing_unit = next((u for u in state["flow_units"] if u["flow_unit_id"].casefold() == unit_id.casefold()), {})
     definition = {
         "flow_unit_id": unit_id, "goal": goal, "acceptance": acceptance,
         "parent_unit_id": parent, "task_id": task,
-        "dependencies": list(dict.fromkeys(dependencies)),
+        **_dependency_definition(root, state, unit_id, dependencies, after, existing_unit, intake),
         "release_version": release_version, "release_reviewer": release_reviewer, "previous_unit_id": after,
         "acceptance_command": check_command, "expected_output": expect_output,
         "delivery_goal": delivery_goal, "delivery_contract_sha256": delivery_hash,
@@ -451,7 +581,6 @@ def _prepare_start(root, state, intake, *, unit_id, task, tier, gate, requested_
         product_goal = unit_id
         if tier != "middle":
             raise ValueError("a multi-criterion product requires a middle delivery")
-    existing_unit = next((u for u in state["flow_units"] if u["flow_unit_id"] == unit_id), {})
     if previous and not parent and not from_learning and previous.get("product_goal"):
         following = next((u["flow_unit_id"] for u in state["flow_units"]
                           if u.get("continues_contract") == after and u["flow_unit_id"] != unit_id), None)
@@ -591,7 +720,7 @@ def add_arguments(parser):
     new.add_argument("--expect-output", help="Exact UTF-8 stdout (LF/CRLF equivalent; one final newline optional)")
     new.add_argument("--parent", help="Existing parent work unit ID")
     new.add_argument("--task", help="Task ID that owns this unit (defaults to --unit)")
-    new.add_argument("--depends-on", action="append", default=[], help="Existing prerequisite unit ID; repeat for each prerequisite")
+    new.add_argument("--depends-on", action="append", default=[], help="Exact prerequisite unit ID, or a task ID for all of its current units. Exact unit wins; list individual units to select others. Repeat per reference.")
     new.add_argument("--release-reviewer", help="Identified release signatory (defaults to Release Reviewer)")
     new.add_argument("--release-version", help="Version certified by a release work unit")
     learn = actions.add_parser("learn", help="Record an observed decision or a proposed follow-up")
@@ -652,7 +781,7 @@ def run(root, args):
     except _LoopDiagnostic as exc:
         from cli_diagnostics import Refusal
         raise Refusal(exc.code, str(exc), remedy=exc.remedy,
-                      details={"cause_key": exc.cause_key}) from exc
+                      details={**exc.details, "cause_key": exc.cause_key}) from exc
 
 
 def _run(root, args):

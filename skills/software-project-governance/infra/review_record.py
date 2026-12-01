@@ -1335,6 +1335,19 @@ def _serialize_native_review(writer):
                 return refused("--awaiting-user requires result BLOCKED")
             if kwargs.get("record_only") and kwargs.get("gate_id"):
                 return writer(**kwargs, _preflight=True)
+        from ledger_identifiers import control_character_refusal
+
+        bindings = tuple(kwargs.get("bind_files") or ())
+        if "bind_files" in kwargs:
+            kwargs["bind_files"] = bindings
+        refusal = control_character_refusal(
+            ("--reviewer", kwargs.get("reviewer")),
+            ("--report", str(kwargs.get("report_path") or "")),
+            ("--bind-file", [str(path) for path in bindings]),
+            ("--delta-base", str(kwargs.get("delta_base") or "")),
+            ("--abort-reason", str(kwargs.get("abort_reason") or "")))
+        if refusal:
+            return refusal.envelope()
         root = kwargs.get("root")
         evidence = kwargs.get("evidence_dir") or (Path(root) / ".governance" if root else None)
         if evidence and (kwargs.get("require_loop") or (Path(evidence) / "flow-unit-runtime.json").is_file()):

@@ -1,6 +1,8 @@
 """Verify ordered ledger identifiers and the structure of governance files."""
 import re
 
+from cli_diagnostics import Refusal
+
 
 def _ledger_table_lines(text):
     """Yield top-level table lines and boundaries outside Markdown code examples."""
@@ -515,6 +517,26 @@ _FORBIDDEN_PATTERN = re.compile("[" + re.escape("".join(map(chr, sorted(FORBIDDE
 def find_forbidden_characters(text):
     """Yield regex matches in source order, with the character and its unmodified offset."""
     return _FORBIDDEN_PATTERN.finditer(text)
+
+
+class _ControlCharacterRefusal(Refusal):
+    def envelope(self):
+        return {**super().envelope(), "detail": self.message}
+
+
+def control_character_refusal(*fields):
+    """Return the first refusal for the named sources this writer persists."""
+    from governance_store import StoreError, _refuse_forbidden_characters
+
+    for where, value in fields:
+        try:
+            _refuse_forbidden_characters(where, value)
+        except StoreError as exc:
+            payload = exc.payload
+            return _ControlCharacterRefusal(
+                payload["code"], payload["detail"], remedy=payload["remedy"],
+                details=payload["details"])
+    return None
 
 
 def normalize_governance_text(text):

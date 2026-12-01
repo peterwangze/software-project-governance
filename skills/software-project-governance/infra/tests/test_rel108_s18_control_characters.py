@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -559,3 +560,289 @@ class ReviewedLayoutTests(unittest.TestCase):
             return ledger
         with patch.object(gs, "_load_ledger", side_effect=read_ledger):
             self.unchanged(root, self.fact(), "revision_conflict")
+
+class HotWriterAdmissionTests(unittest.TestCase):
+    """S18-B at the real writer boundaries, including both loop commands."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name).resolve()
+        self.gov = self.root / ".governance"
+        self.gov.mkdir()
+        (self.gov / "evidence-log.md").write_text("# Evidence\n", encoding="utf-8")
+
+    def invoke(self, *args):
+        return subprocess.run(
+            [sys.executable, "-X", "utf8", "-B", str(INFRA / "verify_workflow.py"),
+             "--project-root", str(self.root), *args],
+            cwd=self.root, capture_output=True, timeout=60)
+
+    def refused(self, args, where, *, rc=2, point=0x202E):
+        before = WriterAdmissionTests.snapshot(self.root)
+        completed = self.invoke(*args)
+        self.assertEqual(completed.returncode, rc, completed.stdout + completed.stderr)
+        payload = json.loads(completed.stdout)
+        self.assertEqual((payload["code"], payload["disposition"]),
+                         ("control_character", "validation"), payload)
+        self.assertTrue(payload["detail"], payload)
+        hit, = payload["details"]["occurrences"]
+        self.assertTrue(hit["where"].startswith(where), hit)
+        self.assertEqual(hit["codepoint"], f"U+{point:04X}", hit)
+        for text in (completed.stdout.decode().replace("\r\n", "\n"),
+                     completed.stderr.decode().replace("\r\n", "\n"),
+                     payload["detail"], hit["context"]):
+            self.assertFalse(CODEPOINTS.intersection(map(ord, text)))
+        self.assertEqual(WriterAdmissionTests.snapshot(self.root), before)
+        return payload
+
+    def written(self, *args):
+        result = self.invoke(*args)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def test_loop_start_checks_literal_and_decoded_inputs(self):
+        prefix = ("loop", "start", "--unit", "delivery", "--tier", "middle",
+                  "--acceptance", "Measured output")
+        self.refused((*prefix, "--goal", "proof\u202e"), "--goal")
+        self.refused((*prefix, "--goal", "proof", "--criteria", r'{"out":"b\u202e"}'),
+                     "--criteria")
+        good = ALLOWED + r" D:\a\b \u202e"
+        self.written(*prefix, "--goal", good, "--criteria", json.dumps({"out": good}))
+        current = json.loads((self.gov / "flow-unit-runtime.json").read_bytes())["flow_units"][0]
+        self.assertEqual((current["goal"], current["root_contract"]["criteria"]["out"]), (good, good))
+
+        args = ("loop", "start", "--unit", "command", "--tier", "inner",
+                "--goal", "Run fixed command", "--acceptance", "Two lines",
+                "--check-command", json.dumps([sys.executable, "-V"]))
+        self.refused((*args, "--expect-output", "a\rbreak the line"), "--expect-output", point=13)
+        crlf = "a\r\nb"
+        self.assertEqual(self.written(*args, "--expect-output", crlf)["expected_output"], crlf)
+
+    def test_formal_intake_checks_the_effective_goal_acceptance_and_source(self):
+        from tests.test_rel108_s8_identity import _cli_root
+
+        self.root, self.gov = _cli_root(self)
+        base = ("change-triage", "--task", "NEW-301", "--priority", "P1",
+                "--version", "未规划版本", "--files", "item.py", "--reason", "input",
+                "--demand-source", "user-named")
+        good = "核验" + ALLOWED
+        fields = {"--title": good, "--acceptance": good, "--demand-basis": good}
+
+        def args(values):
+            return (*base, *(entry for pair in values.items() for entry in pair))
+
+        where = {"--title": "goal", "--acceptance": "acceptance", "--demand-basis": "intent.basis"}
+        for field, location in where.items():
+            with self.subTest(field=field):
+                self.refused(args({**fields, field: good + "\u202e"}), location)
+        original = self.written(*args(fields))
+        unit, = json.loads((self.gov / "flow-unit-runtime.json").read_bytes())["flow_units"]
+        self.assertEqual((unit["goal"], unit["acceptance"], unit["intent"]["basis"]), (good, good, good))
+        recorded = json.loads(Path(original["record_path"]).read_bytes())
+        self.assertEqual(recorded["loop_intake"]["goal"], good)
+        before = WriterAdmissionTests.snapshot(self.root)
+        self.assertTrue(self.written(*args(fields))["replayed"])
+        self.assertEqual(WriterAdmissionTests.snapshot(self.root), before)
+
+    def test_public_triage_checks_the_record_with_or_without_a_unit_declaration(self):
+        from change_triage import run_triage
+        from tests.test_rel108_s8_identity import _cli_root
+
+        for bound in (False, True):
+            for bad_field in (None, "title", "acceptance"):
+                with self.subTest(bound=bound, bad_field=bad_field):
+                    root, gov = _cli_root(self)
+                    fields = {"title": "工单标题", "acceptance": "工单验收"}
+                    if bad_field:
+                        fields[bad_field] += "\u202e甲"
+                    inputs = {}
+                    if bound:
+                        inputs["native_intake"] = {
+                            "unit_id": "NEW-306", "goal": "独立的单元目标", "acceptance": fields["acceptance"],
+                            "tier": "inner", "gate": None, "parent": None, "dependencies": [],
+                        }
+                    before = WriterAdmissionTests.snapshot(root)
+                    result = run_triage(
+                        task_id="NEW-306", priority="P2", target_version="未规划版本",
+                        depends_on=[], files=["item.py"], reason="来源", governance_dir=gov,
+                        plan_tracker_text=(gov / "plan-tracker.md").read_text(encoding="utf-8"),
+                        **fields, **inputs)
+                    if bad_field:
+                        self.assertEqual(result.get("code"), "control_character", result)
+                        hit, = result["details"]["occurrences"]
+                        self.assertEqual((hit["where"], hit["codepoint"]), (bad_field, "U+202E"))
+                        self.assertEqual(WriterAdmissionTests.snapshot(root), before)
+                    else:
+                        self.assertTrue(result["evidence_row_written"])
+                        record = json.loads(Path(result["record_path"]).read_bytes())
+                        self.assertEqual((record["title"], record["acceptance"]),
+                                         (fields["title"], fields["acceptance"]))
+                        self.assertEqual(record.get("loop_intake"), inputs.get("native_intake"))
+
+    def test_formal_intake_keeps_earlier_dependency_and_input_refusals(self):
+        from tests.test_rel108_s8_identity import _cli_root
+
+        self.root, self.gov = _cli_root(self)
+        args = ("change-triage", "--task", "NEW-304", "--title", "任务\u202e",
+                "--acceptance", "证据", "--priority", "P2", "--version", "未规划版本",
+                "--reason", "input", "--demand-source", "machine-signal")
+        before = WriterAdmissionTests.snapshot(self.root)
+        for extra, expected in (
+            (("--files", "item.py", "--depends-on", "DATA-002"), "dependency_without_unit"),
+            (("--files", ""), "files is required"),
+        ):
+            with self.subTest(extra=extra):
+                result = self.invoke(*args, *extra)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(expected, result.stdout.decode())
+                self.assertNotIn("control_character", result.stdout.decode())
+                self.assertEqual(WriterAdmissionTests.snapshot(self.root), before)
+
+    def test_first_formal_intake_checks_legacy_units_whose_runtime_can_be_reused(self):
+        from loop_workflow import start
+        from tests.test_rel108_s8_identity import _cli_root
+
+        for target in ("title", "acceptance", None):
+            with self.subTest(target=target):
+                self.root, self.gov = _cli_root(self)
+                goal = "原目标" + (chr(0x202E) if target == "title" else "")
+                acceptance = "原验收" + (chr(0x202E) if target == "acceptance" else "")
+                # Seed through the original writer path, as a pre-S18 installation did.
+                with patch.object(identifiers, "control_character_refusal", return_value=None):
+                    start(self.root, unit_id="NEW-307", tier="inner", goal=goal, acceptance=acceptance)
+                record = self.gov / "change-triage/NEW-307.json"
+                runtime = self.gov / "flow-unit-runtime.json"
+                self.assertFalse(record.exists())
+                runtime_bytes = runtime.read_bytes()
+                args = ("change-triage", "--task", "NEW-307", "--priority", "P2",
+                        "--version", "未规划版本", "--files", "item.py", "--reason", "intake",
+                        "--demand-source", "machine-signal", "--title", goal, "--acceptance", acceptance)
+                if target:
+                    self.refused(args, target)
+                    self.assertFalse(record.exists())
+                else:
+                    first = self.written(*args)
+                    self.assertTrue(first["evidence_row_written"])
+                    self.assertFalse(first.get("replayed"))
+                    stored = json.loads(record.read_bytes())
+                    self.assertEqual((stored["title"], stored["acceptance"]), (goal, acceptance))
+                    before = WriterAdmissionTests.snapshot(self.root)
+                    self.assertTrue(self.written(*args)["replayed"])
+                    self.assertEqual(WriterAdmissionTests.snapshot(self.root), before)
+                self.assertEqual(runtime.read_bytes(), runtime_bytes)
+
+    def test_start_checks_the_contract_values_the_writer_decoded(self):
+        path = self.gov / "delivery-contract.json"
+        base = {"schema_version": 1, "goal_id": "delivery", "release_version": "0.102.1",
+                "artifact": "pkg.zip", "entrypoint": "pkg.exe", "producer": "build",
+                "verifier": "independent", "criteria": {"proof": "实证" + ALLOWED},
+                "authority": "授权者" + ALLOWED}
+        args = ("loop", "start", "--unit", "delivery", "--tier", "middle", "--goal", "产品交付",
+                "--acceptance", "验收原件", "--product-goal", "delivery")
+        for overrides, where in (
+            ({"criteria": {"proof": "结论\u202e乙"}}, "root_contract.criteria"),
+            ({"authority": "授权\u202e人"}, "root_contract.authority"),
+        ):
+            with self.subTest(where=where):
+                path.write_text(json.dumps({**base, **overrides}, ensure_ascii=True), encoding="utf-8")
+                self.refused(args, where)
+        path.write_text(json.dumps(base, ensure_ascii=True), encoding="utf-8")
+        frozen = self.written(*args)["root_contract"]
+        self.assertEqual((frozen["criteria"], frozen["authority"]), (base["criteria"], base["authority"]))
+
+    def test_loop_revise_checks_original_decoded_document_and_keeps_library_path(self):
+        from cli_diagnostics import Refusal
+        from loop_alignment import revise
+
+        self.written("loop", "start", "--unit", "delivery", "--tier", "middle",
+                     "--goal", "Original", "--acceptance", "Proof", "--criteria", '{"out":"Proof"}')
+        path = self.root / "revision.json"
+        value = {"id": "counter", "kind": "counterevidence", "base_revision": 0, "unit": "delivery",
+                 "actor": "Owner", "reason": "counter\u202e", "criteria": {"out": "Proof"}}
+        path.write_text(json.dumps(value, ensure_ascii=True), encoding="utf-8")
+        args = ("loop", "revise", "--unit", "delivery", "--evidence", path.name)
+        self.refused(args, "revision evidence.json")
+        before = WriterAdmissionTests.snapshot(self.root)
+        with self.assertRaises(Refusal) as failure:
+            revise(self.root, "delivery", path.name)
+        self.assertEqual(failure.exception.code, "control_character")
+        self.assertEqual(WriterAdmissionTests.snapshot(self.root), before)
+        value["reason"] = ALLOWED + r" D:\a\b \u202e"
+        path.write_text(json.dumps(value, ensure_ascii=True), encoding="utf-8")
+        self.assertEqual(self.written(*args)["reason"], value["reason"])
+
+    def test_review_checks_stored_reviewer_and_existing_report_path(self):
+        from tests.test_review_record import _prepare_review_repository
+
+        _prepare_review_repository(self.root)
+        special = self.root / "review[R2;note]\u202e.md"
+        report = "# Independent review\n\n审查结论：APPROVED\n"
+        special.write_text(report, encoding="utf-8")
+        (self.root / "report.md").write_text(report, encoding="utf-8")
+        args = ("review-record", "--task", "FIX-601", "--round", "0", "--result", "APPROVED",
+                "--bind-file", "subject.txt", "--record-only")
+        self.refused((*args, "--reviewer", "Code Reviewer\u202e", "--report", "report.md"), "--reviewer")
+        self.refused((*args, "--reviewer", "Code Reviewer", "--report", special.name), "--report")
+        ordinary = self.root / "review[R2;note].md"
+        ordinary.write_text(report, encoding="utf-8")
+        self.written(*args, "--reviewer", "Code Reviewer", "--report", ordinary.name)
+        self.assertIn(ordinary.name, (self.gov / "evidence-log.md").read_text(encoding="utf-8"))
+
+    def test_demand_revision_checks_both_sources_before_either_write(self):
+        directory = self.gov / "change-triage"
+        directory.mkdir()
+        intake = directory / "FIX-601.json"
+        intake.write_text('{"task_id":"FIX-601","demand_source":"user-named"}', encoding="utf-8")
+        args = ("demand-source-revise", "--task", "FIX-601", "--to", "active-defect")
+        self.refused((*args, "--basis", "proof\u202e", "--authorized-by", "Owner"), "--basis")
+        self.refused((*args, "--basis", "proof", "--authorized-by", "Owner\u202e"), "--authorized-by")
+        good = ALLOWED + r" D:\a\b"
+        before = intake.read_bytes()
+        result = self.written(*args, "--basis", good, "--authorized-by", "Owner")
+        event = json.loads(Path(result["path"]).read_bytes())
+        self.assertEqual(event["demand_basis"], good)
+        self.assertEqual(intake.read_bytes(), before)
+
+    def test_dispatch_locks_guard_original_scalars_and_file_spelling(self):
+        args = ("agent-locks-acquire", "--task", "FIX-601")
+        targets = (*args, "--files", "new.txt", "--expected-new", "new.txt")
+        for flag in ("--role", "--session", "--description", "--ttl-reason"):
+            with self.subTest(flag=flag):
+                self.refused((*targets, flag, "text\u202e"), flag)
+        self.refused((*args, "--files", "new.txt\u0085", "--expected-new", "new.txt"),
+                     "--files", point=0x85)
+        self.refused((*args, "--files", "new.txt", "--expected-new", "new.txt\u0085"),
+                     "--expected-new", point=0x85)
+        self.written(*args, "--files", r"docs\new.txt", "--expected-new", "docs/new.txt",
+                     "--description", ALLOWED)
+        document = json.loads((self.gov / "agent-locks.json").read_bytes())
+        self.assertEqual(document["active_tasks"]["FIX-601"]["description"], ALLOWED)
+        self.assertTrue(document["file_locks"]["docs/new.txt"]["expected_new"])
+
+    def test_task_row_update_guards_sidecar_with_its_existing_validation_exit(self):
+        plan = self.gov / "plan-tracker.md"
+        plan.write_text("# Plan\n\n## 任务追踪\n\n"
+                        "| 优先级 | ID | 事项 | 需求来源 | 目标版本 | 验收要求 | 状态 |\n"
+                        "|---|---|---|---|---|---|---|\n"
+                        "| P1 | FIX-601 | work | source | 0.102.1 | proof | triaged |\n",
+                        encoding="utf-8")
+        args = ("task-row-update", "--task", "FIX-601", "--from", "triaged", "--to", "dev", "--json")
+        response = self.refused((*args, "--reason", "reason\u202e"), "--reason", rc=3)
+        self.assertEqual((response["mode"], response["result"]["code"]), ("result", "control_character"))
+        self.refused((*args, "--reason", "reason", "--refs", "human_observation=bad\u202e"),
+                     "--refs", rc=3)
+        self.refused((*args, "--reason", "reason\u202e", "--dry-run"), "--reason", rc=3)
+        good = ALLOWED + r" D:\a\b \u202e"
+        self.written(*args, "--reason", good)
+        row = (self.gov / "plan-tracker.md.ops.jsonl").read_bytes().splitlines()[-1]
+        self.assertEqual(json.loads(row)["reason"], good)
+
+    def test_s18a_and_s18b_use_the_same_table_and_occurrences(self):
+        self.assertIs(gs.FORBIDDEN_CHARACTERS, identifiers.FORBIDDEN_CHARACTERS)
+        value = "x\a\u202e" * 15
+        with self.assertRaises(gs.StoreError) as old:
+            gs._refuse_forbidden_characters("--reason", value)
+        new = identifiers.control_character_refusal(("--reason", value)).envelope()
+        for key in ("code", "disposition", "detail", "remedy", "details"):
+            self.assertEqual(new[key], old.exception.payload[key])

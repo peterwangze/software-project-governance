@@ -1602,6 +1602,8 @@ def execute_update(
 
     # Pre-lock fail-fast on pure contract checks (no world state consulted):
     # argument schema, transition legality, replay-decision viability.
+    if failure := _validate_receipt_text("--reason", reason, evidence_refs, operation_id):
+        return failure
     task_id = task_id.strip()
     if not task_id:
         return _validation_result(
@@ -1902,6 +1904,8 @@ def _anchor_operation(*, target, task_id, basis, state, anchor_for, evidence_ref
                 detail="malformed operation id refused (pass --operation-id "
                        "as 'op-' + 32 hex, or omit it to mint one): {0}"
                        .format(exc))
+    if failure := _validate_receipt_text("--basis", basis, evidence_refs, operation_id):
+        return failure
     task_id = task_id.strip()
     if not task_id:
         return _validation_result(
@@ -2195,6 +2199,8 @@ def execute_refresh(
                 detail="malformed operation id refused (pass --operation-id "
                        "as 'op-' + 32 hex, or omit it to mint one): {0}"
                        .format(exc))
+    if failure := _validate_receipt_text("--reason", reason, evidence_refs, operation_id):
+        return failure
     task_id = task_id.strip()
     if not task_id:
         return _validation_result(
@@ -2398,6 +2404,18 @@ def row_line_ending(line_with_ending: str) -> str:
         if line_with_ending.endswith(ending):
             return ending
     return ""  # last line without a trailing newline stays that way
+
+
+def _validate_receipt_text(where, reason, refs, operation_id):
+    from ledger_identifiers import control_character_refusal
+
+    values = [ref.value for ref in refs if isinstance(ref, EvidenceRef)]
+    refusal = control_character_refusal((where, reason), ("--refs", values))
+    if refusal:
+        # WriterResult uses the narrower L0 code table. The CLI separately
+        # presents the full control_character envelope on its validation exit.
+        return _validation_result(operation_id, "schema_violation", refusal.message)
+    return None
 
 
 def _validation_result(
@@ -3057,6 +3075,22 @@ def _execute(args: argparse.Namespace,
     ledger = Path(args.ledger) if args.ledger else None
     if ledger is not None and explicit:
         ledger = project / ledger
+
+    if not args.inspect:
+        from ledger_identifiers import control_character_refusal
+
+        reason = (("--basis", args.basis) if getattr(args, "anchor", False)
+                  else ("--reason", args.reason))
+        refusal = control_character_refusal(reason, ("--refs", args.refs))
+        if refusal:
+            result = {"operation_id": None, "code": refusal.code, "detail": refusal.message}
+            if args.dry_run:
+                face = {"mode": "dry-run", "would_execute": False, "writes_performed": 0,
+                        "lock_acquired": False, "refusal": result}
+            else:
+                face = {"mode": "result", "result": result}
+            _emit({**face, **refusal.envelope()}, args.json)
+            return ExitCode.VALIDATION
 
     try:
         refs = _parse_refs(args.refs)

@@ -337,6 +337,19 @@ def start(root, *, unit_id, goal, tier, gate=None, acceptance=None, parent=None,
           intent=None, from_learning=None, criteria=None, scope=(), product_goal=None, authority=None, scope_artifact=None,
           adopt_legacy=None, intent_source=None, explain_replay=False):
     """Declare exactly one unit. Replaying the same declaration preserves its progress."""
+    from ledger_identifiers import control_character_refusal
+
+    # Acceptance compares LF and CRLF as equivalent line endings. Keep the
+    # original expected stdout in the contract and reject standalone CRs.
+    output_text = expect_output.replace("\r\n", "\n") if isinstance(expect_output, str) else expect_output
+    refusal = control_character_refusal(
+        ("--goal", goal), ("--acceptance", acceptance), ("--intent", intent),
+        ("--authority", authority), ("--criteria", criteria),
+        ("--check-command", check_command), ("--expect-output", output_text),
+        ("--candidate", scope_artifact), ("--intent-source", intent_source),
+        ("--release-reviewer", release_reviewer))
+    if refusal:
+        raise refusal
     identity = _start_identity(unit_id, task, tier, gate, after, from_learning)
     path = runtime_path(root)
     ownership = dict(shared=task is not None, after=after, goal=goal, acceptance=acceptance)
@@ -505,11 +518,32 @@ def _dependency_definition(root, state, unit_id, declarations, previous, existin
     return result
 
 
+def _validate_new_unit_text(unit, candidate):
+    """Check effective text for a new unit without revalidating its history."""
+    if candidate is None:
+        return
+    from ledger_identifiers import control_character_refusal
+
+    contract = unit.get("root_contract") or {}
+    intent = unit.get("intent") or {}
+    refusal = control_character_refusal(
+        ("goal", unit["goal"]), ("acceptance", unit["acceptance"]),
+        ("root_contract.criteria", contract.get("criteria")),
+        ("root_contract.authority", contract.get("authority")),
+        ("intent.basis", intent.get("basis")),
+        ("intent.source", intent.get("source")),
+        ("intent.prior_art", intent.get("prior_art")),
+        ("root_contract.intent", contract.get("intent")),
+        ("root_contract.source", contract.get("source")))
+    if refusal:
+        raise refusal
+
+
 def _prepare_start(root, state, intake, *, unit_id, task, tier, gate, requested_gate, goal, acceptance, parent=None,
                    dependencies=(), release_version=None, release_reviewer=None, after=None, check_command=None,
                    expect_output=None, delivery_goal=None, delivery_contract_sha256=None, intent=None,
                    from_learning=None, criteria=None, scope=(), product_goal=None, authority=None,
-                   scope_artifact=None, adopt_legacy=None, intent_source=None, explain_replay=False):
+                   scope_artifact=None, adopt_legacy=None, intent_source=None, explain_replay=False, validate_new_text=True):
     """Return the unit and optional replacement runtime. Leave the source snapshot intact."""
     previous = _unit(state, after) if after else {}
     continuing_child = previous.get("parent_unit_id") and not from_learning
@@ -650,6 +684,8 @@ def _prepare_start(root, state, intake, *, unit_id, task, tier, gate, requested_
     issues = validate_native_loop_payload(candidate)
     if issues:
         raise ValueError("; ".join(issues))
+    if validate_new_text:
+        _validate_new_unit_text(unit, candidate)
     return unit, candidate
 
 

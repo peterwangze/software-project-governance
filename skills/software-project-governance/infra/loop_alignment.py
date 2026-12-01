@@ -430,6 +430,12 @@ def revise(root, unit_id, evidence, decision=None):
     digest = hashlib.sha256(raw).hexdigest()
     if event["kind"] == "counterevidence" and decision:
         raise ValueError("counterevidence does not authorize changes to the goal")
+    from ledger_identifiers import control_character_refusal
+
+    refusal = control_character_refusal(
+        ("--evidence", evidence), ("revision evidence.json", event), ("--decision", decision))
+    if refusal:
+        raise refusal
     with loop_event_log._cross_process_lock(path), loop_paro_engine._commit_lock(path):
         state = _payload(path)
         unit = _unit(state, unit_id)

@@ -1308,7 +1308,14 @@ def append_demand_revision(*, task_id: str, to: str, demand_basis: str,
                          "user-named/active-defect/machine-signal (got "
                          "{0!r}) — ADR-021 §2.2.1 修订通道 fail-closed"
                          .format(to))
-    demand_basis = str(demand_basis or "").strip()
+    from ledger_identifiers import control_character_refusal
+
+    raw_basis = str(demand_basis or "")
+    raw_actor = str(revised_by or "")
+    refusal = control_character_refusal(("--basis", raw_basis), ("--authorized-by", raw_actor))
+    if refusal:
+        return refusal.envelope()
+    demand_basis = raw_basis.strip()
     if not demand_basis:
         return refused("demand_basis is required for a demand_source "
                          "revision（修订即重新主张需求源，溯源义务与初次"
@@ -1318,7 +1325,7 @@ def append_demand_revision(*, task_id: str, to: str, demand_basis: str,
         return refused("basis_kind must be one of user-quote/dec-ref/"
                          "session-record (got {0!r}) — ADR-021 §2.2.1"
                          .format(basis_kind))
-    revised_by = str(revised_by or "").strip()
+    revised_by = raw_actor.strip()
 
     if records_dir is None:
         records_dir = Path(governance_dir) / TRIAGE_SUBDIR
@@ -1523,12 +1530,26 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
     if not _TASK_ID_RE.match(task_id):
         return refused("task_id must match PREFIX-NNN (e.g. FIX-210)")
 
-    lock_files = [_normalize_lock_path(f) for f in (files or [])]
+    from ledger_identifiers import control_character_refusal
+
+    raw_files = [str(path or "") for path in (files or [])]
+    raw_new = [str(path or "") for path in (expected_new or [])]
+    agent_role = str(agent_role or "")
+    coordinator_session = str(coordinator_session or "")
+    description = str(description or "")
+    ttl_reason = str(ttl_reason or "")
+    refusal = control_character_refusal(
+        ("--role", agent_role), ("--session", coordinator_session),
+        ("--description", description), ("--ttl-reason", ttl_reason),
+        ("--files", raw_files), ("--expected-new", raw_new))
+    if refusal:
+        return refusal.envelope()
+    lock_files = [_normalize_lock_path(f) for f in raw_files]
     lock_files = [f for f in lock_files if f]
     if not lock_files:
         return refused("files is required and must be non-empty — a "
                          "dispatch lock without targets is RISK-046 drift")
-    new_files = {_normalize_lock_path(f) for f in (expected_new or [])}
+    new_files = {_normalize_lock_path(f) for f in raw_new}
     new_files.discard("")
     unknown = sorted(new_files - set(lock_files))
     if unknown:
@@ -1615,11 +1636,11 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
 
     timestamp = moment.replace(microsecond=0).isoformat()
     data["active_tasks"][task_id] = {
-        "agent_role": str(agent_role or ""),
+        "agent_role": agent_role,
         "spawned_at": timestamp,
-        "coordinator_session": str(coordinator_session or ""),
+        "coordinator_session": coordinator_session,
         "target_files": list(lock_files),
-        "description": str(description or ""),
+        "description": description,
         "acquired": timestamp,
         "files": list(lock_files),
     }
@@ -1628,7 +1649,7 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
             "locked_by": task_id,
             "locked_at": timestamp,
             "ttl_seconds": ttl_seconds,
-            "ttl_reason": str(ttl_reason or ""),
+            "ttl_reason": ttl_reason,
         }
         if f in new_files:
             entry["expected_new"] = True
@@ -1680,10 +1701,19 @@ def agent_locks_acquire_cli(args, *, governance_dir, repo_root,
     except Exception:
         pass
 
+    from ledger_identifiers import control_character_refusal
+
+    files = getattr(args, "files", "")
+    expected_new = getattr(args, "expected_new", "")
+    # This boundary sees the original spelling before split_cli_items strips it.
+    refusal = control_character_refusal(("--files", files), ("--expected-new", expected_new))
+    if refusal:
+        print(json.dumps(refusal.envelope(), ensure_ascii=False, indent=2))
+        sys.exit(2)
     summary = acquire_dispatch_locks(
         task_id=getattr(args, "task", ""),
-        files=split_cli_items(getattr(args, "files", "")),
-        expected_new=split_cli_items(getattr(args, "expected_new", "")),
+        files=split_cli_items(files),
+        expected_new=split_cli_items(expected_new),
         agent_role=getattr(args, "role", "") or "Developer",
         coordinator_session=getattr(args, "session", "") or "",
         description=getattr(args, "description", "") or "",
@@ -2169,6 +2199,7 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
             _require_intake_row(governance_dir, task_id, None)
             if native_intake:
                 _prepare_start(root, state, prepared[0], **native_options)
+            _validate_formal_intake_text(prepared[0])
 
         return prepared
 
@@ -2187,6 +2218,8 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
             result = _publish_triage(*prepared)
             return result if result.get("error") else _with_archive_read_errors(result, archive_read_errors)
     except (OSError, ValueError) as exc:
+        if isinstance(exc, Refusal) and exc.code == "control_character":
+            return refused_exc(exc)
         return refused(str(exc))
 
 
@@ -2400,6 +2433,19 @@ def _prepare_triage(*, task_id: str, title: str = "", priority: str,
     return record, records_dir, evidence_path, summary, evidence_row
 
 
+def _validate_formal_intake_text(record):
+    """Check the new intake record and any embedded unit declaration before publication."""
+    from ledger_identifiers import control_character_refusal
+
+    declaration = record.get("loop_intake", {})
+    refusal = control_character_refusal(
+        ("title", record["title"]), ("acceptance", record.get("acceptance")),
+        ("loop_intake.goal", declaration.get("goal")), ("loop_intake.acceptance", declaration.get("acceptance")),
+        ("demand_basis", record.get("demand_basis")), ("prior_art", record.get("prior_art")))
+    if refusal:
+        raise refusal
+
+
 def _publish_triage(record, records_dir, evidence_path, summary, evidence_row):
     try:
         records_dir.mkdir(parents=True, exist_ok=True)
@@ -2594,7 +2640,7 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
         pass
     from loop_workflow import (_check_archived_task, _dependency_definition, _original_unit_intake, _payload,
                                _prepare_start, _registration_locks_exist, _start_identity, _start_transaction,
-                               _triage_intake, runtime_path)
+                               _triage_intake, _validate_new_unit_text, runtime_path)
 
     root = Path(host_root)
     path = runtime_path(root)
@@ -2642,7 +2688,7 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
                     or stored.get("demand_basis") != args.demand_basis
                     or stored.get("prior_art", []) != split_cli_items(args.prior_art)):
                 raise ValueError("an immutable intake record already exists with different scope")
-            unit, candidate = _prepare_start(root, state, stored, **options)
+            unit, candidate = _prepare_start(root, state, stored, validate_new_text=False, **options)
             source = _require_intake_row(gov, args.task, stored)
             if source == "hot":
                 issues = check_write(evidence_path, record_path, record_id="TRIAGE-" + args.task)
@@ -2654,6 +2700,7 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
                 effects = analysis.get("side_effect") if isinstance(analysis, dict) else None
                 if isinstance(effects, dict) and "declared" in effects and effects["declared"] != declared_side_effects:
                     raise ValueError("the original intake has a different --side-effects declaration")
+            _validate_new_unit_text(unit, candidate)
             if commit is None:
                 return None
             commit(unit, candidate)
@@ -2688,16 +2735,19 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
             if commit is None and os.path.lexists(record_path):
                 return None
             # Preserve start's earlier invalid parent/gate/acceptance diagnostic.
-            _prepare_start(root, state, {}, **options)
+            _prepare_start(root, state, {}, validate_new_text=False, **options)
             return with_command_remedy("change-triage", prepared)
         record = prepared[0]
-        unit, candidate = _prepare_start(root, state, record, **options)
+        # The original evidence-row ownership refusal keeps its precedence.
+        unit, candidate = _prepare_start(root, state, record, validate_new_text=False, **options)
         try:
             _require_intake_row(gov, args.task, None)
         except ValueError:
             if commit is None and os.path.lexists(record_path):
                 return None
             raise
+        _validate_new_unit_text(unit, candidate)
+        _validate_formal_intake_text(record)
         if commit is None:
             return None
         summary = _publish_triage(*prepared)

@@ -18,7 +18,7 @@ interruption_policy:
     reversibility: "Why the choice can be changed without product damage."
     validation: "Command or demo that will verify the assumption."
     rollback: "How to revert if the assumption is wrong."
-  interruption_budget: "At most one user interruption per work unit unless a new critical trigger appears."
+  interruption_budget: "At most one user interruption per work unit unless a new critical trigger appears; re-asking unanswered questions when the user returns does not count."
 ```
 
 ## Classification Examples

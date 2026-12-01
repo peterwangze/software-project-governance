@@ -71,15 +71,16 @@ M74_STEP4_EXPECTED = (
     '4. **交付物审查（在 commit 之前 — MANDATORY，两种触发任一成立时）** — (a) 完成的任务修改了任何治理关键文件（SKILL.md、stage-gates.md、'
     'audit-framework.md、verify_workflow.py、lifecycle.md、profiles.md、onboarding.md、'
     'interaction-boundary.md、agent-failure-modes.md、skills/main-workflow/SKILL.md、infra/TOOLS.md、'
-    'hooks/pre-commit、hooks/post-commit、hooks/commit-msg、governance-init.md，'
-    '以及主技能目录（skills/software-project-governance/）下 references/ 与 core/ 的全部文件、'
-    '插件根下 agents/ 的角色文件与 agent-presets/ 的 persona 模板）；或 (b) 任务是 P0 级别，'
+    'governance-init.md，'
+    '以及主技能目录（skills/software-project-governance/）下 references/、core/ 与 infra/hooks/ 的全部文件，'
+    '插件根下 commands/ 的全部命令文件、agents/ 的角色文件、agent-presets/ 的全部文件、各技能的 skills/*/SKILL.md，'
+    'adapters/ 下各适配器的 adapter-manifest.json、host-contract.json、*.template 与 skill-shims/）；或 (b) 任务是 P0 级别，'
     '且这次交付含**用户看得见、用得上的成品**——成品是这次改动里属于产品的部分：产品代码（测试与夹具除外）与承载设计决策、设计的产品文档；'
     '只改治理记录、测试与夹具、构建与 CI 配置、调研与评审记录，或不改变行为的重构，不算成品。(a) 或 (b) 成立 → **MUST** 使用 AskUserQuestion '
     '向用户展示交付物以供审查。**AskUserQuestion 就是此步骤的输出。** 问题正文包含所做工作的简要摘要并请用户确认；'
     '(b) 成立时另写明成品是什么、在哪里看、怎么用。选项："确认——继续 commit" / "修改——需要改动" / "拒绝——回滚"。**审查在 commit 之前：commit 是通过审查的奖励，'
     '而非跳过审查的触发器。** 跳过本审查 = M5 使用不足违规（Failure Mode 11）。P0 任务 MUST 在步骤 1 的证据说明里写明 (b) 的判定及依据（`成品:可见——<路径>` '
-    '或 `成品:不可见——<原因>`，多个路径用「、」分隔，写在证据说明开头，其后用「；」接既有字段）。用户已就同类交付明确答复过的，按 M5.6 第 6 条沿用，'
+    '或 `成品:不可见——<原因>`，原因只写事实，多个路径用「、」分隔，写在证据说明开头，其后用「；」接既有字段）。用户已就同类交付明确答复过的，按 M5.6 第 6 条沿用，'
     '不再问。提问无应答按 M5.6 处置——走第 2 条：继续提交属于 M5.3 列明的非关键决策（自然边界的 commit 时机），按现行 record_assumption 记录后继续提交，'
     '并标注「暂行、可推翻」；这次提交及包含它的后续提交在用户答复前 MUST NOT 推送。(a)、(b) 都不成立 → 进入步骤 5。'
 )
@@ -470,8 +471,12 @@ class ProtocolNarrowingTests(_NoForbiddenMixin, unittest.TestCase):
         body = _find_section(_read(_BEHAVIOR), "M7.4 任务完成协议", 3)
         step = _unique_line(body, "4. **交付物审查")
         self.assertIn(
-            "主技能目录（skills/software-project-governance/）下 references/ 与 core/ 的全部文件、"
-            "插件根下 agents/ 的角色文件与 agent-presets/ 的 persona 模板", step)
+            "主技能目录（skills/software-project-governance/）下 references/、core/ 与 infra/hooks/ 的全部文件",
+            step)
+        self.assertIn(
+            "adapters/ 下各适配器的 adapter-manifest.json、host-contract.json、*.template 与 skill-shims/",
+            step)
+        self.assertNotIn("hooks/pre-commit", step)
 
     def test_n6_step4_no_answer_and_push_exception(self):
         body = _find_section(_read(_BEHAVIOR), "M7.4 任务完成协议", 3)

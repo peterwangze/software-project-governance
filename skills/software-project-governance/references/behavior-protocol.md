@@ -408,6 +408,26 @@ AskUserQuestion 是交互边界的**默认行为**。以下是唯一有效的跳
 3. **深检后置 ≠ 深检可选（MUST）**：用户选择推进类动作（发布/版本 bump/治理写回/恢复遗留任务的实际修改）时，MUST 先补跑对应深检再继续——推进类深检面固定 full（FEAT-084/DEC-303）：健康摘要深检用 `check-governance --summary-only`（缺省 scope=full）或显式 `--scope full`，**quick 通过 ≠ 完整治理通过**（插件产品自检等排除面段不在 quick 面）；本条只重排深检时序，不削减 M6 Gate 义务、M8 验证义务与任何安全约束（fail-closed 第一动作不变）。
 4. **实质工作时间跟踪义务（arch 判定，AUDIT-154）**：禁止把"首次 ask 提前"单独当作治理提效结论——"先 ask 选完、用户再等数分钟深检"是虚假改善。治理开销评估 MUST 同时跟踪**进入实质工作时间**（time-to-substantive-work，`governance-cost-report`），与 TTFA（time-to-first-ask）成对报告。口径声明：`time_to_work` 是治理开销的 **lower bound**（DEC-205——ask 后的治理性 read/pwsh 计入 first_work_tool），不得把下界当无偏值使用；跨时点轨迹对比不可直接 diff（RISK-052）——效果验证用同快照内对比或新会话采样后重新生成对照。
 
+### M5.6 无应答处置
+
+AskUserQuestion 未取得回答时，MUST 按下列规则处置；无应答既不是拒绝，也不是授权：
+
+1. **不得冒充**：不得以"用户裁决""用户确认""用户已同意"记录或表述；决策记录的决策人写实际决策人。
+2. **可逆且在已授权范围内的事项**：按现行 `record_assumption` 记录假设后暂行处理（沿用 assumption/basis/reversibility/validation/rollback 五个字段），不另建记录类型；需要进决策台账的，标明"暂行、可推翻、待用户确认"，决策人写实际决策人；暂行选择确有风险时再记风险行。继续推进不依赖该裁决的工作。
+3. **关键决策（M5.3）及其下游动作**：保持待决。依赖该裁决的 Gate 消费、冻结、发布、提交到受保护分支、不可逆写入一律不得执行，直到用户明确答复。
+4. **停放**：等待计时从提问发出起算。超过约定时长（plan-tracker `## 项目配置` 的「无人值守等待时限」，缺省 30 分钟）时，该单元转 blocked，阻塞回执里注明"待用户裁决"，释放它持有的锁；其他单元不受影响。释放锁之前先按调度模板「工单修订」一节作废该单元的在途派发，在途派发返回之前不释放锁。带可执行验收命令的单元、G9 上带交付目标的单元、指定了发布审查者的发布单元，由 Coordinator 按本条作废在途派发，按续段登记观察回执并处理原派工锁，单元保持 active，答复到达后直接继续。停放只用于等待用户裁决，MUST NOT 用来规避熔断或复审必达。宿主的提问调用一直挂起、Coordinator 无法动作时，停放无从执行——锁与轮次会一直挂到调用返回，这是本条如实保留的边界。
+5. **重问与恢复**：用户再次出现时，把未决问题合并后重问一次（不超过 3 个短问题）；同一问题累计两次无应答后不再主动重复，列入进度简报的"待用户裁决"项。用户的答复落成一份文件后，由具名操作者用 `loop resume --unit <ID> --evidence <resolution 文件的项目相对路径> --actor <具名操作者>` 恢复该单元；恢复会清零该单元的返工轮次计数。恢复不返还停放时释放的锁，继续之前须按 M7.6a 重新取锁；该轮已有的复审义务不因停放或恢复而清除。没有转 blocked 的单元不需要恢复，继续之前同样重新取锁。
+6. **已答复不重复问**：用户已就某类动作（如提交、推送）给出明确答复的，同一授权范围内沿用；用户可用一句话变更，Coordinator 更新 plan-tracker `## 项目配置` 并记录决策。提交与推送的默认授权以 `## 项目配置` 的「操作权限模式」为准。
+
+**停放怎么落**（第 4、5 条落在现有命令上，不新增停放命令）：
+1. 先按调度模板「工单修订」一节作废该单元的在途派发，等它返回；返回之前不释放锁。
+2. 登记停放回执：`review-record --task <任务> --round <该任务当前的轮次号> --result BLOCKED --awaiting-user --reviewer <具名操作者> --unit <ID> --report <阻塞回执>`，报告正文写「待用户裁决：<问题>」。具名操作者只用 ASCII 字母、数字与连字符（如 `coordinator`），不写登记表里的审查角色；操作者名、报告路径与报告正文都不出现 `Reviewer`、`审查 Agent`、`审查Agent`、`审查人`、`复审` 字样。轮次号取该任务当前的轮次号（已有回执里 R{n} 的最大值，没有回执时为 0），不取新的一轮；同一轮次再次停放，在操作者名后加序号（如 `coordinator-2`）。登记成功即接线，单元转 blocked；未清的复审义务原样留着，由审查者的下一条登记来清。
+3. 释放锁：在第 1 条的在途派发返回后，从被作废的原派工记录取得其登记的派工锁编号（`PREFIX-NNN`，以原取锁回执的 `task_id` 为准）。读 `.governance/agent-locks.json`，记下 `file_locks` 中 `locked_by` 等于该编号的仓库相对路径，与 `active_tasks` 同编号条目的 `target_files` 对照，核实确属该派工。确认后用 `locks-release --task <派工锁编号>` 释放原派工锁。确认该派工没有锁，或读回已核实编号既无 `active_tasks` 条目也无对应文件锁时，视为已释放，继续下一步。若编号归属或锁清单有疑义，先核对原派工记录，避免释放其他派工的锁。恢复后需要继续原派工时，按保存的同一编号和文件清单用 `agent-locks-acquire --task <派工锁编号> --files <保存的路径清单>` 重新取锁，多个仓库相对路径用逗号分隔。确认原派工未取过锁时跳过释放和重新取锁；没有可核实的旧清单而需重新派工时，按 M7.6a 办理。
+4. 三类单元（带可执行验收命令的单元、G9 上带交付目标的单元、指定了发布审查者的发布单元）在本次 Coordinator 的 M5.6 停放处置中只登记观察回执。按第 1 条作废在途派发并等它返回。以 `loop status --unit <ID> --json` 读取单元的 `task_id` 和 `flow_unit_id`，再以 `review-record --task <单元所属任务> --round <该任务当前的轮次号> --record-only --result BLOCKED --awaiting-user --reviewer <具名操作者> --unit <ID> --report <…>` 留一份观察回执（`--task` 用 `task_id`，`--unit` 用 `flow_unit_id`，不能带 `--gate`），然后按第 3 条处理原派工锁。单元保持 active，答复到达后直接继续，不用 `loop resume`；需要继续原派工时，先按第 3 条重新取锁。
+5. 恢复按第 5 条：`loop resume --unit <ID> --evidence <项目相对路径> --actor <具名操作者>`；锁不随恢复回来，该轮已有的复审义务也不因停放或恢复而清除。恢复之后审查者的登记取新的一轮次号（已有回执里 R{n} 的最大值加 1）并带 `--unit <ID>`，不与停放回执同一轮次。
+6. 时限怎么读：引导面的 `project` 块带「无人值守等待时限」之前，直接读 plan-tracker `## 项目配置` 的那一行——这是 C9「热路径单源」的明示例外，只为这一个键；没有这一行按缺省 30 分钟，或写法不是「<整数> 分钟」时同样取 30（S15 合入后在 `config_warnings` 里说明）。
+7. 提问调用返回错误、或带宿主无法提问的标记（如 pi 无界面模式的 `GOV_ASK_USER_HEADLESS`）时，同样算未取得回答，计时从该次调用起算。
+
 ## M6. Gate 行为（MANDATORY）
 
 ### 判定作用域
@@ -470,7 +490,7 @@ Agent 从项目 profile 推断模式。用户可随时通过说"仅在关键决�
    - 禁止用假设、猜测、推测、估计、编造或幻觉作为闭环依据。
 2. **运行外部验证** — `python skills/software-project-governance/infra/verify_workflow.py check-governance`。按 M8.1，脚本验证可捕获 agent 自检无法发现的结构性问题。
 3. **自审计** — 如果任务是 P0 级别，或修改了任何治理关键文件（清单见步骤 4），执行 D1（目标对齐）+ D4（变更闭合）审计维度，参考 `core/audit-framework.md`。将审计结论记录到 evidence-log。
-4. **交付物审查（在 commit 之前 — MANDATORY，两种触发任一成立时）** — (a) 完成的任务修改了任何治理关键文件（SKILL.md、stage-gates.md、audit-framework.md、verify_workflow.py、lifecycle.md、profiles.md、onboarding.md、interaction-boundary.md、agent-failure-modes.md、skills/main-workflow/SKILL.md、infra/TOOLS.md、hooks/pre-commit、hooks/post-commit、hooks/commit-msg、governance-init.md，以及主技能目录（skills/software-project-governance/）下 references/ 与 core/ 的全部文件、插件根下 agents/ 的角色文件与 agent-presets/ 的 persona 模板）；或 (b) 任务是 P0 级别，且这次交付含**用户看得见、用得上的成品**——成品是这次改动里属于产品的部分：产品代码（测试与夹具除外）与承载设计决策、设计的产品文档；只改治理记录、测试与夹具、构建与 CI 配置、调研与评审记录，或不改变行为的重构，不算成品。(a) 或 (b) 成立 → **MUST** 使用 AskUserQuestion 向用户展示交付物以供审查。**AskUserQuestion 就是此步骤的输出。** 问题正文包含所做工作的简要摘要并请用户确认；(b) 成立时另写明成品是什么、在哪里看、怎么用。选项："确认——继续 commit" / "修改——需要改动" / "拒绝——回滚"。**审查在 commit 之前：commit 是通过审查的奖励，而非跳过审查的触发器。** 跳过本审查 = M5 使用不足违规（Failure Mode 11）。P0 任务 MUST 在步骤 1 的证据说明里写明 (b) 的判定及依据（`成品:可见——<路径>` 或 `成品:不可见——<原因>`，多个路径用「、」分隔，写在证据说明开头，其后用「；」接既有字段）。用户已就同类交付明确答复过的，按 M5.6 第 6 条沿用，不再问。提问无应答按 M5.6 处置——走第 2 条：继续提交属于 M5.3 列明的非关键决策（自然边界的 commit 时机），按现行 record_assumption 记录后继续提交，并标注「暂行、可推翻」；这次提交及包含它的后续提交在用户答复前 MUST NOT 推送。(a)、(b) 都不成立 → 进入步骤 5。
+4. **交付物审查（在 commit 之前 — MANDATORY，两种触发任一成立时）** — (a) 完成的任务修改了任何治理关键文件（SKILL.md、stage-gates.md、audit-framework.md、verify_workflow.py、lifecycle.md、profiles.md、onboarding.md、interaction-boundary.md、agent-failure-modes.md、skills/main-workflow/SKILL.md、infra/TOOLS.md、governance-init.md，以及主技能目录（skills/software-project-governance/）下 references/、core/ 与 infra/hooks/ 的全部文件，插件根下 commands/ 的全部命令文件、agents/ 的角色文件、agent-presets/ 的全部文件、各技能的 skills/*/SKILL.md，adapters/ 下各适配器的 adapter-manifest.json、host-contract.json、*.template 与 skill-shims/）；或 (b) 任务是 P0 级别，且这次交付含**用户看得见、用得上的成品**——成品是这次改动里属于产品的部分：产品代码（测试与夹具除外）与承载设计决策、设计的产品文档；只改治理记录、测试与夹具、构建与 CI 配置、调研与评审记录，或不改变行为的重构，不算成品。(a) 或 (b) 成立 → **MUST** 使用 AskUserQuestion 向用户展示交付物以供审查。**AskUserQuestion 就是此步骤的输出。** 问题正文包含所做工作的简要摘要并请用户确认；(b) 成立时另写明成品是什么、在哪里看、怎么用。选项："确认——继续 commit" / "修改——需要改动" / "拒绝——回滚"。**审查在 commit 之前：commit 是通过审查的奖励，而非跳过审查的触发器。** 跳过本审查 = M5 使用不足违规（Failure Mode 11）。P0 任务 MUST 在步骤 1 的证据说明里写明 (b) 的判定及依据（`成品:可见——<路径>` 或 `成品:不可见——<原因>`，原因只写事实，多个路径用「、」分隔，写在证据说明开头，其后用「；」接既有字段）。用户已就同类交付明确答复过的，按 M5.6 第 6 条沿用，不再问。提问无应答按 M5.6 处置——走第 2 条：继续提交属于 M5.3 列明的非关键决策（自然边界的 commit 时机），按现行 record_assumption 记录后继续提交，并标注「暂行、可推翻」；这次提交及包含它的后续提交在用户答复前 MUST NOT 推送。(a)、(b) 都不成立 → 进入步骤 5。
 4.5 **审查触达检查**——
    IF 任务修改了产品代码 AND 任务类型在路由表中有"后置审查 Agent"列且非空 →
      **产品代码任务执行完成后，在获得后置审查 Agent 的 `APPROVED`，或带 `unresolved_blockers=0` 可机读事实且无矛盾的 `APPROVED_WITH_NOTES` 结论之前（该字段为 0，或带注解但可证明为零——判定见 step 4.6 的 (C4)），任务状态 MUST 标记为"待审查"而非"已完成"。

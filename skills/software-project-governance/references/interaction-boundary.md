@@ -27,7 +27,7 @@ FIX-093 将交互边界收敛为 **critical-only** 策略：用户注意力只�
 以下动作默认自动执行，不打断用户：
 
 - 已在执行包范围内的代码/文档修改、测试、lint、build、fixture、局部重命名和格式化。
-- 治理记录更新、证据归档、Check/Gate 自评、单任务 commit、普通 push、tag 前准备和发布检查。
+- 治理记录更新、证据归档、Check/Gate 自评、单任务 commit、普通 push（M7.4 第 4 步暂行提交、用户尚未答复的成品除外）、tag 前准备和发布检查。
 - Reviewer 已给出明确 blocker 时的返工，以及本地验证失败后的可逆修复。
 
 ### record_assumption
@@ -42,7 +42,7 @@ FIX-093 将交互边界收敛为 **critical-only** 策略：用户注意力只�
 
 ### interruption_budget
 
-每个工作单元最多打断用户一次，除非出现新的 critical trigger。多个 critical trigger 必须批量合并为一次 AskUserQuestion，最多 3 个短问题；不得用"要不要继续"、"是否现在执行测试"、"需要我提交吗"打断已经授权的执行链。
+每个工作单元最多打断用户一次，除非出现新的 critical trigger。多个 critical trigger 必须批量合并为一次 AskUserQuestion，最多 3 个短问题；按 M5.6 第 5 条在用户回来后重问未决问题，不计入这次数；不得用"要不要继续"、"是否现在执行测试"、"需要我提交吗"打断已经授权的执行链。
 
 ## 交互类型分类
 
@@ -190,7 +190,7 @@ AskUserQuestion 选项无法承载图片/附件/长自由文本。Coordinator �
 
 为减少中断次数，agent 应遵循：
 
-1. **收集后批量呈现**：同一阶段的多个类型 B 输入项，合并到一次 AskUserQuestion 中（最多 4 个问题）
+1. **收集后批量呈现**：同一阶段的多个类型 B 输入项，合并到一次 AskUserQuestion 中（最多 3 个问题）
 2. **完成后统一确认**：同一阶段的多个类型 C 确认项，合并到一次 AskUserQuestion 中
 3. **避免重复交互**：用户已回答过的问题，后续活动直接使用答案，不再重复提问
 4. **先执行后汇报**：类型 A 活动不中断用户，在阶段完成时统一汇报结果

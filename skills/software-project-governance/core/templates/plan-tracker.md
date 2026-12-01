@@ -8,6 +8,7 @@
 - **触发模式**: <always-on / on-demand / silent-track>
 - **操作权限模式**: <maximum-autonomy / default-confirm>
 - **工作流版本**: <安装技能版本>
+- **无人值守等待时限**: 30 分钟
 
 ## 当前活跃事项
 

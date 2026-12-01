@@ -30,7 +30,6 @@ import re
 import sys
 from pathlib import Path
 from contextlib import contextmanager
-from contextvars import ContextVar
 from functools import lru_cache
 from datetime import date, timedelta
 
@@ -683,9 +682,20 @@ def _local_repository_root(plan_path):
     return None
 
 
-# Limit only the caller's Git reads; a deadline is not part of a committed
-# history result's identity. Concurrent checks keep their own budgets.
-_review_git_deadline = ContextVar("review_git_deadline", default=None)
+def _git_deadline_context():
+    state = _review_context.get("git_deadline")
+    if state is None:
+        from contextvars import ContextVar
+
+        state = _review_context.setdefault("git_deadline", ContextVar("review_git_deadline", default=None))
+    return state
+
+
+def __getattr__(name):
+    # Explicit users of the scope receive the same ContextVar as the history reader.
+    if name == "_review_git_deadline":
+        return _git_deadline_context()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class ReviewScopeDeadline(Exception):
@@ -787,7 +797,8 @@ def _scope_git(directory, args, *, data=None, repository_root=None):
         ceilings = env.get("GIT_CEILING_DIRECTORIES", "")
         env["GIT_CEILING_DIRECTORIES"] = os.pathsep.join(filter(None, (ceilings, str(repository_root.parent))))
     env["LC_ALL"] = "C"
-    deadline = _review_git_deadline.get()
+    state = _review_context.get("git_deadline")
+    deadline = state.get() if state is not None else None
     executable = None
     if deadline is not None:
         import time
@@ -886,7 +897,8 @@ def _project_review_effective_date(plan_path, plan_text=None, *, deadline=None):
     if _includes_s26(plan_text) is not True:
         return fallback
     repository_root = None
-    token = _review_git_deadline.set(deadline)
+    state = _git_deadline_context()
+    token = state.set(deadline)
     try:
         repository_root = _local_repository_root(plan_path)
         probe = _scope_git(plan_path.parent, ["rev-parse", "--is-shallow-repository", "--verify", "--quiet", "HEAD"],
@@ -911,7 +923,7 @@ def _project_review_effective_date(plan_path, plan_text=None, *, deadline=None):
             error = f"{error}：{exc.stderr.decode('utf-8', errors='replace').strip()}"
         return None, f"无法核实本项目工作流版本采用历史：{error}"
     finally:
-        _review_git_deadline.reset(token)
+        state.reset(token)
 
 
 

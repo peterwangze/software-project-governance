@@ -35,17 +35,29 @@ class ReviewEvidenceShapeTests(unittest.TestCase):
             if path.is_file() and path.name != "review-record.lock"
         }
 
+    def assert_reviewer_control_character(self, problem, codepoint, cause_key):
+        self.assertEqual("control_character", problem["code"])
+        self.assertEqual("validation", problem["disposition"])
+        self.assertTrue(problem["remedy"])
+        details = problem["details"]
+        self.assertEqual(cause_key, details["cause_key"])
+        self.assertEqual(1, details["occurrence_count"])
+        self.assertEqual(
+            [("--reviewer", codepoint)],
+            [(hit["where"], hit["codepoint"]) for hit in details["occurrences"]],
+        )
+
     def test_unsupported_row_shapes_are_refused_before_review_transaction(self):
         examples = (
-            ('Code Reviewer "Ada', "report.md", "actor", "U+0022"),
-            ("Code|Reviewer", "report.md", "actor", "U+007C"),
-            ("Code\nReviewer", "report.md", "actor", "U+000A"),
-            ("Code\rReviewer", "report.md", "actor", "U+000D"),
-            ("Release | QA\nAda", "report.md", "actor", "U+000A"),
-            ("Release | QA\rAda", "report.md", "actor", "U+000D"),
-            ("Code Reviewer", "report[phase.md", "artifacts", "U+005B"),
+            ('Code Reviewer "Ada', "report.md", "actor", "U+0022", None),
+            ("Code|Reviewer", "report.md", "actor", "U+007C", None),
+            ("Code\nReviewer", "report.md", "actor", "U+000A", None),
+            ("Code\rReviewer", "report.md", "actor", "U+000D", "control"),
+            ("Release | QA\nAda", "report.md", "actor", "U+000A", None),
+            ("Release | QA\rAda", "report.md", "actor", "U+000D", "control"),
+            ("Code Reviewer", "report[phase.md", "artifacts", "U+005B", None),
         )
-        for reviewer, report, column, codepoint in examples:
+        for reviewer, report, column, codepoint, reviewer_cause in examples:
             with self.subTest(column=column, codepoint=codepoint), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 gov = self.review_host(root)
@@ -54,16 +66,23 @@ class ReviewEvidenceShapeTests(unittest.TestCase):
                 result = self.review(root, reviewer=reviewer, report=report)
                 self.assertEqual(2, result.returncode, result.stdout)
                 problem = json.loads(result.stdout)
-                self.assertEqual("command_refused", problem["code"])
-                self.assertEqual("validation", problem["disposition"])
-                self.assertTrue(problem["remedy"])
-                diagnostic = json.dumps(problem["details"])
-                self.assertIn(column, diagnostic)
-                self.assertIn(codepoint, diagnostic)
+                if reviewer_cause is None:
+                    self.assertEqual("command_refused", problem["code"])
+                    self.assertEqual("validation", problem["disposition"])
+                    self.assertTrue(problem["remedy"])
+                    diagnostic = json.dumps(problem["details"])
+                    self.assertIn(column, diagnostic)
+                    self.assertIn(codepoint, diagnostic)
+                else:
+                    self.assert_reviewer_control_character(problem, codepoint, reviewer_cause)
                 self.assertEqual(before, self.persistent_files(gov))
 
     def test_unicode_line_boundaries_cannot_poison_the_next_review(self):
-        for separator in ("\u0085", "\u2028", "\u2029"):
+        for separator, cause_key in (
+            ("\u0085", "control"),
+            ("\u2028", "line_separator"),
+            ("\u2029", "line_separator"),
+        ):
             with self.subTest(separator=repr(separator)), tempfile.TemporaryDirectory() as folder:
                 root = Path(folder)
                 gov = self.review_host(root)
@@ -73,9 +92,9 @@ class ReviewEvidenceShapeTests(unittest.TestCase):
                 malformed = self.review(root, reviewer="QA" + separator + "Ada", round_n=1)
                 self.assertEqual(2, malformed.returncode, malformed.stdout)
                 problem = json.loads(malformed.stdout)
-                self.assertEqual("command_refused", problem["code"])
-                self.assertEqual("actor", problem["details"]["column"])
-                self.assertEqual(f"U+{ord(separator):04X}", problem["details"]["codepoint"])
+                self.assert_reviewer_control_character(
+                    problem, f"U+{ord(separator):04X}", cause_key,
+                )
                 self.assertEqual(before, self.persistent_files(gov))
                 after = self.review(root, reviewer="QA\u2003Ada", round_n=1)
                 self.assertEqual(0, after.returncode, after.stdout + after.stderr)

@@ -7,9 +7,9 @@ from pathlib import Path
 import re
 
 from archive_indexing import evidence_archive_files, iter_evidence_family_rows
-from authority_ledger import _read_events_raw, ledger_paths
+from authority_ledger import LEDGER_SCHEMA, LedgerWriter, ledger_paths
 from checks.loop_receipts import review_id_from_ref
-from delivery_acceptance import _project_path, _project_path_parts
+from delivery_acceptance import _project_path, _project_path_parts, _regular_stat
 from governance_archive_data import expand_task_ids
 from governance_readers import governance_table_cells
 from loop_alignment import acceptance_successors
@@ -45,6 +45,9 @@ class Material:
     default_candidate: bool = False
     review_id: str = ""
     unbound_receipt: bool = False
+    review_history: tuple = ()
+    review_issue: str = ""
+    transaction_id: str = ""
 
     def brief(self):
         summary = " ".join(self.purpose.split())
@@ -140,34 +143,205 @@ def _evidence_records(root, task, ref):
                        keywords=f"{cells[2]} {cells[8]}", artifacts=cells[5])
 
 
-def _authority_reviews(root, unit):
-    _, events_path, _ = ledger_paths(root / ".governance")
-    source = events_path.relative_to(root).as_posix()
-    try:
-        _project_path(root, source)
-    except FileNotFoundError:
-        return
-    events, integrity = _read_events_raw(events_path)
-    if not integrity["ok"]:
-        raise ValueError("review ledger integrity failure")
+class _ReviewSourceError(ValueError):
+    """An existing authority or evidence source could not establish a read view."""
+
+
+def _foreign_review_receipt(root, ledger, unit, ref, name):
+    """Can every signed generation of this unreadable receipt be excluded from this unit?"""
+    if ledger is None:
+        return False
+    events = [event for event in ledger.events if event["kind"] == "review_recorded"
+              and event["actor"] == "review_record" and event["payload"].get("review_id") == ref]
+    if not events:
+        return False
     for event in events:
-        if event["kind"] != "review_recorded":
+        row = event["payload"]
+        scopes = [row[key] for key in ("loop_binding", "observed_loop") if key in row]
+        if row.get("task_id") != unit["task_id"] or not scopes:
+            return False
+        owners = [scope.get("unit") if isinstance(scope, dict) else None for scope in scopes]
+        owner = owners[0]
+        if (not isinstance(owner, str) or not UNIT_ID.fullmatch(owner) or owner == unit["flow_unit_id"]
+                or any(other != owner for other in owners[1:])):
+            return False
+
+    # A valid ledger prefix can have lost a later generation. Its remaining
+    # events alone cannot account for an additional physical evidence row.
+    identities = _review_identities(root, ledger)
+    candidates = identities.by_id.get(ref, ())
+    return (len(candidates) == len(events) == len(identities.rows.get(ref, ()))
+            and all(not candidate.issue and candidate.identity.filename == name for candidate in candidates))
+
+
+def _unaccounted_review_source(root, unit, *, snapshot=None, gates=(), observations=(), ref=None, ledger=None):
+    """Find a scoped receipt missing from the event view, or a snapshot of a lost event file."""
+    for attempt in unit.get("gate_history", ()):
+        gate_ref = review_id_from_ref(attempt.get("evidence_ref"))
+        if gate_ref and (ref is None or ref == gate_ref) and gate_ref not in gates:
+            return f"{RUNTIME}: {unit['flow_unit_id']} has a recorded review gate for {gate_ref}"
+
+    if snapshot is not None:
+        relative = snapshot.relative_to(root).as_posix()
+        try:
+            _regular_stat(_project_path(root, relative))
+            saved = json.loads(snapshot.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            saved = None
+        except (OSError, ValueError) as exc:
+            raise _ReviewSourceError(f"{relative}: {exc}") from exc
+        if (isinstance(saved, dict) and saved.get("schema") == LEDGER_SCHEMA
+                and type(saved.get("event_count")) is int and saved["event_count"] > 0):
+            return f"{relative} records {saved['event_count']} events for this project"
+
+    from review_identity import _read_machine_file, is_review_backup
+
+    task = unit["task_id"]
+    if not task:
+        return None
+    for path in (root / ".governance").iterdir():
+        if not path.name.startswith(f"review-{task}-R"):
+            continue
+        name = path.name
+        if is_review_backup(name):
+            name = name.rsplit(".pre-", 1)[0] + ".md"
+        review_ref = review_id_from_ref(name)
+        if not review_ref or (ref is not None and ref != review_ref):
+            continue
+        if review_ref in gates or review_ref in observations:
+            continue  # The existing identity reader verifies these receipts and their force history.
+        try:
+            record = _read_machine_file(root, path)
+            if (not record.text.startswith("# Review Record (machine-written by review-record)")
+                    or record.field("task") != task):
+                continue
+            bound = record.field("unit", required=False)
+            observed = json.loads(record.field("observed_loop", required=False) or "{}")
+        except PermissionError:
+            if _foreign_review_receipt(root, ledger, unit, review_ref, name):
+                continue
+            raise
+        except (FileNotFoundError, ValueError):
+            continue  # A loose report name or handwritten history cannot establish ownership.
+        observed_unit = observed.get("unit") if isinstance(observed, dict) else None
+        if unit["flow_unit_id"] in (bound, observed_unit):
+            return f"{path.relative_to(root).as_posix()} records unit {unit['flow_unit_id']}"
+    return None
+
+
+def _review_ledger(root, unit):
+    _, events_path, snapshot = ledger_paths(root / ".governance")
+    source = events_path.relative_to(root).as_posix()
+    remedy = "Restore the original authority event file or its read access and retry."
+    try:
+        _regular_stat(_project_path(root, source))
+        ledger = LedgerWriter(root / ".governance")
+        if not ledger.integrity["ok"]:
+            raise ValueError("; ".join(ledger.integrity["problems"]))
+        if ledger.events:
+            return ledger
+        problem = "contains no events"
+    except FileNotFoundError:
+        ledger = None
+        problem = "missing"
+    except (OSError, ValueError) as exc:
+        raise _ReviewSourceError(f"{source}: {exc}. {remedy}") from exc
+
+    try:
+        witness = _unaccounted_review_source(root, unit, snapshot=snapshot)
+    except (OSError, ValueError) as exc:
+        raise _ReviewSourceError(f"{source}: {problem}; cannot establish prior authority: {exc}. {remedy}") from exc
+    if witness:
+        raise _ReviewSourceError(f"{source}: {problem}; {witness}. {remedy}")
+    return ledger
+
+
+def _review_identities(root, ledger):
+    from review_identity import ReviewIdentities
+
+    try:
+        return ReviewIdentities(root, ledger.events if ledger else ())
+    except (OSError, ValueError) as exc:
+        raise _ReviewSourceError(str(exc)) from exc
+
+
+def _observed_by(payload, unit):
+    observed = payload.get("observed_loop") or {}
+    return observed.get("unit") == unit["flow_unit_id"] and payload.get("task_id") == unit["task_id"]
+
+
+def _observations(root, unit, ledger, refs, include_history):
+    identities = _review_identities(root, ledger)
+    for ref in refs:
+        try:
+            current = identities.resolve(ref, task=unit["task_id"])
+        except (OSError, ValueError) as exc:
+            candidates = [c for c in identities.by_id.get(ref, ()) if _observed_by(c.payload, unit)]
+            names = {c.identity.filename for c in candidates}
+            pointers = [("receipt", ".governance/" + name, "") for name in sorted(names)]
+            if len(candidates) == 1:
+                row = candidates[0].payload
+                pointers.append(("report", row["report_path"], row["report_sha256"]))
+            status = "ambiguous" if len({c.identity for c in candidates}) > 1 else "unverifiable"
+            yield Material(ref, "unit", status, "Unverified review identity", source=".governance/authority-ledger/events.jsonl",
+                           pointers=pointers, unbound_receipt=True, review_issue=str(exc))
+            continue
+        history = tuple(h for h in current.history if _observed_by(h.candidate.payload, unit))
+        row = current.candidate.payload
+        if not _observed_by(row, unit):
+            if history and include_history:
+                yield Material(ref, "unit", "historical", "Prior review observations of this unit",
+                               source=history[-1].row.location, review_history=history)
+            continue
+        pointers = [("receipt", current.file.path.relative_to(root).as_posix(), ""),
+                    ("report", row["report_path"], row["report_sha256"])]
+        if delta := current.file.field("delta_base", required=False):
+            pointers.append(("delta_base", delta, ""))
+        yield Material(ref, "unit", "observation", f"{row['verdict']} · {row['reviewer']}",
+                       source=current.row.location, pointers=pointers, review_history=history,
+                       transaction_id=current.candidate.event["transaction_id"],
+                       keywords=f"review 评审 审查 R{row['round']}" + (
+                           " re-review 复审" if row["round"] or row.get("scope") == "delta" else ""))
+
+
+def _unit_review_view(root, unit, ref=None):
+    ledger = _review_ledger(root, unit)
+    gates = {}
+    observations = {}
+    events = ledger.events if ledger is not None else ()
+    for event in events:
+        if event["kind"] != "review_recorded" or event["actor"] != "review_record":
             continue
         row = event["payload"]
-        binding = row.get("observed_loop") or row.get("loop_binding") or {}
-        if binding.get("unit") == unit["flow_unit_id"] and row.get("task_id") == unit["task_id"]:
-            yield row
+        review_id = row["review_id"]
+        if (ref and ref != review_id) or row.get("task_id") != unit["task_id"]:
+            continue
+        binding = row.get("loop_binding") or {}
+        if binding.get("unit") == unit["flow_unit_id"]:
+            gates.setdefault(review_id, []).append(row)
+        if _observed_by(row, unit):
+            observations[review_id] = None
+
+    if events:
+        source = ledger.events_path.relative_to(root).as_posix()
+        try:
+            witness = _unaccounted_review_source(root, unit, gates=gates, observations=observations,
+                                                 ref=ref, ledger=ledger)
+        except (OSError, ValueError) as exc:
+            raise _ReviewSourceError(f"{source}: unable to check retained review material: {exc}") from exc
+        if witness:
+            raise _ReviewSourceError(f"{source}: the retained events do not account for {witness}. "
+                                     "Restore the complete original authority event file and retry.")
+    return ledger, gates, observations
 
 
-def _bound_reviews(native, reviews):
-    by_id = {}
-    for row in reviews:
-        by_id.setdefault(row["review_id"], []).append(row)
+def _bound_reviews(root, unit, native, *, ref=None, include_history=True):
+    ledger, gates, observations = _unit_review_view(root, unit, ref)
     for material in native:
         if material.review_id:
             expected = material.review_binding
-            matches = [r for r in by_id.get(material.review_id, [])
-                       if all(str(r.get("loop_binding", {}).get(k)) == expected[k]
+            matches = [r for r in gates.get(material.review_id, ())
+                       if all(str(r["loop_binding"].get(k)) == expected[k]
                               for k in ("unit", "gate", "iteration", "attempt"))]
             if len(matches) == 1:
                 row = matches[0]
@@ -177,21 +351,8 @@ def _bound_reviews(native, reviews):
             else:
                 material.unbound_receipt = True
         yield material
-    for row in reviews:
-        observed = row.get("observed_loop")
-        if not observed:
-            continue
-        review_id = row["review_id"]
-        match = REVIEW_ID.fullmatch(review_id)
-        if not match or match[1] != row["task_id"]:
-            continue
-        name = f".governance/review-{match[1]}-R{match[2]}" + (f"-{match[3].lower()}" if match[3] else "") + ".md"
-        binding = {"task": row["task_id"], "observed_loop": json.dumps(observed, sort_keys=True, separators=(",", ":")),
-                   "report": row["report_path"], "report_sha256": row["report_sha256"]}
-        yield Material(review_id, "unit", "observation", f"{row['verdict']} · {row['reviewer']}", ".governance/authority-ledger/events.jsonl",
-                       keywords=f"review 评审 审查 R{row['round']}" + (" re-review 复审" if row["round"] or row.get("scope") == "delta" else ""),
-                       pointers=[("receipt", name, ""), ("report", row["report_path"], row["report_sha256"])],
-                       review_binding=binding)
+    if observations:
+        yield from _observations(root, unit, ledger, observations, include_history)
 
 
 def _artifact_refs(artifacts):
@@ -263,7 +424,7 @@ def _size(data):
     return len(json.dumps(data, ensure_ascii=False, indent=2).encode("utf-8")) + 1
 
 
-def locations_for(root, material):
+def locations_for(root, material, *, inventory=True):
     """Resolve the selected metadata only. Shared with the optional integrity check."""
     pointers = list(material.pointers)
     seen = set()
@@ -271,7 +432,8 @@ def locations_for(root, material):
         location = _location(root, role, value, digest)
         if not location:
             continue
-        if role == "receipt" and material.review_binding and location["availability"] == "present":
+        if (role == "receipt" and (material.review_binding or material.unbound_receipt)
+                and location["availability"] == "present"):
             reports = [] if material.unbound_receipt else _report_pointers(root, location["target"], material.review_binding)
             if reports:
                 pointers.extend(reports)
@@ -282,14 +444,32 @@ def locations_for(root, material):
         seen.add(location["target"])
         yield location
 
+    if material.review_issue and not material.pointers:
+        yield {"role": "review_identity", "target": material.source, "availability": "unverifiable"}
+    # Historical files explain their original registration. Only current reports
+    # are checked against the digest expected at their present path.
+    for prior in material.review_history:
+        row = prior.candidate.payload
+        receipt = _location(root, "historical_receipt", prior.file.path.relative_to(root).as_posix(), "")
+        receipt.update(transaction_id=prior.candidate.event["transaction_id"], source=prior.row.location,
+                       verdict=prior.file.verdict)
+        yield receipt
+        report = _location(root, "historical_report", row["report_path"], "" if inventory else row["report_sha256"])
+        if not inventory or report["availability"] == "present":
+            yield report
+
 
 def _detail(root, result, material, offset):
     item = result["items"][0]
     item["source"] = material.source
+    if material.transaction_id:
+        item["transaction_id"] = material.transaction_id
     if material.supersedes:
         item["supersedes"] = "learn:" + material.supersedes
     item["locations"] = []
-    for index, location in enumerate(locations_for(root, material)):
+    if material.review_issue:
+        item["issue"] = material.review_issue[:500]
+    for index, location in enumerate(locations_for(root, material, inventory=False)):
         if index < offset:
             continue
         if index - offset == MAX_ITEMS:
@@ -311,11 +491,11 @@ def _detail(root, result, material, offset):
             result["next"] = "The full locator at oversize_offsets is in the selected source record."
 
 
-def records_for_unit(root, state, unit, *, include_task=True):
+def records_for_unit(root, state, unit, *, include_task=True, include_review_history=True):
     """All unit-bound records and separately identified task-level evidence."""
     historical = unit["flow_unit_id"] in acceptance_successors(state["flow_units"])
     native = _unit_records(unit, owner_for(state, unit), historical)
-    yield from _bound_reviews(native, list(_authority_reviews(root, unit)))
+    yield from _bound_reviews(root, unit, native, include_history=include_review_history)
     if include_task:
         yield from _evidence_records(root, unit["task_id"], None)
 
@@ -335,13 +515,70 @@ def _rank(record, query, words):
     return None
 
 
+def _check_review_gates(root, unit, result):
+    from checks.loop_receipts import PublishedReceiptScan, verify_attempt
+
+    reviews = [(i, item, review_id_from_ref(item["evidence_ref"]))
+               for i, item in enumerate(unit.get("gate_history", ()))
+               if str(item.get("evidence_ref", "")).startswith("review-")]
+    if not reviews and not any(e.get("path") == ".governance" for e in result["examples"]):
+        return result
+
+    try:
+        ledger, _, _ = _unit_review_view(root, unit)
+        identities = _review_identities(root, ledger)
+    except (OSError, ValueError) as exc:
+        result.update(state="invalid", next=f"{str(exc)[:600]} Restore the original sources, then recheck.")
+        return result
+    scan = PublishedReceiptScan(item["evidence_ref"] for _, item, _ in reviews)
+    issues = []
+    count = 0
+    for attempt, item, ref in reviews:
+        try:
+            signed = identities.resolve(ref, task=unit["task_id"])
+            binding = signed.candidate.payload.get("loop_binding") or {}
+            if (signed.file.path.name != item["evidence_ref"]
+                    or (binding.get("unit"), binding.get("gate"), binding.get("iteration"), binding.get("attempt"))
+                    != (unit["flow_unit_id"], item["gate"], item["iteration"], attempt)):
+                raise ValueError("the review transaction is not bound to this gate attempt")
+            verify_attempt(root, unit, item, attempt, ledger=ledger, published_scan=scan)
+        except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+            count += 1
+            if len(issues) >= MAX_ITEMS:
+                continue
+            rows = identities.rows.get(ref, ())
+            issue = {"review": ref, "gate": item["gate"], "attempt": attempt,
+                     "reason": str(exc)[:400], "sources": [r.location for r in rows[:MAX_ITEMS]]}
+            if len(rows) == 1:
+                cells = governance_table_cells(rows[0].text)
+                if len(cells) == 10:
+                    issue["recorded_gate"] = cells[8]
+            transactions = [c.event["transaction_id"] for c in identities.by_id.get(ref, ())
+                            if c.identity.task == unit["task_id"]]
+            if transactions:
+                issue["transactions"] = transactions[:MAX_ITEMS]
+            issues.append(issue)
+    if count:
+        result.update(state="invalid", gate_issue_count=count, gate_issues=[],
+                      next="Preserve the original transaction. Restore the verified evidence row and receipt, then rerun --check.")
+        for issue in issues:
+            result["gate_issues"].append(issue)
+            if _size(result) > MAX_BYTES:
+                result["gate_issues"].pop()
+                if not result["gate_issues"]:
+                    result["gate_issues"].append({"gate": issue["gate"], "attempt": issue["attempt"],
+                                                 "detail": "Inspect the registered review and its evidence sources."})
+                break
+    return result
+
+
 def _find(root, unit_id, query, ref, check, offset):
     path = _project_path(root, RUNTIME)
     state = _payload(path)
     unit = _unit(state, unit_id)
     if check:
         from loop_material_check import check_materials
-        return check_materials(root, state, unit)
+        return _check_review_gates(root, unit, check_materials(root, state, unit))
     historical = unit_id in acceptance_successors(state["flow_units"])
     native = _unit_records(unit, owner_for(state, unit), historical, current_only=query is None and ref is None)
     result = {"unit": unit_id, "state": "empty", "verification": "metadata_only", "items": [],
@@ -350,10 +587,10 @@ def _find(root, unit_id, query, ref, check, offset):
         if EVD.fullmatch(ref):
             source = _evidence_records(root, unit["task_id"], ref)
         elif REVIEW_ID.fullmatch(ref):
-            source = _bound_reviews(native, list(_authority_reviews(root, unit)))
+            source = _bound_reviews(root, unit, native, ref=ref)
         elif ref.startswith("gate:"):
             selected = [record for record in native if record.ref == ref]
-            source = _bound_reviews(selected, list(_authority_reviews(root, unit))) if any(
+            source = _bound_reviews(root, unit, selected, ref=selected[0].review_id) if any(
                 record.review_id for record in selected) else selected
         else:
             source = native
@@ -362,7 +599,7 @@ def _find(root, unit_id, query, ref, check, offset):
             return dict(result, state="ambiguous", next="Conflicting scoped records share that reference. Check the ledger.")
     elif query is not None:
         words = query.casefold().split()
-        records = records_for_unit(root, state, unit)
+        records = records_for_unit(root, state, unit, include_review_history=False)
         matches = ((key, record) for record in records if (key := _rank(record, query, words)) is not None)
         chosen = nsmallest(MAX_ITEMS + 1, matches, key=lambda pair: pair[0])
         hits = [record for _, record in chosen[:MAX_ITEMS]]
@@ -376,6 +613,8 @@ def _find(root, unit_id, query, ref, check, offset):
                 # Several concurrent choices require a question to distinguish them.
                 chosen[kind] = None if kind in chosen else record
         hits = [record for record in chosen.values() if record]
+    if ref is not None and len(hits) == 1 and hits[0].status == "ambiguous":
+        return dict(result, state="ambiguous", next=hits[0].review_issue[:600])
     if hits:
         result.update(state="found", items=[record.brief() for record in hits],
                       next="Stop if sufficient. Resolve a listed --ref only when its source is needed.")
@@ -399,6 +638,8 @@ def lookup(root, unit_id, *, query=None, ref=None, check=False, offset=None):
                        state="invalid")
     try:
         return _find(Path(root), unit_id, query, ref, check, offset)
+    except _ReviewSourceError as exc:
+        return refused(str(exc)[:600], unit=unit_id, state="invalid")
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         return refused("Unknown unit or unreadable material metadata. Check the registered unit and its records.",
                        unit=unit_id, state="invalid")

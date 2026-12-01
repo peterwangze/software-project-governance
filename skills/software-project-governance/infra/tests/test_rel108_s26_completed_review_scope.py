@@ -737,3 +737,72 @@ class ProductEvidenceWindowTests(unittest.TestCase):
             self.assertIsNone(day)
             self.assertIn("无法核实", error)
             self.assertNotIn("按需获取", error)
+
+    def test_bootstrap_counts_distinct_tasks_across_complete_evidence_sources(self):
+        import bootstrap_aggregate as bootstrap
+        import time
+
+        kwargs = dict(host_root=self.project, envelope={"active_version": "0.1.0", "scenario_hint": "C"},
+                      budget_ms=3000, profile="standard",
+                      include_session_closure=False)
+        cold = self.gov / "archive" / "evidence" / "legacy.md"
+        cold.parent.mkdir(parents=True)
+        self.evd.write_text(self.evidence(1, "FIX-5", "2026-11-30"), encoding="utf-8")
+        cold.write_text(self.evidence(2, "FIX-5", "2026-12-01")
+                        + self.evidence(3, "FIX-5", "2026-12-01")
+                        + self.evidence(4, "FIX-555", "2026-11-30"), encoding="utf-8")
+
+        def counts():
+            payload = bootstrap._build_payload(**kwargs, started=time.monotonic())
+            project = payload["project"]
+            return (project.get(bootstrap._IN_SCOPE), project.get(bootstrap._OUT_OF_SCOPE)), payload
+
+        with patch.object(review_domain, "S26_RELEASE_UTC_DATE", self.start):
+            self.assertEqual(counts()[0], (1, 1))
+            cold.write_bytes(b"\xff")
+            result, payload = counts()
+            self.assertEqual(result, (None, None))
+            self.assertTrue(any(str(cold) in note for note in payload["notes"]))
+            cold.unlink()
+            self.assertEqual(counts()[0], (0, 1))
+            self.evd.unlink()
+            result, payload = counts()
+            self.assertEqual(result, (None, None))
+            self.assertTrue(any(self.evd.name in note for note in payload["notes"]))
+
+    def test_bootstrap_does_not_publish_counts_after_evidence_scan_deadline(self):
+        import bootstrap_aggregate as bootstrap
+        import governance_readers
+        import time
+
+        self.evd.write_text(self.evidence(1, "FIX-5", "2026-12-01"), encoding="utf-8")
+        cold = self.gov / "archive" / "evidence" / "legacy.md"
+        cold.parent.mkdir(parents=True)
+        cold.write_text(self.evidence(2, "FIX-555", "2026-11-30")
+                        + self.evidence(3, "FIX-5", "2026-12-01"), encoding="utf-8")
+        for expires_at in ("EVD-2", "EVD-3"):
+            now = 0.0
+            parsed = []
+
+            def observe(line):
+                nonlocal now
+                cells = split_governance_table_row(line)
+                if len(cells) > 1 and cells[1].strip().startswith("EVD-"):
+                    parsed.append(cells[1].strip())
+                    if parsed[-1] == expires_at:
+                        now = 1.0
+                return cells
+
+            with self.subTest(expires_at=expires_at), patch.object(
+                    review_domain, "S26_RELEASE_UTC_DATE", self.start), patch.object(
+                    governance_readers, "split_governance_table_row", side_effect=observe), patch.object(
+                    time, "monotonic", side_effect=lambda: now):
+                envelope = {"active_version": "0.1.0", "scenario_hint": "C"}
+                payload = bootstrap._build_payload(self.project, envelope, 1000, "standard", started=0.0,
+                                                   include_session_closure=False)
+                self.assertIn(expires_at, parsed)
+                self.assertEqual(parsed[-1], expires_at)
+                self.assertIsNone(payload["project"].get(bootstrap._IN_SCOPE))
+                self.assertIsNone(payload["project"].get(bootstrap._OUT_OF_SCOPE))
+                self.assertIn({"section": "project.product_code_scope", "reason": "budget_exhausted"},
+                              payload["deferred"])

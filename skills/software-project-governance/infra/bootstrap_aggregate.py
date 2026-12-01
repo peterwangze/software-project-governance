@@ -533,18 +533,29 @@ def _project_product_scope(plan_path, plan_text, units, builder):
     if error:
         return None, error
 
+    def budgeted_lines(stream):
+        while True:
+            builder.check_budget("project.product_code_scope")
+            line = stream.readline()
+            if not line:
+                return
+            yield line
+
     def rows():
         hot = gov_dir / "evidence-log.md"
         for path in (hot, *evidence_archive_files(gov_dir / "archive" / "evidence")):
             builder.check_budget("project.product_code_scope")
             try:
-                lines = path.read_text(encoding="utf-8").split("\n")
-                yield from review_domain._scope_evidence_rows(lines, split_governance_table_row)
+                with path.open(encoding="utf-8") as stream:
+                    yield from review_domain._scope_evidence_rows(
+                        budgeted_lines(stream), split_governance_table_row
+                    )
             except UnicodeError as exc:
                 raise ValueError(f"{path}: {exc}") from exc
 
     completed = completed_task_ids(plan_text, gov_dir, units, plan_path=plan_path)
     _, _, stats = review_domain._product_evidence_window(rows(), completed, cutoff, _is_audit_or_review_type)
+    builder.check_budget("project.product_code_scope")
     counts = {key: stats[key] for key in (_IN_SCOPE, _OUT_OF_SCOPE)}
     idle = stats[_IN_SCOPE] == 0 and stats["product_code_evidence_hits"] > 0
     return counts, _NO_PRODUCT_IN_SCOPE if idle else None

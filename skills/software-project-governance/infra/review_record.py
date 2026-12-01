@@ -184,6 +184,12 @@ def _reviewer_slug(reviewer):
     return _REVIEWER_SLUG_RE.sub("-", str(reviewer or "").lower()).strip("-")
 
 
+def _record_names(task_id, round_n, slug=None):
+    name = f"review-{task_id}-R{round_n}"
+    ref = f"REVIEW-{task_id}-R{round_n}"
+    return (f"{name}-{slug}.md", f"{ref}-{slug.upper()}") if slug else (f"{name}.md", ref)
+
+
 def _read_record_reviewer(review_file):
     """Return the ``- reviewer:`` owner of an existing record (FIX-314).
 
@@ -925,6 +931,11 @@ def _review_file_text(task_id, round_n, result, reviewer, report_path,
     return "\n".join(lines)
 
 
+def _evidence_pins(report_sha256, commit, obligations=()):
+    pins = f"report_sha256={report_sha256[:12]}; commit={commit[:12] if commit else 'none'}"
+    return f"{pins}; obligation={','.join(obligations)}" if obligations else pins
+
+
 def _evidence_row(task_id, round_n, result, reviewer, report_path,
                   review_file_name, date_str, review_id=None, pins=None, gate_id=None):
     """Evidence-log row in the Check 30 live-scan contract.
@@ -1040,15 +1051,11 @@ def _review_ledger_transaction(evidence_dir, *, task_id, round_n,
             }))
             obligations.append({"id": next_key, "state": "registered",
                                 "by": review_id})
-    pins = "report_sha256={0}; commit={1}".format(
-        report_sha256[:12],
-        binding["commit"][:12] if binding["commit_status"] == "resolved"
-        else "none")
-    registered = [ob for ob in obligations
+    registered = [ob["id"] for ob in obligations
                   if ob["state"] in ("registered", "already_open")]
-    if registered:
-        pins = "{0}; obligation={1}".format(
-            pins, ",".join(ob["id"] for ob in registered))
+    pins = _evidence_pins(report_sha256,
+                          binding["commit"] if binding["commit_status"] == "resolved" else None,
+                          registered)
     row, cells = _evidence_row(
         task_id, round_n, result_norm, reviewer, report_path,
         review_file_name, today, review_id=review_id, pins=pins,
@@ -1275,9 +1282,8 @@ def write_review_record(
     # then protects each reviewer's OWN file: three identical keys are still
     # refused without force, while the two halves of one review round
     # (REL-076 M-3) never overwrite each other.
-    canonical_name = "review-{0}-R{1}.md".format(task_id, round_n)
+    canonical_name, review_id = _record_names(task_id, round_n)
     review_file = evidence_dir / canonical_name
-    reviewer_slug = None
     if reviewer:
         reviewer_slug = _reviewer_slug(reviewer)
         if not reviewer_slug:
@@ -1294,13 +1300,8 @@ def write_review_record(
                 return refused("cannot read existing review record to resolve the "
                     "(task, round, reviewer) key: {0}".format(exc))
             if owner != str(reviewer).strip():
-                review_file = evidence_dir / (
-                    "review-{0}-R{1}-{2}.md".format(
-                        task_id, round_n, reviewer_slug))
-    review_id = "REVIEW-{0}-R{1}".format(task_id, round_n)
-    if reviewer_slug is not None and review_file.name != canonical_name:
-        review_id = "REVIEW-{0}-R{1}-{2}".format(
-            task_id, round_n, reviewer_slug.upper())
+                name, review_id = _record_names(task_id, round_n, reviewer_slug)
+                review_file = evidence_dir / name
     evidence_path = evidence_dir / "evidence-log.md"
     today = date.today().isoformat()
 

@@ -523,7 +523,7 @@ def _cold_review_evidence_lines():
 
 
 def _parse_review_coverage_details(evidence_path=None, review_dir=None,
-                                   cold_rows=None):
+                                   cold_rows=None, current=None):
     """Parse independent review coverage and ignored review-like entries.
 
     FEAT-076: in LIVE mode (evidence_path not injected) the cold-layer
@@ -540,8 +540,11 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
     evidence_path = Path(evidence_path) if evidence_path is not None else EVIDENCE_PATH
     review_dir = Path(review_dir) if review_dir is not None else evidence_path.parent
 
+    from review_identity import AggregateReviews
+    if current is None:
+        current = AggregateReviews(review_dir)
     if not evidence_path.is_file():
-        return covered, ignored
+        return covered, current.issues
 
     evidence_content = evidence_path.read_text(encoding="utf-8")
     if cold_rows is None and live_mode:
@@ -549,12 +552,17 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
     # REL-108 S22: the formal-role table is loaded once per scan, not per row.
     reviewer_roles = _sources.reviewer_roles()
 
+    def credit(task, source):
+        sources = covered.setdefault(task, [])
+        if source not in sources:
+            sources.append(source)
+
     def add_coverage(source, raw_text):
         for match in re.finditer(r"([A-Z]+-\d+(?:~\d+)?)", raw_text):
             raw = match.group(1)
             for inner_id in expand_task_ids(raw):
                 if not inner_id.startswith("REVIEW-"):
-                    covered.setdefault(inner_id, []).append(source)
+                    credit(inner_id, source)
 
     def _scan_row_lines(row_lines):
         # 1. Scan evidence-log for REVIEW evidence entries.
@@ -564,6 +572,8 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
                 continue
             parts = [p.strip() for p in line.split("|")]
             if len(parts) < 8:
+                continue
+            if not current.legacy_row(line):
                 continue
             evd_id = parts[1]
             raw_ids = parts[2]
@@ -592,7 +602,7 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
 
             for inner_id in expand_task_ids(raw_ids) if raw_ids and re.search(r"[A-Z]+-\d+", raw_ids) else []:
                 if not inner_id.startswith("REVIEW-"):
-                    covered.setdefault(inner_id, []).append(evd_id)
+                    credit(inner_id, evd_id)
 
             if raw_ids.startswith("REVIEW-"):
                 # Extract covered task IDs from REVIEW- prefix.
@@ -605,11 +615,25 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
     if cold_rows:
         _scan_row_lines(list(cold_rows))
 
+    for record in current.current:
+        identity = record.candidate.identity
+        ref = record.candidate.payload["review_id"]
+        reason = _review_entry_skip_reason(identity.reviewer, record.row.text, identity.filename,
+                                           reviewer_roles=reviewer_roles)
+        if reason:
+            ignored.append({"source": ref, "reason": reason, "task_ids": identity.task})
+        else:
+            credit(identity.task, ref)
+
     # 2. Scan review-*.md files for task references.
     if review_dir.is_dir():
         for review_file in review_dir.glob("review-*.md"):
+            if not current.legacy_file(review_file.name):
+                continue
             try:
                 content = review_file.read_text(encoding="utf-8")
+                if not current.legacy_file(review_file.name, content):
+                    continue
                 skip_reason = _review_entry_skip_reason(
                     "", content, review_file.name, reviewer_roles=reviewer_roles)
                 if skip_reason:
@@ -623,7 +647,7 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
             except (IOError, OSError):
                 pass
 
-    return covered, ignored
+    return covered, ignored + current.issues
 
 
 def _parse_review_covered_tasks(evidence_path=None, review_dir=None):
@@ -861,7 +885,7 @@ def _count_degraded_reviews_for_task(task_id, evidence_content):
 
     Per behavior-protocol.md M7.4 step 4.6 degraded limit + DEC-090.
     """
-    count = 0
+    degraded_ids = set()
     # Explicit-tag patterns: marker used as a structural label, not prose.
     explicit_tag_re = re.compile(
         r"(?:degraded|coordinator-降级|sod-降级)\s*[:：\]\)]"
@@ -889,8 +913,8 @@ def _count_degraded_reviews_for_task(task_id, evidence_content):
         elif any(marker in metadata for marker in DEGRADED_MARKERS):
             is_degraded = True
         if is_degraded:
-            count += 1
-    return count
+            degraded_ids.add(parts[1])
+    return len(degraded_ids)
 
 
 def check_review_debt():
@@ -974,7 +998,18 @@ def check_review_debt():
             })
 
     # 3. Build review coverage map (same logic as _parse_review_covered_tasks)
-    review_covered = _parse_review_covered_tasks()
+    from review_identity import AggregateReviews
+    current_reviews = AggregateReviews(EVIDENCE_PATH.parent)
+    review_covered, _ = _parse_review_coverage_details(current=current_reviews)
+    if current_reviews.issues:
+        result["unresolved_reviews"] = current_reviews.issues
+    degraded_evidence = "\n".join(line for line in evidence_content.splitlines()
+                                  if current_reviews.legacy_row(line))
+    registered_degraded = {}
+    for record in current_reviews.current:
+        task = record.candidate.identity.task
+        if _count_degraded_reviews_for_task(task, record.row.text):
+            registered_degraded[task] = registered_degraded.get(task, 0) + 1
 
     # 4. For each product-code task: check if it has execution evidence but no review evidence
     for task_id in sorted(all_task_ids):
@@ -997,7 +1032,8 @@ def check_review_debt():
         # coverage must FAIL when the same task_id accumulated ≥ 3 degraded
         # REVIEW rows (DEC-090 three-marker set, behavior-protocol M7.4 step
         # 4.6 degraded limit). Count is derived from evidence-log only.
-        degraded_count = _count_degraded_reviews_for_task(task_id, evidence_content)
+        degraded_count = (_count_degraded_reviews_for_task(task_id, degraded_evidence)
+                          + registered_degraded.get(task_id, 0))
         if degraded_count >= DEGRADED_FUSE_THRESHOLD:
             result["degraded_fuse_tasks"].append(task_id)
 
@@ -1195,7 +1231,11 @@ def check_review_coverage():
             })
 
     # ── Build review coverage map ──
-    review_covered = _parse_review_covered_tasks()
+    from review_identity import AggregateReviews
+    current_reviews = AggregateReviews(EVIDENCE_PATH.parent)
+    review_covered, _ = _parse_review_coverage_details(current=current_reviews)
+    if current_reviews.issues:
+        result["unresolved_reviews"] = current_reviews.issues
 
     # ── Count product-code tasks and check review coverage ──
     for task_id in sorted(all_task_ids):
@@ -2299,7 +2339,10 @@ def _build_review_sequence(review_entries, legacy_files=None):
             if parsed is not None:
                 parsed_date = parsed
         source_format = str(entry.get("source_format") or "unknown")
-        task_id, round_n = _normalize_review_round(raw_id)
+        if "registered_round" in entry:
+            task_id, round_n = task_ref, entry["registered_round"]
+        else:
+            task_id, round_n = _normalize_review_round(raw_id)
         if task_id is None:
             # Unparseable id — fall back to task_ref if present, round unknown.
             if not task_ref:
@@ -2579,8 +2622,14 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
 
     for task_id, seq in sorted(sequences.items()):
         result["tasks_checked"] += 1
+        for issue in seq.get("identity_issues", ()):
+            historical = issue.get("archived_row") and task_id in closed
+            findings = result["warnings"] if historical else result["violations"]
+            findings.append({"rule": "REVIEW_IDENTITY", "task_id": task_id, "reason": issue["reason"]})
         rounds = seq["rounds"]
         max_round = seq["max_round"]
+        if not rounds and seq.get("identity_issues"):
+            continue
 
         # Backward-compat legacy files → WARN only (P1-c).
         if seq.get("has_unknown_legacy") and not rounds:
@@ -3209,6 +3258,8 @@ def _collect_live_review_sequences():
     GOVERNANCE_DIR = _sources.governance_dir()
     SAMPLE_PATH = _sources.plan_path()
     EVIDENCE_PATH = _sources.evidence_path()
+    from review_identity import AggregateReviews
+    current = AggregateReviews(GOVERNANCE_DIR)
     review_entries = []
     legacy_files = []
     completed = set()
@@ -3254,6 +3305,8 @@ def _collect_live_review_sequences():
             parts = [p.strip() for p in stripped.split("|")]
             if len(parts) < 8:
                 continue
+            if not current.legacy_row(stripped):
+                continue
             evd_id = parts[1]
             raw_ids = parts[2]
             conclusion = ""
@@ -3270,6 +3323,9 @@ def _collect_live_review_sequences():
                 if m_date:
                     row_date = m_date.group(1)
                     break
+            # An EVD may reference a formal review but cannot supply another verdict for it.
+            if raw_ids in current.ids:
+                continue
             # Match REVIEW-{id}[-R{n}] shape in evd_id or raw_ids.
             candidate_ids = []
             for cand in (evd_id, raw_ids):
@@ -3316,6 +3372,8 @@ def _collect_live_review_sequences():
     if gov_dir.is_dir():
         for rf in gov_dir.glob("review-*.md"):
             name = rf.name
+            if not current.legacy_file(name):
+                continue
             m_legacy = _LEGACY_REVIEW_FILE_RE.match(name)
             if m_legacy:
                 legacy_files.append({"file": name, "task_ref": m_legacy.group(1)})
@@ -3334,6 +3392,8 @@ def _collect_live_review_sequences():
             fc = ""  # FIX-392: stays bound when the read fails (attribution below)
             try:
                 fc = rf.read_text(encoding="utf-8")
+                if not current.legacy_file(name, fc):
+                    continue
                 conclusion = _extract_review_conclusion_from_text(fc)
                 blocker_evidence = _parse_unresolved_blockers_fields(fc.splitlines())
                 # FIX-291 / FIX-281①: file-format (provenance) classification
@@ -3373,7 +3433,20 @@ def _collect_live_review_sequences():
                 "chain_round": chain_round,
             })
 
+    for record in current.current:
+        identity = record.candidate.identity
+        chain, chain_round = _review_chain_attribution(identity.task, record.file.text)
+        review_entries.append({
+            "id": record.candidate.payload["review_id"], "task_ref": identity.task,
+            "registered_round": identity.round, "conclusion": record.file.verdict,
+            "blocker_evidence": _parse_unresolved_blockers_fields(record.file.text.splitlines()),
+            "source_format": "machine", "date": record.file.date, "channel": "file",
+            "chain": chain, "chain_round": chain_round,
+        })
     sequences = _build_review_sequence(review_entries, legacy_files=legacy_files)
+    for issue in current.issues:
+        seq = sequences.setdefault(issue["task_ids"], {"rounds": {}, "max_round": -1})
+        seq.setdefault("identity_issues", []).append(issue)
     return sequences, completed
 
 
@@ -3663,6 +3736,11 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
         except Exception:
             return None
 
+    from review_identity import AggregateReviews, is_review_backup
+    current = AggregateReviews(GOVERNANCE_DIR) if review_rows is None and review_files is None else None
+    formal_files = {}
+    formal_rows = {}
+
     # ── Collect rows (fixture or live) ──────────────────────────────────
     rows = review_rows
     if rows is None:
@@ -3680,10 +3758,37 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
         files = {}
         if GOVERNANCE_DIR.is_dir():
             for rf in sorted(GOVERNANCE_DIR.glob("review-*.md")):
+                if is_review_backup(rf.name) or (current and not current.legacy_file(rf.name)):
+                    continue
                 try:
                     files[rf.name] = rf.read_text(encoding="utf-8")
                 except (IOError, OSError):
                     continue
+
+    files = {name: text for name, text in files.items() if not is_review_backup(name)}
+    if current is not None:
+        rows = [line for line in rows if current.legacy_row(line)]
+        files = {name: text for name, text in files.items() if current.legacy_file(name, text)}
+        for record in current.current:
+            identity = record.candidate.identity
+            name = identity.filename
+            files[name] = record.file.text
+            formal_files[name] = (identity.task, identity.round, None)
+            if record.row.path == ".governance/evidence-log.md":
+                rows.append(record.row.text)
+                formal_rows[record.row.text] = identity
+        archived_closed = set()
+        if any(issue.get("archived_row") for issue in current.issues):
+            done, active = _live_task_completion_sets()
+            if active is not None:
+                archived_closed = done | (_archived_completed_task_ids() - active)
+        for issue in current.issues:
+            # V7/V8 have always judged hot rows and current files. Disclose a
+            # sole surviving archived row of a demonstrably closed task, without
+            # promoting its unverified historic verdict into either live index.
+            historical = issue.get("archived_row") and issue["task_ids"] in archived_closed
+            findings = warnings if historical else violations
+            findings.append({"rule": "REVIEW_IDENTITY", "task_id": issue["task_ids"], "reason": issue["reason"]})
 
     def _file_date(text):
         m = REVIEW_FILE_DATE_RE.search(text or "")
@@ -3755,7 +3860,7 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
         )
 
     for _name in files:
-        _parsed = _match_review_file_name(_name)
+        _parsed = formal_files.get(_name) or _match_review_file_name(_name)
         if _parsed:
             _text = files[_name] or ""
             _index_record(
@@ -3787,6 +3892,9 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
             _conclusion = _normalize_review_conclusion(_part)
             if _conclusion:
                 break
+        if _stripped in formal_rows:
+            # Its own verified file already indexed this same record.
+            continue
         for _cid in _REVIEW_ROW_ID_FINDITER_RE.findall(_id_cell):
             _m = re.match(r"^REVIEW-([A-Z]+-\d+)(?:-R(\d+))?$", _cid)
             if _m:
@@ -3804,7 +3912,7 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
         if _LEGACY_REVIEW_FILE_RE.match(name):
             stats["files_legacy_skipped"] += 1
             continue
-        m = _match_review_file_name(name)
+        m = formal_files.get(name) or _match_review_file_name(name)
         if m is None:
             # ROLE-token or other handwritten naming — covered by the row-level
             # V7 scan when an evidence row exists; counted, not judged.
@@ -3877,7 +3985,8 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
         # cross-reference, not a review record. Classified + counted, never
         # judged (the router's "new machine row → +1 WARN" growth mechanism).
         id_cell = parts[1].strip("*` ") if len(parts) > 1 else ""
-        ids = _REVIEW_ROW_ID_FINDITER_RE.findall(id_cell)
+        identity = formal_rows.get(stripped)
+        ids = [id_cell] if identity else _REVIEW_ROW_ID_FINDITER_RE.findall(id_cell)
         if not ids:
             if _REVIEW_ROW_ID_FINDITER_RE.search(stripped):
                 stats["rows_non_review"] += 1
@@ -3929,10 +4038,13 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
             if conclusion:
                 break
         for cid in ids:
-            m_id = re.match(r"^REVIEW-([A-Z]+-\d+)(?:-R(\d+))?$", cid)
-            if not m_id:
-                continue
-            task_id, round_n = m_id.group(1), int(m_id.group(2) or 0)
+            if identity:
+                task_id, round_n = identity.task, identity.round
+            else:
+                m_id = re.match(r"^REVIEW-([A-Z]+-\d+)(?:-R(\d+))?$", cid)
+                if not m_id:
+                    continue
+                task_id, round_n = m_id.group(1), int(m_id.group(2) or 0)
             if not is_machine:
                 # FEAT-089: DEC exemption list (exact keys: rule/task/date/
                 # face) absorbs the DEC-321 first cohort (REVIEW-FIX-256/
@@ -3962,8 +4074,12 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
                 # namespaced record file (review_record FIX-314 writes the
                 # slug UPPERCASE in the id, lowercase in the filename);
                 # slug=None rows keep the legacy canonical candidates.
-                fname, ftext = _lookup_review_file(
-                    task_id, round_n, slug=slug_by_cid.get(cid))
+                if identity:
+                    fname = identity.filename
+                    ftext = files[fname]
+                else:
+                    fname, ftext = _lookup_review_file(
+                        task_id, round_n, slug=slug_by_cid.get(cid))
                 if ftext is None or not REVIEW_NEXT_ROUND_FIELD_RE.search(ftext):
                     violations.append({
                         "rule": "V8",
@@ -4035,6 +4151,11 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
         )
     elif warnings:
         result["verdict"] = "WARN"
+        historical = sum(w["rule"] == "REVIEW_IDENTITY" for w in warnings)
+        if historical:
+            result["reason"] = (f"{historical} historical review identity notice(s), "
+                                f"{len(warnings) - historical} undated review record(s)")
+            return result
         result["reason"] = (
             "{0} undated REVIEW record(s) — V6d tightening (DEC-146 ②: "
             "undated → WARN, never all_issues); all dated records carry "

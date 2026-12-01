@@ -285,14 +285,23 @@ def section_30c_review_provenance(check_review_machine_provenance):
             print(f"│    ... and {len(mp30c['violations']) - 8} more")
     if mp30c["warnings"]:
         shown = mp30c["warnings"][:8]
-        print(f"│  [WARN] {len(mp30c['warnings'])} undated-record WARN(s)"
-              f" (V6d tightening, showing first {len(shown)}):")
+        identity_notices = sum(w["rule"] == "REVIEW_IDENTITY" for w in mp30c["warnings"])
+        if identity_notices:
+            undated = len(mp30c["warnings"]) - identity_notices
+            print(f"│  [WARN] {identity_notices} historical review identity notice(s), "
+                  f"{undated} undated-record WARN(s) (showing first {len(shown)}):")
+        else:
+            print(f"│  [WARN] {len(mp30c['warnings'])} undated-record WARN(s)"
+                  f" (V6d tightening, showing first {len(shown)}):")
         for w in shown:
             print(f"│    - [{w['rule']}] {w.get('task_id','')}: {w['reason']}")
         if len(mp30c["warnings"]) > 8:
             print(f"│    ... and {len(mp30c['warnings']) - 8} more")
-        print("│  (undated → WARN never increments issue_count — DEC-146 ③ "
-              "accepted baseline)")
+        if identity_notices:
+            print("│  (historical identity notices do not certify a review or increment issue_count)")
+        else:
+            print("│  (undated → WARN never increments issue_count — DEC-146 ③ "
+                  "accepted baseline)")
     if not mp30c.get("violations") and not mp30c["warnings"]:
         print(f"│  [{mp30c['verdict']}] {mp30c['reason']}")
     print("└──────────────────────────────────────────────────────┘")

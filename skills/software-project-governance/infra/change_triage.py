@@ -112,7 +112,7 @@ import sys
 from datetime import date, datetime
 from pathlib import Path
 
-from cli_diagnostics import (COMMAND_REMEDIES, refused, refused_exc,
+from cli_diagnostics import (COMMAND_REMEDIES, Refusal, refused, refused_exc,
                              with_command_remedy)
 import task_priority
 from task_priority import (
@@ -1659,7 +1659,7 @@ def agent_locks_acquire_cli(args, *, governance_dir, repo_root,
 
 
 def _evidence_row(task_id: str, record_name: str, date_str: str,
-                  demand_zh: str = "") -> str:
+                  demand_zh: str = "") -> tuple[str, list[str]]:
     """Evidence-log row in the machine-write contract (mirrors review_record).
 
     Column shape: | id | task_ref | type | description | basis | artifacts |
@@ -1691,7 +1691,7 @@ def _evidence_row(task_id: str, record_name: str, date_str: str,
         "G11",
         "TRIAGED",
     ]
-    return "| " + " | ".join(cells) + " |\n"
+    return "| " + " | ".join(cells) + " |\n", cells
 
 
 def _intake_demand_source(task_id, priority, demand_source, demand_basis):
@@ -1855,8 +1855,7 @@ def _build_triage_record(task_id, title, priority_context, version_result,
     return record
 
 
-def _write_triage_record(record, records_dir, record_name, evidence_path,
-                         task_id, demand_source):
+def _write_triage_record(record, records_dir, record_name, evidence_path, evidence_row):
     """FIX-417 (moved verbatim from run_triage): machine-write the record
     + evidence row.
 
@@ -1873,12 +1872,9 @@ def _write_triage_record(record, records_dir, record_name, evidence_path,
             encoding="utf-8")
     except OSError as exc:
         return "cannot write triage record: {0}".format(exc)
-    today = record["created_at"]
     try:
         with evidence_path.open("a", encoding="utf-8") as fh:
-            fh.write("\n" + _evidence_row(
-                task_id, record_name, today,
-                demand_zh=DEMAND_SOURCE_ZH.get(demand_source, "")))
+            fh.write("\n" + evidence_row)
     except OSError as exc:
         # P2-2: the record write above already succeeded, so a failed
         # evidence append would leave a half-written triage (record without
@@ -2222,7 +2218,18 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
         files, reason, demand_source, demand_basis, dependency, conflicts,
         side_effect, prior_art_entries, prior_art_required, acceptance)
 
-    # Machine-write the triage record + evidence row.
+    # The exact rendered evidence row must be valid before either file is written.
+    from governance_store import validate_machine_evidence_row
+
+    evidence_row, cells = _evidence_row(
+        task_id, record_name, record["created_at"],
+        demand_zh=DEMAND_SOURCE_ZH.get(demand_source, ""))
+    try:
+        validate_machine_evidence_row(evidence_row, source_cells=cells)
+    except Refusal as exc:
+        return refused_exc(exc)
+
+    # Machine-write the triage record and the checked evidence row.
     if evidence_path is None:
         evidence_path = Path(governance_dir) / "evidence-log.md"
     evidence_path = Path(evidence_path)
@@ -2234,8 +2241,7 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
     if native_intake is not None:
         record["loop_intake"] = native_intake
     write_error = _write_triage_record(
-        record, records_dir, record_name, evidence_path, task_id,
-        demand_source)
+        record, records_dir, record_name, evidence_path, evidence_row)
     if write_error is not None:
         return refused(write_error)
 

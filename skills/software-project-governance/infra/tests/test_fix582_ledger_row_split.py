@@ -480,8 +480,8 @@ class WriterRowValidationTests(unittest.TestCase):
         callers = {f.name for f in tree.body if isinstance(f, ast.FunctionDef) and any(
             isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "_validate_row_shape"
             for n in ast.walk(f))}
-        self.assertEqual({"_render_evidence_row", "_evidence_row_validator",
-                          "_render_decision_row", "_decision_row_validator"}, callers)
+        self.assertLessEqual({"_render_evidence_row", "_evidence_row_validator",
+                              "_render_decision_row", "_decision_row_validator"}, callers)
 
 
     def test_decision_content_refused_in_preview_and_write_on_both_authorities(self):

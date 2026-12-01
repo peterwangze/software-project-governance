@@ -89,7 +89,7 @@ import sys
 from datetime import date, datetime
 from pathlib import Path
 
-from cli_diagnostics import refused, refused_exc
+from cli_diagnostics import Refusal, refused, refused_exc
 
 _TASK_ID_RE = re.compile(r"^[A-Z]+-\d+$")
 # REL-108 S4: the one command shape for a fresh round (--task, --result and
@@ -957,13 +957,14 @@ def _evidence_row(task_id, round_n, result, reviewer, report_path,
         cells[5] = "{0}; {1}".format(cells[5], pins)
     if result == "APPROVED_WITH_NOTES":
         cells.append("unresolved_blockers=0")
-    return "| " + " | ".join(cells) + " |\n"
+    return "| " + " | ".join(cells) + " |\n", cells
 
 
 def _review_ledger_transaction(evidence_dir, *, task_id, round_n,
                                result_norm, review_id, reviewer,
                                report_path, report_sha256, binding,
-                               scope_norm, native_binding=None, observed_loop=None):
+                               scope_norm, review_file_name, today, gate_id,
+                               native_binding=None, observed_loop=None):
     """FEAT-094 steps 3+4 — the ATOMIC ledger core of the review
     transaction: the ``review_recorded`` event and the recheck-obligation
     lifecycle events land in ONE ``transact`` batch (validation atomicity,
@@ -972,7 +973,7 @@ def _review_ledger_transaction(evidence_dir, *, task_id, round_n,
     double-registered or phantom-cleared; the writer's batch contract
     enforces both).
 
-    Returns ``(ledger_face, obligations_face)``; raises
+    Returns the ledger receipt, obligation summary, and checked row. Raises
     ``authority_ledger.LedgerError`` on refusal (caller converts to the
     structured error dict — the whole five-step transaction is refused,
     nothing written).
@@ -1039,6 +1040,23 @@ def _review_ledger_transaction(evidence_dir, *, task_id, round_n,
             }))
             obligations.append({"id": next_key, "state": "registered",
                                 "by": review_id})
+    pins = "report_sha256={0}; commit={1}".format(
+        report_sha256[:12],
+        binding["commit"][:12] if binding["commit_status"] == "resolved"
+        else "none")
+    registered = [ob for ob in obligations
+                  if ob["state"] in ("registered", "already_open")]
+    if registered:
+        pins = "{0}; obligation={1}".format(
+            pins, ",".join(ob["id"] for ob in registered))
+    row, cells = _evidence_row(
+        task_id, round_n, result_norm, reviewer, report_path,
+        review_file_name, today, review_id=review_id, pins=pins,
+        gate_id=native_binding["gate"] if native_binding else gate_id)
+    from governance_store import validate_machine_evidence_row
+    validate_machine_evidence_row(row, with_notes=result_norm == "APPROVED_WITH_NOTES",
+                                  source_cells=cells)
+    evidence_dir.mkdir(parents=True, exist_ok=True)
     outcome = writer.transact(batch)
     ledger_face = {
         "transaction_id": outcome.get("transaction_id"),
@@ -1046,7 +1064,7 @@ def _review_ledger_transaction(evidence_dir, *, task_id, round_n,
         "event_count": outcome.get("event_count"),
         "last_seq": outcome.get("last_seq"),
     }
-    return ledger_face, obligations
+    return ledger_face, obligations, row
 
 
 def _serialize_native_review(writer):
@@ -1477,17 +1495,19 @@ def write_review_record(
                 remedy=_BLOCKER_DECLARATION_REMEDIES[reason],
                 conflict={"report_lines": lines, "reason": reason,
                           "claimed": result_norm})
-    evidence_dir.mkdir(parents=True, exist_ok=True)
 
     # ── FEAT-094 steps 3+4 — the atomic ledger core (登记发现 event +
     # 自动生成后续义务, one transact batch; anti-evaporation ordering:
     # the ledger commits FIRST, files follow) ──
     try:
-        ledger_face, obligations = _review_ledger_transaction(
+        ledger_face, obligations, row = _review_ledger_transaction(
             evidence_dir, task_id=task_id, round_n=round_n,
             result_norm=result_norm, review_id=review_id, reviewer=reviewer,
             report_path=report_path, report_sha256=report_sha256,
-            binding=binding, scope_norm=scope_norm, native_binding=native_binding, observed_loop=observed_loop)
+            binding=binding, scope_norm=scope_norm, review_file_name=review_file.name,
+            today=today, gate_id=gate_id, native_binding=native_binding, observed_loop=observed_loop)
+    except Refusal as exc:
+        return refused_exc(exc)
     except Exception as exc:  # LedgerError family — structured, never raise
         return refused("authority ledger refused the review transaction — the "
                 "five-step transaction is refused wholesale (nothing "
@@ -1552,19 +1572,6 @@ def write_review_record(
                      "registers)".format(
                          exc, ledger_face.get("transaction_id")), code="review_file_unwritable", ledger=ledger_face)
 
-    pins = "report_sha256={0}; commit={1}".format(
-        report_sha256[:12],
-        binding["commit"][:12] if binding["commit_status"] == "resolved"
-        else "none")
-    registered = [ob for ob in obligations
-                  if ob["state"] in ("registered", "already_open")]
-    if registered:
-        pins = "{0}; obligation={1}".format(
-            pins, ",".join(ob["id"] for ob in registered))
-    row = _evidence_row(
-        task_id, round_n, result_norm, reviewer, report_path,
-        review_file.name, today, review_id=review_id, pins=pins,
-        gate_id=native_binding["gate"] if native_binding else gate_id)
     try:
         with evidence_path.open("a", encoding="utf-8") as fh:
             fh.write("\n" + row)

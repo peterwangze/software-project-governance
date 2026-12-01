@@ -1024,6 +1024,62 @@ def _validate_row_shape(row_text, *, expected_columns, mandatory, ledger=None, s
     return cells
 
 
+# The ledger and evidence readers split records at all these boundaries.
+_LEDGER_LINE_BREAK = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def validate_machine_evidence_row(row_text, *, with_notes=False, source_cells=None):
+    """Check a REVIEW or TRIAGE row before the writer begins its transaction."""
+    from cli_diagnostics import Refusal
+
+    expected = EVIDENCE_COLUMNS + int(with_notes)
+    column_names = EVIDENCE_COLUMN_NAMES + ("unresolved_blockers",)
+    row = row_text.removesuffix("\n")
+    newline = _LEDGER_LINE_BREAK.search(row)
+    if newline:
+        index = next((i for i, cell in enumerate(source_cells or (), 1)
+                      if _LEDGER_LINE_BREAK.search(cell)), None)
+        if index is None:
+            position = newline.start()
+            scan = _ledger_scan(row)
+            index = next((i for i, (start, end) in enumerate(scan.cell_ranges, 1)
+                          if start <= position < end), None)
+        column = column_names[index - 1] if index and index <= expected else None
+        codepoint = f"U+{ord(newline.group()):04X}"
+        detail = f"evidence row contains an embedded line break ({codepoint})"
+        if column:
+            detail = f"{detail} in column {index} ({column})"
+        raise Refusal("command_refused", detail,
+                      remedy="Keep all evidence fields on a single physical line.",
+                      details={"column": column, "index": index, "codepoint": codepoint})
+
+    try:
+        cells = _validate_row_shape(row, expected_columns=expected, mandatory=expected,
+                                    ledger="evidence", source_cells=source_cells)
+    except StoreError as exc:
+        payload = exc.payload
+        if "details" in payload:
+            raise Refusal("command_refused", payload["detail"], cause=payload.get("cause"),
+                          remedy=payload.get("remedy"), details=payload["details"]) from exc
+        cells = _ledger_scan(row).code_span_cells
+        index = next(i for i, cell in enumerate(cells, 1) if not cell)
+        column = column_names[index - 1]
+        detail = f"evidence row column {index} ({column}) is empty"
+        raise Refusal("command_refused", detail, remedy="Fill the required evidence field.",
+                      details={"column": column, "index": index, "codepoint": None}) from exc
+
+    # Both readers can agree on the same wrong cells if a delimiter spans
+    # two writer fields and a literal pipe replaces the swallowed boundary.
+    for index, (parsed, source) in enumerate(zip(cells, source_cells or ()), 1):
+        if parsed != source.strip():
+            column = column_names[index - 1]
+            detail = f"evidence row readback crosses the original boundary of column {index} ({column})"
+            raise Refusal("command_refused", detail,
+                          remedy="Balance Markdown delimiters within each field and protect literal pipes.",
+                          details={"column": column, "index": index, "codepoint": "U+007C",
+                                   "category": "source_cell_mismatch"})
+
+
 def _refuse_forbidden_characters(where, value):
     """Report up to twenty examples, retaining the full count for this source."""
     from ledger_identifiers import FORBIDDEN_CHARACTERS, find_forbidden_characters

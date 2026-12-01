@@ -14,6 +14,8 @@ PRIVATE_DATA_TESTS = {
 # The encoding control also requires Windows PowerShell with ANSI code page 936.
 WINDOWS_TESTS = {
     "test_loop_learning.LearningTest.test_windows_state_lock_timeout_preserves_state",
+    "test_rel108_s26_completed_review_scope.ProductEvidenceWindowTests.test_unknown_windows_launcher_cannot_read_history_via_an_unrelated_git_exec_path",
+    "test_rel108_s26_completed_review_scope.ProductEvidenceWindowTests.test_windows_bootstrap_budget_controls_the_process_doing_the_git_read",
     "test_verify_workflow.BootstrapScriptTests.test_bootstrap_cmd_success_emits_envelope_on_windows",
     "test_verify_workflow.BootstrapScriptTests.test_bootstrap_cmd_timeout_classified_on_windows",
     "test_utf8_read_guard.Utf8ReadSimulationTests.test_bare_getcontent_reproduces_gbk_mojibake_on_gbk_codepage",

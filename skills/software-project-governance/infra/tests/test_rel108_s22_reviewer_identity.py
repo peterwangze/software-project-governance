@@ -204,8 +204,8 @@ class CheckAgentTeamReviewTests(unittest.TestCase):
             gov.mkdir(parents=True, exist_ok=True)
             plan = gov / "plan-tracker.md"
             plan.write_text(_plan([
-                "| **P1** | FIX-951 | item | — | 0.102.1 | tests | ✅ 已完成 |",
-                "| **P1** | FIX-952 | item | — | 0.102.1 | tests | ✅ 已完成 |",
+                "| **P1** | FIX-951 | item | — | 9.8.7 | tests | ✅ 已完成 |",
+                "| **P1** | FIX-952 | item | — | 9.8.7 | tests | ✅ 已完成 |",
             ]), encoding="utf-8")
             evidence = gov / "evidence-log.md"
             evidence.write_text("\n".join([

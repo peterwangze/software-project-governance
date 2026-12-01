@@ -501,6 +501,13 @@ STATIC_PIN_EXEMPTIONS = {
         (115, "0.89.0", _REASON_FIXTURE_ROW_TEXT),
         (529, "0.89.0", _REASON_FIXTURE_ROW_TEXT),
     ],
+    # pins register op-307995a179bf4578b0092d870b7f0354 (FIX-462): new file-key block — the file had no exemptions yet
+    "skills/software-project-governance/infra/tests/test_rel108_s26_completed_review_scope.py": [
+        # pins register op-307995a179bf4578b0092d870b7f0354 (FIX-462): machine-written exemption for a live scan hit
+        (25, "0.102.0", "Historical S26 project adoption regression: final established version below the fixed 0.102.1 policy threshold.", "<module>", "BEFORE_S26 = \"0.102.0\""),
+        # pins register op-d513ec4cc17e49978db95f447e67d893 (FIX-462): machine-written exemption for a live scan hit
+        (26, "0.102.1", "Historical S26 project adoption regression: fixed first applicable workflow version, independent of the installed release.", "<module>", "FIRST_S26 = \"0.102.1\""),
+    ],
 }
 
 

@@ -10,8 +10,12 @@ import unittest
 from health_review_sections import section_41_priority_inversion
 from release_provenance import _provenance_rows_for_governance
 from release_readiness import admission
+from resolve_entry import read_active_version
 from task_priority import parse_task_dependencies
 from tests import test_goal_planning
+
+
+FIXTURE_RELEASE = "9.8.7"
 
 
 class PriorityReportEntrypointsTests(unittest.TestCase):
@@ -26,10 +30,10 @@ class PriorityReportEntrypointsTests(unittest.TestCase):
     def seed_sources(self):
         project = self.project
         project.task_rows(
-            "| P1 | FIX-770 | User plan 〔用户点名〕 | — | 0.102.1 | ⏳ 待执行 |",
-            "| P2 | FIX-771 | Machine task | FIX-799 | 0.102.1 | ⏳ 待执行 |",
-            "| P1 | FIX-772 | Repair waits for a registered unit | — | 0.102.1 | ⏳ 待执行 |",
-            "| P1 | FIX-774 | Repair waits for an intake edge | — | 0.102.1 | ⏳ 待执行 |",
+            f"| P1 | FIX-770 | User plan 〔用户点名〕 | — | {FIXTURE_RELEASE} | ⏳ 待执行 |",
+            f"| P2 | FIX-771 | Machine task | FIX-799 | {FIXTURE_RELEASE} | ⏳ 待执行 |",
+            f"| P1 | FIX-772 | Repair waits for a registered unit | — | {FIXTURE_RELEASE} | ⏳ 待执行 |",
+            f"| P1 | FIX-774 | Repair waits for an intake edge | — | {FIXTURE_RELEASE} | ⏳ 待执行 |",
         )
         archive = project.gov / "archive"
         archive.mkdir()
@@ -67,7 +71,7 @@ class PriorityReportEntrypointsTests(unittest.TestCase):
         self.assertIn("Rows judged: 4 (labeled: 3", output.getvalue())
         self.assertIn("[PASS]", output.getvalue())
         details, issues = {}, []
-        admission(details, issues, "0.102.1", rows)
+        admission(details, issues, FIXTURE_RELEASE, rows)
         result = details["provenance_release_gate"]
         self.assertEqual(result["status"], "FAIL")
         self.assertEqual(result["machine_signal_payload"], ["FIX-771"])
@@ -82,7 +86,7 @@ class PriorityReportEntrypointsTests(unittest.TestCase):
             section_41_priority_inversion(self.load_release_rows)
         self.assertIn("[SKIP]", output.getvalue())
         details, issues = {}, []
-        admission(details, issues, "0.102.1", rows)
+        admission(details, issues, FIXTURE_RELEASE, rows)
         self.assertEqual(details["provenance_release_gate"]["status"], "PASS")
 
     def test_path_shaped_markdown_is_read_as_text_by_native_checks(self):
@@ -95,11 +99,13 @@ class PriorityReportEntrypointsTests(unittest.TestCase):
                "--project-root", str(project.root)]
         subprocess.run(["git", "init", "--quiet", str(project.root)],
                        check=True, capture_output=True, timeout=30)
+        active = read_active_version()
+        self.assertTrue(active)
         for end in ("", "\n"):
             with self.subTest(trailing_newline=bool(end)):
                 tracker.write_bytes(("# 参见 docs/backlog.md" + end).encode("utf-8"))
                 release = subprocess.run(
-                    [*cli, "check-release", "--json", "--version", "0.102.1", "--skip-execution-gates"],
+                    [*cli, "check-release", "--json", "--version", active, "--skip-execution-gates"],
                     encoding="utf-8", capture_output=True, timeout=45,
                 )
                 self.assertTrue(release.stdout, release.stderr)
@@ -117,7 +123,7 @@ class PriorityReportEntrypointsTests(unittest.TestCase):
 
     def test_public_task_parser_preserves_paths_and_markdown_bytes(self):
         self.project.task_rows(
-            "| P1 | FIX-770 | 待核对任务 | — | 0.102.1 | ⏳ 待执行 |",
+            f"| P1 | FIX-770 | 待核对任务 | — | {FIXTURE_RELEASE} | ⏳ 待执行 |",
         )
         tracker = self.project.gov / "plan-tracker.md"
         for source in (tracker, str(tracker), tracker.read_bytes()):

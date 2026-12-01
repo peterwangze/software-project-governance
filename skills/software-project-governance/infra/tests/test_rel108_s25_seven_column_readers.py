@@ -59,14 +59,14 @@ def seven_rows():
     an ``R5-001`` ID (prefix carrying a digit — the in-repo regex misses it),
     and a row whose dependency cell is exactly one task id."""
     return [
-        "| P0 | FIX-9001 | 七列样本一 | — | 0.102.1 | 样本一验收 | ✅ 完成〔{0}〕 |"
+        "| P0 | FIX-9001 | 七列样本一 | — | 9.8.7 | 样本一验收 | ✅ 完成〔{0}〕 |"
         .format(ANCHOR),
-        "| P1 | FIX-9002 | 七列样本二 | FIX-9001 | 0.102.1 | 样本二验收 | ⏳ 待执行 |",
-        "| P0 | FIX-9003 | 七列样本三 | — | 0.102.1 | 样本三验收 | 已完成 |",
-        "| P1 | FIX-9004 | 七列样本四 | — | 0.102.1 | 见 EVD-1234 | ✅ 完成 |",
-        "| P2 | R5-001 | 七列样本五 | — | 0.102.1 | 样本五验收 | ✅ 完成〔{0}〕 |"
+        "| P1 | FIX-9002 | 七列样本二 | FIX-9001 | 9.8.7 | 样本二验收 | ⏳ 待执行 |",
+        "| P0 | FIX-9003 | 七列样本三 | — | 9.8.7 | 样本三验收 | 已完成 |",
+        "| P1 | FIX-9004 | 七列样本四 | — | 9.8.7 | 见 EVD-1234 | ✅ 完成 |",
+        "| P2 | R5-001 | 七列样本五 | — | 9.8.7 | 样本五验收 | ✅ 完成〔{0}〕 |"
         .format(ANCHOR),
-        "| P1 | FIX-9005 | 七列样本六 | FIX-9002 | 0.102.1 | 样本六验收 | ⏳ 待执行 |",
+        "| P1 | FIX-9005 | 七列样本六 | FIX-9002 | 9.8.7 | 样本六验收 | ⏳ 待执行 |",
     ]
 
 
@@ -85,11 +85,11 @@ TEN_SEP = "| " + " | ".join(["---"] * 10) + " |"
 
 def ten_rows():
     return [
-        "| P1 | FIX-9101 | 十列样本一 | — | 0.102.1 | 闭环一 | ⏳ 待执行 "
+        "| P1 | FIX-9101 | 十列样本一 | — | 9.8.7 | 闭环一 | ⏳ 待执行 "
         "| 项目负责人 | 2020-01-01 | 备注一 |",
-        "| P1 | FIX-9102 | 十列样本二 | — | 0.102.1 | 闭环二 | ⏳ 待执行 "
+        "| P1 | FIX-9102 | 十列样本二 | — | 9.8.7 | 闭环二 | ⏳ 待执行 "
         "| 甲+乙 | 2020-01-01 | 备注二 |",
-        "| P2 | FIX-9103 | 十列样本三 | — | 0.102.1 | 闭环三 | ⏳ 待执行 "
+        "| P2 | FIX-9103 | 十列样本三 | — | 9.8.7 | 闭环三 | ⏳ 待执行 "
         "|  | 2099-12-31 | 备注三 |",
     ]
 
@@ -221,7 +221,7 @@ class CellEntryReaderTests(unittest.TestCase):
             "旧版交付物按标签回查。", "",
             "| 版本 | 状态 | 范围 | 依赖任务 | 计划 |",
             "| --- | --- | --- | --- | --- |",
-            "| 0.102.1 | 计划中 | 切片 | FIX-9001 | 见上游 |",
+            "| 9.8.7 | 计划中 | 切片 | FIX-9001 | 见上游 |",
             "",
             "### 优先级一览", "", SEVEN_HEADER, SEVEN_SEP,
             seven_rows()[0], "",
@@ -232,7 +232,7 @@ class CellEntryReaderTests(unittest.TestCase):
     def test_headerless_rows_use_content_recognition(self):
         text = "\n".join([
             "# 计划跟踪", "", "### 最近完成（本会话提交窗口）", "",
-            "| P1 | FIX-9301 | 样本 | — | 0.102.1 | 交付 | ✅ 完成 |",
+            "| P1 | FIX-9301 | 样本 | — | 9.8.7 | 交付 | ✅ 完成 |",
             "",
         ])
         scan = tp.read_task_rows(text)
@@ -265,7 +265,7 @@ class CellEntryReaderTests(unittest.TestCase):
         self.assertEqual(twenty.rows[0].cell("状态"), "⏳ 待执行")
 
     def test_unresolvable_row_is_counted_not_read(self):
-        text = seven_sample(rows=["| P1 |  | 缺号样本 | — | 0.102.1 | — | ⏳ 待执行 |"])
+        text = seven_sample(rows=["| P1 |  | 缺号样本 | — | 9.8.7 | — | ⏳ 待执行 |"])
         scan = tp.read_task_rows(text)
         self.assertEqual(scan.rows, ())
         self.assertEqual(scan.unread_rows, 1)
@@ -279,9 +279,9 @@ class CellEntryReaderTests(unittest.TestCase):
     def test_priority_cell_is_returned_without_paired_markers(self):
         """CR0-04: the priority cell is normalized; other cells stay raw."""
         text = seven_sample(rows=[
-            "| **P0** | FIX-9901 | 加粗样本 | — | 0.102.1 | 验收 | ✅ 完成〔{0}〕 |"
+            "| **P0** | FIX-9901 | 加粗样本 | — | 9.8.7 | 验收 | ✅ 完成〔{0}〕 |"
             .format(ANCHOR),
-            "| `P1` | FIX-9902 | 反引号样本 | — | 0.102.1 | 验收 | **⏳ 待执行** |",
+            "| `P1` | FIX-9902 | 反引号样本 | — | 9.8.7 | 验收 | **⏳ 待执行** |",
         ])
         scan = tp.read_task_rows(text)
         self.assertEqual(scan.rows[0].cell("优先级"), "P0")
@@ -390,7 +390,7 @@ class Check20ActivationTests(unittest.TestCase):
 
     def test_bold_priority_p0_row_is_counted(self):
         """CR0-04: a **P0** cell counts like a bare P0 cell."""
-        rows = ["| **P0** | FIX-9001 | 加粗样本 | — | 0.102.1 | 验收 | ✅ 完成〔{0}〕 |"
+        rows = ["| **P0** | FIX-9001 | 加粗样本 | — | 9.8.7 | 验收 | ✅ 完成〔{0}〕 |"
                 .format(ANCHOR)]
         result = _run_bound("check_agent_activation",
                             seven_sample(rows=rows), self._EVIDENCE)
@@ -419,7 +419,7 @@ class Check20ActivationTests(unittest.TestCase):
             "# 计划跟踪", "", "## 活跃事项", "", SEVEN_HEADER, SEVEN_SEP,
             seven_rows()[0], "",
             "### 最近完成（本会话提交窗口）", "",
-            "| FIX-9010 | 窗口样本 | — | 0.102.1 | 交付 | ✅ 完成 |", "",
+            "| FIX-9010 | 窗口样本 | — | 9.8.7 | 交付 | ✅ 完成 |", "",
         ])
         result = _run_bound("check_agent_activation", text, self._EVIDENCE)
         self.assertEqual(result["total_p0_cross_layer"], 1)
@@ -428,7 +428,7 @@ class Check20ActivationTests(unittest.TestCase):
 
     def test_activation_reports_unread_and_skipped_together(self):
         text = seven_sample([seven_rows()[0], seven_rows()[1].replace("FIX-9002", "待定")])
-        text += "\n### 最近完成（本会话提交窗口）\n\n| FIX-9010 | 窗口 | — | 0.102.1 | 交付 | ✅ 完成 |\n"
+        text += "\n### 最近完成（本会话提交窗口）\n\n| FIX-9010 | 窗口 | — | 9.8.7 | 交付 | ✅ 完成 |\n"
         result = _run_bound("check_agent_activation", text, self._EVIDENCE)
         self.assertIn("未读 1 行，跳过 1 行", result["reason"])
 
@@ -579,7 +579,7 @@ class Check5And9DisclosureTests(unittest.TestCase):
         text = "\n".join([
             "# 计划跟踪", "", "## 活跃事项", "", header,
             "| --- | --- | --- | --- | --- | --- | --- |",
-            "| P1 | FIX-9151 | 无状态列 | — | 0.102.1 | 验收 | 2020-01-01 |", "",
+            "| P1 | FIX-9151 | 无状态列 | — | 9.8.7 | 验收 | 2020-01-01 |", "",
         ])
         result = _run_bound("check_task_deadline", text)
         self.assertFalse(result["applicable"])
@@ -592,7 +592,7 @@ class Check5And9DisclosureTests(unittest.TestCase):
         text = "\n".join([
             "# 计划跟踪", "", "## 活跃事项", "", header,
             "| --- | --- | --- | --- | --- | --- | --- | --- |",
-            "| P1 | FIX-9161 | 空期限 | — | 0.102.1 | 验收 | ⏳ 待执行 |  |", "",
+            "| P1 | FIX-9161 | 空期限 | — | 9.8.7 | 验收 | ⏳ 待执行 |  |", "",
         ])
         result = _run_bound("check_task_deadline", text)
         self.assertFalse(result["applicable"])
@@ -629,7 +629,7 @@ class Check5And9DisclosureTests(unittest.TestCase):
     def test_applicable_dri_face_discloses_unread_rows(self):
         """CR0-09: the unread count reaches the applicable face's reason."""
         text = ten_sample(rows=ten_rows() + [
-            "| P1 | 待定 | 未读样本 | — | 0.102.1 | 闭环 | ⏳ 待执行 "
+            "| P1 | 待定 | 未读样本 | — | 9.8.7 | 闭环 | ⏳ 待执行 "
             "| 负责人甲 | 2020-01-01 | 备注 |"])
         dri = _run_bound("check_protocol_compliance", text)
         self.assertTrue(dri["dri_applicable"])
@@ -745,9 +745,9 @@ TIER_PLAN = "\n".join([
     "  AUDIT-9402 (P1) — 样本审计二", "",
     "## 当前活跃事项", "", "### 优先级一览", "",
     SEVEN_HEADER, SEVEN_SEP,
-    "| P0 | AUDIT-9401 | 样本一 | — | 0.102.1 | 验收一 | {0} |".format(
+    "| P0 | AUDIT-9401 | 样本一 | — | 9.8.7 | 验收一 | {0} |".format(
         "✅ 完成〔{0}〕".format(ANCHOR)),
-    "| P1 | AUDIT-9402 | 样本二 | — | 0.102.1 | 验收二 | {0} |".format(
+    "| P1 | AUDIT-9402 | 样本二 | — | 9.8.7 | 验收二 | {0} |".format(
         "✅ 完成〔{0}〕".format(ANCHOR)),
     "",
 ])
@@ -789,11 +789,11 @@ TEN_TIER_PLAN = "\n".join([
     "  AUDIT-9401 (P0) — 样本审计一",
     "  AUDIT-9402 (P1) — 样本审计二", "",
     "## 样例跟踪表", "", TEN_HEADER, TEN_SEP,
-    "| P0 | AUDIT-9401 | 样本一 | — | 0.102.1 | 闭环一 | ✅ 完成〔{0}〕 "
+    "| P0 | AUDIT-9401 | 样本一 | — | 9.8.7 | 闭环一 | ✅ 完成〔{0}〕 "
     "| 项目负责人 | 2020-01-01 | 备注一 |".format(ANCHOR),
-    "| P1 | AUDIT-9402 | 样本二 | — | 0.102.1 | 闭环二 | ⏳ 待执行 "
+    "| P1 | AUDIT-9402 | 样本二 | — | 9.8.7 | 闭环二 | ⏳ 待执行 "
     "| 项目负责人 | 2020-01-01 | 备注二 |",
-    "| P1 | 待定 | 未读样本 | — | 0.102.1 | 闭环 | ⏳ 待执行 "
+    "| P1 | 待定 | 未读样本 | — | 9.8.7 | 闭环 | ⏳ 待执行 "
     "| 项目负责人 | 2020-01-01 | 备注三 |",
     "",
 ])
@@ -806,11 +806,11 @@ NO_STATUS_SECOND_TABLE = "\n".join([
     "## 活跃事项", "",
     "| 优先级 | ID | 事项 | 依赖 | 目标版本 | 验收要求 | 状态 | 计划完成 |",
     "| --- | --- | --- | --- | --- | --- | --- | --- |",
-    "| P1 | FIX-9151 | 有状态样本 | — | 0.102.1 | 验收 | ⏳ 待执行 | 2020-01-01 |",
+    "| P1 | FIX-9151 | 有状态样本 | — | 9.8.7 | 验收 | ⏳ 待执行 | 2020-01-01 |",
     "", "## 摘要", "",
     "| 优先级 | ID | 事项 | 依赖 | 目标版本 | 验收要求 | 计划完成 |",
     "| --- | --- | --- | --- | --- | --- | --- |",
-    "| P1 | FIX-9152 | 无状态样本 | — | 0.102.1 | 验收 | 2020-01-01 |",
+    "| P1 | FIX-9152 | 无状态样本 | — | 9.8.7 | 验收 | 2020-01-01 |",
     "",
 ])
 
@@ -826,16 +826,16 @@ MULTI_TABLE_DOC = "\n".join([
     "# 计划跟踪", "",
     "## 活跃事项", "", "### 优先级一览", "",
     SEVEN_HEADER, SEVEN_SEP,
-    "| P0 | FIX-9801 | 七列甲 | — | 0.102.1 | 验收甲 | ✅ 完成〔{0}〕 |".format(
+    "| P0 | FIX-9801 | 七列甲 | — | 9.8.7 | 验收甲 | ✅ 完成〔{0}〕 |".format(
         ANCHOR),
     "", "## 样例跟踪表", "",
     TWENTY_HEADER, TWENTY_SEP, TWENTY_ROW,
     "", "## 完成事项", "",
     SEVEN_HEADER, SEVEN_SEP,
-    "| P2 | FIX-9803 | 七列乙 | — | 0.102.1 | 验收乙 | ⏳ 待执行 |",
+    "| P2 | FIX-9803 | 七列乙 | — | 9.8.7 | 验收乙 | ⏳ 待执行 |",
     "", "## 换列序", "",
     REVERSED_SEVEN_HEADER, SEVEN_SEP,
-    "| FIX-9805 | P3 | 反序丙 | — | 0.102.1 | 验收丙 | ⏳ 待执行 |",
+    "| FIX-9805 | P3 | 反序丙 | — | 9.8.7 | 验收丙 | ⏳ 待执行 |",
     "",
 ])
 
@@ -852,7 +852,7 @@ NO_PROSE_TABLES = "\n".join([
     "## 版本规划",
     "| 版本 | 状态 | 范围 |",
     "| --- | --- | --- |",
-    "| 0.102.1 | 计划中 | 切片 FIX-9001 |", "",
+    "| 9.8.7 | 计划中 | 切片 FIX-9001 |", "",
     "### 优先级一览", "", SEVEN_HEADER, SEVEN_SEP, seven_rows()[0], "",
 ])
 
@@ -872,10 +872,10 @@ MATRIX_WITH_STATUS_ROW = "\n".join([
 # ID-column placeholders and an annotated whole string are unread (CR0-09);
 # R5-001 stays readable.
 UNREAD_ID_ROWS = [
-    "| P1 | 待定 | 占位甲 | — | 0.102.1 | 验收 | ⏳ 待执行 |",
-    "| P1 | — | 占位乙 | — | 0.102.1 | 验收 | ⏳ 待执行 |",
-    "| P1 | FIX-589（步一） | 注记丙 | — | 0.102.1 | 验收 | ⏳ 待执行 |",
-    "| P2 | R5-001 | 样本丁 | — | 0.102.1 | 验收 | ✅ 完成〔{0}〕 |".format(
+    "| P1 | 待定 | 占位甲 | — | 9.8.7 | 验收 | ⏳ 待执行 |",
+    "| P1 | — | 占位乙 | — | 9.8.7 | 验收 | ⏳ 待执行 |",
+    "| P1 | FIX-589（步一） | 注记丙 | — | 9.8.7 | 验收 | ⏳ 待执行 |",
+    "| P2 | R5-001 | 样本丁 | — | 9.8.7 | 验收 | ✅ 完成〔{0}〕 |".format(
         ANCHOR),
 ]
 
@@ -985,7 +985,7 @@ class Check6CompletionPredicateTests(unittest.TestCase):
     def test_unread_rows_are_named_in_the_reason(self):
         plan = TIER_PLAN.replace(
             SEVEN_SEP + "\n",
-            SEVEN_SEP + "\n| P1 | 待定 | 未读样本 | — | 0.102.1 | 验收 | ⏳ 待执行 |\n",
+            SEVEN_SEP + "\n| P1 | 待定 | 未读样本 | — | 9.8.7 | 验收 | ⏳ 待执行 |\n",
             1)
         result = _run_bound("check_tier_audit_completeness", plan)
         self.assertIn("未读 1 行", result["reason"])
@@ -996,13 +996,13 @@ class SameVerdictGuardTests(unittest.TestCase):
 
     def _row_shapes(self):
         return [
-            ("| P1 | FIX-9601 | 样本 | — | 0.102.1 | 验收 | ⏳ 待执行 |",
+            ("| P1 | FIX-9601 | 样本 | — | 9.8.7 | 验收 | ⏳ 待执行 |",
              SEVEN_HEADER),
-            ("| **P0** | FIX-9604 | 加粗样本 | — | 0.102.1 | 验收 | ⏳ 待执行 |",
+            ("| **P0** | FIX-9604 | 加粗样本 | — | 9.8.7 | 验收 | ⏳ 待执行 |",
              SEVEN_HEADER),
-            ("| P1 | FIX-9602 | 样本 | — | 0.102.1 | 闭环 | ⏳ 待执行 | 负责人 | 2020-01-01 | 备注 |",
+            ("| P1 | FIX-9602 | 样本 | — | 9.8.7 | 闭环 | ⏳ 待执行 | 负责人 | 2020-01-01 | 备注 |",
              TEN_HEADER),
-            ("| **P2** | FIX-9605 | 加粗样本 | — | 0.102.1 | 闭环 | ⏳ 待执行 | 负责人 | 2020-01-01 | 备注 |",
+            ("| **P2** | FIX-9605 | 加粗样本 | — | 9.8.7 | 闭环 | ⏳ 待执行 | 负责人 | 2020-01-01 | 备注 |",
              TEN_HEADER),
             ("| FIX-9603 | 维护 | 样本 | 目标 | 输入 | 输出 | 负责人 "
              "| Claude | 负责人 | ⏳ 待执行 | P1 | 2019-12-01 | 2020-01-01 "
@@ -1051,7 +1051,7 @@ class SameVerdictGuardTests(unittest.TestCase):
         for declared, expected in (("P3", "P3"), ("P4", "P9")):
             with self.subTest(declared=declared):
                 text = seven_sample(rows=[
-                    f"| {declared} | FIX-9951 | 优先级样本 | — | 0.102.1 | 验收 | ⏳ 待执行 |"])
+                    f"| {declared} | FIX-9951 | 优先级样本 | — | 9.8.7 | 验收 | ⏳ 待执行 |"])
                 cell = tp.read_task_rows(text).rows[0].cell("优先级")
                 self.assertEqual(cell, declared)
                 self.assertEqual(tp._parse_priority(cell), expected)
@@ -1192,8 +1192,8 @@ class HotTableCompletionRegressionTests(unittest.TestCase):
     def test_terminated_hot_row_stays_in_flight(self):
         with tempfile.TemporaryDirectory() as td:
             _write(td, "plan-tracker.md", seven_sample(rows=[
-                "| P1 | FIX-9701 | 样本 | — | 0.102.1 | 验收 | 已终止 |",
-                "| P1 | FIX-9702 | 样本 | — | 0.102.1 | 验收 | ✅ 已完成但测试未完成 |",
+                "| P1 | FIX-9701 | 样本 | — | 9.8.7 | 验收 | 已终止 |",
+                "| P1 | FIX-9702 | 样本 | — | 9.8.7 | 验收 | ✅ 已完成但测试未完成 |",
             ]))
             source = governance_archive_data.GovernanceDataSource(
                 Path(td) / ".governance")

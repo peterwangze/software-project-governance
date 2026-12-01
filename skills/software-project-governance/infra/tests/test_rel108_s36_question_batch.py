@@ -293,7 +293,7 @@ class BatchTests(unittest.TestCase):
             with self.subTest(text=text):
                 q["header"] = text
                 self.refuse("check", sheet=sheet)
-        q["header"] = "在0.102.1使用app-suite"
+        q["header"] = "在9.8.7使用app-suite"
         self.refuse("check", sheet=sheet, allowed_terms=["app"])
         self.ok("check", sheet=sheet, allowed_terms=["app-suite"])
         q.update(gain="能继续本地提交", loss="修改需要新一轮")

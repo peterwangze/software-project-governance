@@ -21,6 +21,11 @@ import workflow_guard_bindings
 import workflow_public_api
 
 
+# The project adoption boundary is historical and independent of the installed version.
+BEFORE_S26 = "0.102.0"
+FIRST_S26 = "0.102.1"
+
+
 class CompletedReviewScopeTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -308,9 +313,9 @@ class ProductEvidenceWindowTests(unittest.TestCase):
         git("init", "-q")
         git("config", "user.name", "Scope fixture")
         git("config", "user.email", "scope@example.invalid")
-        for version, timestamp in (("0.102.0", "2026-11-20T23:00:00-05:00"),
-                                   ("0.102.1", "2026-12-06T00:15:00+09:00"),
-                                   ("0.103.0", "2026-12-14T14:00:00+09:00")):
+        for version, timestamp in ((BEFORE_S26, "2026-11-20T23:00:00-05:00"),
+                                   (FIRST_S26, "2026-12-06T00:15:00+09:00"),
+                                   ("9.8.7", "2026-12-14T14:00:00+09:00")):
             self.plan.write_text("## 项目配置\n- **工作流版本**: " + version + "\n\n" + self.header
                                  + self.task("FIX-5"), encoding="utf-8")
             git("add", "--", ".governance/plan-tracker.md")
@@ -349,7 +354,7 @@ class ProductEvidenceWindowTests(unittest.TestCase):
             return subprocess.run(["git", *args], cwd=self.project, capture_output=True, check=True).stdout
 
         git("-c", "init.defaultRefFormat=files", "init", "-q")
-        self.plan.write_text("## 项目配置\n- **工作流版本**: 0.102.1\n\n" + self.header
+        self.plan.write_text(f"## 项目配置\n- **工作流版本**: {FIRST_S26}\n\n" + self.header
                              + self.task("FIX-5"), encoding="utf-8")
         self.evd.write_text(self.evidence(1, "FIX-5", "2026-11-30"), encoding="utf-8")
         with patch.object(review_domain, "S26_RELEASE_UTC_DATE", self.start):
@@ -424,7 +429,7 @@ class ProductEvidenceWindowTests(unittest.TestCase):
     def test_git_read_failure_is_not_an_absent_adoption_fact(self):
         import subprocess
 
-        self.plan.write_text("## 项目配置\n- **工作流版本**: 0.102.1\n\n## 任务跟踪\n"
+        self.plan.write_text(f"## 项目配置\n- **工作流版本**: {FIRST_S26}\n\n## 任务跟踪\n"
                              + self.header + self.task("FIX-5"), encoding="utf-8")
         self.evd.write_text(self.evidence(1, "FIX-5", "2026-12-01"), encoding="utf-8")
         with patch.object(review_domain, "S26_RELEASE_UTC_DATE", self.start):
@@ -447,7 +452,7 @@ class ProductEvidenceWindowTests(unittest.TestCase):
 
         git = subprocess.run
         git(["git", "init", "-q"], cwd=self.project, check=True, capture_output=True)
-        for version in ("0.102.0", "0.102.1"):
+        for version in (BEFORE_S26, FIRST_S26):
             self.plan.write_text("## 项目配置\n- **工作流版本**: " + version + "\n" + self.header,
                                  encoding="utf-8")
             git(["git", "add", "-f", "--", ".governance/plan-tracker.md"], cwd=self.project,
@@ -712,7 +717,7 @@ class ProductEvidenceWindowTests(unittest.TestCase):
         import subprocess
         import time
 
-        self.plan.write_text("## 项目配置\n- **工作流版本**: 0.102.1\n" + self.header, encoding="utf-8")
+        self.plan.write_text(f"## 项目配置\n- **工作流版本**: {FIRST_S26}\n" + self.header, encoding="utf-8")
         included = self.project / "remote-defaults"
         included.write_text('[remote "origin"]\n    promisor = true\n', encoding="utf-8")
         global_config = self.project / "shared-config"

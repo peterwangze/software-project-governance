@@ -245,7 +245,7 @@ def _cell_has_anchor(cell):
 
 
 def _row(cell, task="FIX-9200"):
-    return ("| **P1** | {0} | fixture | — | 0.102.1 | deliver | {1} |"
+    return ("| **P1** | {0} | fixture | — | 9.8.7 | deliver | {1} |"
             .format(task, cell))
 
 
@@ -544,7 +544,7 @@ class WriterRowShapeTests(_TempTracker):
         self.assertEqual("dev", tru.detect_row_state(candidate))
 
     def test_writer_product_needs_no_anchor(self):
-        row = ("| **P1** | FIX-9330 | fixture | — | 0.102.1 | deliver | "
+        row = ("| **P1** | FIX-9330 | fixture | — | 9.8.7 | deliver | "
                "🔄 进行中〔" + ANCHOR + "〕 |")
         self.write(row)
         result = tru.execute_update(
@@ -583,7 +583,7 @@ class StatusColumnTests(_TempTracker):
         --anchor must write the declared column, leaving the neighbor
         byte-identical.
         """
-        row = "| **P1** | FIX-9400 | x | — | 0.102.1 | 验收 review 通过 |  |"
+        row = "| **P1** | FIX-9400 | x | — | 9.8.7 | 验收 review 通过 |  |"
         self.write(row)
         # The table-context read is the declared (empty) status column — not
         # the neighbour; the bare no-table default is the last non-empty cell
@@ -611,7 +611,7 @@ class StatusColumnTests(_TempTracker):
 
     def test_first_column_id_row_outside_a_task_table_is_not_located(self):
         """(15): the ID-first shape anchors only inside a recognized table."""
-        text = ("# prose\n\n| FIX-9500 | 阶段 | x | — | 0.102.1 | d | "
+        text = ("# prose\n\n| FIX-9500 | 阶段 | x | — | 9.8.7 | d | "
                 "🔄 进行中 |\n")
         with self.assertRaisesRegex(ValueError, "no task row anchored"):
             tru.locate_task_row(text, "FIX-9500")
@@ -634,7 +634,7 @@ class NoTrailingPipeTests(_TempTracker):
         self.assertTrue(trailing)
 
     def test_no_trailing_pipe_row_reads_true_state(self):
-        row = "| **P1** | FIX-9560 | x | — | 0.102.1 | deliver | ✅ 完成"
+        row = "| **P1** | FIX-9560 | x | — | 9.8.7 | deliver | ✅ 完成"
         self.write(row)
         _idx, located, column = tru._locate_row_with_column(
             self.tracker.read_text(encoding="utf-8"), "FIX-9560")
@@ -643,7 +643,7 @@ class NoTrailingPipeTests(_TempTracker):
                          tru.detect_row_state(located, status_column=column))
 
     def test_no_trailing_pipe_anchor_writes_last_cell_and_keeps_no_pipe(self):
-        row = "| **P1** | FIX-9561 | x | — | 0.102.1 | deliver | 待定"
+        row = "| **P1** | FIX-9561 | x | — | 9.8.7 | deliver | 待定"
         self.write(row)
         before_cells = tp.split_row_raw(row)[1]
         result = tru.execute_anchor(
@@ -661,7 +661,7 @@ class NoTrailingPipeTests(_TempTracker):
 
     def test_parse_source_reads_the_last_cell_of_a_no_trailing_pipe_row(self):
         """CR2-03: the parse source itself sees the last cell as the status."""
-        row = "| **P1** | FIX-9562 | x | — | 0.102.1 | deliver | ✅ 完成"
+        row = "| **P1** | FIX-9562 | x | — | 9.8.7 | deliver | ✅ 完成"
         text = "### 最近完成（本会话提交窗口）\n" + row + "\n"
         rows = list(tp._iter_task_table_rows(text))
         self.assertEqual(1, len(rows))
@@ -673,7 +673,7 @@ class NoTrailingPipeTests(_TempTracker):
 
     def test_flip_rejoin_keeps_no_trailing_pipe(self):
         """CR2-03: the flip path's rejoin preserves the no-pipe shape."""
-        row = "| **P1** | FIX-9563 | x | — | 0.102.1 | deliver | 🔄 进行中"
+        row = "| **P1** | FIX-9563 | x | — | 9.8.7 | deliver | 🔄 进行中"
         before = tp.split_row_raw(row)[1]
         candidate = tru.build_candidate_row(
             row, from_state="dev", to_state="review", operation_id=ANCHOR)
@@ -689,7 +689,7 @@ class NoTrailingPipeTests(_TempTracker):
     def test_suffix_refresh_rejoin_keeps_no_trailing_pipe(self):
         """CR2-03: the suffix-alignment path's rejoin preserves the shape."""
         cell = "✅ committed 审查中 (2026-09-25) 〔" + ANCHOR + "〕"
-        row = "| **P1** | FIX-9564 | x | — | 0.102.1 | deliver | " + cell
+        row = "| **P1** | FIX-9564 | x | — | 9.8.7 | deliver | " + cell
         before = tp.split_row_raw(row)[1]
         candidate = tru.refresh_candidate_row(row, operation_id=ANCHOR)
         self.assertFalse(candidate.endswith("|"), candidate)
@@ -711,7 +711,7 @@ class UndeclaredStatusColumnTests(_TempTracker):
 
     def test_headerless_empty_last_cell_refuses_write_with_two_ways_out(self):
         """(19): trailing pipe + empty last cell: read unchanged, write refused."""
-        row = "| **P1** | FIX-9570 | x | — | 0.102.1 | deliver |  |"
+        row = "| **P1** | FIX-9570 | x | — | 9.8.7 | deliver |  |"
         self._bare(row)
         self.assertIsNone(tru.detect_row_state(row))  # last non-empty: deliver
         before = self.tracker.read_bytes()
@@ -736,7 +736,7 @@ class UndeclaredStatusColumnTests(_TempTracker):
     def test_header_without_status_column_refusal_names_the_cause(self):
         """DR23-R3-03: a header without 状态 uses the declarative text."""
         header = "| 优先级 | ID | 事项 | 需求来源 | 版本 | 验收要求 |"
-        row = "| **P1** | FIX-9811 | x | — | 0.102.1 | deliver |  |"
+        row = "| **P1** | FIX-9811 | x | — | 9.8.7 | deliver |  |"
         self.tracker.write_text(
             "\n".join([header, SEPARATOR, row]) + "\n", encoding="utf-8")
         text = self.tracker.read_text(encoding="utf-8")
@@ -757,7 +757,7 @@ class UndeclaredStatusColumnTests(_TempTracker):
 
     def test_headerless_nonempty_last_cell_reads_and_writes_normally(self):
         """(20): a non-empty last cell is locatable and writable."""
-        row = "| **P1** | FIX-9571 | x | — | 0.102.1 | deliver | 🔄 进行中 |"
+        row = "| **P1** | FIX-9571 | x | — | 9.8.7 | deliver | 🔄 进行中 |"
         self._bare(row)
         _idx, located, column = tru._locate_row_with_column(
             self.tracker.read_text(encoding="utf-8"), "FIX-9571")
@@ -773,7 +773,7 @@ class UndeclaredStatusColumnTests(_TempTracker):
                       self.tracker.read_text(encoding="utf-8"))
 
     def test_headerless_unmarked_last_cell_anchors_in_place(self):
-        row = "| **P1** | FIX-9572 | x | — | 0.102.1 | deliver | 待定 |"
+        row = "| **P1** | FIX-9572 | x | — | 9.8.7 | deliver | 待定 |"
         self._bare(row)
         result = tru.execute_anchor(
             target=self.tracker, task_id="FIX-9572", state="dev",
@@ -784,7 +784,7 @@ class UndeclaredStatusColumnTests(_TempTracker):
 
     def test_width_mismatch_refusal_names_its_own_cause(self):
         """CR2-01 (a): 8 cells vs a 7-column header, status at index 6."""
-        row = ("| **P1** | FIX-9573 | x | — | 0.102.1 | deliver | triaged |  |")
+        row = ("| **P1** | FIX-9573 | x | — | 9.8.7 | deliver | triaged |  |")
         self.write(row)
         self.assertEqual("triaged", tru.detect_row_state(row))
         before = self.tracker.read_bytes()
@@ -816,7 +816,7 @@ class UndeclaredStatusColumnTests(_TempTracker):
 
     def test_width_mismatch_refusal_for_an_unmarked_cell(self):
         """CR2-01 (b): the same shape with 「待定」 at the declared index."""
-        row = ("| **P1** | FIX-9574 | x | — | 0.102.1 | deliver | 待定 |  |")
+        row = ("| **P1** | FIX-9574 | x | — | 9.8.7 | deliver | 待定 |  |")
         self.write(row)
         before = self.tracker.read_bytes()
         result = tru.execute_anchor(
@@ -851,7 +851,7 @@ class UndeclaredStatusColumnTests(_TempTracker):
 
     def test_unescaped_middle_pipe_with_true_status_last_cell_still_writes(self):
         """CR2-01 (c): the located cell is the last one — normal write."""
-        row = ("| **P1** | FIX-9575 | x | 说明 | 更多 | 0.102.1 | deliver | "
+        row = ("| **P1** | FIX-9575 | x | 说明 | 更多 | 9.8.7 | deliver | "
                "待定 |")
         self.write(row)
         result = tru.execute_anchor(
@@ -1014,7 +1014,7 @@ class ArchiveAnchorFactsTests(_TempTracker):
             "# 归档索引\n\n## Task 索引\n\n"
             "| Task ID | 状态 | 版本 | 归档文件 |\n"
             "| --- | --- | --- | --- |\n"
-            "| {0} | 已完成 (2026-11-29) | 0.102.1 | archive/tasks/x.md |\n"
+            "| {0} | 已完成 (2026-11-29) | 9.8.7 | archive/tasks/x.md |\n"
             .format(task_id), encoding="utf-8")
 
     def test_no_unit_archive_completed_admits_completed(self):
@@ -1053,7 +1053,7 @@ class ArchiveAnchorFactsTests(_TempTracker):
         self.archive_index("FIX-9539")
         folder = self.gov / "archive/tasks"
         folder.mkdir()
-        archive = folder / "tasks-v0.102.1.md"
+        archive = folder / "tasks-v9.8.7.md"
         archive.write_text("| FIX-9531 | topic | P2 | a | a | a | a | a | a | 已完成 |\n",
                            encoding="utf8")
         self.assertEqual("ok", tru.execute_anchor(**request, expected_revision=rev).code)

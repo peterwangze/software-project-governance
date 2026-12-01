@@ -14850,7 +14850,7 @@ def _task_with_priority(tid, priority="P1", status="已完成"):
     no 优先级 column, so a table built with it is 不适用 under S25; these
     fixtures pair this row with ``_PRIORITY_TASK_COLS``.
     """
-    return (f"| {priority} | {tid} | fixture task | — | 0.102.1 | fixture "
+    return (f"| {priority} | {tid} | fixture task | — | 9.8.7 | fixture "
             f"| {status} |")
 
 

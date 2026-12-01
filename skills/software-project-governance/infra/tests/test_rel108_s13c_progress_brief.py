@@ -1,0 +1,59 @@
+"""REL-108 S13c. Keep progress inquiries informative and completion decisions scoped."""
+
+import unittest
+
+if __package__:
+    from . import test_rel108_s13a_escalation_lists as protocol
+else:  # Ubuntu CI discovers the tests as top-level modules.
+    import test_rel108_s13a_escalation_lists as protocol
+
+
+class ProgressBriefTests(unittest.TestCase):
+    def setUp(self):
+        self.lines = protocol._read(protocol._BEHAVIOR)
+
+    def test_brief_follows_the_unanswered_policy_inside_m5(self):
+        headings = [(title, level) for title, level, _ in protocol._sections(self.lines)]
+        m5, m6 = [next(i for i, (title, level) in enumerate(headings)
+                       if level == 2 and title.startswith(prefix)) for prefix in ("M5.", "M6.")]
+        within = headings[m5 + 1:m6]
+        self.assertIn(("M5.7 进度简报", 3), within)
+        self.assertLess(within.index(("M5.6 无应答处置", 3)), within.index(("M5.7 进度简报", 3)))
+
+    def test_four_paragraphs_distinguish_an_inquiry_from_natural_completion(self):
+        body = protocol._unfenced(protocol._find_section(self.lines, "M5.7 ", 3))
+        paragraphs = [line for line in body if line.startswith("**")]
+        self.assertEqual([line.split("**")[1].split("（")[0] for line in paragraphs],
+                         ["触发", "内容", "与 M7.4 第 6 步的先后", "之后"])
+        trigger, contents, order, after = paragraphs
+        for requirement in ("用户询问进度、全貌或现状", "会话恢复", "任务收口（进入 M7.4 第 6 步时）",
+                            "MUST 先给进度简报", "不含问号、不含选项", "MUST NOT 把进度包装成决策问题"):
+            self.assertIn(requirement, trigger)
+        for requirement in ("loop status", "governance-bootstrap", "①原目标", "②现在能做什么",
+                            "③验收", "已通过、未通过、未验证", "证据在哪", "④边界", "待用户裁决"):
+            self.assertIn(requirement, contents)
+        inquiry, closure = order.split("任务自然收口")
+        for requirement in ("简报在前", "用户主动询问进度时，只给简报", "写进第四行", "不发起 AskUserQuestion"):
+            self.assertIn(requirement, inquiry)
+        for requirement in ("按第 6 步呈现候选并提问", "只有转入另一项未获授权的工作才呈现候选",
+                            "6c 不变", "提问无应答按 M5.6 处置"):
+            self.assertIn(requirement, closure)
+        self.assertIn("状态查询是只读动作", after)
+        self.assertIn("silent-track 模式下不主动输出简报", after)
+        self.assertIn("用户询问时仍按本条答复", after)
+
+    def test_step_six_reuses_the_trigger_before_candidates(self):
+        brief = protocol._find_section(self.lines, "M5.7 ", 3)
+        trigger = protocol._unique_line(brief, "**触发**")
+        completion = protocol._unfenced(protocol._find_section(self.lines, "M7.4 任务完成协议", 3))
+        opening = protocol._unique_line(completion, "6. **回父目标或选择新工作**")
+        analysis = protocol._unique_line(completion, "- **a. 依赖分析")
+        self.assertIn("只有打算从已收口目标转入另一项未获授权的工作时", opening)
+        labels = [line.strip() for line in completion]
+        continuation = completion[labels.index(opening) + 1:labels.index(analysis)]
+        matches = [line for line in continuation if line.strip() == trigger]
+        self.assertEqual(len(matches), 1)
+        for line in continuation[:continuation.index(matches[0]) + 1]:
+            if line.strip():
+                indent = len(line) - len(line.lstrip())
+                self.assertIn(indent, range(len("6. "), len("6. ") + 4))

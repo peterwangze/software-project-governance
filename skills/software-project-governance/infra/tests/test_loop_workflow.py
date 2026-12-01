@@ -1002,7 +1002,7 @@ class NativeWorkflowTest(unittest.TestCase):
     def test_reviewer_role_follows_identity_and_preserves_scope(self):
         self.start("delivery", "middle")
         report = self.root / "test.md"
-        report.write_text("Observed design conforms. **APPROVED**", encoding="utf-8")
+        report.write_text("Observed design conforms.\n\n**审查结论**: **APPROVED**\n", encoding="utf-8")
         def record(reviewer):
             return write_review_record(task_id="delivery", round_n=0, result="APPROVED",
                                        report_path=report.name, reviewer=reviewer, root=self.root, require_loop=True)
@@ -1840,7 +1840,7 @@ class NativeWorkflowTest(unittest.TestCase):
                     loop_workflow.start(root, unit_id="work", tier=tier, gate=gate,
                                         goal="Check observed behavior", acceptance="Review receipt identifies result")
                     report = root / "reported.md"
-                    report.write_text("Observed the user path. **APPROVED**", encoding="utf-8")
+                    report.write_text("Observed the user path.\n\n**审查结论**: **APPROVED**\n", encoding="utf-8")
                     record = write_review_record(task_id="work", round_n=0, result="APPROVED", reviewer=reviewer,
                                                  report_path=report.name, root=root, require_loop=True)
                     self.assertNotIn("error", record)

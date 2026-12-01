@@ -129,41 +129,114 @@ class ReviewEventReadTests(unittest.TestCase):
                     self.assertIn(detail, result["error"])
                 self.assertEqual(before, files(self.gov))
 
+    def _assert_ledger_refusal(self, diagnostic):
+        # These consumers expose an error category in text, not a machine code.
+        self.assertRegex(diagnostic, r"(?i)\bledger\b")
+        self.assertRegex(diagnostic, r"(?i)\b(?:integrity|incomplete)\b")
+
+    def _assert_payload_location(self, diagnostic, bad, kind):
+        # The deliberately blank physical line separates the line from seq.
+        for expected in (str(self.events), f"line {bad['seq'] + 1}", f"seq {bad['seq']}",
+                         bad["event_id"], bad["transaction_id"], kind):
+            self.assertIn(expected, diagnostic)
+
+    def _assert_incomplete_published_attempt(self, writer):
+        with self.assertRaises(ValueError) as failure:
+            verify_attempt(self.root, self.unit, self.unit["gate_history"][-1], 0, ledger=writer)
+        self.assertIn(REVIEW, str(failure.exception))
+        self._assert_ledger_refusal(str(failure.exception))
+
+        issue, = receipt_issues(self.root)
+        self.assertIn(f"{TASK} G6 #0", issue)
+        self.assertIn(REVIEW, issue)
+        self._assert_ledger_refusal(issue)
+
+    def _assert_materials_invalid(self, assert_source):
+        by_ref = loop_materials.lookup(self.root, TASK, ref=REVIEW)
+        self.assertEqual("invalid", by_ref["state"])
+        self.assertEqual("command_refused", by_ref["code"])
+        self.assertFalse(by_ref.get("items"))
+        assert_source(by_ref["cause"])
+
+        checked = loop_materials.lookup(self.root, TASK, check=True)
+        self.assertEqual("invalid", checked["state"])
+        self.assertEqual(1, checked["counts"]["unverifiable"])
+        self.assertEqual(TASK, checked["unit"])
+        assert_source(checked["next"])
+
+    def _assert_fact_and_commit_refused(self):
+        for face, call in (
+            ("facts", lambda: review_facts.derive_review_facts(self.root, TASK, [REVIEW])),
+            ("commit", lambda: commit_review.check(self.root, TASK)),
+        ):
+            with self.subTest(face=face):
+                with self.assertRaises(ValueError) as failure:
+                    call()
+                self._assert_ledger_refusal(str(failure.exception))
+
     def test_review_facts_receipt_and_commit_fail_through_the_integrity_exit(self):
-        for value, _ in BAD:
-            self.damage(value)
-            for face, call in (
-                ("facts", lambda: review_facts.derive_review_facts(self.root, TASK, [REVIEW])),
-                ("receipt", lambda: loops._review_receipt(self.root, self.unit, "G6", REVIEW)),
-                ("commit", lambda: commit_review.check(self.root, TASK)),
-            ):
-                with self.subTest(value=value, face=face):
-                    with self.assertRaisesRegex(ValueError, "review ledger integrity"):
-                        call()
+        for value, kind in BAD:
+            with self.subTest(value=value):
+                bad = self.damage(value)
+                before = files(self.root)
+                self._assert_fact_and_commit_refused()
+                with self.assertRaises(ValueError) as failure:
+                    loops._review_receipt(self.root, self.unit, "G6", REVIEW)
+                self._assert_payload_location(str(failure.exception), bad, kind)
+                self.assertEqual(before, files(self.root))
 
     def test_published_materials_receipts_and_snapshot_cannot_mask_the_bad_row(self):
-        self.damage([])
+        bad = self.damage([])
         _, _, cache = ledger.ledger_paths(self.gov)
         cached = json.loads(cache.read_bytes())
-        cached["last_seq"] = json.loads(self.events.read_bytes().splitlines()[-1])["seq"]
+        last_seq = json.loads(self.events.read_bytes().splitlines()[-1])["seq"]
+        cached["last_seq"] = last_seq
         cache.write_text(json.dumps(cached), encoding="utf-8")
-        before = files(self.gov)
+        before = files(self.root)
+
         seen = ledger.LedgerWriter(self.gov)
-        with self.assertRaisesRegex(ValueError, "review ledger integrity"):
-            verify_attempt(self.root, self.unit, self.unit["gate_history"][-1], 0, ledger=seen)
-        self.assertTrue(any("review ledger integrity" in issue for issue in receipt_issues(self.root)))
-        for options in ({"ref": REVIEW}, {"check": True}):
-            self.assertEqual("invalid", loop_materials.lookup(self.root, TASK, **options)["state"])
+        self._assert_incomplete_published_attempt(seen)
+        self._assert_materials_invalid(lambda diagnostic: self._assert_payload_location(diagnostic, bad, "array"))
         status = ledger.status(self.gov)
         self.assertFalse(status["integrity"]["ok"])
         self.assertTrue(status["integrity"]["hash_chain_ok"])
+        self.assertEqual(last_seq, status["integrity"]["last_seq"])
+        self.assertEqual(last_seq, status["snapshot"]["last_seq"])
         self.assertTrue(status["snapshot"]["stale"])
         with self.assertRaises(ledger.LedgerIntegrityError):
             ledger.build_snapshot(seen.state, seen.events, seen.integrity)
         clean_projection = ledger.fold_state([json.loads(line) for line in self.clean.splitlines()])
         with self.assertRaises(ledger.LedgerIntegrityError):
             ledger.build_snapshot(clean_projection, seen.events, seen.integrity)
-        self.assertEqual(before, files(self.gov))
+        self.assertEqual(before, files(self.root))
+
+    def test_rewritten_event_at_the_same_sequence_refuses_published_readers(self):
+        self.reset()
+        lines = self.clean.splitlines(keepends=True)
+        tail = json.loads(lines[-1])
+        self.assertEqual("review_recorded", tail["kind"])
+        tail["payload"]["report_path"] = "rewritten-report.md"
+        self.assertNotEqual(tail["hash"], ledger._event_hash(tail))
+        self.events.write_bytes(b"".join(lines[:-1]) + json.dumps(tail).encode() + b"\n")
+        before = files(self.root)
+
+        def assert_hash_failure(text):
+            self.assertIn(f"line {len(lines)}", text)
+            self.assertRegex(text, r"(?i)\bhash\b.*\b(?:chain|mismatch|rewritten)\b")
+
+        seen = ledger.LedgerWriter(self.gov)
+        self.assertFalse(seen.integrity["ok"])
+        self.assertFalse(seen.integrity.get("review_payload_issues"))
+        self.assertEqual(tail["seq"] - 1, seen.integrity["last_seq"])
+        assert_hash_failure(" ".join(seen.integrity["problems"]))
+        self._assert_fact_and_commit_refused()
+        with self.assertRaises(ValueError) as failure:
+            loops._review_receipt(self.root, self.unit, "G6", REVIEW)
+        assert_hash_failure(str(failure.exception))
+        self._assert_incomplete_published_attempt(seen)
+        self._assert_materials_invalid(assert_hash_failure)
+        self.assertTrue(ledger.status(self.gov)["snapshot"]["stale"])
+        self.assertEqual(before, files(self.root))
 
     def test_valid_reviews_and_migration_events_keep_their_projection(self):
         self.reset()
@@ -172,7 +245,10 @@ class ReviewEventReadTests(unittest.TestCase):
         self.assertEqual("APPROVED", review_facts.derive_review_facts(self.root, TASK, [REVIEW])["review"]["conclusion"])
         self.assertTrue(commit_review.check(self.root, TASK))
         self.assertEqual([], receipt_issues(self.root))
-        self.assertNotEqual("invalid", loop_materials.lookup(self.root, TASK, ref=REVIEW)["state"])
+        self.assertEqual("found", loop_materials.lookup(self.root, TASK, ref=REVIEW)["state"])
+        self.assertEqual("ok", loop_materials.lookup(self.root, TASK, check=True)["state"])
+        verify_attempt(self.root, self.unit, self.unit["gate_history"][-1], 0,
+                       ledger=ledger.LedgerWriter(self.gov))
         extra = [{"kind": "review_recorded", "actor": "migration", "seq": 8,
                   "payload": {"review_id": "historical", "reviewer": "unknown"}},
                  {"kind": "goal_budget_recorded", "seq": 9, "payload": {"remaining": 3}}]

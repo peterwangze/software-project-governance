@@ -81,7 +81,12 @@ def cmd_loop(args, *, host_root, write_json):
         # the exceptions that never reach this boundary.
         write_json(refused_exc(exc, remedy=COMMAND_REMEDIES["loop"]))
         sys.exit(2)
-    write_json(result, indent=2)
+    if args.action == "budget":
+        from loop_wip_budget import format_budget_json
+
+        sys.stdout.write(format_budget_json(result))
+    else:
+        write_json(result, indent=2)
     if result.get("state") == "invalid" or (args.action in ("verify", "accept") and result["decision"] in ("iterate", "escalate")):
         sys.exit(2)
 

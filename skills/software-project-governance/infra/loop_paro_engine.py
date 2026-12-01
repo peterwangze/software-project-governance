@@ -1103,6 +1103,7 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
             if expected_version == 0 and quota_unit.get("runtime_status") == "active":
                 from checks.flow_unit_runtime_v2 import validate_native_loop_payload
                 from loop_admission import evaluate_wip_budget
+                from loop_wip_budget import budget_for_runtime
                 issues = validate_native_loop_payload(on_disk, runtime_path.name)
                 if issues:
                     return TransitionResult(status=STATUS_ILLEGAL, unit_id=unit_id, to_phase=to_phase,
@@ -1118,7 +1119,8 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
                         return TransitionResult(status=STATUS_ILLEGAL, unit_id=unit_id, to_phase=to_phase,
                                                 from_cas_version=stored_version, reason=str(exc))
                 wip = evaluate_wip_budget(on_disk, _loop_state_of(quota_unit).get("active_loop_tier"),
-                                          actor=actor or "loop_paro_engine", unit_id=unit_id)
+                                          actor=actor or "loop_paro_engine", unit_id=unit_id,
+                                          project_budget=budget_for_runtime(runtime_path))
             if wip is None or wip.admitted:
                 intended = _updated_runtime_bytes(on_disk, new_unit)
                 try:

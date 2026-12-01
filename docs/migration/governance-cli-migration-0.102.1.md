@@ -387,3 +387,18 @@ $LASTEXITCODE
 异常时保留 CLI 的完整 JSON 和现场 `.governance/flow-unit-runtime.json`、`.governance/loop-event-log.jsonl`。先用 `loop status --unit <ID> --json` 复读，再按诊断中的旧 CAS、候选 CAS 与事件 ID 对照原始日志。`state_committed=false` 且核实未提交后可重试；值为 `true` 时沿实际新状态继续，分别核对每个事件的 `confirmed`、`unconfirmed` 或 `inconsistent`；值为 `null` 时先核实提交状态。写入抛错也可能已落盘，同一 ID 内容不同要保留冲突现场。
 
 若状态已推进而相位日志缺失，应在下一次迁移前核对。现有库入口 `loop_paro_engine.recover_state(runtime_file, event_log=日志路径)` 只读返回恢复建议。传入可读日志时，若运行文件中的 CAS 高于该单元最后一条有版本记录，可得到 `phase_recovery` 候选。首次登记中断也要这样核对：运行文件可能已保存 CAS 0，而日志为空，或只有其他单元的记录；此时也可能返回该单元的 CAS 0 恢复候选。读取不会自动追加候选。若该单元的日志版本领先于运行文件，恢复结果会标记冲突。进程在状态提交后、日志或回包落盘前退出时，当前文件无法重建当时的精确占用名单或丢失的 `wip_deny`。保留无法证实的缺口，避免为了补日志再次执行已提交的工作。详见 [ADR-014 §5.4](../architecture/ADR-014-executable-loop-engine-0.68.0.md)。
+
+## 项目级循环预算（FIX-612）
+
+无配置的消费项目继续使用 setup／inner／middle／outer 默认值 `1 / 5 / 2 / 1`，无需迁移运行文件或旧事件。使用本项目的治理 CLI 查看及配置：
+
+```text
+loop budget
+loop budget --set inner=3 --set middle=1 --actor Coordinator --reason "按可用审查人员安排在制品"
+loop status --json
+loop budget --reset inner --actor Coordinator --reason "专项审查完成，恢复默认"
+```
+
+`loop budget` 显示每层的有效预算、来源和已提交的历史。只修改点名的层；相同层不能重复设置或同时设置与重置。正式变更须给出非空操作者和理由，核对已保存的前后覆盖值和生效值可再次执行 `loop budget`。写者和首次占额使用同一把运行文件 CAS 锁。降额保留已取得的占用，直到实际状态释放名额。设为零仍可登记，尚未取名额的本层工作须等待重新分配。
+
+坏值或重复层在读取时按该层默认值显示诊断。未知键不进入四层计量。需要修复时，显式设置或重置对应层；损坏的历史需先恢复原件。项目及单元状态先检查配置与占用是否来自相容的读数；持续变化时重试查询。结束时从各次 `wip_admit` 与 `wip_deny` 的 `effective_budget`、`budget_source` 查当时真实采用值。

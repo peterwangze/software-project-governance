@@ -751,6 +751,13 @@ def add_arguments(parser):
     accept = actions.add_parser("accept", help="Apply the independent product receipt to an ordinary delivery")
     accept.add_argument("--unit", required=True, help="Delivery work unit whose receipt is to be applied")
     read = actions.add_parser("status", help="Resume from current results and evidence")
+    budget = actions.add_parser("budget", help="Read or change this project's WIP budgets and history")
+    budget.add_argument("--set", dest="budget_settings", action="append", default=[],
+                        metavar="TIER=COUNT", help="Set a non-negative budget for one tier; repeat per tier")
+    budget.add_argument("--reset", dest="budget_resets", action="append", default=[],
+                        metavar="TIER", help="Restore one tier to its default; repeat per tier")
+    budget.add_argument("--actor", help="Identified operator making a change")
+    budget.add_argument("--reason", help="Reason for the change; required with --set or --reset")
     materials = actions.add_parser("materials", help="Find material for this unit without opening original content")
     materials.add_argument("--unit", required=True)
     choice = materials.add_mutually_exclusive_group()
@@ -785,6 +792,10 @@ def run(root, args):
 
 
 def _run(root, args):
+    if args.action == "budget":
+        from loop_wip_budget import configure
+        return configure(root, settings=args.budget_settings, resets=args.budget_resets,
+                         actor=args.actor, reason=args.reason)
     if args.action == "materials":
         from loop_materials import lookup
         return lookup(root, args.unit, query=args.query, ref=args.ref, check=args.check, offset=args.offset)
@@ -1298,6 +1309,7 @@ def _apply_receipt(path, unit, result, name, actor, *, acceptance=False):
 def _commit_reopening(path, state, source, candidate, *, actor, evidence, payload=None, reopening=None):
     """Commit under the caller's CAS lock; a composite caller may validate here and supply its receipt mapping."""
     from cli_diagnostics import Refusal
+    from loop_wip_budget import budget_for_runtime
 
     unit_id = source["flow_unit_id"]
     previous = source["loop_state"]["cas_version"]
@@ -1305,7 +1317,8 @@ def _commit_reopening(path, state, source, candidate, *, actor, evidence, payloa
     if callable(reopening):
         # A composite acceptance validates eligibility here and collects its confirmed receipt.
         reopening = reopening(state, source)
-    budget = loop_admission.evaluate_wip_budget(state, tier, unit_id=unit_id, actor=actor)
+    budget = loop_admission.evaluate_wip_budget(state, tier, unit_id=unit_id, actor=actor,
+                                               project_budget=budget_for_runtime(path))
     if budget.event is None:
         raise ValueError(budget.reason)
     sink, log = loop_paro_engine._resolve_event_log_sink(True, None, path)

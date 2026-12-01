@@ -76,17 +76,19 @@ def task_lock_remedy(task_id, registered_tasks):
             f"agent-locks-acquire --task {target} --files <项目相对路径>。")
 
 
-def _project_wip(view, runtime):
+def _project_wip(view, runtime, config, *, coherent):
     """Describe capacity using only the snapshot this status query has already validated."""
     from functools import lru_cache
     from loop_admission import WIP_BUDGET_DEFAULTS, occupied_tier, wip_occupants
 
     @lru_cache(maxsize=None)
     def capacity(tier, parent=None):
-        budget = WIP_BUDGET_DEFAULTS.get(tier)
-        holders = [] if view["state"] == "empty" else None
+        budget = config.limits.get(tier)
+        holders = [] if coherent and view["state"] == "empty" else None
         issue = None
-        if budget is None:
+        if not coherent:
+            issue = "Cannot confirm a consistent WIP budget and occupancy snapshot; retry loop status."
+        elif budget is None:
             issue = "No current tier is recorded for this unit."
         elif runtime is not None:
             try:
@@ -94,12 +96,15 @@ def _project_wip(view, runtime):
             except ValueError as exc:
                 issue = str(exc)
         count = len(holders) if holders is not None else None
-        return {"budget": budget, "occupied": count, "occupants": holders,
+        return {"budget": budget, "effective_budget": budget, "budget_source": config.source(tier),
+                "occupied": count, "occupants": holders,
                 "available": max(0, budget - count) if count is not None else None,
                 **({"reason": issue} if issue else {})}
 
     levels = {tier: capacity(tier) for tier in WIP_BUDGET_DEFAULTS}
     view["summary"]["wip_by_tier"] = levels
+    view["summary"]["wip_coherent"] = coherent
+    view["summary"]["wip_diagnostics"] = config.diagnostics
     if runtime is None:
         return
     for unit, item in zip(runtime["flow_units"], view["units"]):
@@ -130,38 +135,60 @@ def _project_wip(view, runtime):
         item["wip"] = dict(slots, tier=tier, occupies_slot=owns_slot, state=status, reason=reason)
 
 
-def loop_state(root, *, latest_learning_only=False, include_wip=False):
-    """Read and validate one committed snapshot for every unit in this project."""
+def _read_loop_runtime(path):
+    """Return native runtime and its own validity, independently of budget settings."""
     from checks.flow_unit_runtime_v2 import missing_runtime_issue, validate_native_loop_payload
 
-    def result(report, runtime=None):
-        if include_wip:
-            _project_wip(report, runtime)
-        return report
-
-    root = Path(root)
-    path = root / ".governance" / "flow-unit-runtime.json"
-    summary = {"total_units": 0, "active_loops": 0,
-               "by_tier": dict.fromkeys(("setup", "inner", "middle", "outer"), 0)}
-    view = {"state": "empty", "runtime_found": False, "no_global_stage": True,
-            "units": [], "summary": summary}
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         if issue := missing_runtime_issue(path):
-            return result(dict(view, state="invalid", message=issue, issues=[issue]))
-        view["message"] = "No work units recorded. Start a unit with loop start."
-        return result(view)
+            return None, {"state": "invalid", "runtime_found": False, "message": issue, "issues": [issue]}
+        return None, {"state": "empty", "runtime_found": False,
+                      "message": "No work units recorded. Start a unit with loop start."}
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
-        return result(dict(view, state="invalid", runtime_found=True, message=f"Cannot read {path.name}: {exc}"))
+        return None, {"state": "invalid", "runtime_found": True, "message": f"Cannot read {path.name}: {exc}"}
 
-    view["runtime_found"] = True
     try:
         issues = validate_native_loop_payload(state, display=path.name)
     except (TypeError, ValueError, KeyError, RecursionError) as exc:
         issues = [f"Invalid loop runtime: {exc}"]
     if issues:
-        return result(dict(view, state="invalid", message=issues[0], issues=issues))
+        return None, {"state": "invalid", "runtime_found": True, "message": issues[0], "issues": issues}
+    return state, {"state": "empty", "runtime_found": True}
+
+
+def _loop_wip_sample(root, path):
+    from loop_wip_budget import read_budget
+
+    for _ in range(3):
+        first = read_budget(root)
+        runtime, flags = _read_loop_runtime(path)
+        last = read_budget(root)
+        if first.identity is not None and first.identity == last.identity:
+            return runtime, flags, last, True
+    return runtime, flags, last, False
+
+
+def loop_state(root, *, latest_learning_only=False, include_wip=False):
+    """Read and validate one committed snapshot for every unit in this project."""
+    root = Path(root)
+    path = root / ".governance" / "flow-unit-runtime.json"
+    if include_wip:
+        state, flags, config, coherent = _loop_wip_sample(root, path)
+    else:
+        state, flags = _read_loop_runtime(path)
+    summary = {"total_units": 0, "active_loops": 0,
+               "by_tier": dict.fromkeys(("setup", "inner", "middle", "outer"), 0)}
+    view = {"no_global_stage": True, "units": [], "summary": summary, **flags}
+
+    def result(report, runtime=None):
+        if include_wip:
+            _project_wip(report, runtime, config, coherent=coherent)
+        return report
+
+    if state is None:
+        return result(view)
 
     units = state["flow_units"]
     registered_tasks = registered_lock_tasks(root)

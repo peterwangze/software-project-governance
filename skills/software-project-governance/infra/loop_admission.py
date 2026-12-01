@@ -105,6 +105,7 @@ class WIPResult:
     budget: int = 0
     event: dict = None
     occupants: list = field(default_factory=list)
+    budget_source: str = "default"
 
 
 @dataclass
@@ -223,19 +224,23 @@ def check_wip_budget(tier, *, runtime_file, budgets=None, actor="admission",
         Both have an unknown count and no audit event. Unknown tiers have
         budget zero and are always denied.
     """
-    budget = _budget_limit(budgets, tier)
     runtime_path = Path(runtime_file) if runtime_file is not None else None
+    project_budget = None
+    if not isinstance(budgets, dict) and runtime_path is not None:
+        from loop_wip_budget import budget_for_runtime
+        project_budget = budget_for_runtime(runtime_path)
+    budget, source = _budget_limit(budgets, tier, project_budget)
     payload = _load_runtime(runtime_path)
 
     if payload is _UNREADABLE:
         return WIPResult(
             admitted=isinstance(tier, str) and tier in WIP_BUDGET_DEFAULTS,
             reason="runtime file missing/corrupt; WIP occupancy unknown",
-            tier=tier, budget=budget,
+            tier=tier, budget=budget, budget_source=source,
         )
     result = evaluate_wip_budget(payload, tier, budgets=budgets, actor=actor,
                                  unit_id=unit_id, enclosing_unit=enclosing_unit, count_self=count_self,
-                                 display=str(runtime_path))
+                                 display=str(runtime_path), project_budget=project_budget)
     if log_path is not None and result.event is not None:
         loop_event_log.append_event(result.event, log_path=log_path)
     return result
@@ -302,36 +307,42 @@ def wip_occupants(payload, tier, *, unit_id=None, count_self=False, enclosing_un
     return sorted(occupants - ancestors)
 
 
-def _budget_limit(budgets, tier):
-    if not isinstance(tier, str) or tier not in WIP_BUDGET_DEFAULTS:
-        return 0
-    limits = budgets if isinstance(budgets, dict) else WIP_BUDGET_DEFAULTS
-    return limits.get(tier, 0)
+def _budget_limit(budgets, tier, project_budget):
+    known = isinstance(tier, str) and tier in WIP_BUDGET_DEFAULTS
+    if isinstance(budgets, dict):
+        return (budgets.get(tier, 0) if known else 0), "explicit"
+    if not known:
+        return 0, "default"
+    if project_budget is not None:
+        return project_budget.limits[tier], project_budget.source(tier)
+    return WIP_BUDGET_DEFAULTS[tier], "default"
 
 
 def evaluate_wip_budget(payload, tier, *, budgets=None, actor="admission", unit_id=None,
-                        count_self=False, enclosing_unit=None, display="flow-unit-runtime.json"):
+                        count_self=False, enclosing_unit=None, display="flow-unit-runtime.json",
+                        project_budget=None):
     """Decide using the caller's snapshot. The caller owns the commit and audit write."""
-    budget = _budget_limit(budgets, tier)
+    budget, source = _budget_limit(budgets, tier, project_budget)
     try:
         occupants = wip_occupants(payload, tier, unit_id=unit_id, count_self=count_self, enclosing_unit=enclosing_unit)
     except ValueError as exc:
         return WIPResult(admitted=False, reason=f"{display}: WIP occupancy unknown: {exc}",
-                         tier=tier, budget=budget)
+                         tier=tier, budget=budget, budget_source=source)
     count = len(occupants)
     allowed = count < budget
-    facts = {"tier": tier, "budget": budget, "occupants": occupants}
+    facts = {"tier": tier, "budget": budget, "occupants": occupants,
+             "effective_budget": budget, "budget_source": source}
     if allowed:
         facts["active_count_after"] = count + 1
         reason = f"tier {tier!r} active={count} < budget={budget}; admit"
     else:
         facts["active_count"] = count
-        reason = f"tier {tier!r} active={count} >= budget={budget}; deny; occupants={occupants}"
+        reason = f"tier {tier!r} active={count} >= budget={budget}; deny; occupants={occupants}; budget_source={source}"
     ev = loop_event_log.build_event(unit_id or "(unspecified)", "wip_admit" if allowed else "wip_deny",
                                     cas_version=None, from_version=None, actor=actor, tier=tier, payload=facts,
                                     reason="WIP under budget" if allowed else "WIP over budget")
     return WIPResult(admitted=allowed, reason=reason, tier=tier, active_count=count,
-                     budget=budget, occupants=occupants, event=ev)
+                     budget=budget, occupants=occupants, event=ev, budget_source=source)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

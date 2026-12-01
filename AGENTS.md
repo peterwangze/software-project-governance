@@ -12,7 +12,7 @@
 
 ### SELF-CHECK
 
-核对本轮对象、证据和可执行动作。待用户的关键决策使用 AskUserQuestion。`GOVERNANCE_LEGACY_BEHAVIOR=1` 仅调整性能。always-on 显示本次目标、工作单元、循环层、轮次及尚需的验收或裁决；on-demand 按用户请求展开；silent-track 仅在阻塞、权限边界或风险到期时打断。
+核对本轮对象、证据和可执行动作。待用户的关键决策使用 AskUserQuestion。既有事务全部收尾或被阻断时按行为协议 M5.8 做下一步导航。`GOVERNANCE_LEGACY_BEHAVIOR=1` 仅调整性能。always-on 显示本次目标、工作单元、循环层、轮次及尚需的验收或裁决；on-demand 按用户请求展开；silent-track 仅在阻塞、权限边界或风险到期时打断。
 
 ### 治理状态快速入口
 

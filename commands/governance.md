@@ -93,7 +93,7 @@
 
 恢复或查看本身只读；健康检查延期标为待检查。各宿主共用 `core/lifecycle.md` 的运行命令。
 
-对照单元的 `intent` 和 `acceptance` 选择能验证用户结果的下一步。试用改变方案时记录 `loop learn --kind decision` 并复验原条件。交付后向用户说明实测结果，也可从 `opportunity` 给出有反馈依据的下一项试验及通过条件。跨会话按单元 ID 查阅完整记录。[运行示例](../skills/software-project-governance/core/lifecycle.md)
+对照单元的 `intent` 和 `acceptance` 选择能验证用户结果的下一步。试用改变方案时记录 `loop learn --kind decision` 并复验原条件。交付后向用户说明实测结果，也可从 `opportunity` 给出有反馈依据的下一项试验及通过条件。既有事务全部收尾或被阻断的静止点做下一步导航：推进与演进两类候选，加本 session 继续或先收工换 session 的建议。导航快照用 `next-nav --record` 写；命令不可用时手工追加一条证据行，描述以「下一步导航快照（手工）」开头。跨会话按单元 ID 查阅完整记录。[运行示例](../skills/software-project-governance/core/lifecycle.md)
 
 ## 现有命令路由（按需 Read）
 

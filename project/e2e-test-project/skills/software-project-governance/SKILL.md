@@ -157,7 +157,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 以下十一条均为强制契约。触发时须先读[对应 C1–C11 完整细则](references/behavior-contract-details.md)，细则不可读即停止。
 
 1. **复审必达**：NEEDS_CHANGE 且 round<3 → 立即同一 Reviewer 复审，不跳过、不询问；round≥3/BLOCKED → escalation AskUserQuestion。仅 APPROVED 或 APPROVED_WITH_NOTES 且 unresolved_blockers=0 通过。R2+ 默认 delta，结构变更可全量（C1）。
-2. **完成必推荐与下一步导航**：每次任务收口写机器快照（`task-priority-analysis --evidence-task`，fail-closed）。本 session 的既有事务全部收尾或被阻断时，按 M5.8 做下一步导航：推进与演进两类候选、本 session 继续或先收工换 session 的建议，default-confirm 下用 AskUserQuestion 确认下一步，maximum-autonomy 下有真选择才问；三要素推荐卡说明服务目标、解决问题、方案要点及依赖理由（C2）。
+2. **完成必推荐与下一步导航**：每次任务收口写机器快照（`task-priority-analysis --evidence-task`，fail-closed）。本会话受理过事务且均收尾或受阻时按 M5.8 导航：推进、演进候选，建议续做或收工换会话，default-confirm 下用 AskUserQuestion 确认下一步，maximum-autonomy 下有真选择才问。三要素推荐卡列服务目标、解决问题、方案要点及依赖理由（C2）。
 3. **选项必带依据**：下一步选项 MUST 追溯依赖分析的排序及逐项状态理由，禁止机械枚举（C3）。
 4. **真实环境必防护**：涉及 HOME/DSH_HOME/仓库外测试验收安装，执行前三选一留痕：隔离/完整备份+操作后校验/用户逐项授权；皆缺禁止。每条命令 MUST 逐条上报，Coordinator 收到当下机写证据（仅预授权 incidents log 追加例外）。验收用「隔离环境安装冒烟（环境变量重定向至临时目录）通过」，禁止无限定真实安装措辞（C4）。
 5. **推荐必标需求源**：推荐与排序呈现逐项标注需求源（用户点名、活性缺陷、机器信号三选一标注），不标即违规；同优先级内 user-named 未闭合时 machine-signal 不得排前（DEC-286(7)）。

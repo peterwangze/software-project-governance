@@ -63,50 +63,34 @@
           155,
           169
         ],
-        "content_sha256": "4711b06641e265040a76f1842efade8d00f1eca4a2ae2567fb76352db284fa12",
-        "file_sha256": "3576238841f89bd1f31a664380e34f7335cb436a5b2536ffd2be372ff42116e8",
-        "source_blob": "e2d6eb81e0ce7e761821e6b05b676232dea1c7d6"
+        "content_sha256": "21e2e9f1588c38f8e3bdd719116f2aa6d58d4093dde37f5aec302479e6098448",
+        "file_sha256": "7d0e8e81da1f0126ba2ee8ed185f2fd3f656bebd483ed986f009e5b344dc8e76",
+        "source_blob": "b4ef186553b34a1792c6d253d12eadda6aa5806d"
       }
     ],
     "rebaseline": {
       "last": {
         "at": "2026-12-01",
-        "task": "DOC-014",
-        "authorization": "DEC-437（J-3 按模式分，静止点确认与 M5.6 第 5 条重问两项例外）；DEC-438（J-4 需求 REQ-108、S30 范围）。补遗 04 R4 套用件 §6、§7。",
-        "scope": "M7.4 step 4.6 最小契约投影的一句与主 SKILL 关键行为契约 C2",
+        "task": "FIX-627",
+        "authorization": "DEC-327 与 DEC-328 保留 4096 B 上限。DEC-437 与 DEC-438 保留 DOC-014 导航裁决。DEC-519、TRIAGE-FIX-627 授权本次文字压缩。",
+        "scope": "仅主 SKILL 关键行为契约 C2 的投影文字压缩与同字节镜像",
         "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
         "prior": [
-          {
-            "path": "skills/software-project-governance/references/behavior-protocol.md",
-            "section": "M7.4 step 4.6 Review 闭环状态机（MANDATORY）——含转移表 + 强制条款 C1~C8（C8 含 FEAT-091 --scope/--delta-base 记录）+ FIX-253/REQ-112 最小契约投影 + FIX-224 确定性触发器 T1~T4（T1 含 FEAT-091 R2 复审注入面 delta 语义）",
-            "markers": {
-              "start": "4.6 **Review 闭环状态机（MANDATORY）** ——",
-              "end": "     不得自行\"拍板通过\"。"
-            },
-            "line_span": [
-              502,
-              561
-            ],
-            "content_sha256": "255215a458a7c05adb0bf8452296614070c12b75e8b0984f87606af2c11ed580",
-            "file_sha256": "d8276c7da74e2580c4aa124346040b0f698ebed060c2e87b4cc08a19294e3c97",
-            "source_blob": "42519824975035bc70e125447057e177992b7f6c"
-          },
           {
             "path": "skills/software-project-governance/SKILL.md",
             "section": "关键行为契约完整注入节（C1–C11）——含完整细则必读与不可读停止边界；FIX-450 已审正文迁移",
             "heading": "### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）",
             "line_span": [
-              149,
-              163
+              155,
+              169
             ],
-            "content_sha256": "c1a21390a21981d2189d54fd6cc9e4e461a85c8ea648497106ce076cf168b411",
-            "file_sha256": "9b7ef5554ef794357e9920c3f8160e50bff4dc73502b4e9c6b04370625ab8219",
-            "source_blob": "72f9c842ead65bd306115fe8df7b0983bfce0295"
+            "content_sha256": "4711b06641e265040a76f1842efade8d00f1eca4a2ae2567fb76352db284fa12",
+            "file_sha256": "3576238841f89bd1f31a664380e34f7335cb436a5b2536ffd2be372ff42116e8",
+            "source_blob": "e2d6eb81e0ce7e761821e6b05b676232dea1c7d6"
           }
         ],
         "source_blobs": {
-          "skills/software-project-governance/references/behavior-protocol.md": "094cf81a1882c442c98d5b5cc59d63c41094ccc3",
-          "skills/software-project-governance/SKILL.md": "e2d6eb81e0ce7e761821e6b05b676232dea1c7d6"
+          "skills/software-project-governance/SKILL.md": "b4ef186553b34a1792c6d253d12eadda6aa5806d"
         }
       },
       "history": [
@@ -282,6 +266,46 @@
           ],
           "source_blobs": {
             "skills/software-project-governance/references/behavior-protocol.md": "42519824975035bc70e125447057e177992b7f6c"
+          }
+        },
+        {
+          "at": "2026-12-01",
+          "task": "DOC-014",
+          "authorization": "DEC-437（J-3 按模式分，静止点确认与 M5.6 第 5 条重问两项例外）；DEC-438（J-4 需求 REQ-108、S30 范围）。补遗 04 R4 套用件 §6、§7。",
+          "scope": "M7.4 step 4.6 最小契约投影的一句与主 SKILL 关键行为契约 C2",
+          "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
+          "prior": [
+            {
+              "path": "skills/software-project-governance/references/behavior-protocol.md",
+              "section": "M7.4 step 4.6 Review 闭环状态机（MANDATORY）——含转移表 + 强制条款 C1~C8（C8 含 FEAT-091 --scope/--delta-base 记录）+ FIX-253/REQ-112 最小契约投影 + FIX-224 确定性触发器 T1~T4（T1 含 FEAT-091 R2 复审注入面 delta 语义）",
+              "markers": {
+                "start": "4.6 **Review 闭环状态机（MANDATORY）** ——",
+                "end": "     不得自行\"拍板通过\"。"
+              },
+              "line_span": [
+                502,
+                561
+              ],
+              "content_sha256": "255215a458a7c05adb0bf8452296614070c12b75e8b0984f87606af2c11ed580",
+              "file_sha256": "d8276c7da74e2580c4aa124346040b0f698ebed060c2e87b4cc08a19294e3c97",
+              "source_blob": "42519824975035bc70e125447057e177992b7f6c"
+            },
+            {
+              "path": "skills/software-project-governance/SKILL.md",
+              "section": "关键行为契约完整注入节（C1–C11）——含完整细则必读与不可读停止边界；FIX-450 已审正文迁移",
+              "heading": "### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）",
+              "line_span": [
+                149,
+                163
+              ],
+              "content_sha256": "c1a21390a21981d2189d54fd6cc9e4e461a85c8ea648497106ce076cf168b411",
+              "file_sha256": "9b7ef5554ef794357e9920c3f8160e50bff4dc73502b4e9c6b04370625ab8219",
+              "source_blob": "72f9c842ead65bd306115fe8df7b0983bfce0295"
+            }
+          ],
+          "source_blobs": {
+            "skills/software-project-governance/references/behavior-protocol.md": "094cf81a1882c442c98d5b5cc59d63c41094ccc3",
+            "skills/software-project-governance/SKILL.md": "e2d6eb81e0ce7e761821e6b05b676232dea1c7d6"
           }
         }
       ]

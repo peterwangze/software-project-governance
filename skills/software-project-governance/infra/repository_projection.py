@@ -75,6 +75,7 @@ INJECTION_CONTRACT_ANCHORS = {
         "服务目标：", "解决问题：", "方案要点：",
     ],
     "adapters/dsh/AGENTS.md.template": ["关键行为契约"],
+    "commands/governance-init.md": ["下一步导航"],
 }
 
 
@@ -176,6 +177,65 @@ def _target_fixture_file_is_checkable(rel_path, target_tracked):
     return rel_path.replace("\\", "/") in target_tracked
 
 
+def _entry_regeneration_hints(root, rendered, anchors):
+    from sync_entry_projection import (
+        FULL_PROFILE_KEYS, SECONDARY_OF, bootstrap_boundary_titles, bootstrap_section_span,
+        has_full_bootstrap, is_thin_pointer_section,
+    )
+
+    headings = bootstrap_boundary_titles(*rendered.values())
+    full_templates = tuple(rendered[profile] for profile in FULL_PROFILE_KEYS)
+    hints = []
+    for name in SECONDARY_OF:
+        path = root / name
+        if not path.is_file():
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            continue  # Sync owns unreadable or unrecognized workspace entries.
+        span = bootstrap_section_span(text, headings)
+        if span is None:
+            continue
+        section = text[span[0]:span[1]]
+        if is_thin_pointer_section(section):
+            templates = (rendered["secondary-thin"],)
+        elif has_full_bootstrap(section):
+            # The managed section alone does not identify the selected profile.
+            templates = full_templates
+        else:
+            continue
+        for anchor in anchors:
+            if anchor not in section and all(anchor in template for template in templates):
+                hints.append(f"{name}: generated entry missing {anchor}; "
+                             "verify sync for the selected profile and primary entry, then regenerate with "
+                             "sync_entry_projection.py --profile <profile> --primary <primary> --write")
+    return hints
+
+
+def _rendered_entry_contract(root, relative, anchors, staged_registry):
+    from sync_entry_projection import (
+        PRIMARY_DEFAULT, CanonicalSourceError, load_canonical_templates, render_thin_pointer,
+    )
+
+    try:
+        rendered = load_canonical_templates(root)
+    except (CanonicalSourceError, OSError, UnicodeError) as exc:
+        return [f"{relative}: cannot render injection templates: {exc}"], {}, [], 0
+    rendered["secondary-thin"] = render_thin_pointer(rendered["secondary-thin"], PRIMARY_DEFAULT)
+    issues = [
+        f"{relative} [{profile}]: rendered anchor missing: {anchor}"
+        for profile, section in sorted(rendered.items()) for anchor in anchors if anchor not in section
+    ]
+    staged = {}
+    for stage, paths in sorted(staged_registry.items()):
+        indicators = {anchor for names in paths.values() for anchor in names}
+        staged[stage] = {profile: any(anchor in section for anchor in indicators)
+                         for profile, section in sorted(rendered.items())}
+    hints = _entry_regeneration_hints(root, rendered, anchors)
+    return issues, staged, hints, len(rendered)
+
+
 def check_injection_contract(root=None, *, package_root=None, injection_contract_anchors=INJECTION_CONTRACT_ANCHORS,
                              injection_contract_staged_anchors=INJECTION_CONTRACT_STAGED_ANCHORS,
                              version_line_anchor=VERSION_LINE_ANCHOR, extract_skill_version=extract_skill_version):
@@ -194,9 +254,14 @@ def check_injection_contract(root=None, *, package_root=None, injection_contract
     (FIX-250 precedent). Unresolvable authority → explicit FAIL (fail-closed:
     useless to report a missing keyword when the version source is broken).
     """
+    from sync_entry_projection import CANONICAL_SOURCE
+
     root = Path(root) if root is not None else (package_root or _package_root())
     issues = []
     files_checked = 0
+    anchors_checked = sum(len(v) for v in injection_contract_anchors.values())
+    entry_staged = {}
+    entry_hints = []
     authority = extract_skill_version(
         root / "skills/software-project-governance/SKILL.md")
     for relative, anchors in sorted(injection_contract_anchors.items()):
@@ -205,6 +270,12 @@ def check_injection_contract(root=None, *, package_root=None, injection_contract
             issues.append(f"{relative}: injection-surface file missing")
             continue
         files_checked += 1
+        if relative == CANONICAL_SOURCE.as_posix():
+            missing, entry_staged, entry_hints, profiles = _rendered_entry_contract(
+                root, relative, anchors, injection_contract_staged_anchors)
+            issues.extend(missing)
+            anchors_checked += max(0, profiles - 1) * len(anchors)
+            continue
         text = path.read_text(encoding="utf-8")
         for anchor in anchors:
             if anchor == version_line_anchor:
@@ -259,9 +330,11 @@ def check_injection_contract(root=None, *, package_root=None, injection_contract
     return {
         "issues": issues,
         "files_checked": files_checked,
-        "anchors_checked": sum(len(v) for v in injection_contract_anchors.values()),
+        "anchors_checked": anchors_checked,
         "staged": staged,
         "staged_summary": staged_summary,
+        "rendered_entry_staged": entry_staged,
+        "entry_regeneration_hints": entry_hints,
     }
 
 
@@ -344,6 +417,12 @@ def cmd_check_injection_contract(args, *, check_injection_contract):
     print("\n=== Injection Contract Check (FIX-253/REQ-112) ===")
     print(f"  Files checked: {result['files_checked']}; anchors: {result['anchors_checked']}"
           + (f"; {result['staged_summary']}" if result["staged_summary"] else ""))
+    for stage, profiles in result.get("rendered_entry_staged", {}).items():
+        states = ", ".join(f"{profile}={'active' if active else 'inactive'}"
+                           for profile, active in profiles.items())
+        print(f"  Rendered entries ({stage}): {states}")
+    for hint in result.get("entry_regeneration_hints", ()):
+        print(f"  Projection hint: {hint}")
     if result["issues"]:
         print(f"\n  Result: FAILED — {len(result['issues'])} issue(s)")
         for issue in result["issues"][:20]:

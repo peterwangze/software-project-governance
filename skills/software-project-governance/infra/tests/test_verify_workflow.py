@@ -19176,11 +19176,18 @@ class InjectionContractStagedAnchorTests(unittest.TestCase):
             shutil.copyfile(vw.ROOT / relative, target)
 
     def test_registry_covers_all_four_surfaces_with_persona_extra_anchor(self):
-        """The staged registry mirrors the base four surfaces and carries
-        the two ADR-021 clause keywords on each; the persona face alone
-        adds 用户点名 (ADR-021 §2.1 file table: persona 另加「用户点名」)."""
+        """The original four B1a surfaces remain in the full registry.
+        Each carries the two ADR-021 anchors; only the persona adds 用户点名.
+        """
         staged = vw.INJECTION_CONTRACT_STAGED_ANCHORS[self.STAGE]
-        self.assertEqual(set(staged), set(vw.INJECTION_CONTRACT_ANCHORS))
+        original_surfaces = {
+            "agent-presets/governance/persona.md.template",
+            "skills/software-project-governance/SKILL.md",
+            "skills/software-project-governance/references/behavior-protocol.md",
+            "adapters/dsh/AGENTS.md.template",
+        }
+        self.assertEqual(set(staged), original_surfaces)
+        self.assertLessEqual(original_surfaces, set(vw.INJECTION_CONTRACT_ANCHORS))
         persona = "agent-presets/governance/persona.md.template"
         for path, anchors in staged.items():
             self.assertIn("推荐必标需求源", anchors, path)

@@ -27,7 +27,6 @@ import json
 import subprocess
 import sys
 import tempfile
-import unittest
 import unittest.mock
 from contextlib import redirect_stdout
 from datetime import date

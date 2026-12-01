@@ -17,6 +17,7 @@ if str(INFRA) not in sys.path:
 
 import governance_store as gs
 import ledger_identifiers as identifiers
+from resolve_entry import read_active_version
 from tests.test_governance_store import BASIS, DESCRIPTION, _call_evidence, _make_governance_dir, _payload
 from tests.test_decision_migration import MigrationWorld
 
@@ -734,7 +735,7 @@ class HotWriterAdmissionTests(unittest.TestCase):
 
     def test_start_checks_the_contract_values_the_writer_decoded(self):
         path = self.gov / "delivery-contract.json"
-        base = {"schema_version": 1, "goal_id": "delivery", "release_version": "0.102.1",
+        base = {"schema_version": 1, "goal_id": "delivery", "release_version": read_active_version(),
                 "artifact": "pkg.zip", "entrypoint": "pkg.exe", "producer": "build",
                 "verifier": "independent", "criteria": {"proof": "实证" + ALLOWED},
                 "authority": "授权者" + ALLOWED}
@@ -825,7 +826,7 @@ class HotWriterAdmissionTests(unittest.TestCase):
         plan.write_text("# Plan\n\n## 任务追踪\n\n"
                         "| 优先级 | ID | 事项 | 需求来源 | 目标版本 | 验收要求 | 状态 |\n"
                         "|---|---|---|---|---|---|---|\n"
-                        "| P1 | FIX-601 | work | source | 0.102.1 | proof | triaged |\n",
+                        f"| P1 | FIX-601 | work | source | {read_active_version()} | proof | triaged |\n",
                         encoding="utf-8")
         args = ("task-row-update", "--task", "FIX-601", "--from", "triaged", "--to", "dev", "--json")
         response = self.refused((*args, "--reason", "reason\u202e"), "--reason", rc=3)

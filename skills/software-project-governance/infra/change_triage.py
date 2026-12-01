@@ -148,7 +148,6 @@ DEFAULT_LOCK_TTL_SECONDS = 14400  # 4h — matches the live M7.6a practice
 
 _TASK_ID_RE = re.compile(r"^[A-Z]+-\d+$")
 _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
-_ID_TOKEN_RE = re.compile(r"(?<![-A-Z])([A-Z]+)-(\d+)\b")
 
 # Task-family prefixes — REL-108 CR0-10: this mirror now serves the MIRROR
 # GUARD only (tests/test_rel108_s8_identity.py pins it equal to
@@ -240,25 +239,25 @@ def classify_dep_refs(raw, known_task_ids=frozenset(), live_task_ids=None, *, un
     items = [str(item) for item in raw] if isinstance(raw, (list, tuple)) else str(raw or "")
     deps, exact_units, unregistered, cross_entity, entry_hints = [], [], [], [], []
     for entry in split_cli_items(items):
+        tokens = list(task_priority.iter_reference_tokens(entry, simple_only=True))
+        whole_entry = bool(tokens and tokens[0][0] == entry)
         exact = entry in known_units
         if exact:
             exact_units.append(entry)
             deps.append(entry)
             # A numbered unit still carries its established prefix hint.
-            token = _ID_TOKEN_RE.fullmatch(entry)
-            tokens = (token,) if token else ()
-        else:
-            tokens = list(_ID_TOKEN_RE.finditer(entry))
-            if not tokens or tokens[0].group() != entry:
-                entry_hints.append({
-                    "entry": entry,
-                    "matched_ids": list(dict.fromkeys(token.group() for token in tokens)),
-                    "detail": ("只按取出的编号处理，其余部分未读取。"
-                               if tokens else "未匹配现有流程单元或编号，未登记为依赖。"),
-                })
+            if not whole_entry:
+                tokens.clear()
+        elif not whole_entry:
+            entry_hints.append({
+                "entry": entry,
+                "matched_ids": list(dict.fromkeys(token[0] for token in tokens)),
+                "detail": ("只按取出的编号处理，其余部分未读取。"
+                           if tokens else "未匹配现有流程单元或编号，未登记为依赖。"),
+            })
         for token in tokens:
-            prefix, number = token.groups()
-            task_id = f"{prefix}-{number}"
+            task_id = token[0]
+            prefix = token["prefix"]
             if task_priority.is_task_reference(task_id, known_task_ids):
                 deps.append(task_id)
                 if (task_id in live

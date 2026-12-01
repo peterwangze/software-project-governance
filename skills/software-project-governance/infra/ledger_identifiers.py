@@ -2,13 +2,123 @@
 import re
 
 
+def _ledger_table_lines(text):
+    """Yield top-level table lines and boundaries outside Markdown code examples."""
+    fence = ""
+    for line in text.split("\n"):
+        # Four columns of indentation also make a fence marker literal code.
+        if line.startswith("    ") or line.lstrip(" ").startswith("\t"):
+            yield ""
+            continue
+        line = line.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = ""
+            continue
+        opening = re.match(r"^(`{3,}|~{3,})", line)
+        if opening:
+            fence = opening[1]
+        yield line if line.startswith("|") else ""
+
+
+def _registered_requirements(data_source):
+    from governance_readers import markdown_table_cells
+    from task_priority import iter_reference_tokens
+
+    path = data_source.sample_path
+    if not path.is_file() or data_source.task_table_parse_error:
+        return set()
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        data_source.task_table_parse_error = f"{type(exc).__name__}: {exc}"
+        return set()
+
+    requirements = set()
+    in_registry = False
+    lines = list(_ledger_table_lines(content))
+    for index, line in enumerate(lines):
+        if not line:
+            in_registry = False
+            continue
+        if not in_registry and "需求ID" not in line:
+            continue
+        cells = markdown_table_cells(line)
+        if not cells:
+            continue
+        first = cells[0].strip(" *`")
+        has_separator = (index + 1 < len(lines)
+                         and re.fullmatch(r"\|(?:\s*:?-+:?\s*\|)+\s*", lines[index + 1]))
+        if has_separator:
+            in_registry = first == "需求ID"
+        elif in_registry:
+            token = next(iter_reference_tokens(first), None)
+            if token is not None and token[0] == first:
+                requirements.add(first)
+    return requirements
+
+
+def _evidence_reference_tokens(cell, scan):
+    from governance_archive_data import expand_task_ids
+
+    for field in cell.split(","):
+        field = field.strip()
+        if re.fullmatch(r"[A-Z]+-\d+\s*~\s*\d+", field):
+            for expanded in expand_task_ids(field):
+                yield from scan(expanded)
+        else:
+            yield from scan(field)
+
+
+def _ledger_reference_rows(ds, scan):
+    from archive_indexing import iter_evidence_family_rows
+    from archive_parsing import _EVD_ID_SHAPE_RE
+    from governance_readers import markdown_table_cells
+
+    # Check 13 includes cold evidence only once the archive has an index.
+    cold = ds._cold_evidence_files() if ds._has_archive() else ()
+    for row in iter_evidence_family_rows(ds.evidence_path, cold, ds.FAMILY_ROW_PREFIXES["EVD"]):
+        if _EVD_ID_SHAPE_RE.fullmatch(row["row_id"]):
+            yield "EVD", row["row_id"], _evidence_reference_tokens(row["task_ids"], scan)
+
+    for family, path in (("DEC", ds.decision_path), ("RISK", ds.risk_path)):
+        if not path.is_file():
+            continue
+        for line in _ledger_table_lines(path.read_text(encoding="utf-8")):
+            if not line:
+                continue
+            cells = markdown_table_cells(line)
+            if len(cells) > 1 and re.fullmatch(family + r"-\d+", cells[0]):
+                yield family, cells[0], scan(" | ".join(cells[1:]))
+
+
+def _reference_classes(ds, task_ids, *, non_task_prefixes=()):
+    from functools import partial
+    from task_priority import classify_ledger_reference, iter_reference_tokens
+
+    requirements = _registered_requirements(ds)
+    other_prefixes = set(ds.FAMILY_ROW_PREFIXES) | set(non_task_prefixes)
+    groups = {group: {} for group in ("task", "requirement", "other", "orphan_task", "unregistered")}
+    registered_prefixes = other_prefixes.union(ref.partition("-")[0] for ref in task_ids | requirements)
+    scan = partial(iter_reference_tokens, registered_prefixes=registered_prefixes)
+    for family, row_id, tokens in _ledger_reference_rows(ds, scan):
+        for token in tokens:
+            group = classify_ledger_reference(token, task_ids, requirements, other_prefixes)
+            groups[group].setdefault(token[0], set()).add((family, row_id))
+    result = {}
+    for group, entries in groups.items():
+        sources = {token: sorted(entries[token]) for token in sorted(entries)}
+        result[group] = {"tokens": len(sources), "locations": sum(map(len, sources.values())),
+                         "sources": sources}
+    return result
+
+
 def check_sequential_ids(*, governance_dir, data_source):
     """Verify ID continuity in governance records:
     1. DEC-XXX: detect numbering gaps starting from 001
     2. EVD-XXX: detect numbering gaps
     3. RISK-XXX: detect numbering gaps
-    4. Cross-reference integrity: task IDs referenced in evidence/decision/risk
-       must exist in plan-tracker
+    4. Classify evidence/decision/risk references by registered task, requirement or family
     5. Completed tasks in plan-tracker must have evidence entries
     """
 
@@ -35,9 +145,7 @@ def check_sequential_ids(*, governance_dir, data_source):
             expected = num + 1
         return gaps
 
-    dec_path = governance_dir / "decision-log.md"
     evd_path = governance_dir / "evidence-log.md"
-    risk_path = governance_dir / "risk-log.md"
 
     # Use GovernanceDataSource for archive-aware ID collection.
     # Falls back to hot-file-only when archive/index.md does not exist.
@@ -68,30 +176,15 @@ def check_sequential_ids(*, governance_dir, data_source):
     # in plan-tracker.  Use GovernanceDataSource to include archived tasks.
     all_task_ids = ds.get_all_task_ids()
 
-    # Collect task IDs referenced in evidence-log (hot + archive)
-    evd_task_ids = ds.get_all_evidence_task_ids()
-
-    # Collect task IDs referenced in decision-log
-    dec_task_ids = set()
-    if dec_path.is_file():
-        dec_content = dec_path.read_text(encoding="utf-8")
-        for m in re.finditer(r"\b([A-Z]+-\d+)\b", dec_content):
-            task_id = m.group(1)
-            if re.match(r"^[A-Z]+-\d+$", task_id) and not task_id.startswith("DEC-"):
-                dec_task_ids.add(task_id)
-
-    # Collect task IDs referenced in risk-log
-    risk_task_ids = set()
-    if risk_path.is_file():
-        risk_content = risk_path.read_text(encoding="utf-8")
-        for m in re.finditer(r"\b([A-Z]+-\d+)\b", risk_content):
-            task_id = m.group(1)
-            if re.match(r"^[A-Z]+-\d+$", task_id) and not task_id.startswith("RISK-"):
-                risk_task_ids.add(task_id)
-
-    orphan_evd = sorted(evd_task_ids - all_task_ids)
-    orphan_dec = sorted(dec_task_ids - all_task_ids - evd_task_ids)  # avoid dup reporting
-    orphan_risk = sorted(risk_task_ids - all_task_ids)
+    reference_classes = _reference_classes(ds, all_task_ids)
+    unresolved = {"EVD": set(), "DEC": set(), "RISK": set()}
+    for group in ("orphan_task", "unregistered"):
+        for token, locations in reference_classes[group]["sources"].items():
+            for family, _row_id in locations:
+                unresolved[family].add(token)
+    orphan_evd = sorted(unresolved["EVD"])
+    orphan_dec = sorted(unresolved["DEC"] - unresolved["EVD"])
+    orphan_risk = sorted(unresolved["RISK"])
 
     # Completed tasks without evidence (archive-aware). Only hot missing
     # evidence is actionable; archived gaps are historical residue.
@@ -101,7 +194,7 @@ def check_sequential_ids(*, governance_dir, data_source):
         entry["id"] for entry in completed_entries
         if entry.get("source") == "hot"
     }
-    missing_evd_all = completed - evd_task_ids
+    missing_evd_all = completed - ds.get_all_evidence_task_ids()
     missing_evd = sorted(missing_evd_all & hot_completed)
     historical_missing_evd = sorted(missing_evd_all - set(missing_evd))
 
@@ -112,6 +205,7 @@ def check_sequential_ids(*, governance_dir, data_source):
         "dec_gaps": dec_gaps,
         "evd_gaps": evd_gaps,
         "risk_gaps": risk_gaps,
+        "reference_classes": reference_classes,
         "orphan_evidence_refs": orphan_evd,
         "orphan_decision_refs": orphan_dec,
         "orphan_risk_refs": orphan_risk,

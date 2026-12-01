@@ -135,18 +135,51 @@ _CROSS_ENTITY_PREFIXES = frozenset({
     "RISK", "DEC", "REVIEW", "EVD", "TIER", "CONSTRAINT", "TOOL", "ADR",
 })
 
-# A task-family or cross-entity ID token: PREFIX-NNN (e.g. FIX-226, RISK-039).
-# The negative lookbehind ``(?<![-A-Z])`` is load-bearing: without it the regex
-# would extract ``FIX-155`` from inside ``REVIEW-FIX-155`` (the ``-`` before
-# ``FIX`` is a non-word boundary, so plain ``\b`` would still match). A
-# REVIEW-prefixed ref is a single cross-entity record (the review of FIX-155),
-# NOT the FIX-155 task itself, and must not be re-counted as a task dependency.
-# Forbidding a preceding ``-`` or uppercase letter correctly treats
-# ``REVIEW-FIX-155`` as a single token whose prefix is ``REVIEW`` (cross-entity)
-# while still matching a standalone ``FIX-155``.
-_ID_TOKEN_RE = re.compile(r"(?<![-A-Z])([A-Z]+)-(\d+)\b")
+# Match the outer identifier first. A compound evidence receipt owns the
+# nested task and suffix (e.g. REVIEW-FIX-562-CODE-R1-E-11).
+_ID_TOKEN_RE = re.compile(
+    r"(?<![-A-Z])(?P<prefix>[A-Z]+)-"
+    r"(?:(?P<compound>(?:[A-Z][A-Z0-9]*-)+)\d+(?:-[A-Z][A-Z0-9]*(?:-\d+)?)*|\d+)\b"
+)
+# Ledger prose can contain mixed-case package names and dotted versions.
+_ASCII_WORD_CHAR = re.compile(r"\w", re.ASCII)
+_DECIMAL_CONTINUATION = re.compile(r"\.\d")
 # A bare ID cell value (after stripping markdown), e.g. "FIX-226".
 _ID_CELL_RE = re.compile(r"^[A-Z]+-\d+$")
+
+
+def iter_reference_tokens(text, *, simple_only=False, registered_prefixes=()):
+    """Yield original matches in order; legacy dependency readers use simple IDs."""
+    for match in _ID_TOKEN_RE.finditer(text):
+        if simple_only:
+            if match["compound"] is not None:
+                continue
+        else:
+            start, end = match.span()
+            if start and _ASCII_WORD_CHAR.match(text, start - 1):
+                continue
+            # A known ID family can cite a clause (REQ-145.7 refers to REQ-145).
+            if text[end - 1].isdecimal() and _DECIMAL_CONTINUATION.match(text, end):
+                prefix = match["prefix"]
+                if (prefix not in _TASK_FAMILY_PREFIXES and prefix not in _CROSS_ENTITY_PREFIXES
+                        and prefix not in registered_prefixes):
+                    continue
+        yield match
+
+
+def classify_ledger_reference(token, task_ids, requirement_ids, non_task_prefixes):
+    """Partition ledger references without changing what counts as a dependency."""
+    if token[0] in task_ids:
+        return "task"
+    if token[0] in requirement_ids:
+        return "requirement"
+    prefix = token["prefix"]
+    if prefix in _CROSS_ENTITY_PREFIXES or prefix in non_task_prefixes:
+        return "other"
+    if prefix in _TASK_FAMILY_PREFIXES:
+        return "orphan_task"
+    return "unregistered"
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # demand_source (provenance) vocabulary — FEAT-077 / ADR-021 §2.2.2 (M1-L2 B2)
@@ -773,8 +806,8 @@ def _parse_dependency_cell(cell: str, known_task_ids=frozenset()) -> tuple:
     task_family = []
     cross_entity = []
     seen = set()
-    for m in _ID_TOKEN_RE.finditer(cell):
-        tid = f"{m.group(1)}-{m.group(2)}"
+    for token in iter_reference_tokens(cell, simple_only=True):
+        tid = token[0]
         if tid in seen:
             continue
         seen.add(tid)

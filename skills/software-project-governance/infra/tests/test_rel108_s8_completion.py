@@ -202,6 +202,143 @@ class TaskTableReadTests(unittest.TestCase):
         self.assertIn("and 2 more", standalone.getvalue())
 
 
+class LedgerReferenceClassificationTests(unittest.TestCase):
+    def setUp(self):
+        self.gov = _gov_dir(_mkdtemp(self, "ledger-references-"))
+
+    def read(self):
+        return ledger.check_sequential_ids(
+            governance_dir=self.gov, data_source=lambda: GovernanceDataSource(self.gov))
+
+    def test_references_use_formal_rows_and_registered_identities(self):
+        plan = self.gov / "plan-tracker.md"
+        with plan.open("a", encoding="utf-8") as stream:
+            stream.write(
+                "\n### 需求跟踪矩阵\n\n| **需求ID** | 说明 |\n|---|---|\n"
+                "| `REQ-117` | also mentions REQ-118 |\n| UX-001 | live task wins |\n"
+                "| 其它编号 | 说明 |\n|---|---|\n| REQ-119 | another table |\n"
+                "| 需求ID | mentioned as data inside that table |\n| REQ-121 | still unrelated |\n"
+                "\n### 说明\n\n```md\n| 需求ID | 说明 |\n|---|---|\n| REQ-120 | example |\n```\n")
+        original_plan = plan.read_text(encoding="utf-8")
+        compound = "REVIEW-FIX-562-CODE-R1-E-11"
+        (self.gov / "evidence-log.md").write_text(
+            f"| EVD-FIX-247 | UX-001,REQ-117,REQ-118,REQ-119,REQ-120,REQ-121,{compound},"
+            "AUDIT-015~017, TRIAGE-FIX-555, EVD-FIX-247 | note ZBAD-001 |\n"
+            "| EVD-002 | FIX-999 | repeated in another row |\n", encoding="utf-8")
+        (self.gov / "decision-log.md").write_text(
+            f"# DEC-777 mentions ZBAD-002\n| DEC-001 | RISK-008，DEC-009 / {compound} | FIX-999 |\n"
+            "```md\n| DEC-099 | ZBAD-003 |\n```\n", encoding="utf-8")
+        (self.gov / "risk-log.md").write_text(
+            "| RISK-001 | FIX-999, FIX-999, RECO-007, ZQ-217 |\n"
+            '| field | {"some": "ZBAD-004"} |\n', encoding="utf-8")
+        groups = self.read()["reference_classes"]
+        self.assertEqual(set(groups["task"]["sources"]), {"UX-001"})
+        self.assertEqual(set(groups["requirement"]["sources"]), {"REQ-117"})
+        self.assertEqual(set(groups["other"]["sources"]), {
+            compound, "TRIAGE-FIX-555", "EVD-FIX-247", "DEC-009", "RISK-008", "RECO-007"})
+        missing = groups["orphan_task"]
+        self.assertEqual(set(missing["sources"]), {
+            "REQ-118", "REQ-119", "REQ-120", "REQ-121", "FIX-999", "AUDIT-015", "AUDIT-016", "AUDIT-017"})
+        self.assertEqual(missing["sources"]["FIX-999"],
+                         [("DEC", "DEC-001"), ("EVD", "EVD-002"), ("RISK", "RISK-001")])
+        self.assertEqual((missing["tokens"], missing["locations"]), (8, 10))
+        self.assertEqual(groups["unregistered"]["sources"], {"ZQ-217": [("RISK", "RISK-001")]})
+        plan.write_text(original_plan.split("### 需求跟踪矩阵")[0], encoding="utf-8")
+        changed = self.read()["reference_classes"]
+        self.assertIn("REQ-117", changed["orphan_task"]["sources"])
+        self.assertEqual(changed["requirement"]["sources"], {})
+
+
+    def test_classification_matches_identifiers_outside_words_and_versions(self):
+        from task_priority import iter_reference_tokens
+
+        text = ("OpenSSL-3.0.13／MySQL-8.0.36，TLS-1.3，libABC-12，"
+                "参考FIX-100，REQ-145.7、UX-001.2、AUDIT-016-REVIEW / REVIEW-FIX-562-CODE-R1-E-11、ZNEW-009.")
+        (self.gov / "decision-log.md").write_text("| DEC-001 | " + text + " |\n", encoding="utf-8")
+        groups = self.read()["reference_classes"]
+        self.assertEqual(set(groups["unregistered"]["sources"]), {"ZNEW-009"})
+        self.assertEqual(set(groups["task"]["sources"]), {"FIX-100", "UX-001"})
+        self.assertEqual(set(groups["orphan_task"]["sources"]), {"REQ-145", "AUDIT-016"})
+        self.assertEqual(set(groups["other"]["sources"]), {"REVIEW-FIX-562-CODE-R1-E-11"})
+        legacy = [match[0] for match in iter_reference_tokens("参考FIX-100，AUDIT-016-REVIEW", simple_only=True)]
+        self.assertEqual(legacy, ["FIX-100", "AUDIT-016"])
+
+    def test_markdown_code_examples_do_not_supply_registrations_or_ledger_rows(self):
+        plan = self.gov / "plan-tracker.md"
+        with plan.open("a", encoding="utf-8") as stream:
+            stream.write("\n## 表格示例\n\n    | 需求ID | 示例 |\n    |---|---|\n    | REQ-919 | 样例 |\n"
+                         "\n  | **需求ID** | 说明 |\n  |---|---|\n  | REQ-920 | 正式 |\n")
+        (self.gov / "decision-log.md").write_text(
+            "  | DEC-001 | REQ-919，REQ-920 |\n\n    | DEC-002 | ZNEW-002 |\n", encoding="utf-8")
+        (self.gov / "risk-log.md").write_text(
+            " \t| RISK-001 | ZNEW-003 |\n\n   | RISK-002 | ZNEW-004 |\n", encoding="utf-8")
+        groups = self.read()["reference_classes"]
+        self.assertEqual(groups["requirement"]["sources"], {"REQ-920": [("DEC", "DEC-001")]})
+        self.assertEqual(groups["orphan_task"]["sources"], {"REQ-919": [("DEC", "DEC-001")]})
+        self.assertEqual(groups["unregistered"]["sources"], {"ZNEW-004": [("RISK", "RISK-002")]})
+
+    def test_cold_sources_and_hot_copy_share_one_row_identity(self):
+        _write_archive_index(self.gov, "DATA-927")
+        _write_archive_tasks(self.gov, "DATA-927")
+        cold = self.gov / "archive" / "evidence" / "evidence-v0.1.0.md"
+        cold.parent.mkdir()
+        rows = "| EVD-FIX-247 | DATA-927, FIX-999, FIX-999 |\n"
+        cold.write_text(rows + "| EVD-014 | FIX-999 |\n", encoding="utf-8")
+        (self.gov / "evidence-log.md").write_text(rows, encoding="utf-8")
+        expected = [("EVD", "EVD-014"), ("EVD", "EVD-FIX-247")]
+        groups = self.read()["reference_classes"]
+        self.assertEqual(groups["orphan_task"]["sources"]["FIX-999"], expected)
+        self.assertIn("DATA-927", groups["task"]["sources"])
+        (self.gov / "evidence-log.md").write_text("", encoding="utf-8")
+        self.assertEqual(self.read()["reference_classes"], groups)
+        (self.gov / "archive" / "index.md").unlink()
+        self.assertFalse(any(group["tokens"] for group in self.read()["reference_classes"].values()))
+
+    def test_registered_identities_take_priority_over_a_local_non_task_prefix(self):
+        from task_priority import classify_ledger_reference, iter_reference_tokens
+        terms = iter_reference_tokens("REG-101 REG-102 REG-103 REG-104")
+        groups = [classify_ledger_reference(t, {"REG-101"}, {"REG-101", "REG-102"}, {"REG"})
+                  for t in terms]
+        self.assertEqual(groups, ["task", "requirement", "other", "other"])
+
+    def test_dependency_projection_keeps_compound_receipts_out_of_the_graph(self):
+        from task_priority import parse_task_dependencies
+        cell = "REVIEW-FIX-562-CODE-R1-E-11，REQ-117 / RISK-001，REQ-117, TRIAGE-FIX-555, FIX-123✅"
+        plan = _TRACKER.replace("| FIX-101 | active row | — |", f"| FIX-101 | active row | {cell} |")
+        task = next(t for t in parse_task_dependencies(plan) if t.task_id == "FIX-101")
+        self.assertEqual(task.dependencies, ("REQ-117", "FIX-123"))
+        self.assertEqual(task.cross_entity_refs, ("RISK-001",))
+
+
+
+    def test_intake_and_task_table_use_the_shared_simple_reference_projection(self):
+        from unittest.mock import patch
+        import task_priority
+        from change_triage import classify_dep_refs
+
+        receipt = "REVIEW-FIX-562-CODE-R1-E-11"
+        clause = "REQ-145.7.2"
+        cell = f"{receipt}, {clause}, RISK-039, ZNEW-919, REQ-145"
+        plan = _TRACKER.replace("| FIX-101 | active row | — |", f"| FIX-101 | active row | {cell} |")
+        with patch.object(task_priority, "iter_reference_tokens", wraps=task_priority.iter_reference_tokens) as read:
+            task, = (t for t in task_priority.parse_task_dependencies(plan) if t.task_id == "FIX-101")
+            self.assertTrue(read.called)
+            read.reset_mock()
+            intake = classify_dep_refs(cell)
+            self.assertTrue(read.called)
+        self.assertEqual(task.dependencies, ("REQ-145",))
+        self.assertEqual(intake["deps"], list(task.dependencies))
+        self.assertEqual(intake["cross_entity_refs"], ["RISK-039"])
+        self.assertEqual(intake["unregistered_prefix_deps"], ["ZNEW-919"])
+        self.assertEqual([h["matched_ids"] for h in intake["dependency_entry_hints"]], [[], ["REQ-145"]])
+
+        # An explicitly registered unit may have the same spelling as a receipt.
+        exact = classify_dep_refs(receipt, unit_ids={receipt})
+        self.assertEqual(exact["deps"], [receipt])
+        self.assertEqual(exact["exact_units"], [receipt])
+        self.assertEqual(exact["dependency_entry_hints"], [])
+
+
 class CompletionSetTests(unittest.TestCase):
     """S8c — §K2 rule two as one function."""
 

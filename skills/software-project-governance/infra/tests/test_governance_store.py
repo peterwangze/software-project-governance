@@ -33,6 +33,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -207,6 +208,19 @@ class StoreTestCase(unittest.TestCase):
 
 
 class EvidenceAppendTests(StoreTestCase):
+
+    def test_evidence_help_describes_the_declared_user_impact_vocabulary(self):
+        parser = argparse.ArgumentParser()
+        gs.add_evidence_append_arguments(parser)
+        help_text = " ".join(re.sub(r"-\n[ \t]+", "-", parser.format_help()).split())
+        fields = "、".join(label for label, _ in gs.USER_IMPACT_SUBFIELD_RES)
+        self.assertIn(fields, help_text)
+        vocabulary = help_text.split("获得= accepts ", 1)[1].split(".", 1)[0].split("、")
+        self.assertEqual(vocabulary, list(gs.VALID_OBTAIN_VALUES))
+        self.assertIn("--review-record REVIEW-FIX-301-R0 --review-record REVIEW-FIX-301-R1", help_text)
+        self.assertIn('--basis', help_text)
+        self.assertIn('"commands"', help_text)
+
     def test_append_writes_next_id_10_col_row_with_marker(self):
         result = _call_evidence(self.gov, operation_id=gs.new_operation_id())
         self.assertFalse(result.get("error"), result)
@@ -592,6 +606,24 @@ class ReviewedEvidenceTests(StoreTestCase):
                     result = _call_evidence(self.gov, {"basis": basis}, dry_run=dry_run)
                     self.assertRefused(result, "schema_violation")
                     self.assertEqual(self.snapshot(), before)
+
+
+    def test_review_input_remedy_keeps_ids_and_commands_separate(self):
+        before = self.snapshot()
+        cases = (
+            (["REVIEW-FEAT-046-R0"], "A real command was run."),
+            (["REVIEW-FEAT-046-R0"], self.basis({})),
+            ([json.dumps({"commands": self.commands})], self.basis({"commands": self.commands})),
+        )
+        for ids, basis in cases:
+            with self.subTest(ids=ids, basis=basis):
+                outcome = _call_evidence(self.gov, {"basis": basis}, review_records=ids, dry_run=True)
+                self.assertRefused(outcome, "schema_violation")
+                self.assertIn("--basis or --description", outcome["detail"])
+                self.assertIn('"commands"', outcome["detail"])
+                if ids[0].startswith("{"):
+                    self.assertIn("--review-record REVIEW-FIX-301-R0", outcome["detail"])
+                self.assertEqual(self.snapshot(), before)
 
     def test_research_receipt_keeps_its_own_evidence_shape(self):
         basis = self.basis({"experiments": ["open-source project comparison"]})

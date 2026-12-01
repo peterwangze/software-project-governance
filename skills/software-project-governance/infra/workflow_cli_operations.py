@@ -69,7 +69,11 @@ def register_task_review(subparsers):
     rr_p.add_argument("--report", required=True,
                       help="Path to the reviewer's full report (MUST be "
                             "readable — its bytes are sha256-pinned into "
-                            "the record, FEAT-094)")
+                            "the record, FEAT-094). For a gate approval, state the current verdict "
+                            "on its own line outside examples. Use 结论, 审查结论, 裁决, or 审查裁决 "
+                            "followed by : or ： and the verdict (for example 审查结论：APPROVED). "
+                            "A standalone bold verdict such as **APPROVED** also works. "
+                            "Reference earlier rounds by their report paths.")
     rr_p.add_argument("--reviewer", default=None,
                       help="Reviewer/agent name")
     rr_p.add_argument("--record-only", action="store_true", help="Archive an independent review without a gate decision")

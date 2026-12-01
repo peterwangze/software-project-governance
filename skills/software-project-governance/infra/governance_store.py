@@ -1646,6 +1646,11 @@ def _validate_user_impact_passage(description):
         })
 
 
+_REVIEW_RECORD_EXAMPLE = "--review-record REVIEW-FIX-301-R0"
+_REVIEW_COMMANDS_EXAMPLE = ('结构化事实：{"commands":[{"cmd":"python --version","exit_code":0,'
+                            '"summary":"Interpreter version was printed"}]}')
+
+
 def _locate_review_object(description, basis):
     """Return the replaceable commands object or the strict input error for a new receipt."""
     inputs = []
@@ -1659,11 +1664,13 @@ def _locate_review_object(description, basis):
             return None, "multiple 结构化事实 fields are ambiguous"
         inputs.append((index, span, supplied))
     if len(inputs) != 1:
-        return None, "--review-record requires one 结构化事实 JSON object containing commands"
+        return None, ("--review-record requires one 结构化事实 JSON object containing commands "
+                      f"in --basis or --description, for example {_REVIEW_COMMANDS_EXAMPLE}")
     index, span, supplied = inputs[0]
     if not isinstance(supplied, dict) or set(supplied) != {"commands"}:
         return None, ("only commands may be supplied with --review-record; "
-                      "the review and Git facts come from the referenced records")
+                      "the review and Git facts come from the referenced records. "
+                      f"Place {_REVIEW_COMMANDS_EXAMPLE} in --basis or --description")
     return (index, span, supplied), None
 
 
@@ -1671,6 +1678,10 @@ def _review_evidence(description, basis, root, task_id, review_records, review_b
                      fingerprint, review_object):
     from review_record import derive_review_facts
 
+    if any(str(review_id).lstrip().startswith(("{", "[")) for review_id in review_records):
+        _refuse({"code": "schema_violation", "detail":
+                 f"Pass one formal review ID per --review-record, for example {_REVIEW_RECORD_EXAMPLE}. "
+                 f"Put command evidence in --basis or --description as {_REVIEW_COMMANDS_EXAMPLE}"})
     match, error = review_object
     if error:
         _refuse({"code": "schema_violation", "detail": error})
@@ -3155,12 +3166,18 @@ def add_evidence_append_arguments(parser: argparse.ArgumentParser) -> None:
     :func:`add_locks_extend_arguments`)."""
     parser.add_argument("--task", required=True)
     parser.add_argument("--type", dest="evd_type", required=True)
+    impact_labels = "、".join(label for label, _ in USER_IMPACT_SUBFIELD_RES)
+    obtain_values = "、".join(VALID_OBTAIN_VALUES)
     parser.add_argument("--description", required=True,
-                        help="description cell; must carry 目标对齐： >= 30 chars")
+                        help="description cell with 目标对齐： >= 30 chars. "
+                             f"If a 用户影响： section is supplied, include {impact_labels}. 获得= accepts {obtain_values}.")
     parser.add_argument("--basis", required=True,
-                        help="factual basis (after 事实依据：)")
+                        help="factual basis (after 事实依据：). With --review-record, pass one "
+                             "结构化事实 object of actual commands here or in --description, "
+                             f"for example {_REVIEW_COMMANDS_EXAMPLE}")
     parser.add_argument("--review-record", dest="review_records", action="append", default=[],
-                        help="derive impact evidence from this formal review ID (repeat for each round)")
+                        help="derive impact evidence from one formal review ID per option, for example "
+                             f"{_REVIEW_RECORD_EXAMPLE} --review-record REVIEW-FIX-301-R1")
     parser.add_argument("--review-base", help="Git baseline (default HEAD for staged changes, parent for a commit)")
     parser.add_argument("--review-commit", help="full commit SHA; omit to use the staged tree")
     parser.add_argument("--artifacts", required=True,

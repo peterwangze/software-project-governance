@@ -136,7 +136,7 @@ class PublishedObjectVerificationTests(unittest.TestCase):
             start(self.root, unit_id=unit, tier="inner", goal="Review " + unit,
                   acceptance="Reviewed code matches the candidate", dependencies=dependencies)
         predecessor_report = self.root / "predecessor.md"
-        predecessor_report.write_text("Verified prerequisite. **APPROVED**", encoding="utf-8")
+        predecessor_report.write_text("Verified prerequisite.\n\n**APPROVED**\n", encoding="utf-8")
         completed = review_record.write_review_record(
             root=self.root, task_id=dependency, unit_id=dependency, gate_id="G6", round_n=0,
             require_loop=True, result="APPROVED", report_path=predecessor_report.name,
@@ -522,6 +522,75 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
         kwargs.update(overrides)
         return review_record.write_review_record(**kwargs)
 
+
+
+    def test_scoped_approval_uses_the_current_report_outside_list_examples(self):
+        from loop_workflow import start
+
+        task = "FIX-236"
+        start(self.root, unit_id=task, tier="inner", goal="Review the artifact",
+              acceptance="Verify only the current verdict")
+        report = self.root / "report.md"
+        options = dict(unit_id=task, gate_id="G6", require_loop=True, bind_files=["subject.txt"])
+        evidence = self.root / ".governance"
+
+        def snapshot():
+            return {p.name: p.read_bytes() for p in evidence.rglob("*")
+                    if p.is_file() and not p.name.endswith(".lock")}
+
+        bad_reports = (
+            "# Reader example\nText describing **APPROVED**.\n",
+            "10. Input demonstration\r\n\r\n    ```sh\r\n    **APPROVED**\r\n    ```\r\n",
+            "10. Input demonstration\r\n\r\n    ~~~text\r\n    审查结论：APPROVED\r\n    ~~~\r\n",
+            "10. Input demonstration\r\nThe same example continues here.\r\n\r\n"
+            "    ```sh\r\n    **APPROVED**\r\n    ```\r\n",
+            "10. Outer list\n    - Nested example\nThe same example continues here.\n\n"
+            "      ~~~text\n      审查结论：APPROVED\n      ~~~\n",
+            "10. > Previous round example\r\n    ===\r\nThe quote continues here.\r\n\r\n"
+            "    ~~~text\r\n    审查结论：APPROVED\r\n    ~~~\r\n",
+            "审查裁决：**APPROVED**_UNKNOWN\n",
+            "结论：APPROVED\n裁决：NEEDS_CHANGE\n",
+        )
+        before = snapshot()
+        for text in bad_reports:
+            with self.subTest(report=text):
+                report.write_bytes(text.encode("utf-8"))
+                refused = self._write(**options)
+                self.assertEqual(refused["code"], "review_verdict")
+                self.assertIn("审查结论：APPROVED", refused["remedy"])
+                self.assertEqual(snapshot(), before)
+
+        report.write_text("10. Previous round command\nThe example continues on this line.\n\n"
+                          "    ~~~text\n    审查结论：NEEDS_CHANGE\n\n结论：APPROVED\n", encoding="utf-8")
+        accepted = self._write(**options)
+        self.assertNotIn("error", accepted)
+        self.assertTrue(accepted["artifacts"]["gate_applied"])
+        self.assertEqual(accepted["wiring"]["decision"], "exit")
+        self.assertEqual(accepted["artifacts"]["evidence_id"], accepted["review_id"])
+        self.assertIn("loop status", accepted["notes"][0])
+
+    def test_quoted_setext_requires_the_open_paragraph_quote_markers(self):
+        tail = ("The explanation continues here.\n\n"
+                "    ~~~text\n    审查结论：NEEDS_CHANGE\n    ~~~\n\n"
+                "结论：APPROVED\n")
+        for beginning, expected in (
+            ("10. > Earlier review\n    ===\n", {"APPROVED"}),
+            ("10. > > Earlier review\n    > More detail\n    ===\n", {"APPROVED"}),
+            ("10. > Heading\n    > ===\n", {"APPROVED", "NEEDS_CHANGE"}),
+            ("10. Heading\n    ===\n", {"APPROVED", "NEEDS_CHANGE"}),
+            ("10. > Earlier review\n    ---\n", {"APPROVED", "NEEDS_CHANGE"}),
+        ):
+            with self.subTest(beginning=beginning):
+                self.assertEqual(review_record._registration_verdict_tokens(beginning + tail), expected)
+
+    def test_saved_report_text_keeps_legacy_compatibility(self):
+        history = "A report recorded a completed check.\n裁决：NEEDS_CHANGE\n"
+        self.assertEqual(review_record._report_verdict_tokens(history), set())
+        new = "结论：APPROVED\n\n~~~text\n审查结论：NEEDS_CHANGE\n~~~\n"
+        self.assertEqual(review_record._registration_verdict_tokens(new), {"APPROVED"})
+        self.assertEqual(review_record._report_verdict_tokens(new), {"APPROVED", "NEEDS_CHANGE"})
+        conflict = new + "审查裁决：BLOCKED\n"
+        self.assertEqual(review_record._report_verdict_tokens(conflict), {"NEEDS_CHANGE"})
 
     def test_awaiting_user_invalid_inputs_do_not_create_a_lock(self):
         with tempfile.TemporaryDirectory() as tmp:

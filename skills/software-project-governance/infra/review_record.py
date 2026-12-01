@@ -233,11 +233,145 @@ def _resolve_report_face(report_path, root=None):
     return None
 
 
-def _report_verdict_tokens(text):
-    """Distinct verdict tokens the report clearly carries (FEAT-094 ③)."""
+_REPORT_DECLARATION_LABEL = r"(?:结论|审查结论|裁决|审查裁决)"
+_REPORT_DECLARATION_COLON = r"[ \t]*[：:]"
+_REPORT_DECLARATION_VALUE = r"(APPROVED_WITH_NOTES|APPROVED|NEEDS_CHANGE|BLOCKED)"
+_REPORT_DECLARATION_RE = re.compile(
+    rf"(?:{_REPORT_DECLARATION_LABEL}{_REPORT_DECLARATION_COLON}"
+    rf"|\*\*{_REPORT_DECLARATION_LABEL}[ \t]*\*\*{_REPORT_DECLARATION_COLON}"
+    rf"|\*\*{_REPORT_DECLARATION_LABEL}{_REPORT_DECLARATION_COLON}[ \t]*\*\*)"
+    rf"[ \t]*(?P<bold_value>\*\*)?{_REPORT_DECLARATION_VALUE}(?(bold_value)\*\*)")
+_REPORT_BOLD_DECLARATION_RE = re.compile(
+    rf"\*\*{_REPORT_DECLARATION_LABEL}{_REPORT_DECLARATION_COLON}[ \t]*{_REPORT_DECLARATION_VALUE}\*\*")
+_REPORT_LIST_CONTENT_RE = re.compile(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?P<gap> +|$)")
+_REPORT_FENCE_RE = re.compile(r" {0,3}([`]{3,}|~{3,})(.*)$")
+_REPORT_THEMATIC_BREAK_RE = re.compile(r" {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})")
+_REPORT_PARAGRAPH_INTERRUPT_RE = re.compile(r" {0,3}(?:#{1,6}(?: |$)|>|<!--)")
+_REPORT_SETEXT_RE = re.compile(r" {0,3}(?:=+|-+) *")
+_REPORT_QUOTE_PREFIX_RE = re.compile(r"(?: {0,3}> ?)+")
+_SCOPED_VERDICT_REMEDY = (
+    "State the current verdict on its own line using 结论、审查结论、裁决 or 审查裁决, "
+    "for example 审查结论：APPROVED. Correct conflicting declarations in this round's report "
+    "and reference earlier reports by path.")
+
+
+def _report_fence_opening(content):
+    opening = _REPORT_FENCE_RE.fullmatch(content)
+    if opening and (opening[1][0] != "`" or "`" not in opening[2]):
+        return opening
+    return None
+
+
+def _report_quote_context(content):
+    prefix = _REPORT_QUOTE_PREFIX_RE.match(content)
+    if prefix:
+        return content[prefix.end():], prefix[0].count(">")
+    return content, 0
+
+
+def _report_declaration_lines(text):
+    """Read physical declaration lines outside explicit report examples."""
+    list_columns = []
+    # None means closed; zero is an open paragraph without a block quote.
+    paragraph_quotes = None
+    fence = None
+    in_comment = False
+    for raw in (text or "").lstrip("\ufeff").split("\n"):
+        physical = raw.removesuffix("\r")
+        line = physical.expandtabs(4)
+        if not line.strip(" "):
+            paragraph_quotes = None
+            continue
+        if in_comment:
+            in_comment = "-->" not in line
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if fence is not None:
+            owner, delimiter = fence
+            if indent >= owner:
+                close = _REPORT_FENCE_RE.fullmatch(line[owner:])
+                if (close and close[1].startswith(delimiter) and not close[2].strip(" ")):
+                    fence = None
+                continue
+            # The fence belonged to a list item that ended. Read this line again as content.
+            fence = None
+        depth = len(list_columns)
+        while depth and indent < list_columns[depth - 1]:
+            depth -= 1
+        base = list_columns[depth - 1] if depth else 0
+        content = line[base:]
+        if depth < len(list_columns):
+            # CommonMark allows a paragraph's continuation to omit list indentation.
+            # A blank line or an interrupting block still ends that item's paragraph.
+            if (paragraph_quotes is not None
+                    and not _REPORT_LIST_CONTENT_RE.match(content)
+                    and not _REPORT_PARAGRAPH_INTERRUPT_RE.match(content)
+                    and not _REPORT_THEMATIC_BREAK_RE.fullmatch(content)
+                    and not _report_fence_opening(content)):
+                yield physical.strip(" \t")
+                continue
+            del list_columns[depth:]
+            paragraph_quotes = None
+        paragraph, explicit_quotes = _report_quote_context(content)
+        # A Setext underline needs every quote marker of its open paragraph.
+        # With fewer markers, an equals line may be lazy paragraph text.
+        if paragraph_quotes == explicit_quotes and _REPORT_SETEXT_RE.fullmatch(paragraph):
+            paragraph_quotes = None
+            continue
+        while (not _REPORT_THEMATIC_BREAK_RE.fullmatch(content)
+               and (marker := _REPORT_LIST_CONTENT_RE.match(content))):
+            gap = len(marker["gap"])
+            base += marker.start("gap") + (gap if 1 <= gap <= 4 else 1)
+            list_columns.append(base)
+            content = line[base:]
+            paragraph, explicit_quotes = _report_quote_context(content)
+            paragraph_quotes = None
+        comment = content.lstrip(" ")
+        if comment.startswith("<!--") and len(content) - len(comment) <= 3:
+            in_comment = "-->" not in comment
+            paragraph_quotes = None
+            continue
+        if opening := _report_fence_opening(content):
+            fence = (base, opening[1])
+            paragraph_quotes = None
+            continue
+        continues_paragraph = paragraph_quotes is not None and explicit_quotes <= paragraph_quotes
+        if (list_columns and paragraph.strip(" ")
+                and (continues_paragraph or not paragraph.startswith("    "))
+                and not _REPORT_PARAGRAPH_INTERRUPT_RE.match(paragraph)
+                and not _REPORT_THEMATIC_BREAK_RE.fullmatch(paragraph)
+                and not _report_fence_opening(paragraph)):
+            if not continues_paragraph:
+                paragraph_quotes = explicit_quotes
+        else:
+            paragraph_quotes = None
+        yield physical.strip(" \t")
+
+
+def _registration_verdict_tokens(text):
+    tokens = set()
+    for line in _report_declaration_lines(text):
+        if match := _VERDICT_BOLD_RE.fullmatch(line) or _REPORT_BOLD_DECLARATION_RE.fullmatch(line):
+            tokens.add(match[1])
+        elif match := _REPORT_DECLARATION_RE.fullmatch(line):
+            tokens.add(match[2])
+    return tokens
+
+
+def _legacy_report_verdict_tokens(text):
     tokens = set(_VERDICT_BOLD_RE.findall(text or ""))
     tokens.update(_VERDICT_LINE_RE.findall(text or ""))
     return tokens
+
+
+def _report_verdict_tokens(text):
+    """Compatibility view for textual conflicts in an already authenticated receipt."""
+    legacy = _legacy_report_verdict_tokens(text)
+    if legacy:
+        declared = _registration_verdict_tokens(text)
+        if len(declared) == 1:
+            legacy.update(declared)
+    return legacy
 
 
 def _conflicting_blocker_fields(text, *, pre_whitelist=False):
@@ -1612,16 +1746,18 @@ def write_review_record(
             return refused_exc(exc, code="loop_binding")
 
     # ── FEAT-094 step 2 — 验证结构与修订: conflict check + snapshot ──
-    report_verdicts = _report_verdict_tokens(report_text)
-    if native_binding and result_norm in ("APPROVED", "APPROVED_WITH_NOTES") and report_verdicts != {result_norm}:
-        return refused("a scoped approval requires the review report's unambiguous verdict", code="review_verdict")
+    declarations = _registration_verdict_tokens(report_text)
+    if native_binding and result_norm in ("APPROVED", "APPROVED_WITH_NOTES") and declarations != {result_norm}:
+        return refused("a scoped approval requires the review report's unambiguous verdict",
+                       code="review_verdict", remedy=_SCOPED_VERDICT_REMEDY)
     if native_binding and native_binding.get("release_version"):
         version = re.escape(native_binding["release_version"])
         if not re.search(r"(?<![0-9.])" + version + r"(?![0-9]|\.[0-9])", report_text):
             return refused("the release report must identify the reviewed candidate version", code="release_version")
-    if (report_verdicts
-            and result_norm not in _CONFLICT_EXEMPT_RESULTS
-            and result_norm not in report_verdicts):
+    # Keep the old no-declaration refusal for observations. It cannot authorize a gate.
+    report_verdicts = declarations if native_binding else declarations or _legacy_report_verdict_tokens(report_text)
+    if (result_norm not in _CONFLICT_EXEMPT_RESULTS
+            and (len(declarations) > 1 or (report_verdicts and result_norm not in report_verdicts))):
         return refused("CONFLICT: report {0} clearly carries verdict token(s) "
                 "{1} but the claimed result is {2} — refused (FEAT-094 ③ "
                 "禁乐观者胜出: report/machine-record divergence is never "

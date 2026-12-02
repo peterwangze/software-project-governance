@@ -9435,6 +9435,13 @@ class ParseImpactEntriesColumnLayoutTests(unittest.TestCase):
             self.assertTrue(ui["pass"])
 
 
+def _in_scope_product_evidence_date(fixture_day_without_cutoff="2026-05-02"):
+    """Keep unrelated role fixtures in scope when the S26 cutoff is set."""
+    from checks.review_domain import S26_RELEASE_UTC_DATE
+
+    return S26_RELEASE_UTC_DATE.isoformat() if S26_RELEASE_UTC_DATE else fixture_day_without_cutoff
+
+
 class AgentActivationColumnLayoutTests(unittest.TestCase):
     """FIX-372 P1-1: check_agent_activation must read the LIVE evidence-log
     column layout — parts[3]=type, parts[4]=description, parts[5]=fact basis,
@@ -9450,10 +9457,10 @@ class AgentActivationColumnLayoutTests(unittest.TestCase):
 
     @staticmethod
     def _live_row(evd_id, task_id, evd_type, description, fact,
-                  file_location, entry_method):
+                  file_location, entry_method, *, date_str="2026-09-20"):
         return (
             f"| {evd_id} | {task_id} | {evd_type} | {description} | {fact} | "
-            f"{file_location} | {entry_method} | 2026-09-20 | G11 | ✅ 完成 |"
+            f"{file_location} | {entry_method} | {date_str} | G11 | ✅ 完成 |"
         )
 
     def _activation_for(self, tmpdir, evidence_rows):
@@ -9465,8 +9472,8 @@ class AgentActivationColumnLayoutTests(unittest.TestCase):
             "# 计划跟踪",
             "",
             "## 任务跟踪",
-            _TASK_COLS,
-            _TASK_SEP,
+            _PRIORITY_TASK_COLS,
+            _PRIORITY_TASK_SEP,
             _task_with_priority("TASK-001", priority="P0", status="已完成"),
         ])
         sp.write_text(plan, encoding="utf-8")
@@ -9491,6 +9498,7 @@ class AgentActivationColumnLayoutTests(unittest.TestCase):
                 self._live_row(
                     "EVD-802", "TASK-001", "实现", "Implementation", "",
                     "commands/governance-status.md", "Developer 机写",
+                    date_str=_in_scope_product_evidence_date("2026-09-20"),
                 ),
             ]
             r = self._activation_for(td, rows)
@@ -9516,6 +9524,7 @@ class AgentActivationColumnLayoutTests(unittest.TestCase):
                 self._live_row(
                     "EVD-802", "TASK-001", "实现", "Implementation", "",
                     "agents/developer.md", "Developer 机写",
+                    date_str=_in_scope_product_evidence_date("2026-09-20"),
                 ),
             ]
             r = self._activation_for(td, rows)
@@ -9541,6 +9550,7 @@ class AgentActivationColumnLayoutTests(unittest.TestCase):
                 self._live_row(
                     "EVD-802", "TASK-001", "实现", "Implementation", "",
                     "agents/developer.md", "Developer 机写",
+                    date_str=_in_scope_product_evidence_date("2026-09-20"),
                 ),
             ]
             r = self._activation_for(td, rows)
@@ -14843,13 +14853,19 @@ def _evidence_row_generic(evd_id, task_id, category="开发", evd_type="实现",
 
 
 def _task_with_priority(tid, priority="P1", status="已完成"):
-    """Build a task row with priority at parts[11] and status at parts[10].
+    """Build one current seven-column template row (REL-108 S25 fixture).
 
-    Column layout matching check_agent_activation() column indices:
-    | 任务ID | c2 | c3 | c4 | c5 | c6 | c7 | c8 | c9 | 状态 | 优先级 |
-    parts:   1     2    3    4    5    6    7    8    9    10      11
+    Check 20 reads 优先级 / 状态 by the table's own header names
+    (``task_priority.read_task_rows``). The old ``_TASK_COLS`` shape declares
+    no 优先级 column, so a table built with it is 不适用 under S25; these
+    fixtures pair this row with ``_PRIORITY_TASK_COLS``.
     """
-    return f"| {tid} | x | x | x | x | x | x | x | x | {status} | {priority} |"
+    return (f"| {priority} | {tid} | fixture task | — | 9.8.7 | fixture "
+            f"| {status} |")
+
+
+_PRIORITY_TASK_COLS = "| 优先级 | ID | 事项 | 依赖 | 目标版本 | 验收要求 | 状态 |"
+_PRIORITY_TASK_SEP = "| --- | --- | --- | --- | --- | --- | --- |"
 
 
 class GateAutoJudgmentEvidenceQualityTests(unittest.TestCase):
@@ -15258,6 +15274,7 @@ class AgentTeamReviewTests(unittest.TestCase):
                 _evidence_row_generic(
                     "EVD-001", "TASK-001",
                     evd_type="实现",
+                    date_str=_in_scope_product_evidence_date(),
                     file_location="skills/software-project-governance/SKILL.md",
                     author="Developer",
                 ),
@@ -15295,6 +15312,7 @@ class AgentTeamReviewTests(unittest.TestCase):
                 _evidence_row_generic(
                     "EVD-001", "TASK-001",
                     evd_type="实现",
+                    date_str=_in_scope_product_evidence_date(),
                     file_location="skills/software-project-governance/SKILL.md",
                     author="Developer",
                 ),
@@ -15354,6 +15372,7 @@ class AgentTeamReviewTests(unittest.TestCase):
                 _evidence_row_generic(
                     "EVD-073", "FIX-073",
                     evd_type="实现",
+                    date_str=_in_scope_product_evidence_date(),
                     file_location="skills/software-project-governance/infra/verify_workflow.py",
                 ),
                 "| REVIEW-FIX-073 | FIX-073 | 维护 | 代码审查 | Code Reviewer APPROVED for FIX-073 | transcript | Code Reviewer | 2026-05-20 | G11 | APPROVED |",
@@ -15381,6 +15400,7 @@ class AgentTeamReviewTests(unittest.TestCase):
                 _evidence_row_generic(
                     "EVD-085", "FIX-085",
                     evd_type="实现",
+                    date_str=_in_scope_product_evidence_date(),
                     file_location="skills/software-project-governance/infra/verify_workflow.py",
                 ),
                 "| REVIEW-FIX-085 | FIX-085 | 维护 | 代码审查 | "
@@ -15416,6 +15436,7 @@ class AgentTeamReviewTests(unittest.TestCase):
                 _evidence_row_generic(
                     "EVD-086", "FIX-086",
                     evd_type="实现",
+                    date_str=_in_scope_product_evidence_date(),
                     file_location="skills/software-project-governance/infra/verify_workflow.py",
                 ),
                 "| REVIEW-FIX-086 | FIX-086 | 维护 | 代码审查 | "
@@ -15505,8 +15526,8 @@ class AgentActivationTests(unittest.TestCase):
                 "# 计划跟踪",
                 "",
                 "## 任务跟踪",
-                _TASK_COLS,
-                _TASK_SEP,
+                _PRIORITY_TASK_COLS,
+                _PRIORITY_TASK_SEP,
                 _task_with_priority("TASK-001", priority="P0", status="已完成"),
             ])
             # Two evidence entries: impact analysis + implementation,
@@ -15526,6 +15547,7 @@ class AgentActivationTests(unittest.TestCase):
                 _evidence_row_live(
                     "EVD-002", "TASK-001",
                     evd_type="实现",
+                    date_str=_in_scope_product_evidence_date(),
                     description="Implementation",
                     file_location="commands/governance-status.md",
                     author="Developer",
@@ -15549,8 +15571,8 @@ class AgentActivationTests(unittest.TestCase):
                 "# 计划跟踪",
                 "",
                 "## 任务跟踪",
-                _TASK_COLS,
-                _TASK_SEP,
+                _PRIORITY_TASK_COLS,
+                _PRIORITY_TASK_SEP,
                 _task_with_priority("TASK-001", priority="P0", status="已完成"),
             ])
             # Two evidence entries across two layers: skills/ and agents/
@@ -15567,6 +15589,7 @@ class AgentActivationTests(unittest.TestCase):
                 _evidence_row_live(
                     "EVD-002", "TASK-001",
                     evd_type="实现",
+                    date_str=_in_scope_product_evidence_date(),
                     description="Implementation",
                     file_location="agents/developer.md",
                     author="Developer",
@@ -15590,8 +15613,8 @@ class AgentActivationTests(unittest.TestCase):
                 "# 计划跟踪",
                 "",
                 "## 任务跟踪",
-                _TASK_COLS,
-                _TASK_SEP,
+                _PRIORITY_TASK_COLS,
+                _PRIORITY_TASK_SEP,
                 _task_with_priority("TASK-001", priority="P1", status="已完成"),
             ])
             # FIX-372: migrated to the LIVE column layout (_evidence_row_live).
@@ -17630,6 +17653,73 @@ class LoopWiringCallSiteTests(unittest.TestCase):
         self.assertEqual({site["function"] for site in result["consumers"]},
                          {"gate_review", "verify_command", "accept_delivery"})
 
+    def test_default_scan_requires_registration_at_the_product_path(self):
+        from checks import review_domain
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            infra = root / "skills/software-project-governance/infra"
+            infra.mkdir(parents=True)
+            workflow = infra / "loop_workflow.py"
+            registration = infra / "review_record.py"
+            for target in (workflow, registration):
+                target.write_bytes((_INFRA_DIR / target.name).read_bytes())
+
+            with patch.object(review_domain._sources, "product_root", return_value=root):
+                complete = review_domain.check_loop_wiring_call_sites()
+                self.assertEqual(complete["verdict"], "PASS", complete)
+
+                misplaced = infra / "copy" / registration.name
+                misplaced.parent.mkdir()
+                registration.rename(misplaced)
+                missing = review_domain.check_loop_wiring_call_sites()
+                self.assertEqual(missing["verdict"], "FAIL", missing)
+                self.assertEqual(len(missing["issues"]), 1, missing)
+                self.assertIn(str(registration), missing["issues"][0])
+
+                partial = review_domain.check_loop_wiring_call_sites([workflow])
+                self.assertEqual(partial["verdict"], "PASS", partial)
+
+    def test_review_delegation_requires_live_receipt_edges(self):
+        import ast
+
+        direct = "return _apply_receipt(*args)"
+        delegate = "return _gate_review_locked(*args)"
+        registration = "from loop_workflow import _gate_review_locked\ndef write_review_record(*args):\n    " + delegate
+        workflow = (
+            "from loop_gate_processor import process_gate_result\n"
+            "def _apply_receipt(*args):\n    return process_gate_result(*args, verified_native_review=True)\n"
+            f"def gate_review(*args):\n    {delegate}\n"
+            f"def _gate_review_locked(*args):\n    {direct}\n"
+            f"def verify_command(*args):\n    {direct}\n"
+            f"def accept_delivery(*args):\n    {direct}\n"
+        )
+        for label, code, record, expected in (
+            ("legacy direct", workflow.replace(delegate, direct),
+             registration.replace("_gate_review_locked", "gate_review"), "PASS"),
+            ("locked review", workflow, registration, "PASS"),
+            ("missing public edge", workflow.replace(delegate, "return None"), registration, "FAIL"),
+            ("quoted edge", workflow.replace(delegate, repr(delegate)), registration, "FAIL"),
+            ("dead branch", workflow.replace(delegate, "if False:\n        " + delegate), registration, "FAIL"),
+            ("after return", workflow.replace(delegate, "return None\n    " + delegate), registration, "FAIL"),
+            ("constant exit", workflow.replace(delegate, "if True:\n        return None\n    " + delegate),
+             registration, "FAIL"),
+            ("no receipt consumption", workflow.replace(direct, "return None", 1), registration, "FAIL"),
+            ("unwired registration", workflow, registration.replace(delegate, "return None"), "FAIL"),
+            ("registration has no writer", workflow.replace(direct, "return None", 1).replace(delegate, direct),
+             registration, "FAIL"),
+            ("unapproved caller", workflow, registration.replace("write_review_record", "other"), "FAIL"),
+        ):
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as td:
+                root = Path(td)
+                ast.parse(code)
+                ast.parse(record)
+                (root / "loop_workflow.py").write_text(code, encoding="utf-8")
+                if record:
+                    (root / "review_record.py").write_text(record, encoding="utf-8")
+                result = vw.check_loop_wiring_call_sites([root])
+                self.assertEqual(result["verdict"], expected, result)
+
     def test_missing_duplicate_or_unverified_authority_fails_even_when_text_still_names_it(self):
         import ast
 
@@ -19103,11 +19193,18 @@ class InjectionContractStagedAnchorTests(unittest.TestCase):
             shutil.copyfile(vw.ROOT / relative, target)
 
     def test_registry_covers_all_four_surfaces_with_persona_extra_anchor(self):
-        """The staged registry mirrors the base four surfaces and carries
-        the two ADR-021 clause keywords on each; the persona face alone
-        adds 用户点名 (ADR-021 §2.1 file table: persona 另加「用户点名」)."""
+        """The original four B1a surfaces remain in the full registry.
+        Each carries the two ADR-021 anchors; only the persona adds 用户点名.
+        """
         staged = vw.INJECTION_CONTRACT_STAGED_ANCHORS[self.STAGE]
-        self.assertEqual(set(staged), set(vw.INJECTION_CONTRACT_ANCHORS))
+        original_surfaces = {
+            "agent-presets/governance/persona.md.template",
+            "skills/software-project-governance/SKILL.md",
+            "skills/software-project-governance/references/behavior-protocol.md",
+            "adapters/dsh/AGENTS.md.template",
+        }
+        self.assertEqual(set(staged), original_surfaces)
+        self.assertLessEqual(original_surfaces, set(vw.INJECTION_CONTRACT_ANCHORS))
         persona = "agent-presets/governance/persona.md.template"
         for path, anchors in staged.items():
             self.assertIn("推荐必标需求源", anchors, path)
@@ -20168,7 +20265,8 @@ class ReviewRecordReviewerKeyTests(unittest.TestCase):
         self.gov = self.root / ".governance"
         self.gov.mkdir(parents=True)
         self.report = self.root / "report.md"
-        self.report.write_text("# report\n", encoding="utf-8")
+        self.report.write_text("# report\n\nunresolved_blockers=0\n",
+                               encoding="utf-8")
 
     def _write(self, **overrides):
         import review_record
@@ -23633,6 +23731,159 @@ class FEAT093AuthorityLedgerReworkR0Tests(unittest.TestCase):
         bad = al.switch_state(in_section_invalid)
         self.assertEqual(bad["state"], "invalid")
         self.assertEqual(bad["source"], "plan-tracker")
+
+
+
+class AwaitingUserReviewCliTests(unittest.TestCase):
+    TASK = "FEAT-8970"
+
+    def cli(self, root, *args, status=0):
+        command = [sys.executable, "-B", "-X", "utf8", str(_INFRA_DIR / "verify_workflow.py"),
+                   "--project-root", str(root), *args]
+        run = subprocess.run(command, cwd=root, capture_output=True, encoding="utf-8", timeout=30)
+        self.assertEqual(run.returncode, status, run.stdout + run.stderr)
+        return json.loads(run.stdout)
+
+    def start(self, root):
+        self.cli(root, "loop", "start", "--unit", self.TASK, "--tier", "inner",
+                 "--goal", "Prepare a reviewed change", "--acceptance", "Observe the intended result")
+
+    def review_args(self, root, round_n, result, reviewer, *flags):
+        report = root / f"report-{round_n}-{reviewer}.md"
+        report.write_text(f"# Fixture\n\n**审查结论**: **{result}**\n", encoding="utf-8")
+        return ("review-record", "--task", self.TASK, "--unit", self.TASK,
+                "--round", str(round_n), "--result", result, "--reviewer", reviewer,
+                "--report", report.name, *flags)
+
+    def snapshot(self, root):
+        gov = root / ".governance"
+        return {path.relative_to(gov): path.read_bytes() for path in gov.rglob("*") if path.is_file()}
+
+    def test_awaiting_user_parks_and_only_next_review_clears_scoped_debt(self):
+        from authority_ledger import LedgerWriter, obligation_key
+
+        with _governance_temp_dir("s29-parking-") as path:
+            root = Path(path)
+            gov = root / ".governance"
+            self.start(root)
+            needs_change = self.cli(root, *self.review_args(root, 0, "NEEDS_CHANGE", "code-reviewer"))
+            key = needs_change["obligations"][0]["id"]
+            args = self.review_args(root, 0, "BLOCKED", "coordinator", "--gate", "G6")
+            parked = self.cli(root, *args, "--awaiting-user")
+            self.assertIs(parked["awaiting_user"], True)
+            self.assertEqual(parked["wiring"]["decision"], "escalate")
+            self.assertTrue(parked["artifacts"]["gate_applied"])
+            self.assertEqual(parked["ledger"]["events"], ["review_recorded"])
+            self.assertEqual(parked["obligations"],
+                             [{"id": key, "state": "kept_open", "by": parked["review_id"]}])
+            machine = Path(parked["review_file"])
+            self.assertIn("- scope: full\n- awaiting_user: true\n", machine.read_text(encoding="utf-8"))
+            before = self.snapshot(root)
+            replay = self.cli(root, *args, "--awaiting-user")
+            self.assertIs(replay["awaiting_user"], True)
+            self.assertEqual(replay["ledger"]["transaction_id"], parked["ledger"]["transaction_id"])
+            self.assertTrue(replay["wiring"]["replayed"])
+            self.assertIn("--awaiting-user", self.cli(root, *args, status=2)["error"])
+            self.assertEqual(self.snapshot(root), before)
+
+            (root / "decision.md").write_text("The decision owner selected the proposal.\n", encoding="utf-8")
+            self.cli(root, "loop", "resume", "--unit", self.TASK, "--evidence", "decision.md",
+                     "--actor", "coordinator")
+            after_resume = LedgerWriter(gov)
+            self.assertEqual([obligation_key(item) for item in after_resume.state["open_recheck_obligations"]], [key])
+            original = next(e for e in after_resume.events if e["transaction_id"] == parked["ledger"]["transaction_id"])
+            self.assertIs(original["payload"]["awaiting_user"], True)
+            approved = self.cli(root, *self.review_args(root, 1, "APPROVED", "code-reviewer"))
+            self.assertEqual(approved["obligations"],
+                             [{"id": key, "state": "cleared", "by": approved["review_id"]}])
+            self.assertNotIn("awaiting_user", approved)
+            self.assertEqual(LedgerWriter(gov).state["open_recheck_obligations"], [])
+            self.assertEqual(self.cli(root, "loop", "status", "--unit", self.TASK, "--json")["runtime_status"], "completed")
+            after_approval = self.snapshot(root)
+            self.assertIs(self.cli(root, *args, "--awaiting-user")["awaiting_user"], True)
+            self.assertEqual(self.snapshot(root), after_approval)
+
+    def test_awaiting_user_flag_and_source_disagreements_are_read_only(self):
+        with _governance_temp_dir("s29-modes-") as path:
+            root = Path(path)
+            self.start(root)
+            args = self.review_args(root, 0, "BLOCKED", "coordinator")
+            ordinary = self.cli(root, *args)
+            self.assertNotIn("awaiting_user", ordinary)
+            self.assertEqual(ordinary["obligations"], [])
+            before = self.snapshot(root)
+            self.assertIn("--awaiting-user", self.cli(root, *args, "--awaiting-user", status=2)["error"])
+            self.assertNotIn("awaiting_user", self.cli(root, *args))
+            self.assertEqual(self.snapshot(root), before)
+            machine = Path(ordinary["review_file"])
+            text = machine.read_text(encoding="utf-8")
+            machine.write_text(text.replace("- scope: full\n", "- scope: full\n- awaiting_user: true\n"),
+                               encoding="utf-8")
+            damaged = self.snapshot(root)
+            self.assertIn("awaiting_user", self.cli(root, *args, status=2)["error"])
+            self.assertEqual(self.snapshot(root), damaged)
+
+    def test_awaiting_user_rejects_invalid_reserved_metadata(self):
+        from authority_ledger import LedgerWriter, obligation_key
+        from review_record import write_review_record
+
+        for parked in (False, True):
+            with self.subTest(parked=parked), _governance_temp_dir("s29-metadata-") as path:
+                root = Path(path)
+                self.start(root)
+                seed = self.cli(root, *self.review_args(root, 0, "NEEDS_CHANGE", "code-reviewer"))
+                key = seed["obligations"][0]["id"]
+                report = root / "awaiting_user-review.md"
+                report.write_text("# Fixture\n\n**审查结论**: **BLOCKED**\n", encoding="utf-8")
+                with mock.patch("loop_workflow._gate_review_locked", side_effect=OSError("gate interrupted")):
+                    pending = write_review_record(
+                        task_id=self.TASK, round_n=0, result="BLOCKED", reviewer="coordinator",
+                        report_path=report.name, root=root, unit_id=self.TASK, gate_id="G6",
+                        require_loop=True, awaiting_user=parked)
+                self.assertEqual(pending["code"], "loop_gate_pending")
+                self.assertIn("the three original registration faces can be verified", pending["error"])
+                gov = root / ".governance"
+                machine = gov / "review-FEAT-8970-R0-coordinator.md"
+                original = machine.read_text(encoding="utf-8")
+                anchor = "- awaiting_user: true\n" if parked else "- scope: full\n"
+                malformed = "- awaiting_user false\n" if parked else "- awaiting_user true\n"
+                prefixed = ("**审查结论**: preceding prose is not the verdict\n"
+                            + ("- awaiting_user: false\n" if parked else "- awaiting_user: yes\n"))
+                duplicate_verdict = "**审查结论**: **BLOCKED**\n"
+                self.assertEqual(original.count(anchor), 1)
+                args = ("loop", "gate", "--unit", self.TASK, "--gate", "G6", "--review", pending["review_id"])
+                for insertion, error in ((malformed, "invalid awaiting_user field"),
+                                         (prefixed, "invalid awaiting_user field"),
+                                         (duplicate_verdict, "expected one machine-recorded ledger review and verdict")):
+                    machine.write_text(original.replace(anchor, anchor + insertion), encoding="utf-8")
+                    before = self.snapshot(root)
+                    refusal = self.cli(root, *args, status=2)
+                    self.assertIn(error, refusal["error"])
+                    self.assertEqual(self.snapshot(root), before)
+
+                # A similarly named field and body text do not make a reserved declaration.
+                prose = original.replace("- scope: full\n", "- awaiting_user_context: notes\n- scope: full\n")
+                prose += "\n- awaiting_user is described here for readers.\n"
+                machine.write_bytes(prose.replace("\n", "\r\n").encode("utf-8"))
+                self.assertEqual(self.cli(root, *args)["decision"], "escalate")
+                self.assertEqual(self.cli(root, "loop", "status", "--unit", self.TASK, "--json")
+                                 ["runtime_status"], "blocked")
+                final = LedgerWriter(gov)
+                self.assertEqual({obligation_key(item) for item in final.state["open_recheck_obligations"]},
+                                 {key} if parked else set())
+
+    def test_awaiting_user_rejects_illegal_cli_pairs_without_producing_artifacts(self):
+        with _governance_temp_dir("s29-reject-") as path:
+            root = Path(path)
+            args = self.review_args(root, 0, "APPROVED", "code-reviewer")
+            refusal = self.cli(root, *args, "--awaiting-user", status=2)
+            self.assertEqual(refusal["code"], "command_refused")
+            self.assertIn("BLOCKED", refusal["error"])
+            self.assertFalse((root / ".governance").exists())
+            flags = ("--record-only", "--gate", "G6", "--awaiting-user")
+            args = self.review_args(root, 0, "BLOCKED", "coordinator", *flags)
+            self.assertIn("independent observation", self.cli(root, *args, status=2)["error"])
+            self.assertFalse((root / ".governance").exists())
 
 
 class FEAT094ReviewTrustChainTests(unittest.TestCase):

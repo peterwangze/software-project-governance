@@ -11,12 +11,18 @@ import sys
 import tempfile
 from pathlib import Path
 
-import delivery_acceptance as acceptance
-import goal_bridge as bridge
-from dsh_goal_work import read_work_packages
-from execution_packet import read_goal_packets as _load_packets
-from goal_planning import has_active_goal_work, plan_goal_candidates
-from governance_store import LOCK_DIR_NAME, StoreError, _TargetLock
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
+import delivery_acceptance as acceptance  # noqa: E402
+import goal_bridge as bridge  # noqa: E402
+from dsh_goal_work import read_work_packages  # noqa: E402
+from execution_packet import read_goal_packets as _load_packets  # noqa: E402
+from goal_planning import has_active_goal_work, plan_goal_candidates  # noqa: E402
+from governance_store import LOCK_DIR_NAME, StoreError, _TargetLock  # noqa: E402
 
 
 PROFILE = ".governance/dsh-goal.json"

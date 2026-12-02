@@ -96,6 +96,8 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 
+import question_shapes
+
 # ─── Fixed anchors ─────────────────────────────────────────────
 # PLUGIN_HOME is derived from __file__ ONLY to locate the plugin's own
 # executables and registry files. Same convention as resolve_entry.py.
@@ -166,17 +168,33 @@ def gate_requires_children(gate, plugin_home=None):
     return gate in registry["child_completion_gates"]
 
 
+def resolve_reviewer_role(text, reviewer_roles):
+    """Normalize a reviewer label to a registered formal role, or ``None``.
+
+    REL-108 S22 (FIX-476): one source for both sides. The write side binds a
+    gate for a free-text ``--reviewer`` value; the read side parses the author
+    cell of machine-written review rows. Both must read the same rule:
+    lowercase, hyphens/underscores to spaces, drop a leading ``governance``
+    and then a leading ``independent`` token, then accept an exact role match
+    or a ``role + " "`` prefix (so ``design-reviewer-G3`` is the design
+    reviewer). ``reviewer_roles`` is the registry's ``reviewer_gates`` table
+    (iterating it yields the formal role names). PURE — no I/O.
+    """
+    identity = " ".join(text.lower().replace("-", " ").replace("_", " ").split()).removeprefix("governance ")
+    identity = identity.removeprefix("independent ")
+    for role in reviewer_roles:
+        if identity == role or identity.startswith(role + " "):
+            return role
+    return None
+
+
 def reviewer_gates(reviewer, plugin_home=None):
     """Resolve formal roles; projects can also name their own independent signatory."""
     registry, issues = load_loop_registry(plugin_home)
     if issues:
         raise ValueError("; ".join(issues))
-    identity = " ".join(reviewer.lower().replace("-", " ").replace("_", " ").split()).removeprefix("governance ")
-    identity = identity.removeprefix("independent ")
-    for role, allowed in registry["reviewer_gates"].items():
-        if identity == role or identity.startswith(role + " "):
-            return allowed
-    return None
+    role = resolve_reviewer_role(reviewer, registry["reviewer_gates"])
+    return registry["reviewer_gates"][role] if role is not None else None
 
 
 def get_pause_point(pp_id, plugin_home=None):
@@ -353,56 +371,23 @@ def fuse_decision(flow_unit_id, tier, evidence_log, plugin_home=None):
     }
 
 
-def escalation_payload(flow_unit_id, tier, current_round, last_result, max_rounds):
-    """Build the AskUserQuestion escalation payload when a loop fuse trips.
+def escalation_payload(flow_unit_id, tier, current_round, last_result, max_rounds, display_name=""):
+    """Build the F-02 question sheet when a loop fuse trips.
 
-    Returns EXACTLY 4 options — the verbatim M7.4 §4.6 C3/C4 choices
-    translated to loop-tier context. There is NO "reluctant APPROVED at round
-    N+1" 5th path (C5 preserved): once a fuse trips, the loop does NOT grant
-    itself one more automatic pass — the human must choose one of the four.
-
-    Args:
-        flow_unit_id: Flow unit identifier string.
-        tier: Loop tier.
-        current_round: The round at which the fuse tripped.
-        last_result: Short result string, typically ``"NEEDS_CHANGE"`` or
-            ``"BLOCKED"``.
-        max_rounds: The tier's max_rounds.
-
-    Returns:
-        dict shaped for AskUserQuestion consumption:
-          - ``question``: human-readable fuse-trip summary
-          - ``options``: list of exactly 4 ``{"label", "description"}`` dicts
+    The sheet is fixed shape F-02 of the question register (behavior protocol
+    M7.4 §4.6): two questions built by ``question_shapes.build_sheet``, the same
+    builder ``question-batch`` uses for F-02. The unit id, tier, round, last
+    result and max rounds travel in ``refs`` only; the first question names the
+    unit by ``display_name`` and says 「这项工作」 when it is empty. There is NO
+    "reluctant APPROVED at round N+1" 5th path (C5 preserved): once a fuse trips,
+    the loop does NOT grant itself one more automatic pass — the human must
+    choose how to proceed.
     """
-    question = (
-        "Loop {tier} for flow unit {fuid} tripped fuse at round {cr} "
-        "(max {mr}). Last result: {lr}. How to proceed?"
-    ).format(
-        tier=tier,
-        fuid=flow_unit_id,
-        cr=current_round,
-        mr=max_rounds,
-        lr=last_result,
+    return question_shapes.build_sheet(
+        "F-02", display_name=display_name or "",
+        refs={"flow_unit_id": flow_unit_id, "tier": tier, "round": current_round,
+              "last_result": last_result, "max_rounds": max_rounds},
     )
-    options = [
-        {
-            "label": "Human arbitration",
-            "description": "用户介入裁决",
-        },
-        {
-            "label": "Split the unit / reduce scope",
-            "description": "拆分 flow unit 降低复杂度",
-        },
-        {
-            "label": "Accept degraded",
-            "description": "接受降级（degraded evidence，明确不计审查通过）",
-        },
-        {
-            "label": "Withdraw the unit",
-            "description": "撤回该 flow unit",
-        },
-    ]
-    return {"question": question, "options": options}
 
 
 def activate_loop_state(

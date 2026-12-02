@@ -3,6 +3,7 @@
 import hashlib
 import json
 import re
+from pathlib import Path
 
 from loop_workflow import _payload, _review_receipt, runtime_path
 
@@ -51,12 +52,202 @@ def review_id_from_ref(ref):
     return "REVIEW-" + match[1] + (match[2] or "").upper() if match else None
 
 
+def checked_review_ledger(root):
+    """Read the complete raw chain, including malformed or duplicated review facts."""
+    from authority_ledger import LedgerWriter
+    try:
+        writer = LedgerWriter(Path(root) / ".governance")
+        if not writer.integrity["ok"]:
+            raise ValueError("; ".join(writer.integrity["problems"]))
+        for event in writer.events:
+            payload = event.get("payload")
+            if not isinstance(payload, dict):
+                raise ValueError(f"invalid event payload at seq {event.get('seq')}")
+            if event.get("kind") == "review_recorded" and not isinstance(payload.get("review_id"), str):
+                raise ValueError(f"invalid review identity at seq {event.get('seq')}")
+        return writer
+    except (OSError, TypeError, AttributeError, KeyError, ValueError) as exc:
+        raise ValueError(f"cannot verify the review ledger at {root}/.governance/authority-ledger: {exc}") from exc
+
+
+def review_events(ledger, review_id):
+    return [event for event in ledger.events if event.get("kind") == "review_recorded"
+            and event["payload"].get("review_id") == review_id]
+
+
+def _formal_rows(root):
+    from archive_indexing import evidence_archive_files, iter_evidence_family_rows
+    from delivery_acceptance import _project_path, _regular_stat
+
+    root = Path(root)
+    hot = root / ".governance/evidence-log.md"
+    def sources():
+        try:
+            archives = evidence_archive_files(_project_path(root, ".governance/archive/evidence"))
+        except FileNotFoundError:
+            archives = []
+        signature = {}
+        for path in [hot, *archives]:
+            try:
+                st = _regular_stat(_project_path(root, path.relative_to(root).as_posix()))
+            except FileNotFoundError:
+                if path != hot:
+                    raise ValueError(f"evidence archive moved during verification: {path}; retry")
+                continue
+            signature[path] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        return archives, signature
+
+    archives, before = sources()
+    rows = {}
+    for row in iter_evidence_family_rows(hot, archives, "| REVIEW-"):
+        rows.setdefault(row["row_id"], []).append(row)
+    if sources() != (archives, before):
+        raise ValueError("the hot evidence ledger or an archive moved during verification; retry")
+    return rows
+
+
+def _awaiting_user_mode(record, text):
+    marked = "awaiting_user" in record
+    if marked and (record["awaiting_user"] is not True or record["verdict"] != "BLOCKED"):
+        raise ValueError("invalid awaiting_user mode in the original review transaction")
+    if text is not None:
+        # Use the complete, unique verdict line required by loop_workflow._review_receipt.
+        verdicts = list(re.finditer(r"^\*\*审查结论\*\*: \*\*[A-Z_]+\*\*$", text, re.MULTILINE))
+        if len(verdicts) != 1:
+            raise ValueError("expected one machine-recorded ledger review and verdict")
+        lines = text[:verdicts[0].start()].splitlines()
+        fields = [i for i, line in enumerate(lines) if re.match(
+            r"^[ \t]*[-*+][ \t]*awaiting_user(?=[ \t:=：]|$)", line, re.IGNORECASE)]
+        if fields:
+            pos = fields[0]
+            if (len(fields) != 1 or lines[pos] != "- awaiting_user: true" or pos == 0
+                    or lines[pos - 1] != f"- scope: {record['scope']}"):
+                raise ValueError("invalid awaiting_user field in the machine review receipt")
+        if marked != bool(fields):
+            raise ValueError("awaiting_user differs between the machine receipt and its original transaction")
+    return marked
+
+
+def _obligation_proof(ledger, event, *, awaiting_user):
+    from authority_ledger import fold_state, obligation_key
+    from review_record import _OBLIGATION_DISCHARGING_RESULTS
+
+    record = event["payload"]
+    task, rnd, rid = record["task_id"], record["round"], record["review_id"]
+    binding = record["loop_binding"]
+    scope = f"{binding['unit']}-{binding['gate']}"
+    # The original transaction owned the decision; the current snapshot may already
+    # contain a later, legitimate clearance.
+    prior = fold_state(ledger.events[:event["seq"] - 1])["open_recheck_obligations"]
+    expected = [("review_recorded", record)]
+    existing = next((obligation_key(item) for item in prior if item.get("gate_scope") == scope), None)
+    if not awaiting_user and existing and record["verdict"] in _OBLIGATION_DISCHARGING_RESULTS:
+        expected.append(("recheck_obligation_cleared", {"obligation_id": existing, "task_id": task,
+                         "round": rnd, "cleared_by": rid, "verdict": record["verdict"]}))
+    obligation = None
+    if record["verdict"] == "NEEDS_CHANGE":
+        obligation = f"RECHECK-{scope}-R{rnd + 1}"
+        if not any(obligation_key(item) == obligation for item in prior):
+            expected.append(("recheck_obligation_registered", {"obligation_id": obligation,
+                             "task_id": task, "round": rnd + 1, "created_by": rid, "gate_scope": scope,
+                             "prev_report": record["report_path"], "prev_report_sha256": record["report_sha256"],
+                             "commit": record["commit"]}))
+    txn = event["transaction_id"]
+    batch = [e for e in ledger.events if e.get("transaction_id") == txn]
+    if (not txn or not event.get("event_id") or any(e.get("actor") != "review_record" for e in batch)
+            or [(e["kind"], e["payload"]) for e in batch] != expected
+            or [e["seq"] for e in batch] != list(range(event["seq"], event["seq"] + len(expected)))):
+        raise ValueError(f"review {rid}: incomplete or contradictory original transaction {txn}")
+    return obligation
+
+
+def formal_review(root, unit, gate, review_id, *, ledger=None, scan=None):
+    """Authenticate the raw transaction and its one original hot or archived evidence row."""
+    from review_record import _evidence_row, _reviewer_slug
+    from governance_readers import governance_table_cells
+    from delivery_acceptance import _project_path, _regular_stat
+    from datetime import date
+
+    root = Path(root)
+    ledger = ledger if ledger is not None else checked_review_ledger(root)
+    if not ledger.integrity["ok"]:
+        raise ValueError(f"{review_id}: incomplete authority ledger; restore the original chain")
+    events = review_events(ledger, review_id)
+    txns = [e.get("transaction_id") for e in events]
+    canonical = "review-" + review_id.removeprefix("REVIEW-") + ".md"
+    where = f"{review_id}, unit {unit['flow_unit_id']}, gate {gate}, attempt {len(unit.get('gate_history', []))}, CAS {unit['loop_state'].get('cas_version')}, transaction(s) {txns}"
+    search = ".governance/evidence-log.md and .governance/archive/evidence/"
+    if len(events) != 1 or events[0].get("actor") != "review_record":
+        raise ValueError(f"{where}: expected one original review_record transaction for {canonical}; search {search}")
+    event = events[0]
+    record = event["payload"]
+    if (not isinstance(record, dict) or any(not isinstance(record.get(key), str) or not record[key]
+            for key in ("task_id", "reviewer", "verdict", "report_path", "report_sha256", "commit", "worktree", "scope"))
+            or type(record.get("round")) is not int or not isinstance(record.get("bindings"), list)
+            or any(not isinstance(pin, dict) or not isinstance(pin.get("path"), str)
+                   or not isinstance(pin.get("hash"), str) for pin in record["bindings"])):
+        raise ValueError(f"{where}: invalid review identity or fields in the original ledger registration")
+    stem = f"{record['task_id']}-R{record['round']}"
+    suffix = _reviewer_slug(str(record.get("reviewer") or ""))
+    names = {"REVIEW-" + stem: "review-" + stem + ".md"}
+    if suffix:
+        names["REVIEW-" + stem + "-" + suffix.upper()] = "review-" + stem + "-" + suffix + ".md"
+    name = names.get(review_id)
+    if not isinstance(record.get("loop_binding"), dict):
+        raise ValueError("review scope, evidence or verdict disagrees with its ledger transaction")
+    if not name or record["task_id"] != unit["task_id"]:
+        raise ValueError(f"{where}: review identity, task or scope disagrees with its ledger transaction")
+    problems = []
+    text = None
+    try:
+        path = _project_path(root, ".governance/" + name)
+        _regular_stat(path)
+        text = path.read_text(encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        problems.append(f"machine receipt {name}: {exc}")
+    try:
+        if scan is not None:
+            if scan.formal_rows is None:
+                scan.formal_rows = _formal_rows(root)
+            rows = scan.formal_rows.get(review_id, [])
+        else:
+            rows = _formal_rows(root).get(review_id, [])
+        if len(rows) != 1:
+            raise ValueError(f"expected one formal evidence row, found {len(rows)}: {[r['file'] for r in rows]}")
+        awaiting_user = _awaiting_user_mode(record, text)
+        obligation = _obligation_proof(ledger, event, awaiting_user=awaiting_user)
+        if text is not None:
+            dates = re.findall(r"^- date: ([^\r\n]+)$", text, re.MULTILINE)
+            if len(dates) != 1 or date.fromisoformat(dates[0]).isoformat() != dates[0]:
+                raise ValueError("invalid machine receipt date")
+            pins = f"report_sha256={record['report_sha256'][:12]}; commit={record['commit'][:12] if not record['commit'].startswith('git:') else 'none'}"
+            if obligation:
+                pins += "; obligation=" + obligation
+            expected, _ = _evidence_row(
+                record["task_id"], record["round"], record["verdict"], record["reviewer"],
+                record["report_path"], name, dates[0], review_id=review_id, pins=pins,
+                gate_id=record["loop_binding"]["gate"])
+            # A legitimate path may contain an unmatched '[' or a pipe. Protect the
+            # exact writer-emitted artifact cell before the generic Markdown splitter.
+            artifact = f" | {record['report_path']}; {name}; {pins} | "
+            actual = rows[0]["line"]
+            if (actual.count(artifact) != 1 or governance_table_cells(actual.replace(artifact, " | ARTIFACT | "))
+                    != governance_table_cells(expected.replace(artifact, " | ARTIFACT | "))):
+                raise ValueError(f"formal evidence row disagrees with original transaction in {rows[0]['file']}")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        problems.append(f"formal evidence ({search}): {exc}")
+    if problems:
+        raise ValueError(f"{where}: {'; '.join(problems)}. Preserve the original transaction and restore its verified originals before consuming {review_id}")
+    return name, text, record
+
+
 class PublishedReceiptScan:
     """Confirm the immutable Git pins used by this scan after a review passes its ledger checks."""
 
     def __init__(self, evidence_refs):
         self.evidence_refs = evidence_refs
         self.objects = None
+        self.formal_rows = None
 
     def objects_for(self, root, ledger):
         if self.evidence_refs is not None:
@@ -119,7 +310,8 @@ def receipt_issues(root):
 
 
 def require_task_exit(root, task):
-    """Authorize closing a registered task only after all its units have verifiable exits."""
+    """Require a verified exit and account for every started unit owned by the task."""
+    from loop_revalidation import exit_issue, owner_for
     from loop_workflow import _unfinished
 
     path = runtime_path(root)
@@ -127,14 +319,21 @@ def require_task_exit(root, task):
     units = [unit for unit in state["flow_units"] if unit["task_id"] == task]
     if not units:
         raise ValueError(f"{task}: no registered work unit owns this ticket; "
-                         f"use loop start --unit {task} to register its goal and acceptance")
+                         f"use loop start --unit {task} --tier inner --goal <goal> --acceptance <criterion> "
+                         "to register its goal and acceptance")
+    if not any(unit["runtime_status"] == "completed" for unit in units):
+        raise ValueError(f"{task}: no work unit has a certified exit")
     for unit in units:
         history = unit.get("gate_history", [])
-        if unit["runtime_status"] != "completed" or not history or history[-1]["decision"] != "exit":
-            raise ValueError(f"{task}: work unit {unit['flow_unit_id']} has no certified exit")
-        verify_attempt(root, unit, history[-1], len(history) - 1)
-        from loop_revalidation import exit_issue, owner_for
-        if issue := exit_issue(root, unit, owner_for(state, unit)):
-            raise ValueError(f"{task}: {issue}")
+        if unit["runtime_status"] == "dormant" and not history:
+            # Unmet admission dependencies can keep an unused unit dormant.
+            # Its children still have to be accounted for before closing the ticket.
+            unit = {**unit, "dependencies": []}
+        else:
+            if unit["runtime_status"] != "completed" or not history or history[-1]["decision"] != "exit":
+                raise ValueError(f"{task}: work unit {unit['flow_unit_id']} has no certified exit")
+            verify_attempt(root, unit, history[-1], len(history) - 1)
+            if issue := exit_issue(root, unit, owner_for(state, unit)):
+                raise ValueError(f"{task}: {issue}")
         if waiting := _unfinished(root, state, unit, children=True):
             raise ValueError(f"{task}: unresolved work units {', '.join(waiting)}")

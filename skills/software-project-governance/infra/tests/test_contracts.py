@@ -1528,8 +1528,17 @@ class M0WriterIoContractTests(unittest.TestCase):
 
 
 def _pinned_source_text(source, text):
-    """Locate the SKILL's ATX section, or replay a historical inclusive line range."""
+    """Locate an ATX section, a first/last marker span, or replay an inclusive line range."""
     lines = text.splitlines()
+    if "markers" in source:
+        bounds = []
+        for edge in ("start", "end"):
+            marker = source["markers"][edge]
+            matches = [i for i, line in enumerate(lines) if line == marker]
+            if len(matches) != 1:
+                raise ValueError(f"expected one {edge} marker {marker!r}, found {len(matches)}")
+            bounds.append(matches[0])
+        return "\n".join(lines[bounds[0]:bounds[1] + 1])
     if "heading" not in source:
         start, end = source["line_span"]
         return "\n".join(lines[start - 1:end])

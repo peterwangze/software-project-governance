@@ -1,10 +1,18 @@
 """Check pause-point declarations and report advisory work-unit observations."""
 
+import os
+import sys
 from dataclasses import asdict
 
-from loop_engine import load_loop_registry
-from loop_event_log import default_log_path, read_events
-from loop_telemetry import compute_metrics
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
+from loop_engine import load_loop_registry  # noqa: E402
+from loop_event_log import default_log_path, read_events  # noqa: E402
+from loop_telemetry import compute_metrics  # noqa: E402
 
 
 def _check_velocity_justification(plugin_home=None):

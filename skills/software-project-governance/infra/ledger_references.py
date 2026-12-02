@@ -30,7 +30,7 @@ def check_cross_references(*, product_root, validator_path, quote_sync_issues, c
     # Also include verify_workflow.py itself
     py_files = [validator_path]
 
-    # Build: dict[source_relpath] -> list of (target_raw, line_num)
+    # Build: dict[source_relpath] -> list of (file target, line number, original fragment href if any)
     refs = {}
     source_lines = {}
 
@@ -50,7 +50,7 @@ def check_cross_references(*, product_root, validator_path, quote_sync_issues, c
                 for m in re.finditer(r'\bROOT\s*/\s*"([^"]+)"', line):
                     target = m.group(1)
                     if Path(target).suffix:
-                        refs[source].append((target, i))
+                        refs[source].append((target, i, None))
             else:
                 # ── Code block tracking: skip fenced and indented code blocks ──
                 # Fenced code blocks (``` or ~~~). Strip language tag if present.
@@ -69,23 +69,29 @@ def check_cross_references(*, product_root, validator_path, quote_sync_issues, c
                 # Backticked explicit paths with a directory separator are
                 # intentional references and should still be validated.
                 for m in re.finditer(r"`([^`]+/[^\s`]+\.(?:md|py)(?:\.template)?)`", line):
-                    refs[source].append((m.group(1), i))
+                    refs[source].append((m.group(1), i, None))
 
                 # ── Strip inline code (backtick-quoted) from the line ──
                 stripped_line = re.sub(r'`+[^`]*`+', '', line)
 
                 # Markdown: [text](path) — skip http/https/#/mailto links
+                fragment_hrefs = []
                 for m in re.finditer(r'\[([^\]]*)\]\(([^)]+)\)', stripped_line):
-                    target = m.group(2)
-                    if not target.startswith(("http://", "https://", "#", "mailto:")):
-                        refs[source].append((target, i))
+                    href = m.group(2)
+                    target, separator, _ = href.partition("#")
+                    if separator:
+                        fragment_hrefs.append(m.span(2))
+                    if not href.startswith(("http://", "https://", "#", "mailto:")):
+                        refs[source].append((target, i, href if separator else None))
                 # Bare paths must include a directory separator.  A lone
                 # filename such as "SKILL.md" is often prose shorthand and
                 # caused hundreds of dangling-reference false positives after
                 # archive cleanup. Markdown links still cover explicit
                 # same-directory references.
                 for m in re.finditer(r'(?<!["\w/\-.])([a-zA-Z0-9_\-]+/[a-zA-Z0-9_\-/]+\.(?:md|py)(?:\.template)?)(?!\w|\.\w)', stripped_line):
-                    refs[source].append((m.group(1), i))
+                    # The explicit link already owns its destination. Fragments may themselves look like paths.
+                    if not any(start <= m.start() < stop for start, stop in fragment_hrefs):
+                        refs[source].append((m.group(1), i, None))
 
     # ── Detect dangling references ──
     dangling = []
@@ -178,7 +184,7 @@ def check_cross_references(*, product_root, validator_path, quote_sync_issues, c
         )
 
     for source, targets in refs.items():
-        for target, line_num in targets:
+        for target, line_num, href in targets:
             target = normalize_ref_target(target)
             if should_ignore_ref(source, target, line_num):
                 continue
@@ -192,7 +198,7 @@ def check_cross_references(*, product_root, validator_path, quote_sync_issues, c
                 dangling.append({
                     "source": source,
                     "line": line_num,
-                    "target": target,
+                    "target": href or target,
                 })
 
     # ── Detect deprecated path patterns ──
@@ -202,13 +208,13 @@ def check_cross_references(*, product_root, validator_path, quote_sync_issues, c
     ]
     deprecated = []
     for source, targets in refs.items():
-        for target, line_num in targets:
+        for target, line_num, href in targets:
             for dp in deprecated_patterns:
                 if dp in target:
                     deprecated.append({
                         "source": source,
                         "line": line_num,
-                        "target": target,
+                        "target": href or target,
                         "deprecated_pattern": dp,
                     })
 
@@ -221,7 +227,7 @@ def check_cross_references(*, product_root, validator_path, quote_sync_issues, c
         # circular-reference failures.
         if source in (entry_source, validator_source):
             continue
-        for target, line_num in targets:
+        for target, line_num, _ in targets:
             target = normalize_ref_target(target)
             if should_ignore_ref(source, target, line_num):
                 continue

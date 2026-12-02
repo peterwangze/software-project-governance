@@ -374,88 +374,56 @@ class TriageFamilyColumnContractTests(unittest.TestCase):
 class CmdChangeTriageWiringTests(unittest.TestCase):
     """cmd_change_triage 接线：成功路径调用 guard；guard 失败 → exit 2。"""
 
-    def _args(self):
-        return types.SimpleNamespace(
-            task="FIX-278", title="t", priority="P1", version="0.78.0",
-            depends_on="", files="skills/software-project-governance/infra/x.py",
-            reason="r", acceptance="a", side_effects="")
+    def _intake(self, root, files="item.py"):
+        import subprocess
+
+        result = subprocess.run(
+            [sys.executable, "-X", "utf8", str(_INFRA_DIR / "verify_workflow.py"), "--project-root", str(root),
+             "change-triage", "--task", "FIX-278", "--title", "Validate write", "--acceptance", "Checked",
+             "--priority", "P1", "--files", files, "--demand-source", "active-defect"],
+            cwd=root, capture_output=True, encoding="utf-8")
+        return result.returncode, json.loads(result.stdout)
 
     def test_guard_failure_exits_two(self):
-        """写入产物结构破坏 → change-triage exit 2（fail-closed G3）。"""
         with tempfile.TemporaryDirectory() as td:
-            gov = Path(td) / ".governance"
+            root = Path(td)
+            gov = root / ".governance"
             gov.mkdir()
             evidence = gov / "evidence-log.md"
-            evidence.write_text(
-                _evidence_row_10() + "| TRIAGE-FIX-278 | FIX-278 | x |\n",
-                encoding="utf-8")
-            record = gov / "change-triage" / "written-fixture.json"
-            record.parent.mkdir()
-            record.write_text('{"ok": true}', encoding="utf-8")
-            summary = {
-                "task_id": "FIX-278",
-                "record_path": str(record),
-                "evidence_row_written": True,
-                "record_id": "TRIAGE-FIX-278",
-                "analysis": {},
-                "snapshot": {},
-            }
-            tracker = gov / "plan-tracker.md"
-            tracker.write_text(_FIXTURE_TRACKER, encoding="utf-8")
-            with mock.patch.object(vw, "HOST_PROJECT_ROOT", Path(td)), \
-                 mock.patch.object(vw, "SAMPLE_PATH", tracker), \
-                 mock.patch.object(vw, "GOVERNANCE_DIR", gov), \
-                 mock.patch.object(vw, "PLUGIN_ROOT",
-                                   _INFRA_DIR.parents[1]), \
-                 mock.patch("change_triage.run_triage",
-                            return_value=summary) as m_run:
-                with self.assertRaises(SystemExit) as ctx:
-                    vw.cmd_change_triage(self._args())
-                self.assertEqual(ctx.exception.code, 2)
-            m_run.assert_called_once()
+            evidence.write_text(_triage_row("TRIAGE-FIX-100", 9), encoding="utf-8")
+            code, result = self._intake(root)
+            self.assertEqual(code, 2, result)
+            self.assertIn("change-triage write guard", result["error"])
+            self.assertTrue(result["details"]["guard_issues"])
+            self.assertTrue(result["evidence_row_written"])
+            self.assertEqual(json.loads(Path(result["record_path"]).read_bytes())["task_id"], "FIX-278")
+            self.assertEqual(evidence.read_text(encoding="utf-8").count("| TRIAGE-FIX-278 |"), 1)
+            self.assertFalse((gov / "flow-unit-runtime.json").exists())
 
     def test_guard_clean_path_exits_zero(self):
-        """写入产物结构合法 → 正常退出 0（guard 不误伤）。"""
         with tempfile.TemporaryDirectory() as td:
-            gov = Path(td) / ".governance"
+            root = Path(td)
+            gov = root / ".governance"
             gov.mkdir()
             evidence = gov / "evidence-log.md"
-            evidence.write_text(
-                _evidence_row_10() + _triage_row("TRIAGE-FIX-278", 10),
-                encoding="utf-8")
-            record = gov / "change-triage" / "written-fixture.json"
-            record.parent.mkdir()
-            record.write_text('{"ok": true}', encoding="utf-8")
-            summary = {
-                "task_id": "FIX-278",
-                "record_path": str(record),
-                "evidence_row_written": True,
-                "record_id": "TRIAGE-FIX-278",
-                "analysis": {},
-                "snapshot": {},
-            }
-            tracker = gov / "plan-tracker.md"
-            tracker.write_text(_FIXTURE_TRACKER, encoding="utf-8")
-            with mock.patch.object(vw, "HOST_PROJECT_ROOT", Path(td)), \
-                 mock.patch.object(vw, "SAMPLE_PATH", tracker), \
-                 mock.patch.object(vw, "GOVERNANCE_DIR", gov), \
-                 mock.patch.object(vw, "PLUGIN_ROOT",
-                                   _INFRA_DIR.parents[1]), \
-                 mock.patch("change_triage.run_triage",
-                            return_value=summary):
-                vw.cmd_change_triage(self._args())  # no SystemExit
+            evidence.write_text(_evidence_row_10(), encoding="utf-8")
+            code, result = self._intake(root)
+            self.assertEqual(code, 0, result)
+            self.assertTrue(result["evidence_row_written"])
+            record = gov / "change-triage/FIX-278.json"
+            self.assertEqual(Path(result["record_path"]), record)
+            self.assertEqual(json.loads(record.read_bytes())["task_id"], "FIX-278")
+            self.assertEqual(evidence.read_text(encoding="utf-8").count("| TRIAGE-FIX-278 |"), 1)
+            units = json.loads((gov / "flow-unit-runtime.json").read_bytes())["flow_units"]
+            self.assertEqual([u["flow_unit_id"] for u in units], ["FIX-278"])
 
     def test_error_path_exits_two_without_guard(self):
-        """fail-closed 输入（run_triage 返回 error）→ exit 2，不进入 guard
-        （既有语义保持——FIX-278 只追加成功路径 guard）。"""
-        with tempfile.TemporaryDirectory() as td, \
-             mock.patch.object(vw, "HOST_PROJECT_ROOT", Path(td)), \
-             mock.patch.object(vw, "GOVERNANCE_DIR", Path(td) / ".governance"), \
-             mock.patch("change_triage.run_triage",
-                        return_value={"error": "task_id must match"}):
-            with self.assertRaises(SystemExit) as ctx:
-                vw.cmd_change_triage(self._args())
-            self.assertEqual(ctx.exception.code, 2)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            code, result = self._intake(root, files="")
+            self.assertEqual(code, 2)
+            self.assertIn("files is required", result["error"])
+            self.assertFalse((root / ".governance").exists())
 
 
 # ─── FEAT-011 G3 扩展 — governance-write-guard（Coordinator 直写路径） ────

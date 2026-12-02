@@ -22,6 +22,8 @@ touching real descriptors.
 import os
 from pathlib import Path
 
+from cli_diagnostics import refused
+
 __all__ = [
     "HOOK_FACE",
     "REMEDIATION_TEMPLATE_FILE",
@@ -78,7 +80,7 @@ def release_face_paths(host_root, plugin_root=None):
         hooks = hooks_face_paths(host_root)
     except (OSError, ValueError) as exc:
         errors = [message for message in (face.get("error"), str(exc)) if message]
-        return {"paths": face["paths"], "error": "; ".join(errors)}
+        return refused("; ".join(errors), paths=face["paths"])
     paths = hooks if plugin_root else [path for path in hooks if os.path.lexists(path)]
     return {**face, "paths": [*face["paths"], *paths]}
 
@@ -95,8 +97,7 @@ def projection_face_paths(root, config_path=None):
     try:
         _version, plan = build_projection_plan(root, config_path)
     except Exception as exc:  # noqa: BLE001 — disclosure, never silent
-        return {"error": "projection plan unreadable: {0}".format(exc),
-                "paths": []}
+        return refused("projection plan unreadable: {0}".format(exc), paths=[])
     return {"paths": [root / write.relative_path for write in plan]}
 
 

@@ -170,6 +170,13 @@ def _validate_assumption_record(record, fields, placeholder):
     return issues
 
 
+def validate_assumption_record(record):
+    """Check a proposed assumption against the existing interruption policy."""
+    return _validate_assumption_record(
+        record, INTERRUPTION_POLICY_REQUIRED_ASSUMPTION_FIELDS, INTERRUPTION_POLICY_PLACEHOLDER_RE
+    )
+
+
 def _validate_interruption_policy_examples(examples, policy: InterruptionPolicy, classify):
     issues = []
     seen_critical = set()

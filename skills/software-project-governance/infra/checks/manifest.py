@@ -437,14 +437,14 @@ def check_manifest_consistency(manifest_path=None):
     ROOT = _root()
     canonical = expand_manifest_to_canonical_set(manifest_path)
     if canonical is None:
-        return {
-            "missing": [],
-            "untracked": [],
-            "artifact_issues": [],
-            "cleanup_scope_issues": [],
-            "pass": None,
-            "error": "manifest.json not found or unreadable",
-        }
+        # Function-local import: the cold-start import budget is at its cap.
+        from cli_diagnostics import refused
+        return refused(
+            "manifest.json not found or unreadable",
+            remedy="restore skills/software-project-governance/core/manifest.json "
+                   "(or pass the intended manifest path) and re-run the check",
+            **{"pass": None}, missing=[], untracked=[], artifact_issues=[],
+            cleanup_scope_issues=[])
 
     if manifest_path is None:
         manifest_path = ROOT / "skills/software-project-governance/core/manifest.json"

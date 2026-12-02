@@ -46,6 +46,813 @@ class NativeWorkflowTest(unittest.TestCase):
     def state(self, uid):
         return loop_workflow._unit(loop_workflow._payload(loop_workflow.runtime_path(self.root)), uid)
 
+    def test_start_replay_explains_existing_contract_without_writing(self):
+        args = ("loop", "start", "--unit", "sample", "--tier", "inner",
+                "--goal", "Repair output", "--acceptance", "Expected output observed")
+        opened = self.cli(*args)
+        self.assertNotIn("note", opened)
+
+        def snapshot():
+            return {p.relative_to(self.root): p.read_bytes() if p.is_file() else None
+                    for p in self.root.rglob("*")}
+
+        before = snapshot()
+        replay = self.cli(*args)
+        self.assertEqual(before, snapshot())
+        self.assertEqual(replay.get("note"), "unit_already_exists")
+        self.assertIn("loop status --unit sample --json", replay["remedy"])
+        self.assertIn("loop revise", replay["remedy"])
+        self.assertEqual({k: v for k, v in replay.items() if k not in ("note", "remedy")}, opened)
+        for flag in ("--goal", "--acceptance"):
+            changed = list(args)
+            changed[changed.index(flag) + 1] = "Changed contract"
+            refusal = self.cli(*changed, ok=False)
+            self.assertEqual(refusal["code"], "unit_already_exists")
+            self.assertEqual(refusal["details"]["cause_key"], "different_contract")
+            self.assertIn("loop revise", refusal["remedy"])
+            self.assertEqual(before, snapshot())
+
+    def test_nested_start_remedies_identify_the_owner_of_the_original_criteria(self):
+        import re
+
+        root_id = "spec"
+        original = "Original behavior can be observed"
+        self.cli("loop", "start", "--unit", root_id, "--tier", "middle", "--goal", "Validate behavior",
+                 "--acceptance", original)
+        parent = root_id
+        for child in ("implementation", "verification"):
+            args = ("loop", "start", "--unit", child, "--tier", "inner", "--parent", parent,
+                    "--criterion", "acceptance", "--goal", "Verify local scope", "--acceptance", original)
+            self.cli(*args)
+            for response in (self.cli(*args), self.cli(*args[:-1], "A different local target", ok=False)):
+                command = re.search(r"loop revise --unit ([\w.-]+)", response["remedy"])
+                self.assertIsNotNone(command)
+                self.assertEqual(command.group(1), root_id)
+            parent = child
+
+        evidence = {"id": "sample", "kind": "counterevidence", "unit": command.group(1),
+                    "base_revision": 0, "actor": "QA", "reason": "A second run disagreed",
+                    "criteria": {"acceptance": original}}
+        (self.root / "observation.json").write_text(json.dumps(evidence), encoding="utf-8")
+        result = self.cli("loop", "revise", "--unit", evidence["unit"], "--evidence", "observation.json")
+        self.assertEqual((result["unit"], result["kind"]), (root_id, "counterevidence"))
+
+    def test_gate_distinguishes_wrong_receipt_from_a_stale_attempt(self):
+        self.start("build", "middle")
+        self.start("leaf", "inner", parent="build")
+        from unittest.mock import patch
+        # A real, durable registration can be awaiting its first gate application.
+        with patch.object(loop_workflow, "_gate_review_locked", side_effect=OSError("gate unavailable")):
+            pending = self.review("build", "APPROVED", gate="G5")
+        self.assertEqual(pending["code"], "loop_gate_pending")
+        review = pending["review_id"]
+
+        def gate(gate_id):
+            return self.cli("loop", "gate", "--unit", "build", "--gate", gate_id,
+                            "--review", review, ok=False)
+
+        mismatch = gate("G6")
+        self.assertEqual((mismatch["code"], mismatch["details"].get("cause_key")),
+                         ("loop_binding", "review_receipt_mismatch"))
+        self.assertIn("loop status", mismatch["remedy"])
+        self.assertTrue(self.review("build", "APPROVED", gate="G5")["wiring"]["wired"])
+        waiting = self.review("build", "APPROVED", gate="G7")
+        self.assertEqual(waiting["code"], "loop_gate_pending")
+        self.assertIn("leaf", waiting["error"])
+        self.assertNotIn("review_id", waiting)
+        stale = gate("G5")
+        self.assertEqual((stale["code"], stale["details"].get("cause_key")),
+                         ("loop_gate_pending", "gate_iteration_mismatch"))
+        self.assertIn("loop status", stale["remedy"])
+
+    def test_start_and_gate_help_explain_the_public_arguments(self):
+        def help_text(action):
+            return subprocess.check_output(
+                [sys.executable, "-X", "utf8", str(INFRA / "verify_workflow.py"),
+                 "--project-root", str(self.root), "loop", action, "--help"],
+                cwd=self.root, encoding="utf-8")
+        start_help = help_text("start")
+        for option in ("unit", "tier", "parent", "task", "depends-on"):
+            with self.subTest(option=option):
+                self.assertRegex(start_help, rf"(?m)^  --{option} [^\r\n]+?\s{{2,}}[A-Za-z]")
+        gate_help = " ".join(help_text("gate").lower().split())
+        self.assertIn("receipt id", gate_help)
+        self.assertIn("once", gate_help)
+        self.assertIn("--round", gate_help)
+        self.assertIn("rework", gate_help)
+    def test_missing_native_ticket_requires_its_complete_original_intake(self):
+        task = "FIX-981"
+        triage = ("change-triage", "--task", task, "--priority", "P1", "--files", "item.py",
+                  "--title", "Formal beta", "--acceptance", "Reviewed beta", "--demand-source", "active-defect")
+        direct = ("loop", "start", "--unit", task, "--tier", "inner", "--goal", "Formal beta",
+                  "--acceptance", "Reviewed beta")
+        self.cli(*triage)
+        gov = self.root / ".governance"
+        record, hot = gov / "change-triage/FIX-981.json", gov / "evidence-log.md"
+        storage, events = gov / "flow-unit-runtime.json", gov / "loop-event-log.jsonl"
+        original_record, original_hot = record.read_bytes(), hot.read_bytes()
+        storage.unlink()
+        events.unlink()
+
+        def snapshot():
+            return {p.relative_to(gov): p.read_bytes() if p.is_file() else None for p in gov.rglob("*")}
+
+        for missing in (record, hot):
+            saved = missing.read_bytes()
+            missing.unlink()
+            before = snapshot()
+            for command in (direct, triage):
+                with self.subTest(missing=missing.name, entry=command[0]):
+                    self.cli(*command, ok=False)
+                    self.assertEqual(snapshot(), before)
+            missing.write_bytes(saved)
+        before = snapshot()
+        self.cli("loop", "start", "--unit", task, "--tier", "inner", "--goal", "Different",
+                 "--acceptance", "Different outcome", ok=False)
+        self.assertEqual(snapshot(), before)
+        refused = self.cli(*direct, ok=False)
+        self.assertIn("original change-triage", refused["cause"])
+        self.assertEqual(snapshot(), before)
+
+        other_intake = list(triage)
+        other_intake[other_intake.index("--acceptance") + 1] = "Different outcome"
+        self.cli(*other_intake, ok=False)
+        self.assertEqual(snapshot(), before)
+
+        self.assertTrue(self.cli(*triage)["replayed"])
+        self.assertEqual(record.read_bytes(), original_record)
+        self.assertEqual(hot.read_bytes(), original_hot)
+        units = json.loads(storage.read_bytes())["flow_units"]
+        self.assertEqual([(unit["flow_unit_id"], unit["goal"]) for unit in units], [(task, "Formal beta")])
+        self.assertEqual([(event["unit_id"], event["event_type"])
+                          for event in map(json.loads, events.read_bytes().splitlines())],
+                         [(task, "phase_enter")])
+        restored = snapshot()
+        self.assertTrue(self.cli(*triage)["replayed"])
+        self.assertEqual(snapshot(), restored)
+
+
+    def test_delta_registration_retry_matches_the_original_anchor(self):
+        from unittest.mock import patch
+        from authority_ledger import LedgerWriter
+
+        task = "FIX-9211"
+        self.start(task, "inner")
+        (self.root / "report.md").write_text("Review of the specified delta.\n审查结论：APPROVED\n", encoding="utf-8")
+        for name in ("old.md", "other.md"):
+            (self.root / name).write_text(name, encoding="utf-8")
+        args = dict(root=self.root, unit_id=task, gate_id="G6", task_id=task, round_n=0, result="APPROVED",
+                    report_path="report.md", reviewer="independent-reviewer", scope="delta")
+        with patch.object(loop_workflow, "_gate_review_locked", side_effect=OSError("after registration")):
+            self.assertEqual(write_review_record(**args, delta_base="old.md")["code"], "loop_gate_pending")
+        gov = self.root / ".governance"
+        machine = gov / "review-FIX-9211-R0.md"
+        receipt = machine.read_bytes()
+        hot = (gov / "evidence-log.md").read_bytes()
+        event = LedgerWriter(gov).events
+        for consumed in (False, True):
+            if consumed:
+                loop_workflow.gate_review(self.root, task, "G6", "REVIEW-FIX-9211-R0")
+            version = self.state(task)["loop_state"]["cas_version"]
+            for anchor in ("old.md", "./old.md", None):
+                self.assertEqual(write_review_record(**args, delta_base=anchor)["wiring"]["wired"], consumed)
+            conflict = write_review_record(**args, delta_base="other.md")
+            self.assertEqual(conflict.get("code"), "loop_gate_pending", conflict)
+            self.assertIn("delta_base", conflict["error"])
+            self.assertEqual(self.state(task)["loop_state"]["cas_version"], version)
+            self.assertEqual(LedgerWriter(gov).events, event)
+            self.assertEqual(machine.read_bytes(), receipt)
+            self.assertEqual((gov / "evidence-log.md").read_bytes(), hot)
+
+    def test_full_tier_refuses_review_before_registering_any_review_fact(self):
+        from authority_ledger import LedgerWriter
+
+        for i in range(5):
+            unit = f"working-{i}"
+            self.start(unit, "inner")
+            loop_workflow.step(self.root, unit, "act")
+        self.start("waiting", "inner")
+        refusal = self.review("waiting", "APPROVED")
+        self.assertIn("budget=5", refusal["error"])
+        self.assertEqual(0, self.state("waiting")["loop_state"]["cas_version"])
+        gov = self.root / ".governance"
+        self.assertFalse(list(gov.glob("review-*.md")))
+        self.assertFalse(LedgerWriter(gov).state["reviews"])
+        self.assertFalse((gov / "evidence-log.md").exists())
+
+    def test_interrupted_registration_reuses_only_the_original_transaction(self):
+        from unittest.mock import patch
+        from authority_ledger import LedgerWriter
+
+        task = "FIX-9202"
+        self.start(task, "inner")
+        gov = self.root / ".governance"
+        rid = "REVIEW-FIX-9202-R0"
+        with patch.object(loop_workflow, "_gate_review_locked", side_effect=OSError("interrupt after row")):
+            self.assertEqual(self.review(task, "NEEDS_CHANGE")["code"], "loop_gate_pending")
+        machine = gov / "review-FIX-9202-R0.md"
+        rows = gov / "evidence-log.md"
+        receipt, formal = machine.read_bytes(), rows.read_bytes()
+        events = gov / "authority-ledger/events.jsonl"
+        original = events.read_bytes()
+        machine.unlink()
+        rows.write_bytes(b"")
+        for with_machine in (False, True):
+            if with_machine:
+                machine.write_bytes(receipt)
+            self.rnd = 0
+            refused = self.review(task, "NEEDS_CHANGE")
+            self.assertEqual(refused["code"], "loop_gate_pending")
+            self.assertIn(rid, refused["error"])
+            self.assertIn("formal evidence", refused["error"])
+            if not with_machine:
+                self.assertIn("machine receipt", refused["error"])
+            with self.assertRaisesRegex(ValueError, "formal evidence"):
+                loop_workflow.gate_review(self.root, task, "G6", rid)
+            self.assertEqual(original, events.read_bytes())
+            self.assertEqual([], self.state(task).get("gate_history", []))
+        rows.write_bytes(formal)
+        self.rnd = 0
+        self.assertFalse(self.review(task, "NEEDS_CHANGE")["wiring"]["wired"])
+        loop_workflow.gate_review(self.root, task, "G6", rid)
+        version = self.state(task)["loop_state"]["cas_version"]
+        self.assertTrue(loop_workflow.gate_review(self.root, task, "G6", rid)["replayed"])
+        self.assertEqual(version, self.state(task)["loop_state"]["cas_version"])
+        self.assertEqual(1, len(self.state(task)["gate_history"]))
+        self.assertEqual(original, events.read_bytes())
+        self.assertEqual(1, len(LedgerWriter(gov).state["open_recheck_obligations"]))
+
+    def test_status_reports_candidate_capacity_and_preserves_active_loops(self):
+        from governance_readers import loop_state
+        for uid in ("grand", "parent", "sibling", "zebra", "alpha"):
+            parent = {"parent": "grand", "sibling": "parent"}.get(uid)
+            self.start(uid, "inner", parent=parent)
+        self.assertEqual(loop_state(self.root)["summary"]["active_loops"], 5)
+        def status(uid=None):
+            return self.cli("loop", "status", *(("--unit", uid) if uid else ()), "--json")
+        five = status()["summary"]["wip_by_tier"]
+        self.assertEqual({tier: v["budget"] for tier, v in five.items()},
+                         {"setup": 1, "inner": 5, "middle": 2, "outer": 1})
+        self.assertTrue(all(row["occupied"] == 0 and row["occupants"] == [] for row in five.values()))
+        self.start("root-candidate", "inner")
+        self.start("child-candidate", "inner", parent="parent")
+        self.start("dependent", "inner", dependencies=["grand"])
+        self.assertEqual(status("root-candidate")["wip"]["state"], "waiting_for_first_work")
+        for uid in ("grand", "parent", "sibling", "zebra", "alpha"):
+            loop_workflow.step(self.root, uid, "act")
+        report = status()
+        holders = ["alpha", "grand", "parent", "sibling", "zebra"]
+        whole = report["summary"]["wip_by_tier"]["inner"]
+        self.assertEqual((whole["occupied"], whole["occupants"], whole["available"]), (5, holders, 0))
+        root = status("root-candidate")["wip"]
+        self.assertEqual((root["state"], root["occupants"], root["available"]), ("budget_full", holders, 0))
+        child = status("child-candidate")["wip"]
+        self.assertEqual((child["state"], child["occupants"], child["available"]),
+                         ("waiting_for_first_work", ["alpha", "sibling", "zebra"], 2))
+        self.assertEqual(status("sibling")["wip"]["state"], "occupying")
+        dependent = status("dependent")
+        self.assertEqual((dependent["wip"]["state"], dependent["waiting_on"]),
+                         ("waiting_on_dependencies", ["grand"]))
+
+    def test_status_follows_the_same_verified_successor_as_first_work(self):
+        from tests.test_loop_alignment import OutcomeWorkflowTest
+        product = OutcomeWorkflowTest()
+        product.setUp()
+        self.addCleanup(product.doCleanups)
+        product.start()
+        for key in product.labels:
+            product.observation(key, "PASS", "Accepted " + key)
+        product.cli("loop", "accept", "--unit", "invoice")
+        product.cli("loop", "start", "--unit", "next", "--tier", "middle", "--gate", "G9", "--after", "invoice")
+        product.cli("loop", "start", "--unit", "dependent", "--tier", "inner", "--depends-on", "invoice",
+                    "--goal", "Deliver report", "--acceptance", "Report checked")
+        dependent = product.status("dependent")
+        self.assertEqual((dependent["dependencies"], dependent["waiting_on"]), (["invoice"], ["next"]))
+        self.assertEqual(dependent["wip"]["state"], "waiting_on_dependencies")
+        refused = product.cli("loop", "step", "--unit", "dependent", "--phase", "act", ok=False)
+        self.assertIn("next", refused["error"])
+
+        # The successor may consume the earlier signed observation but not a damaged receipt.
+        self.assertEqual(product.status("next")["wip"]["state"], "waiting_for_first_work")
+        invoice = product.status("invoice")
+        observation = product.root / ".governance" / invoice["last_review"]["evidence_ref"]
+        observation.write_bytes(observation.read_bytes() + b" ")
+        self.assertEqual(product.status("next")["wip"]["state"], "unverified_dependency")
+
+    def test_status_separates_a_signed_product_from_its_reopened_child(self):
+        from tests.test_loop_alignment import OutcomeWorkflowTest
+        product = OutcomeWorkflowTest()
+        product.setUp()
+        self.addCleanup(product.doCleanups)
+        product.start()
+        product.file("component.txt", "rows")
+        product.cli("loop", "start", "--unit", "format", "--tier", "inner", "--parent", "invoice",
+                    "--criterion", "open", "--candidate", "component.txt", "--goal", "Check format",
+                    "--acceptance", "Print rows", "--check-command",
+                    json.dumps([sys.executable, "-c", "print('rows')", "component.txt"]), "--expect-output", "rows")
+        for key in product.labels:
+            product.observation(key, "PASS", "Independent physical inspection " + key)
+        product.cli("loop", "verify", "--unit", "format")
+        product.cli("loop", "accept", "--unit", "invoice")
+        product.cli("loop", "start", "--unit", "dependent", "--tier", "inner", "--depends-on", "invoice",
+                    "--goal", "Independent audit", "--acceptance", "Checked")
+        invoice = product.status("invoice")
+        evidence = product.root / ".governance" / invoice["last_review"]["evidence_ref"]
+        signed = evidence.read_bytes()
+        product.file("component.txt", "changed after verification")
+        product.cli("loop", "recheck", "--unit", "format")
+
+        with self.subTest("the completed product still has its own valid exit"):
+            dependent = product.status("dependent")
+            self.assertEqual(dependent["dependencies"], ["invoice"])
+            self.assertEqual(dependent["waiting_on"], ["format"])
+            self.assertEqual(dependent["wip"]["state"], "waiting_on_dependencies")
+            refused = product.cli("loop", "step", "--unit", "dependent", "--phase", "act", ok=False)
+            self.assertIn("format", refused["error"])
+            self.assertEqual(product.status("invoice", ok=False)["runtime_status"], "unverified")
+
+        for path, reason in ((evidence, "observation bytes changed"),
+                             (product.root / "product.txt", "artifact SHA-256 mismatch")):
+            with self.subTest(reason):
+                original = path.read_bytes()
+                path.write_bytes(original + b" ")
+                try:
+                    dependent = product.status("dependent")
+                    self.assertEqual(dependent["wip"]["state"], "unverified_dependency")
+                    self.assertIn("invoice", dependent["wip"]["reason"])
+                    self.assertIn(reason, dependent["wip"]["reason"])
+                    denied = product.cli("loop", "step", "--unit", "dependent", "--phase", "act", ok=False)
+                    self.assertIn(reason, denied["error"])
+                finally:
+                    path.write_bytes(original)
+
+        product.file("component.txt", "rows")
+        product.cli("loop", "verify", "--unit", "format")
+        self.assertEqual(product.status("dependent")["waiting_on"], [])
+        self.assertEqual(evidence.read_bytes(), signed)
+        self.assertEqual(product.status("invoice")["last_review"], invoice["last_review"])
+        product.cli("loop", "step", "--unit", "dependent", "--phase", "act")
+
+    def test_status_keeps_historical_recheck_and_blocked_work_distinct(self):
+        self._historical_recheck()
+        def current(uid):
+            return self.cli("loop", "status", "--unit", uid, "--json")
+        historical = current("historical")
+        self.assertEqual((historical["runtime_status"], historical["wip"]["state"]),
+                         ("dormant", "waiting_for_recheck"))
+        for i in range(5):
+            self.start(f"busy-{i}", "inner")
+            loop_workflow.step(self.root, f"busy-{i}", "act")
+        full = current("historical")
+        self.assertEqual((full["wip"]["state"], full["wip"]["occupies_slot"]), ("budget_full", False))
+        self.assertEqual(full["last_review"], historical["last_review"])
+        self.assertNotIn("error", self.review("busy-0", "BLOCKED"))
+        self.assertEqual(current("busy-0")["wip"]["state"], "blocked")
+        released = current("historical")
+        self.assertEqual((released["wip"]["state"], released["wip"]["available"]), ("waiting_for_recheck", 1))
+
+        path = loop_workflow.runtime_path(self.root)
+        state = json.loads(path.read_bytes())
+        loop_workflow._unit(state, "historical")["loop_state"]["active_loop_tier"] = None
+        path.write_bytes(loop_workflow.loop_paro_engine._serialize(state))
+        unknown = current("historical")
+        self.assertEqual(unknown["runtime_status"], "dormant")
+        self.assertEqual(unknown["wip"]["state"], "unknown")
+        self.assertIsNone(unknown["wip"]["available"])
+
+    def test_status_distinguishes_unknown_occupancy_from_an_empty_project_without_writes(self):
+        from governance_readers import loop_state
+        self.assertEqual(list(self.root.iterdir()), [])
+        fresh = self.cli("loop", "status", "--json")
+        self.assertTrue(all(row["available"] == row["budget"] and row["occupied"] == 0
+                            for row in fresh["summary"]["wip_by_tier"].values()))
+        self.assertEqual(list(self.root.iterdir()), [])
+        self.start("known", "inner")
+        path = loop_workflow.runtime_path(self.root)
+        path.write_bytes(b"{")
+        before = {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+        bad = self.cli("loop", "status", "--json", ok=False)
+        self.assertEqual(bad["state"], "invalid")
+        self.assertTrue(all(row["occupied"] is None and row["occupants"] is None and row["available"] is None
+                            for row in bad["summary"]["wip_by_tier"].values()))
+        self.assertEqual(before, {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+        self.assertNotIn("wip_by_tier", loop_state(self.root)["summary"])
+
+    def test_start_registers_at_capacity_and_step_uses_the_slot(self):
+        from checks.flow_unit_runtime_v2 import validate_loop_runtime_v2_with_transitions
+        from loop_admission import check_wip_budget
+        from loop_event_log import read_events
+        runtime = loop_workflow.runtime_path(self.root)
+        log = runtime.with_name("loop-event-log.jsonl")
+        holders = [f"holder-{i}" for i in range(5)]
+        for uid in holders:
+            unit = self.start(uid, "inner")
+            self.assertEqual((unit["runtime_status"], unit["loop_state"]["cas_version"]), ("active", 0))
+        self.assertEqual(check_wip_budget("inner", runtime_file=runtime).active_count, 0)
+        self.start("idle-peer", "inner")
+        self.assertNotIn("error", self.review("idle-peer", "APPROVED"))
+        self.assertEqual(self.state("idle-peer")["runtime_status"], "completed")
+        self.assertEqual(check_wip_budget("inner", runtime_file=runtime).active_count, 0)
+        for uid in holders:
+            loop_workflow.step(self.root, uid, "act")
+        self.assertEqual(check_wip_budget("inner", runtime_file=runtime).occupants, holders)
+        history = read_events(log_path=log)
+        command = ("loop", "start", "--unit", "sixth", "--goal", "Deliver sixth",
+                   "--acceptance", "The specified behavior is observed", "--tier", "inner",
+                   "--depends-on", "idle-peer")
+        fresh = self.cli(*command)
+        self.assertEqual(fresh["runtime_status"], "active")
+        self.assertEqual((fresh["loop_state"]["agent_phase"], fresh["loop_state"]["cas_version"]), ("plan", 0))
+        after = read_events(log_path=log)
+        self.assertEqual(after[:-1], history)
+        self.assertEqual((after[-1]["unit_id"], after[-1]["event_type"], after[-1]["cas_version"]),
+                         ("sixth", "phase_enter", 0))
+        original, journal = runtime.read_bytes(), log.read_bytes()
+        replay = self.cli(*command)
+        self.assertEqual(replay["note"], "unit_already_exists")
+        self.assertIn("loop status --unit sixth --json", replay["remedy"])
+        self.assertEqual({k: v for k, v in replay.items() if k not in ("note", "remedy")}, fresh)
+        self.assertEqual((runtime.read_bytes(), log.read_bytes()), (original, journal))
+        rejected = self.cli("loop", "step", "--unit", "sixth", "--phase", "act", ok=False)
+        for uid in holders:
+            self.assertIn(uid, rejected["error"])
+        self.assertEqual(runtime.read_bytes(), original)
+        denied = read_events(log_path=log)
+        self.assertEqual(denied[:-1], after)
+        self.assertEqual((denied[-1]["event_type"], denied[-1]["payload"]["occupants"]), ("wip_deny", holders))
+        self.assertNotIn("error", self.review(holders[0], "APPROVED"))
+        self.assertEqual(self.cli("loop", "step", "--unit", "sixth", "--phase", "act")["loop_state"]["cas_version"], 1)
+        events = read_events(log_path=log)
+        self.assertEqual([e["event_type"] for e in events if e["unit_id"] == "sixth"],
+                         ["phase_enter", "wip_deny", "wip_admit", "phase_transition"])
+        self.assertEqual(validate_loop_runtime_v2_with_transitions(json.loads(runtime.read_bytes()), log), [])
+
+    def test_ordinary_step_discloses_event_write_failures(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from loop_commands import cmd_loop
+
+        runtime = loop_workflow.runtime_path(self.root)
+        log = runtime.with_name("loop-event-log.jsonl")
+        for index in range(4):
+            holder = f"holder-{index}"
+            self.start(holder, "inner")
+            loop_workflow.step(self.root, holder, "act")
+        self.start("last-slot", "inner")
+        self.start("waiting", "inner")
+        for uid, committed, event_types in (
+            ("last-slot", True, ["wip_admit", "phase_transition"]),
+            ("waiting", False, ["wip_deny"]),
+        ):
+            with self.subTest(unit=uid):
+                previous, journal = runtime.read_bytes(), log.read_bytes()
+                attempted = []
+
+                def fail_append(event, **kwargs):
+                    attempted.append((event["event_type"], event["event_id"]))
+                    raise OSError("event log unavailable")
+
+                args = SimpleNamespace(action="step", unit=uid, phase="act")
+                output = []
+                with patch.object(loop_workflow.loop_event_log, "append_event", fail_append):
+                    with self.assertRaises(SystemExit) as stopped:
+                        cmd_loop(args, host_root=self.root, write_json=lambda obj, **kw: output.append(obj))
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertEqual(output[0]["code"], "command_refused")
+                detail = output[0]["details"]
+                self.assertIs(detail["state_committed"], committed)
+                self.assertEqual((detail["unit"], detail["from_cas_version"], detail["candidate_cas_version"],
+                                  detail["new_cas_version"]), (uid, 0, 1, 1 if committed else None))
+                self.assertIn("original event IDs", detail["recovery"])
+                if committed:
+                    self.assertIn("without resubmitting", output[0]["remedy"])
+                else:
+                    self.assertIn("slot", output[0]["remedy"])
+                    self.assertIn("new", output[0]["remedy"])
+                self.assertEqual([kind for kind, _ in attempted], event_types)
+                self.assertEqual([(r["event_type"], r["event_id"]) for r in detail["events"]], attempted)
+                for receipt in detail["events"]:
+                    self.assertEqual(receipt["status"], "unconfirmed")
+                    self.assertIn("event log unavailable", receipt["error"])
+                self.assertEqual(log.read_bytes(), journal)
+                state = self.state(uid)["loop_state"]
+                self.assertEqual((state["agent_phase"], state["cas_version"]), ("act", 1) if committed else ("plan", 0))
+                if not committed:
+                    self.assertIn("last-slot", output[0]["cause"])
+                    self.assertEqual(runtime.read_bytes(), previous)
+
+        engine = loop_workflow.loop_paro_engine
+        args = SimpleNamespace(action="step", unit="last-slot", phase="observe")
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                output = []
+                with patch.object(engine, "_atomic_replace_bytes", side_effect=OSError("cannot replace runtime")), \
+                        patch.object(engine, "_readback_unit", wraps=engine._readback_unit) as readback:
+                    if unreadable:
+                        readback.side_effect = OSError("cannot read runtime")
+                    with self.assertRaises(SystemExit) as stopped:
+                        cmd_loop(args, host_root=self.root, write_json=lambda obj, **kw: output.append(obj))
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertIs(output[0]["details"]["state_committed"], None if unreadable else False)
+                self.assertEqual(output[0]["details"]["events"], [])
+                remedy = output[0]["remedy"]
+                if unreadable:
+                    self.assertIn("original and candidate CAS", remedy)
+                else:
+                    self.assertIn("retry the original step", remedy)
+
+    def test_start_dry_run_leaves_fresh_and_existing_projects_untouched(self):
+        def snapshot():
+            return {p.relative_to(self.root): p.read_bytes() if p.is_file() else None
+                    for p in self.root.rglob("*")}
+        before = snapshot()
+        preview = self.start("parent", "outer", dry_run=True)
+        self.assertEqual((preview["runtime_status"], preview["loop_state"]["cas_version"]), ("active", 0))
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(self.start("parent", "outer"), preview)
+        before = snapshot()
+        ready = self.start("child", "inner", parent="parent", dry_run=True)
+        self.assertEqual(ready["parent_unit_id"], "parent")
+        pending = self.start("dependent", "inner", dependencies=["parent"], dry_run=True)
+        self.assertEqual(pending["runtime_status"], "dormant")
+        self.assertNotIn("cas_version", pending["loop_state"])
+        with self.assertRaisesRegex(ValueError, "unknown work unit"):
+            self.start("invalid-child", "inner", parent="missing", dry_run=True)
+        self.assertEqual(snapshot(), before)
+        self.assertEqual(self.start("dependent", "inner", dependencies=["parent"]), pending)
+        log = loop_workflow.runtime_path(self.root).with_name("loop-event-log.jsonl")
+        self.assertEqual([json.loads(row)["unit_id"] for row in log.read_bytes().splitlines()], ["parent"])
+
+    def test_start_preparation_keeps_preview_and_committed_snapshot_independent(self):
+        from unittest.mock import patch
+        self.start("existing", "inner")
+        path = loop_workflow.runtime_path(self.root)
+        original = path.read_bytes()
+        for uid, options in (("existing", {}), ("child", {"parent": "existing"})):
+            snapshot = json.loads(original)
+            with self.subTest(uid=uid), patch.object(loop_workflow, "_payload", return_value=snapshot):
+                preview = self.start(uid, "inner", dry_run=True, **options)
+                preview["gate_state"]["evidence_refs"].append("preview-only")
+                self.assertEqual(snapshot, json.loads(original))
+        snapshot = json.loads(original)
+        with patch.object(loop_workflow, "_payload", return_value=snapshot):
+            committed = self.start("child", "inner", parent="existing")
+        self.assertEqual(snapshot, json.loads(original))
+        self.assertEqual(committed["dependencies"], [])
+        state = json.loads(path.read_bytes())
+        self.assertEqual([u["flow_unit_id"] for u in state["flow_units"]], ["existing", "child"])
+        self.assertEqual(state["flow_units"][1], committed)
+
+    def test_ticket_preview_uses_the_snapshot_before_parent_registration(self):
+        from unittest.mock import patch
+        path = loop_workflow.runtime_path(self.root)
+        (path.parent / "archive").mkdir(parents=True)
+        self.start("seed", "inner")
+        read_runtime = loop_workflow._payload
+        generations = []
+
+        def register_after_read(runtime):
+            snapshot = read_runtime(runtime)
+            generations.append([u["flow_unit_id"] for u in snapshot["flow_units"]])
+            if len(generations) == 1:
+                self.cli("loop", "start", "--unit", "new-parent", "--tier", "inner",
+                         "--goal", "Deliver new-parent", "--acceptance", "Parent observed")
+            return snapshot
+
+        with patch.object(loop_workflow, "_payload", register_after_read):
+            with self.assertRaisesRegex(ValueError, "unknown work unit: new-parent"):
+                self.start("FIX-812", "inner", parent="new-parent", dry_run=True)
+        self.assertEqual(generations, [["seed"]])
+        self.assertEqual([u["flow_unit_id"] for u in read_runtime(path)["flow_units"]], ["seed", "new-parent"])
+        self.assertEqual(self.start("FIX-812", "inner", parent="new-parent", dry_run=True)["parent_unit_id"], "new-parent")
+
+    def test_preview_reads_one_runtime_for_existing_new_and_non_ticket_ids(self):
+        from unittest.mock import patch
+        self.start("FIX-811", "inner")
+        path = loop_workflow.runtime_path(self.root)
+        read_runtime = loop_workflow._payload
+        for archive in (False, True):
+            if archive:
+                (path.parent / "archive").mkdir()
+            for uid in ("FIX-811", "FIX-812", "non-ticket"):
+                with self.subTest(archive=archive, uid=uid):
+                    snapshots = []
+
+                    def observe(runtime):
+                        snapshots.append(read_runtime(runtime))
+                        return snapshots[-1]
+
+                    before = path.read_bytes()
+                    archive_check = loop_workflow._check_archived_task
+                    with (patch.object(loop_workflow, "_payload", observe),
+                          patch.object(loop_workflow, "_check_archived_task", wraps=archive_check) as check,
+                          patch.object(loop_workflow, "_prepare_start", wraps=loop_workflow._prepare_start) as prepare):
+                        unit = self.start(uid, "inner", dry_run=True)
+                    self.assertEqual(len(snapshots), 1)
+                    if archive and uid.startswith("FIX-"):
+                        self.assertIs(check.call_args.kwargs["state"], snapshots[0])
+                    self.assertIs(prepare.call_args.args[1], snapshots[0])
+                    unit["root_contract"]["criteria"]["acceptance"] = "preview only"
+                    unit["gate_state"]["evidence_refs"].append("preview only")
+                    self.assertEqual(snapshots, [json.loads(before)])
+                    self.assertEqual(path.read_bytes(), before)
+
+    def test_ticket_archive_refusal_and_invalid_runtime_precedence(self):
+        path = loop_workflow.runtime_path(self.root)
+        volume = path.parent / "archive" / "evidence" / "old.md"
+        volume.parent.mkdir(parents=True)
+        volume.write_text("| EVD-9 | FIX-811 | EVD | old work | basis | old.log | QA | day | — | done |\n",
+                          encoding="utf-8")
+        journal = path.with_name("loop-event-log.jsonl")
+        for source, diagnostic in (("fresh", "already belongs to archived work"),
+                                   ("invalid", "Expecting property name"),
+                                   ("missing", "state is missing")):
+            if source == "invalid":
+                path.write_bytes(b"{")
+            if source == "missing":
+                path.unlink()
+                journal.write_bytes(b'{"unit_id":"old"}\n')
+            before = {p.relative_to(self.root): p.read_bytes() if p.is_file() else None
+                      for p in self.root.rglob("*")}
+            for preview in (True, False):
+                with self.subTest(source=source, preview=preview):
+                    with self.assertRaisesRegex(ValueError, diagnostic):
+                        self.start("FIX-811", "inner", dry_run=preview)
+                    self.assertEqual({p.relative_to(self.root): p.read_bytes() if p.is_file() else None
+                                      for p in self.root.rglob("*")}, before)
+
+    def test_start_preview_preserves_old_locks_and_missing_runtime_diagnostics(self):
+        path = loop_workflow.runtime_path(self.root)
+        path.parent.mkdir()
+        for lock in ("flow-unit-runtime.json.lock", "flow-unit-runtime.cas.lock"):
+            (path.parent / lock).write_bytes(b"prior lock")
+
+        def contents():
+            return {p.relative_to(self.root): p.read_bytes() if p.is_file() else None
+                    for p in self.root.rglob("*")}
+
+        before = contents()
+        self.assertEqual(self.start("clean", "inner", dry_run=True)["runtime_status"], "active")
+        self.assertEqual(contents(), before)
+        (path.parent / "loop-event-log.jsonl").write_text('{"unit_id":"prior"}\n', encoding="utf-8")
+        before = contents()
+        with self.assertRaisesRegex(ValueError, "state is missing"):
+            self.start("clean", "inner", dry_run=True)
+        self.assertEqual(contents(), before)
+
+    def test_start_rechecks_partial_archived_intake_under_the_write_locks(self):
+        from contextlib import contextmanager
+        from queue import Queue
+        from textwrap import dedent
+        from threading import Thread
+        from unittest.mock import patch
+
+        task = "FIX-811"
+        path = loop_workflow.runtime_path(self.root)
+        (path.parent / "archive").mkdir(parents=True)
+        record = path.parent / "change-triage" / f"{task}.json"
+        record.parent.mkdir()
+
+        def snapshot():
+            return {p.relative_to(path.parent): p.read_bytes() if p.is_file() else None
+                    for p in path.parent.rglob("*")}
+
+        record.write_bytes(b'{}')
+        before = snapshot()
+        with self.assertRaisesRegex(ValueError, "incompatible triage record"):
+            self.start(task, "inner")
+        self.assertEqual(snapshot(), before)
+        record.write_bytes(b'{"task_id":')
+        before = snapshot()
+        for preview in (True, False):
+            with self.subTest(dry_run=preview), self.assertRaises(json.JSONDecodeError):
+                self.start(task, "inner", dry_run=preview)
+            self.assertEqual(snapshot(), before)
+
+        # A real change-triage writer owns both native locks when its new JSON is
+        # visible but incomplete. Pause only the file write in a separate process.
+        live = self.root / "live"
+        runtime = loop_workflow.runtime_path(live)
+        (runtime.parent / "archive").mkdir(parents=True)
+        (live / "item.py").write_text("pass\n", encoding="utf-8")
+        original = runtime.parent / "change-triage" / f"{task}.json"
+        goal, acceptance = "Deliver " + task, "The specified behavior is observed"
+        writer_code = dedent("""\
+            import runpy
+            import sys
+            from pathlib import Path
+
+            cli, record, *options = sys.argv[1:]
+            original_open = Path.open
+
+            class PausedIntake:
+                def __init__(self, stream):
+                    self.stream = stream
+
+                def __getattr__(self, name):
+                    return getattr(self.stream, name)
+
+                def __enter__(self):
+                    self.stream.__enter__()
+                    return self
+
+                def __exit__(self, *exc):
+                    return self.stream.__exit__(*exc)
+
+                def write(self, text):
+                    prefix = 14
+                    self.stream.write(text[:prefix])
+                    self.stream.flush()
+                    print("intake partially written", flush=True)
+                    if not sys.stdin.readline():
+                        raise RuntimeError("reader did not reach the registration lock")
+                    self.stream.write(text[prefix:])
+                    return len(text)
+
+            def open_record(path, mode="r", *args, **kwargs):
+                stream = original_open(path, mode, *args, **kwargs)
+                if mode == "x" and path == Path(record):
+                    return PausedIntake(stream)
+                return stream
+
+            Path.open = open_record
+            sys.argv = [cli, *options]
+            runpy.run_path(cli, run_name="__main__")
+            """)
+        argv = [sys.executable, "-B", "-X", "utf8", "-c", writer_code, str(INFRA / "verify_workflow.py"),
+                str(original), "--project-root", str(live), "change-triage", "--task", task, "--priority", "P1",
+                "--files", "item.py", "--title", goal, "--acceptance", acceptance, "--demand-source", "active-defect"]
+        real_lock = loop_workflow.loop_event_log._cross_process_lock
+        with subprocess.Popen(argv, cwd=live, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, encoding="utf-8") as writer:
+            ready = Queue()
+            Thread(target=lambda: ready.put(writer.stdout.readline()), daemon=True).start()
+            try:
+                if ready.get(timeout=30).strip() != "intake partially written":
+                    stdout, stderr = writer.communicate(timeout=10)
+                    self.fail("change-triage did not reach the partial write:\n" + stdout + stderr)
+                self.assertTrue(runtime.with_name(runtime.name + ".lock").is_file())
+                self.assertTrue(runtime.with_suffix(".cas.lock").is_file())
+                reader_entered = False
+
+                @contextmanager
+                def release_writer_at_registration_lock(target, *args, **kwargs):
+                    nonlocal reader_entered
+                    if target == runtime:
+                        with self.assertRaises(json.JSONDecodeError):
+                            json.loads(original.read_bytes())
+                        reader_entered = True
+                        writer.stdin.write("continue\n")
+                        writer.stdin.flush()
+                    with real_lock(target, *args, **kwargs):
+                        yield
+
+                with patch.object(loop_workflow.loop_event_log, "_cross_process_lock",
+                                  release_writer_at_registration_lock):
+                    result = loop_workflow.start(live, unit_id=task, tier="inner",
+                                                 goal=goal, acceptance=acceptance)
+                self.assertTrue(reader_entered)
+                stdout, stderr = writer.communicate(timeout=30)
+                self.assertEqual(writer.returncode, 0, stdout + stderr)
+            finally:
+                if writer.poll() is None:
+                    writer.kill()
+
+        intake = json.loads(original.read_bytes())
+        self.assertEqual(intake["loop_intake"]["unit_id"], task)
+        self.assertEqual(result["flow_unit_id"], task)
+        self.assertEqual(json.loads(runtime.read_bytes())["flow_units"], [result])
+        evidence = (runtime.parent / "evidence-log.md").read_text(encoding="utf-8")
+        self.assertEqual(evidence.count(f"| TRIAGE-{task} |"), 1)
+        events = (runtime.parent / "loop-event-log.jsonl").read_bytes().splitlines()
+        self.assertEqual([(event["unit_id"], event["event_type"]) for event in map(json.loads, events)],
+                         [(task, "phase_enter")])
+
+
+    def test_start_preserves_stored_dormant_contract_and_refuses_foreign_state(self):
+        self.start("prior", "inner")
+        runtime = loop_workflow.runtime_path(self.root)
+        log = runtime.with_name("loop-event-log.jsonl")
+        state = json.loads(runtime.read_bytes())
+        # Older full-tier registration persisted dormant, without an activation event.
+        state["flow_units"][0]["runtime_status"] = "dormant"
+        state["flow_units"][0]["loop_state"]["active_loop"] = False
+        del state["flow_units"][0]["loop_state"]["cas_version"]
+        runtime.write_bytes(json.dumps(state).encode())
+        log.unlink()
+        before = runtime.read_bytes()
+        self.assertEqual(self.start("prior", "inner"), state["flow_units"][0])
+        self.assertEqual(runtime.read_bytes(), before)
+        self.assertFalse(log.exists())
+        state["origin"] = "foreign"
+        runtime.write_bytes(json.dumps(state).encode())
+        before = runtime.read_bytes()
+        for preview in (True, False):
+            with self.subTest(preview=preview), self.assertRaisesRegex(ValueError, "expected origin=native-loop"):
+                self.start("next", "inner", dry_run=preview)
+            self.assertEqual(runtime.read_bytes(), before)
+            self.assertFalse(log.exists())
+
     def test_nested_rework_then_exit(self):
         self.start("product", "outer")
         self.start("delivery", "middle", parent="product")
@@ -101,7 +908,13 @@ class NativeWorkflowTest(unittest.TestCase):
         pending = self.review("build", "APPROVED")
         self.assertEqual("loop_gate_pending", pending["code"])
         self.assertNotIn("error", self.review("test", "APPROVED"))
-        loop_workflow.gate_review(self.root, "build", "G7", "REVIEW-build-R1")
+        # The earlier refusal created no gate receipt. Register the same round after
+        # the child actually exits, then verify the original G7 replays normally.
+        self.assertFalse((self.root / ".governance/review-build-R1.md").exists())
+        self.rnd = 1
+        self.assertNotIn("error", self.review("build", "APPROVED"))
+        self.assertTrue(loop_workflow.gate_review(self.root, "build", "G7", "REVIEW-build-R1")["replayed"])
+        self.rnd = 3
         self.assertNotIn("error", self.review("build", "APPROVED"))
         self.assertNotIn("error", self.review("build", "APPROVED"))
         self.assertEqual([], loop_workflow.release_issues(self.root, "build", "1.0.0"))
@@ -189,13 +1002,771 @@ class NativeWorkflowTest(unittest.TestCase):
     def test_reviewer_role_follows_identity_and_preserves_scope(self):
         self.start("delivery", "middle")
         report = self.root / "test.md"
-        report.write_text("Observed design conforms. **APPROVED**", encoding="utf-8")
+        report.write_text("Observed design conforms.\n\n**审查结论**: **APPROVED**\n", encoding="utf-8")
         def record(reviewer):
             return write_review_record(task_id="delivery", round_n=0, result="APPROVED",
                                        report_path=report.name, reviewer=reviewer, root=self.root, require_loop=True)
         self.assertIn("error", record("Code Reviewer"))
         self.assertNotIn("error", record("Design Reviewer"))
         self.assertEqual("G7", self.state("delivery")["gate_state"]["gate_id"])
+
+    def test_resume_and_ready_status_consult_current_dispatch_task_locks(self):
+        task, unit = "FIX-701", "pilot"
+        loop_workflow.start(self.root, unit_id=unit, task=task, tier="setup", gate="G1",
+                            goal="Authorize work", acceptance="The sponsor authorizes scope")
+        (self.root / "work.txt").write_text("Observed scope", encoding="utf-8")
+        (self.root / "report.md").write_text("Observed blocker. **NEEDS_CHANGE**", encoding="utf-8")
+        (self.root / "resolution.md").write_text("Sponsor agreed scope.", encoding="utf-8")
+        record = write_review_record(task_id=task, unit_id=unit, round_n=0, result="NEEDS_CHANGE",
+                                     report_path="report.md", reviewer="independent-reviewer",
+                                     root=self.root, require_loop=True)
+        self.assertTrue(record["wiring"]["wired"])
+        resume = ("loop", "resume", "--unit", unit, "--evidence", "resolution.md", "--actor", "sponsor")
+        status = ("loop", "status", "--unit", unit, "--json")
+        gov = self.root / ".governance"
+        def snapshot():
+            return {p.relative_to(gov): p.read_bytes() if p.is_file() else None for p in gov.rglob("*")}
+
+        acquire = ("agent-locks-acquire", "--task", task, "--files", "work.txt")
+        self.cli(*acquire)
+        self.cli("locks-release", "--task", task)
+        self.assertNotIn("agent-locks-acquire", self.cli(*status)["next_action"])
+        resolved = self.cli(*resume)
+        self.assertEqual(resolved.get("note"), "task_locks_not_held")
+        remedy = resolved["remedy"]
+        self.assertIn("agent-locks-acquire --task FIX-701", remedy)
+        before = snapshot()
+        self.assertEqual(self.cli(*resume), resolved)
+        warned_action = self.cli(*status)["next_action"]
+        self.assertTrue(warned_action.startswith(remedy))
+        self.assertEqual(snapshot(), before)
+        self.assertNotIn("note", self.state(unit))
+
+        self.cli(*acquire)
+        before = snapshot()
+        held = self.cli(*resume)
+        self.assertNotIn("note", held)
+        self.assertNotIn("remedy", held)
+        action = self.cli(*status)["next_action"]
+        self.assertEqual(warned_action[len(remedy):].strip(), action)
+        self.assertEqual(snapshot(), before)
+        self.cli("locks-release", "--task", task)
+        self.cli("agent-locks-acquire", "--task", "OTHER-1", "--files", "work.txt")
+        self.assertEqual(self.cli(*resume), resolved)
+        self.assertEqual(self.cli(*status)["next_action"], warned_action)
+
+        registry = gov / "agent-locks.json"
+        registry.unlink()
+        for shape in ("missing", "bad json", "missing registration", "unreadable"):
+            with self.subTest(shape=shape):
+                if shape == "bad json":
+                    registry.write_bytes(b"{")
+                elif shape == "missing registration":
+                    registry.write_bytes(b'{"file_locks": {}}')
+                elif shape == "unreadable":
+                    registry.unlink()
+                    registry.mkdir()
+                before = snapshot()
+                self.assertEqual(self.cli(*resume), held)
+                self.assertEqual(self.cli(*status)["next_action"], action)
+                self.assertEqual(snapshot(), before)
+
+    def test_status_reacquire_guidance_follows_readiness_before_first_dispatch(self):
+        self.start("prerequisite", "inner", task="FIX-701")
+        self.start("dependent", "inner", task="FIX-702", dependencies=["prerequisite"])
+        (self.root / "work.txt").write_text("Work planned.", encoding="utf-8")
+        self.cli("agent-locks-acquire", "--task", "OTHER-1", "--files", "work.txt")
+        report = self.cli("loop", "status", "--json")
+        actions = {unit["flow_unit_id"]: unit for unit in report["units"]}
+        self.assertIn("agent-locks-acquire --task FIX-701", actions["prerequisite"]["next_action"])
+        self.assertEqual(actions["dependent"]["waiting_on"], ["prerequisite"])
+        self.assertNotIn("agent-locks-acquire", actions["dependent"]["next_action"])
+    def _blocked_recovery(self):
+        self.start("recovering", "inner")
+        self.assertNotIn("error", self.review("recovering", "BLOCKED"))
+        (self.root / "resolution.md").write_text("Retested the documented resolution.", encoding="utf-8")
+        return ("loop", "resume", "--unit", "recovering", "--actor", "owner", "--evidence", "resolution.md")
+
+    def _historical_recheck(self):
+        import loop_alignment
+        self.start("historical", "inner")
+        self.assertNotIn("error", self.review("historical", "APPROVED"))
+        path = loop_workflow.runtime_path(self.root)
+        state = loop_workflow._payload(path)
+        unit = loop_workflow._unit(state, "historical")
+        loop_alignment._reopen(unit, unit["gate_history"][-1]["evidence_ref"])
+        path.write_bytes(loop_workflow.loop_paro_engine._serialize(state))
+        return unit
+
+    def test_resume_reclaims_capacity_once_and_replays_resolution_before_quota(self):
+        command = self._blocked_recovery()
+        runtime = loop_workflow.runtime_path(self.root)
+        log = runtime.with_name("loop-event-log.jsonl")
+        old = self.state("recovering")
+        holders = [f"busy-{i}" for i in range(5)]
+        for uid in holders:
+            self.start(uid, "inner")
+            loop_workflow.step(self.root, uid, "act")
+        original, journal = runtime.read_bytes(), log.read_bytes()
+        missing = self.cli(*command[:-1], "missing.md", ok=False)
+        self.assertIn("error", missing)
+        self.assertEqual((runtime.read_bytes(), log.read_bytes()), (original, journal))
+        denial = self.cli(*command, ok=False)
+        self.assertIn("budget=5", denial["error"])
+        self.assertEqual(runtime.read_bytes(), original)
+        denied = [json.loads(row) for row in log.read_bytes()[len(journal):].splitlines()]
+        self.assertEqual([(e["unit_id"], e["event_type"], e["cas_version"], e["payload"]["occupants"])
+                          for e in denied], [("recovering", "wip_deny", None, holders)])
+        from cli_diagnostics import Refusal
+        from unittest.mock import patch
+        journal = log.read_bytes()
+        with patch.object(loop_workflow.loop_event_log, "append_event", side_effect=OSError("deny audit failed")):
+            with self.assertRaises(Refusal) as failed:
+                loop_workflow.resume(self.root, "recovering", "resolution.md", "owner")
+        self.assertEqual(str(failed.exception), denial["error"])
+        self.assertIs(failed.exception.details["state_committed"], False)
+        self.assertEqual([(r["event_type"], r["status"]) for r in failed.exception.details["events"]],
+                         [("wip_deny", "unconfirmed")])
+        self.assertEqual((runtime.read_bytes(), log.read_bytes()), (original, journal))
+        self.assertNotIn("error", self.review(holders[0], "APPROVED"))
+        journal = log.read_bytes()
+        reopened = self.cli(*command)
+        self.assertEqual(reopened["gate_history"], old["gate_history"])
+        version = old["loop_state"]["cas_version"]
+        self.assertEqual((reopened["runtime_status"], reopened["gate_state"]["status"],
+                          reopened["loop_state"]["cas_version"]), ("active", "pending", version + 1))
+        events = [json.loads(row) for row in log.read_bytes()[len(journal):].splitlines()]
+        self.assertEqual([(e["event_type"], e["from_version"], e["cas_version"]) for e in events],
+                         [("wip_admit", None, None), ("phase_enter", version, version + 1)])
+        self.assertEqual(events[1]["payload"], reopened["resolution"])
+        self.assertEqual(events[1]["evidence_ref"], "resolution.md")
+        continued = loop_workflow.step(self.root, "recovering", "act")
+        original, journal = runtime.read_bytes(), log.read_bytes()
+        self.assertEqual(self.cli(*command), continued)
+        (self.root / "resolution.md").write_text("Different bytes.", encoding="utf-8")
+        self.assertIn("only a blocked unit", self.cli(*command, ok=False)["error"])
+        self.assertEqual((runtime.read_bytes(), log.read_bytes()), (original, journal))
+        from checks.flow_unit_runtime_v2 import validate_loop_runtime_v2_with_transitions
+        self.assertEqual(validate_loop_runtime_v2_with_transitions(json.loads(original), log), [])
+
+    def test_recheck_counts_a_peer_who_committed_before_the_cas_lock(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        import loop_alignment
+        engine = loop_workflow.loop_paro_engine
+        expected = self._historical_recheck()
+        path = loop_workflow.runtime_path(self.root)
+        log = path.with_name("loop-event-log.jsonl")
+        for i in range(5):
+            self.start(f"busy-{i}", "inner")
+            if i < 4:
+                loop_workflow.step(self.root, f"busy-{i}", "act")
+        lock = engine._commit_lock
+        @contextmanager
+        def last_slot(runtime):
+            with patch.object(engine, "_commit_lock", lock):
+                self.assertTrue(engine.apply_transition("busy-4", "act", runtime_file=runtime, event_log=True).success)
+            with lock(runtime):
+                yield
+        journal = log.read_bytes()
+        with patch.object(engine, "_commit_lock", last_slot), self.assertRaisesRegex(ValueError, "budget=5"):
+            loop_workflow.step(self.root, "historical", "act")
+        self.assertEqual(self.state("historical"), expected)
+        events = [json.loads(row) for row in log.read_bytes()[len(journal):].splitlines()]
+        self.assertEqual([(e["unit_id"], e["event_type"]) for e in events],
+                         [("busy-4", "wip_admit"), ("busy-4", "phase_transition"), ("historical", "wip_deny")])
+        self.assertNotIn("error", self.review("busy-0", "APPROVED"))
+        journal = log.read_bytes()
+        active = self.cli("loop", "step", "--unit", "historical", "--phase", "act")
+        self.assertEqual(active["recheck"], expected["recheck"])
+        self.assertEqual(active["gate_history"], expected["gate_history"])
+        self.assertEqual(active["loop_state"]["fuse"], expected["loop_state"]["fuse"])
+        self.assertEqual(active["loop_state"]["loop_count"], expected["loop_state"]["loop_count"])
+        version = expected["loop_state"]["cas_version"]
+        events = [json.loads(row) for row in log.read_bytes()[len(journal):].splitlines()]
+        self.assertEqual([(e["event_type"], e["from_version"], e["cas_version"]) for e in events],
+                         [("wip_admit", None, None), ("phase_enter", version, version + 1),
+                          ("phase_transition", version + 1, version + 2)])
+        self.assertEqual(events[1]["evidence_ref"], expected["recheck"]["evidence"])
+        original, journal = path.read_bytes(), log.read_bytes()
+        self.assertEqual(loop_alignment.activate_recheck(path, expected), active)
+        with self.assertRaises(ValueError):
+            loop_alignment.activate_recheck(path, {**expected, "recheck": {**expected["recheck"], "attempt": 99}})
+        self.assertEqual((path.read_bytes(), log.read_bytes()), (original, journal))
+        from checks.flow_unit_runtime_v2 import validate_loop_runtime_v2_with_transitions
+        self.assertEqual(validate_loop_runtime_v2_with_transitions(json.loads(original), log), [])
+
+    def test_reopening_event_faults_retain_receipts_and_stop_before_further_work(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from loop_commands import cmd_loop
+        subject = self._historical_recheck()
+        self._blocked_recovery()
+        path = loop_workflow.runtime_path(self.root)
+        log = path.with_name("loop-event-log.jsonl")
+        original, journal = path.read_bytes(), log.read_bytes()
+        events = loop_workflow.loop_event_log
+        append = events.append_event
+        for uid, args in (
+            ("historical", SimpleNamespace(action="step", unit="historical", phase="act")),
+            ("recovering", SimpleNamespace(action="resume", unit="recovering", evidence="resolution.md", actor="owner")),
+        ):
+            for fail, after in (({"wip_admit"}, False), ({"phase_enter"}, False),
+                                ({"wip_admit", "phase_enter"}, False), ({"wip_admit"}, True)):
+                with self.subTest(unit=uid, fail=fail, after=after):
+                    path.write_bytes(original)
+                    log.write_bytes(journal)
+                    previous = self.state(uid)["loop_state"]["cas_version"]
+                    def faulty(event, **kwargs):
+                        if event["event_type"] not in fail or after:
+                            append(event, **kwargs)
+                        if event["event_type"] in fail:
+                            raise OSError("injected event write failure")
+                    output = []
+                    with patch.object(events, "append_event", faulty), self.assertRaises(SystemExit) as exit_status:
+                        cmd_loop(args, host_root=self.root, write_json=lambda obj, **kw: output.append(obj))
+                    self.assertEqual(exit_status.exception.code, 2)
+                    detail = output[0]["details"]
+                    self.assertEqual((detail["unit"], detail["state_committed"], detail["from_cas_version"],
+                                      detail["new_cas_version"]), (uid, True, previous, previous + 1))
+                    self.assertEqual(self.state(uid)["loop_state"]["agent_phase"], "plan")
+                    self.assertEqual(self.state(uid)["loop_state"]["cas_version"], previous + 1)
+                    self.assertEqual([r["event_type"] for r in detail["events"]], ["wip_admit", "phase_enter"])
+                    saved = {json.loads(row)["event_id"] for row in log.read_bytes()[len(journal):].splitlines()}
+                    for receipt in detail["events"]:
+                        confirmed = receipt["event_type"] not in fail or after
+                        self.assertEqual(receipt["status"], "confirmed" if confirmed else "unconfirmed")
+                        self.assertEqual(receipt["event_id"] in saved, confirmed)
+                        self.assertEqual("error" in receipt, receipt["event_type"] in fail)
+                    recovery = loop_workflow.loop_paro_engine.recover_state(path, log)
+                    synthetic = [event for event in recovery.synthetic_events if event["unit_id"] == uid]
+                    self.assertEqual([e["event_type"] for e in synthetic],
+                                     ["phase_recovery"] if "phase_enter" in fail and not after else [])
+                    before_replay = path.read_bytes(), log.read_bytes()
+                    if uid == "recovering":
+                        loop_workflow.resume(self.root, uid, "resolution.md", "owner")
+                    else:
+                        from loop_alignment import activate_recheck
+                        activate_recheck(path, subject)
+                    self.assertEqual((path.read_bytes(), log.read_bytes()), before_replay)
+
+    def test_reopening_runtime_write_readback_preserves_commit_uncertainty(self):
+        from unittest.mock import patch
+        from cli_diagnostics import Refusal
+        self._blocked_recovery()
+        path = loop_workflow.runtime_path(self.root)
+        log = path.with_name("loop-event-log.jsonl")
+        original, journal = path.read_bytes(), log.read_bytes()
+        writer = loop_workflow.loop_paro_engine
+        atomic_write = writer._atomic_replace_bytes
+        for outcome, committed in (("before", False), ("after", True), ("unreadable", None)):
+            with self.subTest(outcome=outcome):
+                path.write_bytes(original)
+                log.write_bytes(journal)
+                previous = self.state("recovering")["loop_state"]["cas_version"]
+                def faulty(target, data):
+                    if outcome == "after":
+                        atomic_write(target, data)
+                    elif outcome == "unreadable":
+                        target.write_bytes(b"invalid")
+                    raise OSError("injected runtime replace failure")
+                with patch.object(writer, "_atomic_replace_bytes", faulty), self.assertRaises(Refusal) as refused:
+                    loop_workflow.resume(self.root, "recovering", "resolution.md", "owner")
+                detail = refused.exception.details
+                self.assertIs(detail["state_committed"], committed)
+                self.assertIn("injected runtime replace failure", detail["write_error"])
+                self.assertEqual(detail["new_cas_version"], previous + 1 if committed else None)
+                self.assertEqual([r["event_type"] for r in detail["events"]],
+                                 ["wip_admit", "phase_enter"] if committed else [])
+                if committed:
+                    self.assertEqual(self.state("recovering")["loop_state"]["cas_version"], previous + 1)
+                else:
+                    self.assertEqual(log.read_bytes(), journal)
+                    self.assertEqual(path.read_bytes(), b"invalid" if outcome == "unreadable" else original)
+
+    def test_historical_step_uses_the_dependency_certified_during_activation(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        self._historical_recheck()
+        self.start("peer", "inner")
+        for phase in ("act", "observe", "reflect"):
+            loop_workflow.step(self.root, "peer", phase)
+        runtime = loop_workflow.runtime_path(self.root)
+        log = runtime.with_name("loop-event-log.jsonl")
+        engine = loop_workflow.loop_paro_engine
+        state = loop_workflow._payload(runtime)
+        old = loop_workflow._unit(state, "historical")
+        old["dependencies"] = ["peer"]
+        runtime.write_bytes(engine._serialize(state))
+        before, journal = runtime.read_bytes(), log.read_bytes()
+        with self.assertRaisesRegex(ValueError, "unresolved dependencies: peer"):
+            loop_workflow.step(self.root, "historical", "act")
+        self.assertEqual((runtime.read_bytes(), log.read_bytes()), (before, journal))
+        self.assertNotIn("error", self.review("peer", "APPROVED"))
+        receipt = self.state("peer")["gate_history"][-1]
+        runtime.write_bytes(before)
+        log.write_bytes(journal)
+        original_lock = engine._commit_lock
+        advanced = []
+        @contextmanager
+        def complete_before_lock(path):
+            if not advanced:
+                advanced.append(True)
+                program = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                           "from loop_gate_processor import process_gate_result; "
+                           "result = process_gate_result('peer', 'G6', 'APPROVED', actor=sys.argv[2], "
+                           "evidence_ref=sys.argv[3], runtime_file=sys.argv[4], event_log=True, "
+                           "verified_native_review=True); assert result.success, result.reason")
+                subprocess.run([sys.executable, "-I", "-B", "-c", program, str(INFRA), receipt["actor"],
+                                receipt["evidence_ref"], str(path)], check=True, timeout=15, capture_output=True)
+            with original_lock(path):
+                yield
+        with patch.object(engine, "_commit_lock", complete_before_lock):
+            result = loop_workflow.step(self.root, "historical", "act")
+        self.assertEqual(result["loop_state"]["cas_version"], old["loop_state"]["cas_version"] + 2)
+        self.assertEqual(result["loop_state"]["agent_phase"], "act")
+        self.assertEqual(result["gate_history"], old["gate_history"])
+        self.assertEqual(self.state("peer")["runtime_status"], "completed")
+        suffix = [json.loads(b) for b in log.read_bytes()[len(journal):].splitlines()]
+        self.assertEqual([(x["unit_id"], x["event_type"]) for x in suffix],
+                         [("peer", "gate_result"), ("peer", "loop_exit"), ("historical", "wip_admit"),
+                          ("historical", "phase_enter"), ("historical", "phase_transition")])
+
+    def test_already_active_historical_replay_checks_dependencies_before_further_work(self):
+        from loop_alignment import activate_recheck
+        waiting = self._historical_recheck()
+        path = loop_workflow.runtime_path(self.root)
+        log = path.with_name("loop-event-log.jsonl")
+        activate_recheck(path, waiting)
+        self.start("unresolved", "inner")
+        state = loop_workflow._payload(path)
+        current = loop_workflow._unit(state, "historical")
+        current["dependencies"] = ["unresolved"]
+        path.write_bytes(loop_workflow.loop_paro_engine._serialize(state))
+        old, journal = path.read_bytes(), log.read_bytes()
+        self.assertEqual(activate_recheck(path, waiting), current)
+        with self.assertRaisesRegex(ValueError, "unresolved dependencies: unresolved"):
+            loop_workflow._admit(path, waiting)
+        self.assertEqual((path.read_bytes(), log.read_bytes()), (old, journal))
+
+    def test_reopening_decoder_failures_preserve_the_original_write_error(self):
+        from unittest.mock import patch
+        from cli_diagnostics import Refusal
+        self._historical_recheck()
+        self._blocked_recovery()
+        path = loop_workflow.runtime_path(self.root)
+        log = path.with_name("loop-event-log.jsonl")
+        runtime, journal = path.read_bytes(), log.read_bytes()
+        engine = loop_workflow.loop_paro_engine
+        loads = json.loads
+        damaged = '{"readback_fault":true}'
+        def write_failure(target, body):
+            target.write_bytes(damaged.encode("utf-8"))
+            raise OSError("original recovery write failed")
+        for unit in ("recovering", "historical"):
+            for problem in (ValueError, RecursionError):
+                with self.subTest(unit=unit, decoder=problem.__name__):
+                    path.write_bytes(runtime)
+                    version = self.state(unit)["loop_state"]["cas_version"]
+                    def decode(data, *args, **kwargs):
+                        if data == damaged:
+                            raise problem("cannot decode the replacement image")
+                        return loads(data, *args, **kwargs)
+                    with patch.object(engine, "_atomic_replace_bytes", write_failure), patch.object(json, "loads", decode):
+                        with self.assertRaises(Refusal) as failure:
+                            if unit == "historical":
+                                loop_workflow.step(self.root, unit, "act")
+                            else:
+                                loop_workflow.resume(self.root, unit, "resolution.md", "owner")
+                    details = failure.exception.details
+                    self.assertIn("original recovery write failed", str(failure.exception))
+                    self.assertIn("original recovery write failed", details["write_error"])
+                    self.assertIn(problem.__name__, details["readback_error"])
+                    self.assertEqual((details["unit"], details["from_cas_version"], details["candidate_cas_version"]),
+                                     (unit, version, version + 1))
+                    self.assertIsNone(details["state_committed"])
+                    self.assertIsNone(details["new_cas_version"])
+                    self.assertEqual(details["events"], [])
+                    self.assertTrue(details["recovery"])
+                    self.assertEqual((path.read_bytes(), log.read_bytes()), (damaged.encode("utf-8"), journal))
+
+    def test_historical_continuation_preserves_a_competing_withdrawal(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        from cli_diagnostics import Refusal
+        old = self._historical_recheck()
+        runtime = loop_workflow.runtime_path(self.root)
+        log = runtime.with_name("loop-event-log.jsonl")
+        engine = loop_workflow.loop_paro_engine
+        lock = engine._commit_lock
+        peer = []
+        @contextmanager
+        def withdraw_after_reopening(path):
+            with lock(path):
+                yield
+            if not peer:
+                program = ("import sys; sys.path.insert(0, sys.argv[1]); "
+                           "from loop_paro_engine import apply_transition; "
+                           "result = apply_transition('historical', 'withdrawn', runtime_file=sys.argv[2], "
+                           "event_log=True, actor='peer'); assert result.success, result.reason")
+                subprocess.run([sys.executable, "-I", "-B", "-c", program, str(INFRA), str(path)],
+                               check=True, timeout=15, capture_output=True)
+                peer.append((path.read_bytes(), log.read_bytes()))
+        with patch.object(engine, "_commit_lock", withdraw_after_reopening), self.assertRaises(Refusal) as result:
+            loop_workflow.step(self.root, "historical", "act")
+        self.assertEqual((runtime.read_bytes(), log.read_bytes()), peer[0])
+        self.assertEqual(self.state("historical")["runtime_status"], "withdrawn")
+        rows = [json.loads(line) for line in log.read_bytes().splitlines()]
+        version = old["loop_state"]["cas_version"]
+        actual = result.exception.details["reopening"]
+        self.assertTrue(actual["state_committed"])
+        self.assertEqual((actual["unit"], actual["from_cas_version"], actual["new_cas_version"]),
+                         ("historical", version, version + 1))
+        self.assertEqual([r["event_id"] for r in actual["events"]], [row["event_id"] for row in rows[-3:-1]])
+
+    def test_historical_continuation_returns_both_stages_after_phase_log_errors(self):
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from loop_commands import cmd_loop
+        unit = self._historical_recheck()
+        path = loop_workflow.runtime_path(self.root)
+        log = path.with_name("loop-event-log.jsonl")
+        runtime, original = path.read_bytes(), log.read_bytes()
+        events = loop_workflow.loop_event_log
+        append = events.append_event
+        for persisted in (False, True):
+            with self.subTest(persisted=persisted):
+                path.write_bytes(runtime)
+                log.write_bytes(original)
+                def fail_on_phase(row, **kwargs):
+                    if row["event_type"] != "phase_transition" or persisted:
+                        append(row, **kwargs)
+                    if row["event_type"] == "phase_transition":
+                        raise OSError("phase append reported failure")
+                output = []
+                args = SimpleNamespace(action="step", unit="historical", phase="act")
+                with patch.object(events, "append_event", fail_on_phase):
+                    try:
+                        cmd_loop(args, host_root=self.root, write_json=lambda result, **kw: output.append(result))
+                    except SystemExit as exc:
+                        self.assertEqual(exc.code, 2)
+                self.assertEqual(len(output), 1)
+                detail = output[0]["details"]
+                reopening = detail["reopening"]
+                version = unit["loop_state"]["cas_version"]
+                self.assertTrue(reopening["state_committed"])
+                self.assertEqual((reopening["from_cas_version"], reopening["new_cas_version"]), (version, version + 1))
+                self.assertTrue(detail["state_committed"])
+                self.assertEqual((detail["from_cas_version"], detail["new_cas_version"]), (version + 1, version + 2))
+                self.assertEqual(self.state("historical")["loop_state"]["cas_version"], version + 2)
+                audit = [json.loads(line) for line in log.read_bytes()[len(original):].splitlines()]
+                self.assertEqual([r["event_type"] for r in reopening["events"]], ["wip_admit", "phase_enter"])
+                self.assertEqual([r["event_id"] for r in reopening["events"]], [e["event_id"] for e in audit[:2]])
+                self.assertEqual([r["event_type"] for r in detail["events"]], ["phase_transition"])
+                receipt = detail["events"][0]
+                self.assertEqual(receipt["status"], "confirmed" if persisted else "unconfirmed")
+                self.assertIn("phase append reported failure", receipt["error"])
+                self.assertEqual([r["event_id"] for r in audit[2:]], [receipt["event_id"]] if persisted else [])
+                recovery = loop_workflow.loop_paro_engine.recover_state(path, log)
+                self.assertEqual([r["event_type"] for r in recovery.synthetic_events], [] if persisted else ["phase_recovery"])
+
+    def _acceptance_probe(self, uid="probe", *, dependencies=(), challenger=False):
+        script = self.root / "actual-check.py"
+        script.write_text(
+            "import json, pathlib, subprocess, sys\n"
+            "root = pathlib.Path.cwd()\n"
+            "state = json.loads((root / '.governance/flow-unit-runtime.json').read_bytes())\n"
+            "unit = next(u for u in state['flow_units'] if u['flow_unit_id'] == sys.argv[1])\n"
+            "report = {'cas': unit['loop_state']['cas_version']}\n"
+            "if len(sys.argv) > 2:\n"
+            "    run = subprocess.run([sys.executable, '-B', sys.argv[2], '--project-root', str(root), "
+            "'loop', 'step', '--unit', 'rival', '--phase', 'act'], capture_output=True, timeout=15)\n"
+            "    report['challenger'] = run.returncode\n"
+            "(root / 'command-marker.json').write_text(json.dumps(report))\n"
+            "print('certified')\n", encoding="utf-8")
+        command = [sys.executable, "-B", script.name, uid]
+        if challenger:
+            command.append(str(INFRA / "verify_workflow.py"))
+        return self.start(uid, "inner", check_command=command, expect_output="certified", dependencies=dependencies)
+
+    def test_verify_owns_its_slot_before_executing_the_declared_command(self):
+        self._acceptance_probe(challenger=True)
+        self.start("rival", "inner")
+        for i in range(5):
+            self.start(f"busy-{i}", "inner")
+            loop_workflow.step(self.root, f"busy-{i}", "act")
+        path = loop_workflow.runtime_path(self.root)
+        original = path.read_bytes()
+        denied = self.cli("loop", "verify", "--unit", "probe", ok=False)
+        self.assertIn("busy-4", denied["error"])
+        self.assertEqual(path.read_bytes(), original)
+        self.assertFalse((self.root / "command-marker.json").exists())
+        self.assertFalse((path.parent / "loop-evidence").exists())
+        self.assertNotIn("error", self.review("busy-0", "BLOCKED"))
+        self.assertEqual(self.cli("loop", "verify", "--unit", "probe")["decision"], "exit")
+        witness = json.loads((self.root / "command-marker.json").read_bytes())
+        self.assertGreater(witness["cas"], 0)
+        self.assertEqual(witness["challenger"], 2)
+        self.assertEqual(self.state("rival")["loop_state"]["cas_version"], 0)
+
+    def test_accept_validates_the_product_and_replay_before_writing_an_observation(self):
+        from tests.test_loop_alignment import OutcomeWorkflowTest
+        product = OutcomeWorkflowTest()
+        product.setUp()
+        self.addCleanup(product.doCleanups)
+        self.root = product.root
+        product.start()
+        for uid in ("busy-0", "busy-1"):
+            self.start(uid, "middle")
+            loop_workflow.step(self.root, uid, "act")
+        path = loop_workflow.runtime_path(self.root)
+        log = path.with_name("loop-event-log.jsonl")
+        before, journal = path.read_bytes(), log.read_bytes()
+        self.assertIn("delivery", self.cli("loop", "accept", "--unit", "invoice", ok=False)["error"])
+        self.assertEqual((path.read_bytes(), log.read_bytes()), (before, journal))
+        for key in product.labels:
+            product.observation(key, "PASS", "Observed " + key + " in the released product.")
+        self.assertIn("busy-1", self.cli("loop", "accept", "--unit", "invoice", ok=False)["error"])
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse((path.parent / "loop-evidence").exists())
+        self.assertNotIn("error", self.review("busy-0", "BLOCKED"))
+        self.assertEqual(self.cli("loop", "accept", "--unit", "invoice")["decision"], "exit")
+        self.start("replacement", "middle")
+        loop_workflow.step(self.root, "replacement", "act")
+        before, journal = path.read_bytes(), log.read_bytes()
+        self.assertTrue(self.cli("loop", "accept", "--unit", "invoice")["replayed"])
+        self.assertEqual((path.read_bytes(), log.read_bytes()), (before, journal))
+
+    def test_dormant_acceptance_preflight_and_first_work_are_atomic(self):
+        from unittest.mock import patch
+        self.start("prerequisite", "inner")
+        self._acceptance_probe(dependencies=["prerequisite"])
+        self.start("invalid", "inner", dependencies=["prerequisite"])
+        self.assertNotIn("error", self.review("prerequisite", "APPROVED"))
+        path = loop_workflow.runtime_path(self.root)
+        log = path.with_name("loop-event-log.jsonl")
+        before, journal = path.read_bytes(), log.read_bytes()
+        for command in ("verify", "accept"):
+            self.assertIn("error", self.cli("loop", command, "--unit", "invalid", ok=False))
+            self.assertEqual((path.read_bytes(), log.read_bytes()), (before, journal))
+        writer = loop_workflow.loop_paro_engine._atomic_replace_bytes
+        versions = []
+        def observe_published(target, data):
+            writer(target, data)
+            if target == path:
+                versions.append(self.state("probe")["loop_state"].get("cas_version"))
+        with patch.object(loop_workflow.loop_paro_engine, "_atomic_replace_bytes", observe_published):
+            self.assertEqual(loop_workflow.verify_command(self.root, "probe")["decision"], "exit")
+        self.assertEqual(versions[0], 1)
+        self.assertNotIn(0, versions)
+        self.assertEqual(versions[-1], self.state("probe")["loop_state"]["cas_version"])
+        suffix = [json.loads(row) for row in log.read_bytes()[len(journal):].splitlines()]
+        self.assertEqual(sum(row["event_type"] == "wip_admit" for row in suffix), 1)
+        self.assertEqual([row["cas_version"] for row in suffix if row["event_type"] == "phase_enter"], [0])
+        self.assertEqual(json.loads((self.root / "command-marker.json").read_bytes())["cas"], 1)
+        from checks.flow_unit_runtime_v2 import validate_loop_runtime_v2_with_transitions
+        self.assertEqual(validate_loop_runtime_v2_with_transitions(json.loads(path.read_bytes()), log), [])
+
+    def test_acceptance_revalidates_witness_evidence_in_its_commit_snapshot(self):
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        from tests.test_loop_alignment import OutcomeWorkflowTest
+        product = OutcomeWorkflowTest()
+        product.setUp()
+        self.addCleanup(product.doCleanups)
+        self.root = product.root
+        product.start()
+        for key in product.labels:
+            product.observation(key, "PASS", "Independent acceptance of " + key)
+        path = loop_workflow.runtime_path(self.root)
+        log = path.with_name("loop-event-log.jsonl")
+        before, journal = path.read_bytes(), log.read_bytes()
+        lock = loop_workflow.loop_paro_engine._commit_lock
+        changed = []
+        @contextmanager
+        def change_before_commit(runtime):
+            if not changed:
+                changed.append(True)
+                subprocess.run([sys.executable, "-I", "-B", "-c",
+                                "from pathlib import Path; Path('open.log').write_text('new observation')"],
+                               cwd=self.root, check=True, capture_output=True, timeout=15)
+            with lock(runtime):
+                yield
+        with patch.object(loop_workflow.loop_paro_engine, "_commit_lock", change_before_commit):
+            with self.assertRaises(ValueError):
+                loop_workflow.accept_delivery(self.root, "invoice", ordinary_only=True)
+        self.assertEqual((path.read_bytes(), log.read_bytes()), (before, journal))
+        self.assertFalse((path.parent / "loop-evidence").exists())
+
+    def test_first_acceptance_diagnoses_failed_commits_and_audits_before_external_work(self):
+        from unittest.mock import patch
+        from cli_diagnostics import Refusal
+        self.start("dep", "inner")
+        self._acceptance_probe(dependencies=["dep"])
+        self.assertNotIn("error", self.review("dep", "APPROVED"))
+        path = loop_workflow.runtime_path(self.root)
+        log = path.with_name("loop-event-log.jsonl")
+        original, journal = path.read_bytes(), log.read_bytes()
+        engine = loop_workflow.loop_paro_engine
+        writer, append = engine._atomic_replace_bytes, loop_workflow.loop_event_log.append_event
+        for fault in ("write-before", "write-after", "write-unknown", "enter", "admit-before", "admit-after", "act"):
+            with self.subTest(fault=fault):
+                path.write_bytes(original)
+                log.write_bytes(journal)
+                def replace(target, data):
+                    if fault == "write-before":
+                        raise OSError("replacement failed")
+                    if fault == "write-unknown":
+                        target.write_bytes(b"unreadable")
+                        raise OSError("replacement failed")
+                    writer(target, data)
+                    if fault == "write-after":
+                        raise OSError("replacement failed")
+                def audit(event, **kwargs):
+                    kind = event["event_type"]
+                    damaged = ((kind == "phase_enter" and fault == "enter") or
+                               (kind == "wip_admit" and fault.startswith("admit")) or
+                               (kind == "phase_transition" and fault == "act"))
+                    if not damaged or fault == "admit-after":
+                        append(event, **kwargs)
+                    if damaged:
+                        raise OSError("event append failed")
+                with patch.object(engine, "_atomic_replace_bytes", replace), patch.object(
+                        loop_workflow.loop_event_log, "append_event", audit), self.assertRaises(Refusal) as failure:
+                    loop_workflow.verify_command(self.root, "probe")
+                detail = failure.exception.details
+                expected = {"write-before": False, "write-unknown": None}.get(fault, True)
+                self.assertIs(detail["state_committed"], expected)
+                self.assertIsNone(detail["from_cas_version"])
+                self.assertEqual(detail["candidate_cas_version"], 1)
+                self.assertFalse((self.root / "command-marker.json").exists())
+                self.assertFalse((path.parent / "loop-evidence").exists())
+                if expected:
+                    self.assertEqual(self.state("probe")["loop_state"]["cas_version"], 1)
+                    seen = {json.loads(b)["event_id"] for b in log.read_bytes()[len(journal):].splitlines()}
+                    self.assertEqual(sorted(r["event_type"] for r in detail["events"]),
+                                     ["phase_enter", "phase_transition", "wip_admit"])
+                    for receipt in detail["events"]:
+                        self.assertEqual(receipt["status"] == "confirmed", receipt["event_id"] in seen)
+                else:
+                    self.assertEqual(detail["events"], [])
+                    self.assertEqual(log.read_bytes(), journal)
+                    self.assertEqual(path.read_bytes(), original if expected is False else b"unreadable")
+
+    def test_acceptance_gate_preserves_a_competing_withdrawal(self):
+        from unittest.mock import patch
+        from tests.test_loop_alignment import OutcomeWorkflowTest
+
+        self._acceptance_probe()
+        product = OutcomeWorkflowTest()
+        product.setUp()
+        self.addCleanup(product.doCleanups)
+        product.start()
+        for key in product.labels:
+            product.observation(key, "PASS", "Observed " + key + " in the delivered product.")
+
+        for root, uid, acceptance in (
+            (self.root, "probe", loop_workflow.verify_command),
+            (product.root, "invoice", loop_workflow.accept_delivery),
+        ):
+            with self.subTest(unit=uid):
+                path = loop_workflow.runtime_path(root)
+                log = path.with_name("loop-event-log.jsonl")
+                engine = loop_workflow.loop_paro_engine
+                transition = engine.apply_transition
+                competitor = {}
+
+                def compete(unit_id, phase, event=None, **options):
+                    if phase == engine.EXIT and not competitor:
+                        self.assertEqual(unit_id, uid)
+                        result = transition(unit_id, engine.WITHDRAWN, runtime_file=path, event_log=True)
+                        self.assertTrue(result.success, result.reason)
+                        competitor.update(runtime=path.read_bytes(), journal=log.read_bytes())
+                    return transition(unit_id, phase, event, **options)
+
+                with patch.object(engine, "apply_transition", side_effect=compete), self.assertRaises(ValueError):
+                    acceptance(root, uid)
+                self.assertEqual(path.read_bytes(), competitor["runtime"])
+                self.assertEqual(log.read_bytes(), competitor["journal"])
+                withdrawn = loop_workflow._unit(json.loads(path.read_bytes()), uid)
+                self.assertEqual(withdrawn["runtime_status"], "withdrawn")
+                self.assertFalse(withdrawn.get("gate_history"))
+
+    def test_verify_does_not_apply_old_evidence_to_another_reflect_round(self):
+        from unittest.mock import patch
+        from checks.loop_receipts import receipt_issues
+
+        self.start("probe", "inner", check_command=[sys.executable, "-c", "print('wrong')"],
+                   expect_output="expected")
+        path = loop_workflow.runtime_path(self.root)
+        log = path.with_name("loop-event-log.jsonl")
+        gate = loop_workflow.process_gate_result
+        engine = loop_workflow.loop_paro_engine
+        competitor = {}
+
+        def advance_then_finish(unit_id, gate_id, verdict, **kwargs):
+            # Another native writer legitimately consumes this failed observation first.
+            first = gate(unit_id, gate_id, verdict, **kwargs)
+            self.assertTrue(first.success, first.reason)
+            for phase in (engine.ACT, engine.OBSERVE, engine.REFLECT):
+                step = engine.apply_transition(unit_id, phase, runtime_file=path, event_log=True)
+                self.assertTrue(step.success, step.reason)
+            self.assertEqual(receipt_issues(self.root), [])
+            competitor.update(runtime=path.read_bytes(), journal=log.read_bytes())
+            return gate(unit_id, gate_id, verdict, **kwargs)
+
+        with patch.object(loop_workflow, "process_gate_result", side_effect=advance_then_finish):
+            with self.assertRaises(ValueError):
+                loop_workflow.verify_command(self.root, "probe")
+        self.assertEqual(path.read_bytes(), competitor["runtime"])
+        self.assertEqual(log.read_bytes(), competitor["journal"])
+        self.assertEqual(len(self.state("probe")["gate_history"]), 1)
+
+    def test_acceptance_gate_preserves_write_errors_and_each_event_receipt(self):
+        from unittest.mock import patch
+        from cli_diagnostics import Refusal
+        self._acceptance_probe()
+        path = loop_workflow.runtime_path(self.root)
+        log = path.with_name("loop-event-log.jsonl")
+        runtime, journal = path.read_bytes(), log.read_bytes()
+        engine = loop_workflow.loop_paro_engine
+        writer, append = engine._atomic_replace_bytes, loop_workflow.loop_event_log.append_event
+        for fault in ("write-before", "write-after", "result-before", "result-after", "both-events"):
+            with self.subTest(fault=fault):
+                path.write_bytes(runtime)
+                log.write_bytes(journal)
+                def replace(target, data):
+                    gate = target == path and bool(loop_workflow._unit(json.loads(data), "probe").get("gate_history"))
+                    if gate and fault == "write-before":
+                        raise OSError("gate replacement failed")
+                    writer(target, data)
+                    if gate and fault == "write-after":
+                        raise OSError("gate replacement failed")
+                def audit(event, **kwargs):
+                    kind = event["event_type"]
+                    failure = ((kind == "gate_result" and fault.startswith("result-"))
+                               or (fault == "both-events" and kind in ("gate_result", "loop_exit")))
+                    if not failure or fault == "result-after":
+                        append(event, **kwargs)
+                    if failure:
+                        raise OSError("gate append failed")
+                with patch.object(engine, "_atomic_replace_bytes", replace), patch.object(
+                        loop_workflow.loop_event_log, "append_event", audit), self.assertRaises(Refusal) as failed:
+                    loop_workflow.verify_command(self.root, "probe")
+                detail = failed.exception.details
+                self.assertTrue(detail["first_work"]["state_committed"])
+                committed = fault != "write-before"
+                self.assertIs(detail["state_committed"], committed)
+                self.assertEqual(self.state("probe")["runtime_status"] == "completed", committed)
+                if fault.startswith("write-"):
+                    self.assertIn("gate replacement failed", detail["write_error"])
+                self.assertEqual([r["event_type"] for r in detail["events"]],
+                                 ["gate_result", "loop_exit"] if committed else [])
+                ids = {json.loads(row)["event_id"] for row in log.read_bytes()[len(journal):].splitlines()}
+                for receipt in detail["events"]:
+                    self.assertEqual(receipt["status"] == "confirmed", receipt["event_id"] in ids)
+                    expected_error = fault == "both-events" or (fault.startswith("result-") and receipt["event_type"] == "gate_result")
+                    self.assertEqual("error" in receipt, expected_error)
 
     def test_g1_escalation_requires_observed_resolution_and_new_review(self):
         loop_workflow.start(self.root, unit_id="init", tier="setup", gate="G1",
@@ -269,7 +1840,7 @@ class NativeWorkflowTest(unittest.TestCase):
                     loop_workflow.start(root, unit_id="work", tier=tier, gate=gate,
                                         goal="Check observed behavior", acceptance="Review receipt identifies result")
                     report = root / "reported.md"
-                    report.write_text("Observed the user path. **APPROVED**", encoding="utf-8")
+                    report.write_text("Observed the user path.\n\n**审查结论**: **APPROVED**\n", encoding="utf-8")
                     record = write_review_record(task_id="work", round_n=0, result="APPROVED", reviewer=reviewer,
                                                  report_path=report.name, root=root, require_loop=True)
                     self.assertNotIn("error", record)

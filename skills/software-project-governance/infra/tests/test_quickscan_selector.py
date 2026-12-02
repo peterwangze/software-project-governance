@@ -85,9 +85,8 @@ def _snapshot_ids():
 def _not_quick_count():
     """Policy-face size, derived from the registry — never re-spelled.
 
-    The claim these assertions make is structural ("the quick face is exactly
-    the complement of the product-gate exclusion set"), so a deliberate
-    contract change must not force edits to the numbers that express it.
+    The coverage assertion compares both faces to the current contract
+    snapshot without hard-coding their size.
     """
     return len(qr.excluded_ids())
 
@@ -152,10 +151,13 @@ class Acceptance1ShadowChannelTests(unittest.TestCase):
             fail_closed=False, undeclared=(), observed=(), untrusted="")
         self.assertTrue(any("原因代码" in v for v in qs.selection_contract_violations(bad_reason)))
 
-    def test_quick_exclusion_face_is_exactly_the_product_gate_declaration(self):
-        """QR-5 正交性 / 性能机制前提：quick 跳过面 ≡ FIX-270 product-gate 声明。"""
+    def test_quick_exclusion_face_preserves_product_gates_and_the_host_only_check(self):
         selection = _selection()
-        self.assertEqual(set(selection.not_quick), set(qr.discover_product_gate_ids()))
+        product_gates = set(qr.discover_product_gate_ids())
+        self.assertNotIn("43", product_gates)
+        self.assertEqual(set(selection.not_quick), product_gates | {"43"})
+        self.assertEqual(selection.reasons["43"], "HOST_QUESTION_FULL_ONLY")
+        self.assertNotIn("43", selection.chosen)
 
     def test_sb_execution_shadow_passes_when_quick_equals_full(self):
         selection = _selection()

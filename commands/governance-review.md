@@ -50,6 +50,7 @@
 - **批量审查**：2~4 个相关产物（同主题/同任务的相邻切片）MUST 合并派发给一个 Reviewer——单次 spawn 覆盖产物集，消除逐产物全量上下文重建；**Developer≠Reviewer 独立性不变**（批量的是审查载荷，不是审查独立性；每份产物仍须逐份给出结论）。
 - **审查报告摘要化回注**：Reviewer 报告回注 Coordinator 上下文时 MUST 摘要化——仅注入 verdict + blockers 列表 + 全文路径（报告全文落盘 `docs/reviews/`，需要细节时按路径 Read）；禁止将报告全文注入回注。
 - **delta 复审**：R2+ 复审按 `references/behavior-protocol.md` M7.4 T1「R2 复审注入面」执行——注入面 = 修复 diff + 前轮 review 报告路径 + 验收标准（三者足矣，不默认全量重审；产物整体结构性变更时 Reviewer 保留要求全量的裁定权）；复审结论落 record 时用 `review-record --scope delta --delta-base {前轮报告路径或diff锚}` 记录注入面。
+- **停放回执**：单元因等用户裁决而停放时，`review-record` 带 `--awaiting-user` 登记——它是一条 BLOCKED 记录，带 `awaiting_user` 标记（机器回执与命令输出可见，权威审查事件保留同一标记），不是通过；命令全文与报告写法见 `references/behavior-protocol.md` 的「M5.6 无应答处置」与它的「停放怎么落」续段。停放回执不是审查：操作者名、报告路径与报告正文里都不要出现读取侧认作审查者标记的字样。
 
 ### Step 3: Reviewer 输出审查结论
 

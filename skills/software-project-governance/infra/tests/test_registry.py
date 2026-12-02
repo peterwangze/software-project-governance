@@ -1065,7 +1065,7 @@ class CommandRegistryTests(unittest.TestCase):
                 status = "AVAILABLE" if expected else "DEGRADED"
                 self.assertIn(f"local.capability-context.cli (script, {status})".encode(), observer.stdout)
                 if expected:
-                    self.assertEqual(layout(), 72)
+                    self.assertEqual(layout(), _frozen_faces()["check_segments"]["count"])
                 else:
                     with self.assertRaises(ValueError):
                         layout()
@@ -1099,14 +1099,14 @@ class CommandRegistryTests(unittest.TestCase):
                     selected = package / "__init__.py"
                     selected.write_bytes(body)
                     module.write_bytes(b"def broken(\n")
-                    self.assertEqual(layout(), 72)
+                    self.assertEqual(layout(), _frozen_faces()["check_segments"]["count"])
                     module.write_bytes(body)
                     selected.write_bytes(b"pass\n")
                     with self.assertRaises(ValueError):
                         layout()
                     selected.unlink()
                     package.rmdir()
-                    self.assertEqual(layout(), 72)
+                    self.assertEqual(layout(), _frozen_faces()["check_segments"]["count"])
 
     def test_early_command_requires_the_complete_shipped_schema(self):
         import shutil
@@ -1467,7 +1467,10 @@ class LoaderWhitelistTests(unittest.TestCase):
         bindings = {"host_check_bindings", "delivery_check_bindings", "governance_check_bindings",
                     "release_check_bindings", "governance_check_cli", "workflow_context_bindings",
                     "workflow_runtime_bindings", "workflow_gate_bindings", "workflow_guard_bindings"}
-        self.assertLess(len(set(reg.LOADER_WHITELIST) - bindings), 32)
+        question_leaf = reg.loader_module(reg.check_spec(reg.check_id_of("43")).loader)
+        self.assertEqual(question_leaf, "checks.question_checks")
+        self.assertIn(question_leaf, reg.LOADER_WHITELIST)
+        self.assertLess(len(set(reg.LOADER_WHITELIST) - bindings - {question_leaf}), 32)
         self.assertTrue(bindings <= {reg.loader_module(row.handler) for row in reg.COMMAND_SPECS})
 
     def test_declared_loader_resolves(self):

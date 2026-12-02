@@ -731,6 +731,113 @@ class LegacyLockCompatibilityTests(IsolationTestCase):
         self.assertTrue(judged["allowed"], judged)
 
 
+class DirectoryRuleMemoTests(IsolationTestCase):
+    """FIX-607: a directory's revealed lookup rule is reused; nothing else is."""
+
+    def test_repeated_judgment_does_not_reprobe_directory_rules(self):
+        # 守卫，钉住修法：一次判定对路径上的每个目录至多探一次（夹具里是临时根、docs、.governance 三个），目录未变时随后的判定不再探测。改前两次判定各探 8 次。
+        domain = self.seed_target_file()
+        fresh = (self.now() - timedelta(minutes=1)).replace(microsecond=0).isoformat()
+        _seed_locks(self.gov, task_id="FIX-100", domain=domain, locked_at=fresh, ttl_seconds=14400)
+        with mock.patch.object(ei, "_directory_case_sensitive", wraps=ei._directory_case_sensitive) as probe:
+            self.assertTrue(self.judge("FIX-100", [domain])["allowed"])
+            first = probe.call_count
+            self.assertTrue(self.judge("FIX-100", [domain])["allowed"])
+            second = probe.call_count - first
+        self.assertLessEqual(first, 3)
+        self.assertEqual(second, 0)
+
+    def test_mutating_operation_discards_observed_rules(self):
+        # 有效期是「两次写操作之间」：纯读沿用已观察到的规则；写操作从第一行起重新观察（锁外的规范域去重也算在内），结束时清空。
+        named = self.seed_target_file("Reports/Note.MD")
+        alias = "Reports/nOTE.md"
+        with mock.patch.object(ei, "_directory_case_sensitive", return_value=False) as probe:
+            self.assertEqual(ei._domain_key(self.gov, named), ei._domain_key(self.gov, alias))
+            self.assertEqual(probe.call_count, 2)
+        with mock.patch.object(ei, "_directory_case_sensitive", return_value=True) as probe:
+            self.assertEqual(ei._domain_key(self.gov, named), ei._domain_key(self.gov, alias))
+            self.assertEqual(probe.call_count, 0)
+            self.assertEqual(self.begin("FIX-100", [named, alias], writer="one")["granted"], [named, alias])
+            settled = probe.call_count
+            self.assertNotEqual(ei._domain_key(self.gov, named), ei._domain_key(self.gov, alias))
+            self.assertEqual(probe.call_count - settled, 2)  # 锁退出时已清空：操作之后重新观察两个目录
+
+    def test_absent_directory_answer_is_not_memoized(self):
+        # 「目录不存在时继承」不记忆：不存在的那一段每次都探；目录出现并观察到之后才记。
+        with mock.patch.object(ei, "_directory_case_sensitive", wraps=ei._directory_case_sensitive) as probe:
+            ei._domain_key(self.gov, "later/new.md")
+            for _ in range(2):
+                before = probe.call_count
+                ei._domain_key(self.gov, "later/new.md")
+                self.assertEqual(probe.call_count - before, 1)
+            self.seed_target_file("later/new.md")
+            ei._domain_key(self.gov, "later/new.md")
+            before = probe.call_count
+            ei._domain_key(self.gov, "later/new.md")
+            self.assertEqual(probe.call_count, before)
+
+    def test_relative_governance_dir_is_anchored_on_the_cwd(self):
+        # 相对路径按「当前目录 + 路径」作键：同一目录沿用，换了当前目录就重新观察。
+        self.seed_target_file("docs/a.md")
+        previous = os.getcwd()
+        try:
+            with mock.patch.object(ei, "_directory_case_sensitive", wraps=ei._directory_case_sensitive) as probe:
+                for cwd, expected in ((self.repo, 2), (self.repo, 0), (self.gov, 2), (self.repo, 0)):
+                    os.chdir(cwd)
+                    before = probe.call_count
+                    ei._domain_key(".governance", "docs/a.md")
+                    self.assertEqual(probe.call_count - before, expected, cwd)
+        finally:
+            os.chdir(previous)
+
+    def test_observation_taken_before_a_boundary_is_not_kept(self):
+        # 纪元（设计复核 DR607-01）：探测期间落进来一次清空（模拟另一线程的写操作），清空前的观察不写回；清空之后的观察照记。
+        real, boundary = ei._directory_case_sensitive, []
+        def probe_then_mutate(*args, **kwargs):
+            rule = real(*args, **kwargs)
+            if not boundary:
+                boundary.append(1)
+                ei._forget_directory_rules()
+            return rule
+        ei._forget_directory_rules()
+        with mock.patch.object(ei, "_directory_case_sensitive", side_effect=probe_then_mutate) as probe:
+            for expected in (1, 2, 2):  # 清空前的不写回；清空后的写回；其后命中
+                ei._domain_key(self.gov, "Reports")
+                self.assertEqual(probe.call_count, expected)
+
+    def test_lock_exit_discards_rules_when_the_body_raises(self):
+        # 异常腿：异常穿出状态锁时，锁内取到的观察同样不越出这次操作——清空在 finally 里，与正常返回走同一段。
+        named = self.seed_target_file("Reports/Note.MD")
+        self.assertEqual(self.begin("FIX-100", [named], writer="one")["granted"], [named])
+        with mock.patch.object(ei, "_directory_case_sensitive", return_value=True) as probe:
+            with self.assertRaises(RuntimeError):
+                with ei._StateLock(self.gov):
+                    ei._domain_key(self.gov, named)
+                    raise RuntimeError("simulated failure inside the state lock")
+            settled = probe.call_count  # 锁内取到的观察：两个目录各一次
+            ei._domain_key(self.gov, named)
+            self.assertEqual((settled, probe.call_count - settled), (2, 2))  # 锁退出时已清空：重新观察
+
+    def test_full_table_is_cleared_and_stays_bounded(self):
+        # 表满：到上限整体清空后重新观察，表长不超过上限；记忆只省探测，答案照旧现算。
+        ei._forget_directory_rules()
+        with mock.patch.object(ei, "_DIRECTORY_RULES_LIMIT", 1):
+            with mock.patch.object(ei, "_directory_case_sensitive", return_value=True) as probe:
+                first = ei._domain_key(self.gov, "Reports/Note.MD")
+                self.assertEqual((probe.call_count, len(ei._DIRECTORY_RULES)), (2, 1))
+                second = ei._domain_key(self.gov, "docs/Other.MD")
+                self.assertEqual((probe.call_count, len(ei._DIRECTORY_RULES), second), (4, 1, "docs/Other.MD"))
+
+    def test_unanchorable_relative_path_falls_back_to_the_probe(self):
+        # 回退：相对路径锚不定（abspath 抛 OSError）时不抛、不记忆，直接走原函数并原样传 inherited——与改前同一条路。
+        before = dict(ei._DIRECTORY_RULES)
+        with mock.patch.object(os.path, "abspath", side_effect=OSError("cwd unavailable")):
+            with mock.patch.object(ei, "_directory_case_sensitive", return_value=True) as probe:
+                rule = ei._directory_rule(Path("docs"), "caller's inheritance")
+        self.assertEqual((rule, ei._DIRECTORY_RULES == before), (True, True))
+        probe.assert_called_once_with(Path("docs"), "caller's inheritance")
+
+
 # ── performance / ux / accessibility ──────────────────────────────────
 
 

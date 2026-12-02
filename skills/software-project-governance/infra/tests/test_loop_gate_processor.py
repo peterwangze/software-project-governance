@@ -285,8 +285,9 @@ class GateFailedFuseTripTests(unittest.TestCase):
         self.assertEqual(o.decision, gp.DECISION_ESCALATE)
         self.assertTrue(o.fuse_tripped)
         self.assertIsNotNone(o.escalation_payload)
-        # 4 escalation options (the sacred M7.4 §4.6 C3/C4 set).
-        self.assertEqual(len(o.escalation_payload["options"]), 4)
+        # F-02 two-question sheet (the sacred M7.4 §4.6 C3/C4 choices).
+        self.assertEqual(len(o.escalation_payload["questions"]), 2)
+        self.assertEqual(o.escalation_payload["refs"]["flow_unit_id"], self.unit_id)
         u = _unit_on_disk(self.unit_id, runtime_path)
         self.assertTrue(u["loop_state"]["fuse"]["tripped"])
         self.assertEqual(u["runtime_status"], "blocked")

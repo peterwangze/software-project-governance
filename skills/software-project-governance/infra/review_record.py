@@ -89,7 +89,20 @@ import sys
 from datetime import date, datetime
 from pathlib import Path
 
+from cli_diagnostics import Refusal, refused, refused_exc
+
 _TASK_ID_RE = re.compile(r"^[A-Z]+-\d+$")
+# REL-108 S4: the one command shape for a fresh round (--task, --result and
+# --report are required) and the one overwrite command shape shared by the
+# refusal remedy and the help text. The help lives in another module and
+# keeps a literal copy; the shape guard test compares the two.
+_NEW_ROUND_COMMAND = (
+    "review-record --task <T> --round <n+1> --result <结论> "
+    "--report <path> --reviewer <同一角色> --unit <id> --gate <Gx> "
+    "--bind-file <path>")
+_NEW_ROUND_REMEDY = (
+    "Register a new review round instead: " + _NEW_ROUND_COMMAND)
+_OVERWRITE_COMMAND = "--record-only --force --reviewer <同一角色>"
 # FEAT-094: ABORTED/UNKNOWN = supervisor-recorded agent-death terminal
 # states (never trigger a revisit, never discharge an open obligation).
 _RESULT_RE = re.compile(
@@ -115,6 +128,15 @@ _SOURCE_BLOCKER_FIELD_RE = re.compile(
     rf"^ {{0,3}}(?:{_REPORT_LIST_MARKER})?(?P<cell>\|[ \t]*)?"
     r"(?P<key>unresolved_block(?:er)?s)(?:[ \t]*[=:：][ \t]*(?P<value>[^|\r\n]*))?"
     r"[ \t]*(?(cell)\|[ \t]*)\r?$", re.MULTILINE | re.IGNORECASE)
+# FIX-559 (REL-108 S5): table row whose FIRST cell is the key —
+# ``| unresolved_blockers | 2 |``, ``| unresolved_blockers | 2 | note |`` or
+# ``| unresolved_blockers |``. Never a zero fact: the read side sees a
+# value-less key, so the write side reports the row whatever follows the
+# key — one judgment on both sides.
+_SOURCE_BLOCKER_TABLE_ROW_RE = re.compile(
+    rf"^ {{0,3}}(?:{_REPORT_LIST_MARKER})?\|[ \t]*"
+    r"(?P<key>unresolved_block(?:er)?s)[ \t]*(?=\|)(?P<rest>[^\r\n]*?\|[ \t]*)\r?$",
+    re.MULTILINE | re.IGNORECASE)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _GIT_OID = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
 # FEAT-094 ③: conflict-check exemptions — BLOCKED is the T2 round≥3
@@ -162,6 +184,12 @@ def _reviewer_slug(reviewer):
     return _REVIEWER_SLUG_RE.sub("-", str(reviewer or "").lower()).strip("-")
 
 
+def _record_names(task_id, round_n, slug=None):
+    name = f"review-{task_id}-R{round_n}"
+    ref = f"REVIEW-{task_id}-R{round_n}"
+    return (f"{name}-{slug}.md", f"{ref}-{slug.upper()}") if slug else (f"{name}.md", ref)
+
+
 def _read_record_reviewer(review_file):
     """Return the ``- reviewer:`` owner of an existing record (FIX-314).
 
@@ -205,35 +233,380 @@ def _resolve_report_face(report_path, root=None):
     return None
 
 
-def _report_verdict_tokens(text):
-    """Distinct verdict tokens the report clearly carries (FEAT-094 ③)."""
+_REPORT_DECLARATION_LABEL = r"(?:结论|审查结论|裁决|审查裁决)"
+_REPORT_DECLARATION_COLON = r"[ \t]*[：:]"
+_REPORT_DECLARATION_VALUE = r"(APPROVED_WITH_NOTES|APPROVED|NEEDS_CHANGE|BLOCKED)"
+_REPORT_DECLARATION_RE = re.compile(
+    rf"(?:{_REPORT_DECLARATION_LABEL}{_REPORT_DECLARATION_COLON}"
+    rf"|\*\*{_REPORT_DECLARATION_LABEL}[ \t]*\*\*{_REPORT_DECLARATION_COLON}"
+    rf"|\*\*{_REPORT_DECLARATION_LABEL}{_REPORT_DECLARATION_COLON}[ \t]*\*\*)"
+    rf"[ \t]*(?P<bold_value>\*\*)?{_REPORT_DECLARATION_VALUE}(?(bold_value)\*\*)")
+_REPORT_BOLD_DECLARATION_RE = re.compile(
+    rf"\*\*{_REPORT_DECLARATION_LABEL}{_REPORT_DECLARATION_COLON}[ \t]*{_REPORT_DECLARATION_VALUE}\*\*")
+_REPORT_LIST_CONTENT_RE = re.compile(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?P<gap> +|$)")
+_REPORT_FENCE_RE = re.compile(r" {0,3}([`]{3,}|~{3,})(.*)$")
+_REPORT_THEMATIC_BREAK_RE = re.compile(r" {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})")
+_REPORT_PARAGRAPH_INTERRUPT_RE = re.compile(r" {0,3}(?:#{1,6}(?: |$)|>|<!--)")
+_REPORT_SETEXT_RE = re.compile(r" {0,3}(?:=+|-+) *")
+_REPORT_QUOTE_PREFIX_RE = re.compile(r"(?: {0,3}> ?)+")
+_SCOPED_VERDICT_REMEDY = (
+    "State the current verdict on its own line using 结论、审查结论、裁决 or 审查裁决, "
+    "for example 审查结论：APPROVED. Correct conflicting declarations in this round's report "
+    "and reference earlier reports by path.")
+
+
+def _report_fence_opening(content):
+    opening = _REPORT_FENCE_RE.fullmatch(content)
+    if opening and (opening[1][0] != "`" or "`" not in opening[2]):
+        return opening
+    return None
+
+
+def _report_quote_context(content):
+    prefix = _REPORT_QUOTE_PREFIX_RE.match(content)
+    if prefix:
+        return content[prefix.end():], prefix[0].count(">")
+    return content, 0
+
+
+def _report_declaration_lines(text):
+    """Read physical declaration lines outside explicit report examples."""
+    list_columns = []
+    # None means closed; zero is an open paragraph without a block quote.
+    paragraph_quotes = None
+    fence = None
+    in_comment = False
+    for raw in (text or "").lstrip("\ufeff").split("\n"):
+        physical = raw.removesuffix("\r")
+        line = physical.expandtabs(4)
+        if not line.strip(" "):
+            paragraph_quotes = None
+            continue
+        if in_comment:
+            in_comment = "-->" not in line
+            continue
+        indent = len(line) - len(line.lstrip(" "))
+        if fence is not None:
+            owner, delimiter = fence
+            if indent >= owner:
+                close = _REPORT_FENCE_RE.fullmatch(line[owner:])
+                if (close and close[1].startswith(delimiter) and not close[2].strip(" ")):
+                    fence = None
+                continue
+            # The fence belonged to a list item that ended. Read this line again as content.
+            fence = None
+        depth = len(list_columns)
+        while depth and indent < list_columns[depth - 1]:
+            depth -= 1
+        base = list_columns[depth - 1] if depth else 0
+        content = line[base:]
+        if depth < len(list_columns):
+            # CommonMark allows a paragraph's continuation to omit list indentation.
+            # A blank line or an interrupting block still ends that item's paragraph.
+            if (paragraph_quotes is not None
+                    and not _REPORT_LIST_CONTENT_RE.match(content)
+                    and not _REPORT_PARAGRAPH_INTERRUPT_RE.match(content)
+                    and not _REPORT_THEMATIC_BREAK_RE.fullmatch(content)
+                    and not _report_fence_opening(content)):
+                yield physical.strip(" \t")
+                continue
+            del list_columns[depth:]
+            paragraph_quotes = None
+        paragraph, explicit_quotes = _report_quote_context(content)
+        # A Setext underline needs every quote marker of its open paragraph.
+        # With fewer markers, an equals line may be lazy paragraph text.
+        if paragraph_quotes == explicit_quotes and _REPORT_SETEXT_RE.fullmatch(paragraph):
+            paragraph_quotes = None
+            continue
+        while (not _REPORT_THEMATIC_BREAK_RE.fullmatch(content)
+               and (marker := _REPORT_LIST_CONTENT_RE.match(content))):
+            gap = len(marker["gap"])
+            base += marker.start("gap") + (gap if 1 <= gap <= 4 else 1)
+            list_columns.append(base)
+            content = line[base:]
+            paragraph, explicit_quotes = _report_quote_context(content)
+            paragraph_quotes = None
+        comment = content.lstrip(" ")
+        if comment.startswith("<!--") and len(content) - len(comment) <= 3:
+            in_comment = "-->" not in comment
+            paragraph_quotes = None
+            continue
+        if opening := _report_fence_opening(content):
+            fence = (base, opening[1])
+            paragraph_quotes = None
+            continue
+        continues_paragraph = paragraph_quotes is not None and explicit_quotes <= paragraph_quotes
+        if (list_columns and paragraph.strip(" ")
+                and (continues_paragraph or not paragraph.startswith("    "))
+                and not _REPORT_PARAGRAPH_INTERRUPT_RE.match(paragraph)
+                and not _REPORT_THEMATIC_BREAK_RE.fullmatch(paragraph)
+                and not _report_fence_opening(paragraph)):
+            if not continues_paragraph:
+                paragraph_quotes = explicit_quotes
+        else:
+            paragraph_quotes = None
+        yield physical.strip(" \t")
+
+
+def _registration_verdict_tokens(text):
+    tokens = set()
+    for line in _report_declaration_lines(text):
+        if match := _VERDICT_BOLD_RE.fullmatch(line) or _REPORT_BOLD_DECLARATION_RE.fullmatch(line):
+            tokens.add(match[1])
+        elif match := _REPORT_DECLARATION_RE.fullmatch(line):
+            tokens.add(match[2])
+    return tokens
+
+
+def _legacy_report_verdict_tokens(text):
     tokens = set(_VERDICT_BOLD_RE.findall(text or ""))
     tokens.update(_VERDICT_LINE_RE.findall(text or ""))
     return tokens
 
 
-def _conflicting_blocker_fields(text):
+def _report_verdict_tokens(text):
+    """Compatibility view for textual conflicts in an already authenticated receipt."""
+    legacy = _legacy_report_verdict_tokens(text)
+    if legacy:
+        declared = _registration_verdict_tokens(text)
+        if len(declared) == 1:
+            legacy.update(declared)
+    return legacy
+
+
+def _conflicting_blocker_fields(text, *, pre_whitelist=False):
     """Check standalone fields, list items and single-cell report rows.
 
     Human-authored Markdown also uses colon-delimited metadata. Normalize
     that spelling before applying the same count rules as the machine record.
+    FIX-559: key-first table rows are never zero facts (reported in both
+    directions); ``pre_whitelist=True`` keeps the 0.102.0 rules for records
+    dated before the whitelist took effect.
+    R7: with the whitelist (``pre_whitelist=False``) a paired Markdown mark
+    is a closed unit — the field text ends before its closing mark, so the
+    rest of the line is narrative, not a value tail. ``pre_whitelist=True``
+    keeps the pre-whitelist whole-line reading.
+    R8 (CR0-01): in the whitelist branch a bare-key mention line is blanked
+    whatever else the report declares — the same line set registration
+    uses (``_registration_blocker_conflicts`` blanks unconditionally too),
+    so registration and the pre-commit re-read share one field extraction.
+    A report whose only key is a bare mention has no declaration: the
+    registration-side "missing" judgment refuses it, not this function.
+    ``pre_whitelist=True`` does not blank (pre-R8 reading).
     """
-    from checks.review_domain import _parse_unresolved_blockers_fields
+    from checks.review_domain import (
+        _blocker_evidence_provably_zero, _parse_unresolved_blockers_fields)
 
     prose = _REPORT_EXAMPLES_RE.sub("\n", text.lstrip("\ufeff"))
-    prose = re.sub(r"(\*\*|__|`)([^\n]+?)\1", r"\2", prose)
+    if pre_whitelist:
+        prose = _BLOCKER_PAIRED_MARK_RE.sub(r"\2", prose)
+    else:
+        prose = "\n".join(
+            "" if _blocker_mention_only_line(line)
+            else _blocker_field_narrative_trimmed(line)
+            for line in prose.splitlines())
+        prose = _BLOCKER_PAIRED_MARK_RE.sub(r"\2", prose)
     fields = [f"{match['key']}={match['value'] or ''}"
               for match in _SOURCE_BLOCKER_FIELD_RE.finditer(prose)]
-    if not fields:
+    table_rows = [] if pre_whitelist else [
+        f"{match['key']} {match['rest']}"
+        for match in _SOURCE_BLOCKER_TABLE_ROW_RE.finditer(prose)]
+    if not fields and not table_rows:
         return []  # Older free-form reports can omit the structured field.
+    if table_rows:
+        return table_rows + fields
     try:
-        facts = _parse_unresolved_blockers_fields(fields)
+        facts = _parse_unresolved_blockers_fields(
+            fields, pre_whitelist=pre_whitelist)
     except ValueError:  # Python limits conversion of arbitrarily long decimal counts.
         return fields
     if (facts["status"] in ("valid", "missing") and facts["value"] in (0, None)
             and not any(facts["legacy_values"]) and not facts["legacy_invalid_tokens"]):
         return []
+    if (facts["status"] == "invalid"
+            and not any(facts["legacy_values"])
+            and not facts["legacy_invalid_tokens"]
+            and _blocker_evidence_provably_zero(
+                facts, pre_whitelist=pre_whitelist)):
+        return []  # Annotated but provably zero — one judgment with the read side.
     return fields
+
+
+# FIX-559 (REL-108 S5): registration-only declaration judgment (A §3.4).
+# The pre-commit re-read keeps calling ``_conflicting_blocker_fields`` with a
+# date-selected ``pre_whitelist``; this function is called by the registration
+# path only. It first applies the R0 field/table-row/whitelist judgment, then
+# the three declaration judgments a whole-line scan cannot make: no
+# declaration at all, a nonzero count after the key (table cell, label, or
+# inline quote), and a declaration whose token to the line end (or through
+# its closing mark) is invalid and not provably zero, or valid nonzero.
+_BLOCKER_KEY_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])unresolved_block(?:er)?s(?![A-Za-z0-9_])",
+    re.IGNORECASE)
+_BLOCKER_NONZERO_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])unresolved_block(?:er)?s[\s`*_]*[=:：|][\s`*_]*(\d+)",
+    re.IGNORECASE)
+_BLOCKER_MARK_RUNS = ("**", "__", "`")
+# CR0-06: one source for the paired-mark literals used on the write side.
+_BLOCKER_MARK_PATTERN = "|".join(re.escape(mark) for mark in _BLOCKER_MARK_RUNS)
+_BLOCKER_PAIRED_MARK_RE = re.compile(
+    r"(" + _BLOCKER_MARK_PATTERN + r")([^\n]+?)\1")
+_BLOCKER_MARK_STRIP = " \t" + "".join(_BLOCKER_MARK_RUNS)
+_BLOCKER_DECLARATION_REMEDIES = {
+    "missing": (
+        "this verdict needs one declared zero on a line of its own — "
+        "`unresolved_blockers=0`, optionally followed by separators and "
+        "`P0`–`P3` count items with P0/P1 counts 0; mentioning the key in "
+        "prose does not count as a declaration"),
+    "nonzero": (
+        "the line(s) above state a nonzero count after the key — if this "
+        "round has unresolved blockers the verdict cannot be "
+        "APPROVED_WITH_NOTES; when quoting an earlier round's count, drop "
+        "the key or move the spelling into a fenced example; lines with "
+        "other problems are reported after this is fixed"),
+    "trailing": (
+        "the line(s) above carry text after the zero that the whitelist "
+        "does not recognize — keep the declaration on its own line as "
+        "`unresolved_blockers=0` (optionally followed by separators and "
+        "`P0`–`P3` count items with P0/P1 counts 0) and drop the trailing "
+        "text, or wrap the mention in backticks"),
+}
+
+
+def _blocker_mention_only_line(line):
+    """True for a whole line that is a bare key with no operator (a mention).
+
+    A bare key is not a declaration; leaving it in the field extraction would
+    turn a report that declares correctly elsewhere into a CONFLICT (the
+    parser reads ``key`` as ``key=``). Table-cell forms are declarations and
+    stay for the regular judgment.
+    """
+    stripped = _BLOCKER_PAIRED_MARK_RE.sub(r"\2", line)
+    match = _SOURCE_BLOCKER_FIELD_RE.match(stripped)
+    return bool(match and match["value"] is None and match["cell"] is None)
+
+
+def _blocker_mark_wrap(line, start, end):
+    """Return ``(mark, closing_start)`` when the key sits inside a mark.
+
+    R7: the closing mark itself is the boundary; callers take the token to
+    the character before it (the mark is not part of the declaration).
+    """
+    for mark in _BLOCKER_MARK_RUNS:
+        if line[:start].endswith(mark):
+            close = line.find(mark, end)
+            if close >= 0:
+                return mark, close
+    return None, None
+
+
+def _blocker_field_narrative_trimmed(line):
+    """R7: end a wrapped field at its closing mark (whitelist mode).
+
+    A paired mark is a closed unit: the field is the text from the key to
+    the closing mark, and the rest of the line is narrative, not a value
+    tail. A mark around the key alone (no operator before the closing mark)
+    is left intact, so a value after the mark is still judged (R6 boundary).
+    R8 (CR0-02): if the text after the closing mark contains another key,
+    do not truncate — the whole line stays in the field extraction
+    (fail-closed; dropping it would hide the second occurrence).
+    """
+    match = _BLOCKER_KEY_SPAN_RE.search(line)
+    if not match:
+        return line
+    start, end = match.start(), match.end()
+    mark, close = _blocker_mark_wrap(line, start, end)
+    if mark is None:
+        return line
+    if _BLOCKER_KEY_SPAN_RE.search(line[close + len(mark):]):
+        return line
+    prefix = line[:start - len(mark)]
+    if not re.fullmatch(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)])?[ \t]*", prefix):
+        return line
+    if not re.match(r"[ \t]*[=:：]", line[end:close]):
+        return line
+    return prefix + line[start:close]
+
+
+def _blocker_declaration(line, start, end):
+    """Return ``(is_declaration, token_or_None)`` for one key occurrence.
+
+    R7: the token runs from the key to the line end, or to the closing mark
+    (not including the mark). ``None`` marks a key-only wrapped declaration
+    whose operator follows the closing mark — the regular field extraction
+    already judged it (it strips paired marks before parsing).
+    """
+    rest = line[end:]
+    mark, close = _blocker_mark_wrap(line, start, end)
+    if re.match(r"[ \t]*[=:：]", rest):
+        if close is not None:
+            return True, line[start:close]
+        return True, line[start:]
+    if close is not None and re.match(
+            r"[ \t]*[=:：]", line[close + len(mark):]):
+        return True, None
+    # A key that alone fills one table cell is a declaration form.
+    left = line.rfind("|", 0, start)
+    right = line.find("|", end)
+    if left >= 0 and right >= 0:
+        before = line[left + 1:start].strip(_BLOCKER_MARK_STRIP)
+        after = line[end:right].strip(_BLOCKER_MARK_STRIP)
+        if not before and not after:
+            return True, line[start:]
+    return False, None
+
+
+def _registration_blocker_conflicts(text):
+    """FIX-559: registration-only declaration judgment (A §3.4 last clause).
+
+    Returns ``None`` when the report may register; otherwise a dict —
+    ``{"kind": "fields", "fields": [...]}`` for the R0 field/table-row
+    judgment (the caller keeps its existing message), or
+    ``{"kind": "declaration", "reason": "missing"|"nonzero"|"trailing",
+    "lines": [...]}`` for the three declaration judgments. Never used by the
+    pre-commit re-read or the read side.
+    """
+    from checks.review_domain import (
+        _blocker_evidence_provably_zero, _parse_unresolved_blockers_fields)
+
+    prose = _REPORT_EXAMPLES_RE.sub("\n", text.lstrip("\ufeff"))
+    cleaned = "\n".join(
+        "" if _blocker_mention_only_line(line) else line
+        for line in prose.splitlines())
+    fields = _conflicting_blocker_fields(cleaned)
+    if fields:
+        return {"kind": "fields", "fields": fields}
+    declared = []
+    nonzero = []
+    trailing = []
+    for line in cleaned.splitlines():
+        for match in _BLOCKER_KEY_SPAN_RE.finditer(line):
+            start, end = match.start(), match.end()
+            span = _BLOCKER_NONZERO_SPAN_RE.match(line, start)
+            if span and span.group(1).lstrip("0０"):
+                nonzero.append(line.strip())
+            is_declaration, token = _blocker_declaration(line, start, end)
+            if not is_declaration:
+                continue
+            declared.append(line.strip())
+            if token is None:
+                continue
+            facts = _parse_unresolved_blockers_fields([token])
+            if (facts.get("status") == "valid"
+                    and facts.get("value") not in (0, None)):
+                trailing.append(line.strip())
+            elif (facts.get("status") == "invalid"
+                  and not _blocker_evidence_provably_zero(facts)):
+                trailing.append(line.strip())
+    if nonzero:
+        return {"kind": "declaration", "reason": "nonzero",
+                "lines": sorted(set(nonzero))}
+    if trailing:
+        return {"kind": "declaration", "reason": "trailing",
+                "lines": sorted(set(trailing))}
+    if not declared:
+        return {"kind": "declaration", "reason": "missing", "lines": []}
+    return None
 
 
 def _git_output(repo_root, *argv, input_bytes=None):
@@ -639,7 +1012,7 @@ def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed)
 def _review_file_text(task_id, round_n, result, reviewer, report_path,
                       date_str, wiring_note, force_note=None,
                       scope="full", delta_base=None, trust_fields=None,
-                      abort_reason=None):
+                      abort_reason=None, awaiting_user=False):
     """Machine-written review record markdown (Check 30 file-scan parseable).
 
     ``force_note`` (FIX-289⑤) is the backup filename when this write is a
@@ -665,6 +1038,8 @@ def _review_file_text(task_id, round_n, result, reviewer, report_path,
         "- wiring: {0}".format(wiring_note),
         "- scope: {0}".format(scope),
     ]
+    if awaiting_user:
+        lines.append("- awaiting_user: true")
     if delta_base:
         lines.append("- delta_base: {0}".format(delta_base))
     if trust_fields:
@@ -690,6 +1065,11 @@ def _review_file_text(task_id, round_n, result, reviewer, report_path,
         lines.append("- prev_report: {0}".format(report_path))
     lines.append("")
     return "\n".join(lines)
+
+
+def _evidence_pins(report_sha256, commit, obligations=()):
+    pins = f"report_sha256={report_sha256[:12]}; commit={commit[:12] if commit else 'none'}"
+    return f"{pins}; obligation={','.join(obligations)}" if obligations else pins
 
 
 def _evidence_row(task_id, round_n, result, reviewer, report_path,
@@ -724,13 +1104,14 @@ def _evidence_row(task_id, round_n, result, reviewer, report_path,
         cells[5] = "{0}; {1}".format(cells[5], pins)
     if result == "APPROVED_WITH_NOTES":
         cells.append("unresolved_blockers=0")
-    return "| " + " | ".join(cells) + " |\n"
+    return "| " + " | ".join(cells) + " |\n", cells
 
 
-def _review_ledger_transaction(evidence_dir, *, task_id, round_n,
+def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
                                result_norm, review_id, reviewer,
                                report_path, report_sha256, binding,
-                               scope_norm, native_binding=None, observed_loop=None):
+                               scope_norm, review_file_name, today, gate_id,
+                               native_binding=None, observed_loop=None, awaiting_user=False):
     """FEAT-094 steps 3+4 — the ATOMIC ledger core of the review
     transaction: the ``review_recorded`` event and the recheck-obligation
     lifecycle events land in ONE ``transact`` batch (validation atomicity,
@@ -739,7 +1120,7 @@ def _review_ledger_transaction(evidence_dir, *, task_id, round_n,
     double-registered or phantom-cleared; the writer's batch contract
     enforces both).
 
-    Returns ``(ledger_face, obligations_face)``; raises
+    Returns the writer, pending events, obligation summary, and checked row. Raises
     ``authority_ledger.LedgerError`` on refusal (caller converts to the
     structured error dict — the whole five-step transaction is refused,
     nothing written).
@@ -776,18 +1157,20 @@ def _review_ledger_transaction(evidence_dir, *, task_id, round_n,
         review_payload["tree"] = binding["tree"]
     if native_binding:
         review_payload["loop_binding"] = native_binding
+    if awaiting_user:
+        review_payload["awaiting_user"] = True
     batch = [("review_recorded", review_payload)]
     obligations = []
-    if result_norm in _OBLIGATION_DISCHARGING_RESULTS \
-            and this_key in open_keys:
-        batch.append(("recheck_obligation_cleared", {
-            "obligation_id": this_key,
-            "task_id": task_id,
-            "round": round_n,
-            "cleared_by": review_id,
-            "verdict": result_norm,
-        }))
-        obligations.append({"id": this_key, "state": "cleared",
+    if result_norm in _OBLIGATION_DISCHARGING_RESULTS and this_key in open_keys:
+        if not awaiting_user:
+            batch.append(("recheck_obligation_cleared", {
+                "obligation_id": this_key,
+                "task_id": task_id,
+                "round": round_n,
+                "cleared_by": review_id,
+                "verdict": result_norm,
+            }))
+        obligations.append({"id": this_key, "state": "kept_open" if awaiting_user else "cleared",
                             "by": review_id})
     if result_norm == "NEEDS_CHANGE":
         if next_key in open_keys:
@@ -806,6 +1189,23 @@ def _review_ledger_transaction(evidence_dir, *, task_id, round_n,
             }))
             obligations.append({"id": next_key, "state": "registered",
                                 "by": review_id})
+    registered = [ob["id"] for ob in obligations
+                  if ob["state"] in ("registered", "already_open")]
+    pins = _evidence_pins(report_sha256,
+                          binding["commit"] if binding["commit_status"] == "resolved" else None,
+                          registered)
+    row, cells = _evidence_row(
+        task_id, round_n, result_norm, reviewer, report_path,
+        review_file_name, today, review_id=review_id, pins=pins,
+        gate_id=native_binding["gate"] if native_binding else gate_id)
+    from governance_store import validate_machine_evidence_row
+    validate_machine_evidence_row(row, with_notes=result_norm == "APPROVED_WITH_NOTES",
+                                  source_cells=cells)
+    return writer, batch, obligations, row
+
+
+def _commit_review_ledger(evidence_dir, writer, batch):
+    evidence_dir.mkdir(parents=True, exist_ok=True)
     outcome = writer.transact(batch)
     ledger_face = {
         "transaction_id": outcome.get("transaction_id"),
@@ -813,22 +1213,160 @@ def _review_ledger_transaction(evidence_dir, *, task_id, round_n,
         "event_count": outcome.get("event_count"),
         "last_seq": outcome.get("last_seq"),
     }
-    return ledger_face, obligations
+    return ledger_face
+
+
+def _interrupted_gate_review(root, unit, review_id, binding, error):
+    from checks.loop_receipts import checked_review_ledger, formal_review, review_events
+    txn = []
+    try:
+        ledger = checked_review_ledger(root)
+        txn = [e.get("transaction_id") for e in review_events(ledger, review_id)]
+        formal_review(root, unit, binding["gate"], review_id, ledger=ledger)
+        proof = "the three original registration faces can be verified"
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        proof = str(exc)
+    return refused(f"{error}; {proof}", code="loop_gate_pending", details=getattr(error, "details", {}),
+                   review_id=review_id, transactions=txn,
+                   unit=binding["unit"], gate=binding["gate"], attempt=binding["attempt"],
+                   cas_version=unit["loop_state"].get("cas_version"),
+                   remedy="Preserve the original transaction and restore any missing verified originals; "
+                          f"then run loop gate --unit {binding['unit']} --gate {binding['gate']} --review {review_id}")
+
+
+def _require_original_delta_base(root, recorded, requested):
+    """Opaque diff anchors keep their spelling. Existing files can have equivalent paths."""
+    if not recorded:
+        raise ValueError(f"the original receipt has no delta_base to confirm {requested!r}")
+    if len(recorded) != 1:
+        raise ValueError("the original receipt contains ambiguous delta_base fields")
+    anchor = recorded[0]
+    if anchor == str(requested):
+        return
+    original_path = Path(root) / anchor
+    try:
+        if original_path.is_file() and original_path.samefile(Path(root) / requested):
+            return
+    except (OSError, ValueError):
+        pass
+    raise ValueError(f"requested delta_base {str(requested)!r} does not match the original {anchor!r}")
+
+
+def _review_summary_artifacts(report, record, review_id, wiring):
+    return {
+        "artifacts": {
+            "report": str(report),
+            "record": str(record),
+            "evidence_id": review_id,
+            "gate_applied": wiring["wired"],
+        },
+        "notes": [
+            f"Inspect the unit's next action with loop status --unit {wiring['unit']} --json."
+            if wiring["wired"] else
+            f"Find this observation under {review_id} in the evidence log."
+        ],
+    }
+
+
+def _existing_gate_review(root, units, events, review_id, task, rnd, reviewer, result, report_path,
+                          unit_id, gate_id, scope, record_only, ledger, bind_files, bind_tree, delta_base,
+                          awaiting_user):
+    from loop_workflow import _review_receipt
+    txns = [e.get("transaction_id") for e in events]
+    try:
+        if len(events) != 1 or events[0].get("actor") != "review_record":
+            raise ValueError("expected exactly one original review registration")
+        original = events[0]["payload"]
+        binding = original["loop_binding"]
+        unit = next((u for u in units if u["flow_unit_id"] == binding["unit"]), None)
+        if unit is None:
+            raise ValueError(f"original unit {binding['unit']} is missing")
+        name, _, receipt = _review_receipt(root, unit, binding["gate"], review_id, ledger=ledger,
+                                           expected_delta_base=delta_base)
+        if awaiting_user != (receipt.get("awaiting_user") is True):
+            raise ValueError("requested --awaiting-user mode differs from the original registration")
+        face = _resolve_report_face(report_path, root)
+        if (record_only or (task, rnd, reviewer, result, str(report_path), scope) !=
+                (original["task_id"], original["round"], original["reviewer"], original["verdict"],
+                 original["report_path"], original["scope"])
+                or (unit_id and unit_id != binding["unit"]) or (gate_id and gate_id != binding["gate"])
+                or face is None or hashlib.sha256(face[1]).hexdigest() != original["report_sha256"]
+                or (bind_tree and bind_tree != original.get("tree"))
+                or (bind_files and _snapshot_binding(root, bind_files, bind_tree)["bindings"] != original["bindings"])):
+            raise ValueError("registration conflicts with the original reviewer, scope, report, result or candidate")
+        history = unit.get("gate_history", [])
+        attempt = binding["attempt"]
+        consumed = attempt < len(history)
+        if consumed:
+            entry = history[attempt]
+            if (entry["evidence_ref"], entry["result"], entry["gate"], entry["iteration"]) != (
+                    name, result, binding["gate"], binding["iteration"]):
+                raise ValueError("another receipt already consumed the original attempt")
+        elif (len(history), unit["gate_state"]["gate_id"], unit["loop_state"]["loop_count"]) != (
+                attempt, binding["gate"], binding["iteration"]):
+            raise ValueError("original attempt no longer matches the open gate")
+        record = Path(root) / ".governance" / name
+        wiring = {"wired": consumed, "replayed": consumed, "unit": binding["unit"], "gate": binding["gate"]}
+        return {"review_id": review_id, "review_file": str(record),
+                **_review_summary_artifacts(face[0], record, review_id, wiring),
+                "ledger": {"transaction_id": txns[0]}, "evidence_row_written": True,
+                **({"awaiting_user": True} if awaiting_user else {}),
+                "wiring": wiring,
+                "remedy": f"loop gate --unit {binding['unit']} --gate {binding['gate']} --review {review_id}"}
+    except (ValueError, KeyError, TypeError, OSError) as exc:
+        return refused(f"{review_id} original transaction(s) {txns}: {exc}", code="loop_gate_pending",
+                       review_id=review_id, transactions=txns,
+                       remedy="Preserve the original registration and restore its verified originals before gate consumption.")
+
+
+_REQUIRE_RUNTIME_LOCK = object()
 
 
 def _serialize_native_review(writer):
     from functools import wraps
+    from contextlib import ExitStack
     @wraps(writer)
     def guarded(**kwargs):
+        awaiting_user = kwargs.get("awaiting_user", False)
+        if type(awaiting_user) is not bool:
+            return refused("awaiting_user must be a boolean")
+        if awaiting_user:
+            if str(kwargs.get("result") or "").strip().upper() != "BLOCKED":
+                return refused("--awaiting-user requires result BLOCKED")
+            if kwargs.get("record_only") and kwargs.get("gate_id"):
+                return writer(**kwargs, _preflight=True)
+        from ledger_identifiers import control_character_refusal
+
+        bindings = tuple(kwargs.get("bind_files") or ())
+        if "bind_files" in kwargs:
+            kwargs["bind_files"] = bindings
+        refusal = control_character_refusal(
+            ("--reviewer", kwargs.get("reviewer")),
+            ("--report", str(kwargs.get("report_path") or "")),
+            ("--bind-file", [str(path) for path in bindings]),
+            ("--delta-base", str(kwargs.get("delta_base") or "")),
+            ("--abort-reason", str(kwargs.get("abort_reason") or "")))
+        if refusal:
+            return refusal.envelope()
         root = kwargs.get("root")
         evidence = kwargs.get("evidence_dir") or (Path(root) / ".governance" if root else None)
         if evidence and (kwargs.get("require_loop") or (Path(evidence) / "flow-unit-runtime.json").is_file()):
             from loop_event_log import _cross_process_lock
             try:
-                with _cross_process_lock(Path(evidence) / "review-record"):
-                    return writer(**kwargs)
+                with _cross_process_lock(Path(evidence) / "review-record"), ExitStack() as locks:
+                    if not kwargs.get("record_only"):
+                        runtime = Path(evidence) / "flow-unit-runtime.json"
+                        if not runtime.exists():
+                            # Legacy hosts may have no runtime or lock artifact at all. Complete
+                            # the read-only validation before creating their first native lock.
+                            result = writer(**kwargs, _preflight=True)
+                            if result is not _REQUIRE_RUNTIME_LOCK:
+                                return result
+                        locks.enter_context(_cross_process_lock(runtime))
+                    with ExitStack() as registration:
+                        return writer(**kwargs, _registration=registration)
             except OSError as exc:
-                return {"error": str(exc), "code": "review_io"}
+                return refused(str(exc), code="review_io")
         return writer(**kwargs)
     return guarded
 
@@ -856,6 +1394,9 @@ def write_review_record(
     abort_reason=None,
     require_loop=False,
     record_only=False,
+    awaiting_user=False,
+    _registration=None,
+    _preflight=False,
 ):
     """Persist one review conclusion + Wire A (FIX-236.1) — as the FEAT-094
     five-step indivisible review transaction (提交报告→验证结构与修订→登记
@@ -881,6 +1422,8 @@ def write_review_record(
             ``REVIEW-{task}-R{n}-{SLUG}``). A name that does not normalize
             to an ASCII slug fails closed.
         unit_id / gate_id: bind the observation to the current unit and its own gate.
+        awaiting_user: mark a BLOCKED registration as waiting for a user decision
+            and preserve the matching open recheck obligation.
         root: host project root for evidence storage and revision binding.
         evidence_dir: explicit governance directory; defaults to root/.governance.
         runtime_file: when supplied, it must point to the same host's runtime file.
@@ -894,6 +1437,14 @@ def write_review_record(
             ``review-{id}-R{n}.pre-<ts>.md`` beside the record, the new record
             carries a ``- force_overwrite:`` marker naming the backup, and the
             summary reports ``force_overwrite`` + ``previous_record_backup``.
+            REL-108 S4: the overwrite is refused before any write when the
+            request binds a unit or gate (with or without ``record_only``),
+            when the existing record is unit/gate-bound (a ``- unit:`` /
+            ``- gate:`` field line, or a ledger ``review_recorded`` event
+            carrying ``loop_binding``), when the existing record cannot be
+            read (``backup_unreadable``), or when it names a reviewer and the
+            request supplies none. An unreadable ledger fails closed
+            (``ledger_refused``).
         scope / delta_base: FEAT-091 injection-scope record (unchanged).
         bind_files: FEAT-094 ① — repo paths to pin with ``git hash-object``
             blob hashes (untracked-safe immutable binding of the reviewed
@@ -917,51 +1468,64 @@ def write_review_record(
         from loop_workflow import UNIT_ID
         if not (root and UNIT_ID.fullmatch(str(task_id or "")) and
                 (Path(root) / ".governance" / "flow-unit-runtime.json").is_file()):
-            return {"error": "task_id must name a registered work unit or PREFIX-NNN task"}
+            return refused("task_id must name a registered work unit or PREFIX-NNN task")
     try:
         round_n = int(round_n)
     except (TypeError, ValueError):
-        return {"error": "round_n must be an integer"}
+        return refused(
+            "--round must be a round number such as 3, R3 or r3 (got "
+            "{0!r})".format(round_n),
+            code="review_round_not_integer",
+            remedy="Pass the round as a number: 3, R3 and r3 all mean R3. "
+                   "To refer to an existing review, pass its id "
+                   "(REVIEW-<task>-R<n>) to the option that accepts review "
+                   "ids, for example loop gate --review, not to --round.")
     if round_n < 0:
-        return {"error": "round_n must be >= 0"}
+        return refused("round_n must be >= 0")
     result_norm = str(result or "").strip().upper()
     if not _RESULT_RE.match(result_norm):
-        return {"error": (
-            "result must be APPROVED | APPROVED_WITH_NOTES | NEEDS_CHANGE | "
-            "BLOCKED | ABORTED | UNKNOWN (got {0!r})".format(result))}
+        return refused("result must be APPROVED | APPROVED_WITH_NOTES | NEEDS_CHANGE | "
+            "BLOCKED | ABORTED | UNKNOWN (got {0!r})".format(result))
     if not report_path:
-        return {"error": "report_path is required"}
+        return refused("report_path is required")
     if abort_reason is not None and result_norm not in ("ABORTED", "UNKNOWN"):
-        return {"error": (
-            "abort_reason requires result ABORTED|UNKNOWN (FEAT-094 ⑤ "
-            "supervisor terminal states; got {0})".format(result_norm))}
+        return refused("abort_reason requires result ABORTED|UNKNOWN (FEAT-094 ⑤ "
+            "supervisor terminal states; got {0})".format(result_norm))
     # FEAT-091: review injection-scope record (delta revisit). Default
     # "full" keeps every pre-FEAT-091 caller byte-compatible; "delta"
     # requires an anchor (prev-round report path or diff anchor).
     scope_norm = str(scope or "full").strip().lower()
     if scope_norm not in ("full", "delta"):
-        return {"error": (
-            "scope must be full | delta (FEAT-091; got {0!r})".format(scope))}
+        return refused("scope must be full | delta (FEAT-091; got {0!r})".format(scope))
     if delta_base is not None and not str(delta_base).strip():
-        return {"error": "delta_base must be a non-empty path/anchor"}
+        return refused("delta_base must be a non-empty path/anchor")
     if delta_base is not None and scope_norm != "delta":
-        return {"error": (
-            "delta_base requires scope=delta (FEAT-091; scope={0})".format(
-                scope_norm))}
+        return refused("delta_base requires scope=delta (FEAT-091; scope={0})".format(
+                scope_norm))
 
     # Resolve destinations.
     if evidence_dir is None:
         if root is None:
-            return {"error": "root or evidence_dir is required"}
+            return refused("root or evidence_dir is required")
         evidence_dir = Path(root) / ".governance"
     evidence_dir = Path(evidence_dir)
     native_binding = None
     runtime_path = evidence_dir / "flow-unit-runtime.json"
     if runtime_file is not None and Path(runtime_file).resolve() != runtime_path.resolve():
-        return {"error": "the scoped runtime must belong to the review's host", "code": "loop_binding"}
+        return refused("the scoped runtime must belong to the review's host", code="loop_binding")
     observed_loop = None
+    # S4: --force never touches a gate-bound record. The record-only face is
+    # its own refusal (CR0-06); the non-record-only face falls to the
+    # unit/gate registration guard below, once `assigned` is known.
+    if force and record_only and gate_id:
+        return refused(
+            "--record-only is an independent observation and carries no gate "
+            "verdict; --force cannot turn it into a gate review",
+            code="loop_binding",
+            cause_key="force_with_record_only_gate",
+            remedy=_NEW_ROUND_REMEDY)
     if record_only and gate_id:
-        return {"error": "an independent observation cannot apply a gate verdict"}
+        return refused("an independent observation cannot apply a gate verdict")
     from loop_workflow import _payload, review_binding
     try:
         units = _payload(runtime_path)["flow_units"]
@@ -974,7 +1538,27 @@ def write_review_record(
             observed_loop = {"unit": subject["flow_unit_id"], "attempt": len(subject.get("gate_history", [])),
                              "cas_version": subject["loop_state"].get("cas_version")}
     except (ValueError, OSError) as exc:
-        return {"error": str(exc), "code": "loop_binding"}
+        return refused_exc(exc, code="loop_binding")
+    # S4 (CR0-03): the unit/gate-bound registration refusal is checked here —
+    # before key resolution, the report read, tree binding and
+    # review_binding — so a refused request activates no unit, writes no event
+    # and takes no revalidation reading.
+    if force and not record_only and (unit_id or gate_id or assigned):
+        return refused(
+            "--force does not apply to a registration that binds a unit or "
+            "gate; that review record is never overwritten",
+            code="loop_binding",
+            cause_key="force_on_bound_registration",
+            remedy=_NEW_ROUND_REMEDY)
+    # S4: a record-only registration that names a unit is still unit-scoped,
+    # so it takes the same immutable path as a gate review.
+    if force and record_only and unit_id:
+        return refused(
+            "--force applies only to --record-only registrations that bind "
+            "no unit or gate; a unit-scoped record is not overwritten",
+            code="loop_binding",
+            cause_key="force_with_record_only_unit",
+            remedy=_NEW_ROUND_REMEDY)
     # FIX-314 key-face resolution: the record key is (task, round, reviewer).
     # The canonical name stays the FIRST reviewer's slot — backward
     # compatible with every pre-FIX-314 record (a reviewer-less legacy file
@@ -983,34 +1567,47 @@ def write_review_record(
     # then protects each reviewer's OWN file: three identical keys are still
     # refused without force, while the two halves of one review round
     # (REL-076 M-3) never overwrite each other.
-    canonical_name = "review-{0}-R{1}.md".format(task_id, round_n)
+    canonical_name, review_id = _record_names(task_id, round_n)
     review_file = evidence_dir / canonical_name
     reviewer_slug = None
+    original_ledger = None
+    canonical_id = f"REVIEW-{task_id}-R{round_n}"
+    ledger_path = evidence_dir / "authority-ledger/events.jsonl"
+    if (runtime_path.is_file() or require_loop) and ledger_path.is_file():
+        from checks.loop_receipts import checked_review_ledger, review_events
+        try:
+            original_ledger = checked_review_ledger(evidence_dir.parent)
+        except ValueError as exc:
+            return refused_exc(exc, code="ledger_refused")
+    canonical_events = review_events(original_ledger, canonical_id) if original_ledger else []
+    canonical_bound = [e for e in canonical_events if e["payload"].get("loop_binding")]
+    if canonical_bound and (len(canonical_events) != 1 or canonical_bound[0].get("actor") != "review_record"
+                            or canonical_bound[0]["payload"].get("task_id") != task_id
+                            or canonical_bound[0]["payload"].get("round") != round_n):
+        return refused(f"ambiguous original review {canonical_id} in {ledger_path}", code="loop_gate_pending",
+                       transactions=[e["transaction_id"] for e in canonical_events])
     if reviewer:
         reviewer_slug = _reviewer_slug(reviewer)
         if not reviewer_slug:
-            return {"error": (
-                "reviewer does not normalize to a filename-safe slug "
-                "(ASCII alnum runs joined by dashes): {0!r}".format(reviewer))}
-        if review_file.exists():
+            return refused("reviewer does not normalize to a filename-safe slug "
+                "(ASCII alnum runs joined by dashes): {0!r}".format(reviewer))
+        if review_file.exists() or canonical_bound:
             try:
-                owner = _read_record_reviewer(review_file)
+                owner = (_read_record_reviewer(review_file) if review_file.exists()
+                         else canonical_bound[0]["payload"]["reviewer"])
+                if canonical_bound and owner != canonical_bound[0]["payload"]["reviewer"]:
+                    return refused(f"machine receipt {review_file} disagrees with its original reviewer",
+                                   code="loop_gate_pending")
             except (OSError, UnicodeDecodeError) as exc:
                 # UnicodeDecodeError is a ValueError, NOT an OSError: a
                 # non-UTF-8 record (the Windows GBK/ANSI mojibake family)
                 # must fail closed to the same error dict — review-FIX-314-
                 # CODE-R0 P1-1 — never escape as a raw traceback.
-                return {"error": (
-                    "cannot read existing review record to resolve the "
-                    "(task, round, reviewer) key: {0}".format(exc))}
+                return refused("cannot read existing review record to resolve the "
+                    "(task, round, reviewer) key: {0}".format(exc))
             if owner != str(reviewer).strip():
-                review_file = evidence_dir / (
-                    "review-{0}-R{1}-{2}.md".format(
-                        task_id, round_n, reviewer_slug))
-    review_id = "REVIEW-{0}-R{1}".format(task_id, round_n)
-    if reviewer_slug is not None and review_file.name != canonical_name:
-        review_id = "REVIEW-{0}-R{1}-{2}".format(
-            task_id, round_n, reviewer_slug.upper())
+                name, review_id = _record_names(task_id, round_n, reviewer_slug)
+                review_file = evidence_dir / name
     evidence_path = evidence_dir / "evidence-log.md"
     today = date.today().isoformat()
 
@@ -1021,22 +1618,117 @@ def write_review_record(
     # replaced (REL-073 same-number overwrite near-miss). force=True opts in
     # with an audit trail.
     file_preexisted = review_file.exists()
+    prior_events = review_events(original_ledger, review_id) if original_ledger else []
+    if any(e["payload"].get("loop_binding") for e in prior_events):
+        if force:
+            return refused("the existing review record is bound to a unit or gate and is immutable; --force does not overwrite it",
+                           code="loop_binding", cause_key="force_on_bound_existing_record", remedy=_NEW_ROUND_REMEDY)
+        return _existing_gate_review(evidence_dir.parent, units, prior_events, review_id, task_id, round_n,
+                                     reviewer, result_norm, report_path, unit_id, gate_id, scope_norm,
+                                     record_only, original_ledger, bind_files, bind_tree, delta_base,
+                                     awaiting_user)
     if file_preexisted and not force:
-        return {"error": (
+        return refused(
             "review record already exists: {0} — refusing to overwrite "
             "(FIX-289⑤ task+round+reviewer record guard; historical "
-            "backfill data is protected). To replace it deliberately, "
-            "re-run with force=True: the previous record is backed up "
-            "and the overwrite is marked in the new record.".format(
-                review_file))}
+            "backfill data is protected). An independent record can be "
+            "replaced deliberately with force=True (CLI: --record-only "
+            "--force, plus the record's own --reviewer when it names one): "
+            "the previous record is backed up and the overwrite is marked "
+            "in the new record. A gate review cannot be overwritten — "
+            "register a new review round instead.".format(review_file),
+            code="review_record_exists",
+            remedy=_NEW_ROUND_REMEDY)
+
+    # 0b. REL-108 S4 overwrite guards (CR0-01): an existing record is read
+    # once here — the binding face and the reviewer-signature face share this
+    # read. A record bound to a unit or gate (field line, or a ledger
+    # review_recorded event carrying loop_binding) is never overwritten; a
+    # record that names a reviewer cannot be replaced anonymously. Both
+    # refusals precede the report read and any write.
+    if file_preexisted and force:
+        try:
+            existing_text = review_file.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return refused(
+                "cannot read existing review record for backup: {0} "
+                "(nothing written; repair the record encoding, then "
+                "re-run)".format(exc), code="backup_unreadable")
+        if re.search(r"^[-*][ \t]*(?:unit|gate):", existing_text,
+                     re.MULTILINE | re.IGNORECASE):
+            return refused(
+                "the existing review record is bound to a unit or gate and "
+                "is immutable; --force does not overwrite it",
+                code="loop_binding",
+                cause_key="force_on_bound_existing_record",
+                remedy=_NEW_ROUND_REMEDY)
+        try:
+            from authority_ledger import _read_events_raw, ledger_paths
+            import inspect
+            _ledger_call_ok = any(
+                p.kind in (inspect.Parameter.POSITIONAL_ONLY,
+                           inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                           inspect.Parameter.VAR_POSITIONAL)
+                for p in inspect.signature(_read_events_raw).parameters.values())
+        except (ImportError, AttributeError, TypeError, ValueError):
+            _ledger_call_ok = False  # ledger-face fallback: record face holds
+        if _ledger_call_ok:
+            try:
+                _ledger_dir, events_path, _snapshot_path = ledger_paths(
+                    evidence_dir)
+                events, integrity = _read_events_raw(events_path)
+            except UnicodeDecodeError as exc:
+                return refused(
+                    "the authority ledger events file is not valid UTF-8: "
+                    "{0} (nothing written; repair the ledger, then re-run)"
+                    .format(exc), code="ledger_refused")
+            except OSError as exc:
+                return refused(
+                    "cannot read the authority ledger events file: {0} "
+                    "(nothing written; repair the ledger, then re-run)"
+                    .format(exc), code="ledger_refused")
+            except Exception as exc:  # a JSON line that is not an object
+                return refused(
+                    "the authority ledger events file is malformed: a line "
+                    "is valid JSON but not an object ({0}); nothing written"
+                    .format(exc), code="ledger_refused")
+            if not integrity.get("ok"):
+                return refused(
+                    "the authority ledger integrity check failed: {0} "
+                    "(nothing written; repair the ledger, then re-run)"
+                    .format("; ".join(integrity.get("problems") or [])
+                            or "torn tail"),
+                    code="ledger_refused")
+            for event in events:
+                payload = event.get("payload") or {}
+                if (event.get("kind") == "review_recorded"
+                        and event.get("actor") == "review_record"
+                        and payload.get("review_id") == review_id
+                        and payload.get("loop_binding")):
+                    return refused(
+                        "the existing review record is bound to a unit or "
+                        "gate and is immutable; --force does not overwrite it",
+                        code="loop_binding",
+                        cause_key="force_on_bound_existing_record",
+                        remedy=_NEW_ROUND_REMEDY)
+        match = _RECORD_REVIEWER_RE.search(existing_text)
+        existing_reviewer = match.group(1).strip() if match else None
+        if (not reviewer and existing_reviewer
+                and existing_reviewer.lower() != "unknown"):
+            return refused(
+                "overwriting an existing record requires --reviewer: an "
+                "unnamed overwrite would replace its reviewer with unknown",
+                code="command_refused",
+                cause_key="force_overwrite_requires_reviewer",
+                remedy="Re-run with {0}, naming the reviewer whose record "
+                       "is replaced".format(_OVERWRITE_COMMAND))
 
     # ── FEAT-094 step 1 — 提交报告: read the report + pin its bytes ──
     report_face = _resolve_report_face(report_path, root)
     if report_face is None:
-        return {"error": (
-            "report not readable: {0} — FEAT-094 trust chain requires the "
+        return refused("report not readable: {0} — FEAT-094 trust chain requires the "
             "reviewed report's bytes (sha256 pin); no report, no record "
-            "(fail-closed)".format(report_path))}
+            "(fail-closed)".format(report_path))
     report_resolved, report_bytes, report_text = report_face
     report_sha256 = hashlib.sha256(report_bytes).hexdigest()
 
@@ -1044,15 +1736,15 @@ def write_review_record(
     if bind_tree is not None:
         if (not re.fullmatch(_GIT_OID, bind_tree) or _git_output(repo_root, "cat-file", "-t", bind_tree) != "tree"
                 or not re.search(r"(?<![0-9a-f])" + re.escape(bind_tree) + r"(?![0-9a-f])", report_text)):
-            return {"error": "the review report must identify the existing immutable candidate tree", "code": "tree_binding"}
+            return refused("the review report must identify the existing immutable candidate tree", code="tree_binding")
     try:
         binding = _snapshot_binding(repo_root, bind_files, bind_tree)
         if bind_tree is not None:
             binding["tree"] = bind_tree
     except ValueError as exc:
-        return {"error": str(exc), "code": "tree_binding"}
+        return refused_exc(exc, code="tree_binding")
 
-    # review_binding may activate a newly eligible dormant unit and append its event.
+    # Select and validate the prospective gate without activating dormant work.
     if not record_only and (unit_id or gate_id or assigned):
         try:
             if not reviewer:
@@ -1060,68 +1752,126 @@ def write_review_record(
             from loop_engine import reviewer_gates
             allowed = reviewer_gates(reviewer)
             native_binding = review_binding(root or evidence_dir.parent, task_id, unit_id, gate_id,
-                                            allowed_gates=allowed)
+                                            allowed_gates=allowed, prepare_only=True)
             if native_binding.get("release_reviewer") and reviewer != native_binding["release_reviewer"]:
                 raise ValueError("this version requires its designated release reviewer")
-            if force:
-                raise ValueError("a consumed gate review is immutable; use a new review round")
         except (ValueError, OSError) as exc:
-            return {"error": str(exc), "code": "loop_binding"}
+            return refused_exc(exc, code="loop_binding")
 
     # ── FEAT-094 step 2 — 验证结构与修订: conflict check + snapshot ──
-    report_verdicts = _report_verdict_tokens(report_text)
-    if native_binding and result_norm in ("APPROVED", "APPROVED_WITH_NOTES") and report_verdicts != {result_norm}:
-        return {"error": "a scoped approval requires the review report's unambiguous verdict", "code": "review_verdict"}
+    declarations = _registration_verdict_tokens(report_text)
+    if native_binding and result_norm in ("APPROVED", "APPROVED_WITH_NOTES") and declarations != {result_norm}:
+        return refused("a scoped approval requires the review report's unambiguous verdict",
+                       code="review_verdict", remedy=_SCOPED_VERDICT_REMEDY)
     if native_binding and native_binding.get("release_version"):
         version = re.escape(native_binding["release_version"])
         if not re.search(r"(?<![0-9.])" + version + r"(?![0-9]|\.[0-9])", report_text):
-            return {"error": "the release report must identify the reviewed candidate version", "code": "release_version"}
-    if (report_verdicts
-            and result_norm not in _CONFLICT_EXEMPT_RESULTS
-            and result_norm not in report_verdicts):
-        return {
-            "error": (
-                "CONFLICT: report {0} clearly carries verdict token(s) "
+            return refused("the release report must identify the reviewed candidate version", code="release_version")
+    # Keep the old no-declaration refusal for observations. It cannot authorize a gate.
+    report_verdicts = declarations if native_binding else declarations or _legacy_report_verdict_tokens(report_text)
+    if (result_norm not in _CONFLICT_EXEMPT_RESULTS
+            and (len(declarations) > 1 or (report_verdicts and result_norm not in report_verdicts))):
+        return refused("CONFLICT: report {0} clearly carries verdict token(s) "
                 "{1} but the claimed result is {2} — refused (FEAT-094 ③ "
                 "禁乐观者胜出: report/machine-record divergence is never "
                 "auto-resolved). Disposition (manual): align the two (fix "
                 "the report's conclusion or the --result claim) and re-run; "
                 "a supervisor escalation may instead record BLOCKED / "
                 "ABORTED / UNKNOWN without a matching token".format(
-                    report_path, sorted(report_verdicts), result_norm)),
-            "code": "conflict_report_vs_record",
-            "conflict": {"report_verdicts": sorted(report_verdicts),
-                         "claimed": result_norm},
-        }
+                    report_path, sorted(report_verdicts), result_norm),
+                code="conflict_report_vs_record",
+                conflict={"report_verdicts": sorted(report_verdicts),
+                          "claimed": result_norm})
     if result_norm == "APPROVED_WITH_NOTES":
-        fields = _conflicting_blocker_fields(report_text)
-        if fields:
-            return {
-                "error": "CONFLICT: report {0} declares {1}; {2} requires zero "
-                         "unresolved blockers".format(report_path, fields, result_norm),
-                "code": "conflict_report_vs_record",
-                "conflict": {"report_fields": fields, "claimed": result_norm},
-            }
-    evidence_dir.mkdir(parents=True, exist_ok=True)
+        blocker_conflict = _registration_blocker_conflicts(report_text)
+        if blocker_conflict:
+            if blocker_conflict.get("kind") == "fields":
+                fields = blocker_conflict["fields"]
+                return refused(
+                    "CONFLICT: report {0} declares {1}; {2} requires zero "
+                    "unresolved blockers".format(report_path, fields, result_norm),
+                    code="conflict_report_vs_record",
+                    conflict={"report_fields": fields, "claimed": result_norm})
+            lines = blocker_conflict.get("lines") or []
+            reason = blocker_conflict.get("reason")
+            if reason == "missing":
+                detail = "no unresolved_blockers declaration"
+            elif reason == "nonzero":
+                detail = "a nonzero unresolved_blockers count"
+            else:
+                detail = ("an unresolved_blockers declaration outside the "
+                          "whitelist")
+            offending = (" Offending line(s): {0}.".format("；".join(lines))
+                         if lines else "")
+            return refused(
+                "CONFLICT: report {0} has {1}; {2} requires one declared "
+                "unresolved_blockers=0 token (whitelist spelling: "
+                "unresolved_blockers=0, optionally followed by separators and "
+                "P0–P3 count items with P0/P1 counts 0).{3}".format(
+                    report_path, detail, result_norm, offending),
+                code="conflict_report_vs_record",
+                remedy=_BLOCKER_DECLARATION_REMEDIES[reason],
+                conflict={"report_lines": lines, "reason": reason,
+                          "claimed": result_norm})
+    try:
+        writer, batch, obligations, row = _prepare_review_ledger(
+            evidence_dir, task_id=task_id, round_n=round_n,
+            result_norm=result_norm, review_id=review_id, reviewer=reviewer,
+            report_path=report_path, report_sha256=report_sha256,
+            binding=binding, scope_norm=scope_norm, review_file_name=review_file.name,
+            today=today, gate_id=gate_id, native_binding=native_binding, observed_loop=observed_loop,
+            awaiting_user=awaiting_user)
+    except Refusal as exc:
+        return refused_exc(exc)
+    except Exception as exc:
+        return refused("authority ledger refused the review transaction — the five-step transaction is refused wholesale (nothing written; FEAT-094 fail-closed): {0}".format(exc), code="ledger_refused", ledger_detail=str(exc))
+    if _preflight:
+        return _REQUIRE_RUNTIME_LOCK
+    gate_action = bool(native_binding and result_norm not in ("ABORTED", "UNKNOWN"))
+    if gate_action:
+        from loop_workflow import start_review_work, _require_dependencies, _unit, _validate_review_inputs
+        import loop_paro_engine
+
+        def confirm_review():
+            face = _resolve_report_face(report_path, repo_root)
+            latest = _snapshot_binding(repo_root, bind_files, bind_tree)
+            if (face is None or hashlib.sha256(face[1]).hexdigest() != report_sha256
+                    or any(latest[k] != binding[k] for k in ("commit", "bindings"))):
+                raise ValueError("the reviewed report or candidate changed before registration")
+
+        started = None
+        try:
+            from checks.loop_receipts import _formal_rows
+            if prior_events or _formal_rows(repo_root).get(review_id):
+                raise ValueError(f"{review_id} already has an original ledger or evidence entry; preserve it")
+            started = start_review_work(repo_root, task_id, native_binding, result_norm, binding["bindings"], confirm_review)
+            _registration.enter_context(loop_paro_engine._commit_lock(runtime_path))
+            current_state = _payload(runtime_path)
+            current = _unit(current_state, native_binding["unit"])
+            if loop_paro_engine._json_value_text(current) != loop_paro_engine._json_value_text(started):
+                raise ValueError("unit changed after admitting the review; inspect its current attempt and CAS")
+            confirm_review()
+            _require_dependencies(repo_root, current_state, current)
+            _validate_review_inputs(repo_root, current_state, current, native_binding["gate"], native_binding,
+                                    result_norm, binding["bindings"])
+        except (ValueError, OSError) as exc:
+            if started:
+                return _interrupted_gate_review(repo_root, started, review_id, native_binding, exc)
+            return refused_exc(exc, code="loop_gate_pending")
 
     # ── FEAT-094 steps 3+4 — the atomic ledger core (登记发现 event +
     # 自动生成后续义务, one transact batch; anti-evaporation ordering:
     # the ledger commits FIRST, files follow) ──
     try:
-        ledger_face, obligations = _review_ledger_transaction(
-            evidence_dir, task_id=task_id, round_n=round_n,
-            result_norm=result_norm, review_id=review_id, reviewer=reviewer,
-            report_path=report_path, report_sha256=report_sha256,
-            binding=binding, scope_norm=scope_norm, native_binding=native_binding, observed_loop=observed_loop)
+        ledger_face = _commit_review_ledger(evidence_dir, writer, batch)
+    except Refusal as exc:
+        return refused_exc(exc)
     except Exception as exc:  # LedgerError family — structured, never raise
-        return {
-            "error": (
-                "authority ledger refused the review transaction — the "
+        if gate_action:
+            return _interrupted_gate_review(repo_root, started, review_id, native_binding, exc)
+        return refused("authority ledger refused the review transaction — the "
                 "five-step transaction is refused wholesale (nothing "
-                "written; FEAT-094 fail-closed): {0}".format(exc)),
-            "code": "ledger_refused",
-            "ledger_detail": str(exc),
-        }
+                "written; FEAT-094 fail-closed): {0}".format(exc), code="ledger_refused", ledger_detail=str(exc))
 
     # ── FEAT-094 step 3 (file faces) + step 5 (状态) ──
     force_note = None
@@ -1133,16 +1883,12 @@ def write_review_record(
             # backup read — a non-UTF-8 record fails closed to the error
             # dict, not to a raw UnicodeDecodeError. The ledger transaction
             # already committed — disclosed via ledger_face.
-            return {
-                "error": (
-                    "cannot read existing review record for backup: {0} "
+            return refused("cannot read existing review record for backup: {0} "
                     "(ledger transaction {1} already committed — the "
-                    "review events are durable, re-run with force after "
-                    "repairing the record encoding)".format(
-                        exc, ledger_face.get("transaction_id"))),
-                "code": "backup_unreadable",
-                "ledger": ledger_face,
-            }
+                    "review events are durable, re-run with --record-only "
+                    "--force, plus the record's own --reviewer when it names "
+                    "one, after repairing the record encoding)".format(
+                        exc, ledger_face.get("transaction_id")), code="backup_unreadable", ledger=ledger_face)
         backup_name = "{0}.pre-{1}.md".format(
             review_file.name[: -len(".md")],
             datetime.now().strftime("%Y%m%dT%H%M%S%f"))
@@ -1150,13 +1896,9 @@ def write_review_record(
             (evidence_dir / backup_name).write_text(
                 previous_text, encoding="utf-8")
         except OSError as exc:
-            return {
-                "error": "cannot write overwrite backup: {0} (ledger "
+            return refused("cannot write overwrite backup: {0} (ledger "
                          "transaction {1} already committed)".format(
-                             exc, ledger_face.get("transaction_id")),
-                "code": "backup_unwritable",
-                "ledger": ledger_face,
-            }
+                             exc, ledger_face.get("transaction_id")), code="backup_unwritable", ledger=ledger_face)
         force_note = backup_name
 
     trust_fields = [
@@ -1179,38 +1921,28 @@ def write_review_record(
         task_id, round_n, result_norm, reviewer, report_path, today, "pending",
         force_note=force_note, scope=scope_norm, delta_base=delta_base,
         trust_fields=trust_fields,
-        abort_reason=str(abort_reason) if abort_reason else None)
+        abort_reason=str(abort_reason) if abort_reason else None, awaiting_user=awaiting_user)
     try:
         review_file.write_text(review_text, encoding="utf-8")
     except OSError as exc:
-        return {
-            "error": "cannot write review file: {0} (ledger transaction "
+        if gate_action:
+            return _interrupted_gate_review(repo_root, started, review_id, native_binding, exc)
+        return refused("cannot write review file: {0} (ledger transaction "
                      "{1} already committed — the review events are "
                      "durable; re-running this command converges: the "
                      "obligation is already_open so no duplicate "
                      "registers)".format(
-                         exc, ledger_face.get("transaction_id")),
-            "code": "review_file_unwritable",
-            "ledger": ledger_face,
-        }
+                         exc, ledger_face.get("transaction_id")), code="review_file_unwritable", ledger=ledger_face)
 
-    pins = "report_sha256={0}; commit={1}".format(
-        report_sha256[:12],
-        binding["commit"][:12] if binding["commit_status"] == "resolved"
-        else "none")
-    registered = [ob for ob in obligations
-                  if ob["state"] in ("registered", "already_open")]
-    if registered:
-        pins = "{0}; obligation={1}".format(
-            pins, ",".join(ob["id"] for ob in registered))
-    row = _evidence_row(
-        task_id, round_n, result_norm, reviewer, report_path,
-        review_file.name, today, review_id=review_id, pins=pins,
-        gate_id=native_binding["gate"] if native_binding else gate_id)
+    from contextlib import nullcontext
+    from governance_store import _TargetLock, StoreError
     try:
-        with evidence_path.open("a", encoding="utf-8") as fh:
-            fh.write("\n" + row)
-    except OSError as exc:
+        with (_TargetLock(evidence_path) if gate_action else nullcontext()):
+            with evidence_path.open("a", encoding="utf-8") as fh:
+                fh.write("\n" + row)
+    except (OSError, StoreError) as exc:
+        if gate_action:
+            return _interrupted_gate_review(repo_root, started, review_id, native_binding, exc)
         # Compensation (five-step atomicity, no half-commit window): a
         # review file THIS transaction created is removed again; a forced
         # overwrite keeps the new record + backup (the previous record is
@@ -1220,9 +1952,7 @@ def write_review_record(
                 review_file.unlink()
             except OSError:
                 pass
-        return {
-            "error": (
-                "cannot append evidence row: {0} — review file "
+        return refused("cannot append evidence row: {0} — review file "
                 "{1}was removed again (transaction compensated); the "
                 "ledger transaction {2} already committed (durable, "
                 "disclosed — re-run to converge)".format(
@@ -1230,19 +1960,20 @@ def write_review_record(
                     "" if not file_preexisted else
                     "kept (force overwrite; previous record preserved at "
                     "{0}) ".format(force_note),
-                    ledger_face.get("transaction_id"))),
-            "code": "evidence_row_unwritable",
-            "ledger": ledger_face,
-        }
+                    ledger_face.get("transaction_id")), code="evidence_row_unwritable", ledger=ledger_face)
 
     wiring = {"wired": False, "decision": "recorded", "reason": "independent or interrupted observation"}
-    if native_binding and not record_only and result_norm not in ("ABORTED", "UNKNOWN"):
-        from loop_workflow import gate_review
+    if gate_action:
+        _registration.close()
+        from loop_workflow import _gate_review_locked
         try:
-            wiring = gate_review(root or evidence_dir.parent, native_binding["unit"], native_binding["gate"], review_id)
+            wiring = _gate_review_locked(root or evidence_dir.parent, native_binding["unit"], native_binding["gate"], review_id)
         except (ValueError, OSError) as exc:
-            return {"error": str(exc), "review_id": review_id, "review_file": str(review_file),
-                    "code": "loop_gate_pending", "evidence_row_written": True}
+            try:
+                actual = _unit(_payload(runtime_path), native_binding["unit"])
+            except (ValueError, OSError):
+                actual = {**started, "loop_state": {"cas_version": None}}
+            return _interrupted_gate_review(repo_root, actual, review_id, native_binding, exc)
 
     summary = {
         "review_id": review_id,
@@ -1253,6 +1984,7 @@ def write_review_record(
         "review_file": str(review_file),
         "evidence_row_written": True,
         "wiring": wiring,
+        **_review_summary_artifacts(report_resolved, review_file, review_id, wiring),
         "revisit_required": result_norm == "NEEDS_CHANGE",
         "scope": scope_norm,
         "trust": {
@@ -1267,6 +1999,8 @@ def write_review_record(
         "ledger": ledger_face,
         "obligations": obligations,
     }
+    if awaiting_user:
+        summary["awaiting_user"] = True
     if delta_base is not None:
         summary["delta_base"] = str(delta_base)
     if result_norm == "NEEDS_CHANGE":
@@ -1297,21 +2031,39 @@ def cmd_review_record(args, *, host_root):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    summary = write_review_record(
-        task_id=args.task,
-        round_n=args.round,
-        result=args.result,
-        report_path=args.report,
-        reviewer=args.reviewer,
-        unit_id=args.unit,
-        gate_id=args.gate,
-        scope=getattr(args, "scope", "full"),
-        delta_base=getattr(args, "delta_base", None),
-        bind_files=getattr(args, "bind_file", None) or (), bind_tree=getattr(args, "bind_tree", None),
-        abort_reason=getattr(args, "abort_reason", None),
-        root=host_root,
-        require_loop=True, record_only=getattr(args, "record_only", False),
-    )
-    print(json.dumps(summary, ensure_ascii=False, indent=2))
+    force = getattr(args, "force", False)
+    record_only = getattr(args, "record_only", False)
+    if force and not record_only and not args.unit and not args.gate:
+        summary = refused(
+            "--force is effective only together with --record-only: an "
+            "independent record can be replaced deliberately, a registration "
+            "that may bind a unit or gate cannot",
+            code="loop_binding",
+            cause_key="force_without_record_only",
+            remedy=("Re-run with --record-only --force to replace an "
+                    "independent record (the previous record is backed up; "
+                    "add the record's own --reviewer when it names one). To "
+                    "bind a unit or gate, register a new review round "
+                    "instead: " + _NEW_ROUND_COMMAND))
+    else:
+        summary = write_review_record(
+            task_id=args.task,
+            round_n=args.round,
+            result=args.result,
+            report_path=args.report,
+            reviewer=args.reviewer,
+            unit_id=args.unit,
+            gate_id=args.gate,
+            scope=getattr(args, "scope", "full"),
+            delta_base=getattr(args, "delta_base", None),
+            bind_files=getattr(args, "bind_file", None) or (), bind_tree=getattr(args, "bind_tree", None),
+            abort_reason=getattr(args, "abort_reason", None),
+            root=host_root,
+            require_loop=True, record_only=record_only,
+            awaiting_user=getattr(args, "awaiting_user", False), force=force,
+        )
+    from cli_diagnostics import with_command_remedy
+    print(json.dumps(with_command_remedy("review-record", summary),
+                     ensure_ascii=False, indent=2))
     if summary.get("error"):
         sys.exit(2)

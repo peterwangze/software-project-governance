@@ -83,6 +83,7 @@ import argparse
 import ast
 import importlib.util
 import json
+import os
 import re
 import sys
 from dataclasses import dataclass, field
@@ -90,10 +91,17 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Sequence, Tuple
 
+# ``python -I`` does not put the script directory on sys.path. The sibling
+# modules live in the parent ``infra`` directory; re-add it before the first
+# local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
 # The accessor is the contract's only reader (design §2.5.1) — never a second
 # JSON parser, so the failure vocabulary of K-1 and of the consumers cannot
 # drift apart.
-import dsh_contract
+import dsh_contract  # noqa: E402
 
 __all__ = [
     "CRITERIA",

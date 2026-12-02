@@ -664,15 +664,15 @@ DELIVERY_AMNESTY_ENTRIES = frozenset({
     ("skills/software-project-governance/infra/tests/test_baseline_metadata.py", 623, "0.85.0"),
     ("skills/software-project-governance/infra/tests/test_baseline_metadata.py", 741, "0.85.0"),
     ("skills/software-project-governance/infra/tests/test_baseline_metadata.py", 383, "0.86.0"),
-    ("skills/software-project-governance/infra/tests/test_task_row_update.py", 74, "0.85.0"),
-    ("skills/software-project-governance/infra/tests/test_task_row_update.py", 76, "0.85.0"),
-    ("skills/software-project-governance/infra/tests/test_task_row_update.py", 59, "0.86.0"),
-    ("skills/software-project-governance/infra/tests/test_task_row_update.py", 68, "0.86.0"),
-    ("skills/software-project-governance/infra/tests/test_task_row_update.py", 203, "0.86.0"),
-    ("skills/software-project-governance/infra/tests/test_task_row_update.py", 421, "0.86.0"),
-    ("skills/software-project-governance/infra/tests/test_task_row_update.py", 441, "0.86.0"),
-    ("skills/software-project-governance/infra/tests/test_task_row_update.py", 586, "0.86.0"),
-    ("skills/software-project-governance/infra/tests/test_task_row_update.py", 597, "0.86.0"),
+    # pins re-anchor op-aa36175b6c8c4bc696600c6b9bb28aed (FIX-464): writer touched (skills/software-project-governance/infra/tests/test_task_row_update.py, 74, "0.85.0") — row left DELIVERY_AMNESTY_ENTRIES
+    # pins re-anchor op-67dd370746714e16afc6c94abdbc2ec7 (FIX-464): writer touched (skills/software-project-governance/infra/tests/test_task_row_update.py, 76, "0.85.0") — row left DELIVERY_AMNESTY_ENTRIES
+    # pins re-anchor op-9a73b7478ed9481f8c7927e68342e7cc (FIX-464): writer touched (skills/software-project-governance/infra/tests/test_task_row_update.py, 59, "0.86.0") — row left DELIVERY_AMNESTY_ENTRIES
+    # pins re-anchor op-4250cbbcdafa4894b2e600d3b6503b42 (FIX-464): writer touched (skills/software-project-governance/infra/tests/test_task_row_update.py, 68, "0.86.0") — row left DELIVERY_AMNESTY_ENTRIES
+    # pins re-anchor op-da934dfbb3584956bf5603acceb2f606 (FIX-464): writer touched (skills/software-project-governance/infra/tests/test_task_row_update.py, 203, "0.86.0") — row left DELIVERY_AMNESTY_ENTRIES
+    # pins re-anchor op-afb63ab0ae9a4278aea6526c1b2b2a5b (FIX-464): writer touched (skills/software-project-governance/infra/tests/test_task_row_update.py, 421, "0.86.0") — row left DELIVERY_AMNESTY_ENTRIES
+    # pins re-anchor op-01d2435d2ff547d591cb3348af656598 (FIX-464): writer touched (skills/software-project-governance/infra/tests/test_task_row_update.py, 441, "0.86.0") — row left DELIVERY_AMNESTY_ENTRIES
+    # pins re-anchor op-85a6995d6cae4f249047532639fbb60c (FIX-464): writer touched (skills/software-project-governance/infra/tests/test_task_row_update.py, 586, "0.86.0") — row left DELIVERY_AMNESTY_ENTRIES
+    # pins re-anchor op-9ba6efdf885c491da9eb7216f3a62d2e (FIX-464): writer touched (skills/software-project-governance/infra/tests/test_task_row_update.py, 597, "0.86.0") — row left DELIVERY_AMNESTY_ENTRIES
     # pins re-anchor op-51ff95449e0547c682b6d89249a1916e (FIX-464): writer touched (skills/software-project-governance/infra/tests/test_closure_chain.py, 86, "0.86.0") — row left DELIVERY_AMNESTY_ENTRIES
     # pins re-anchor op-8a567928c93447efb3c4f9d46e9af907 (FIX-464): writer touched (skills/software-project-governance/infra/tests/test_triage_write_guard.py, 997, "0.86.0") — row left DELIVERY_AMNESTY_ENTRIES
     # pins re-anchor op-5d1478abb2854a35a2d46a95fc27aa5b (FIX-464): writer touched (skills/software-project-governance/infra/tests/test_triage_write_guard.py, 1143, "0.86.0") — row left DELIVERY_AMNESTY_ENTRIES
@@ -693,9 +693,9 @@ DELIVERY_AMNESTY_ENTRIES = frozenset({
     ("skills/software-project-governance/infra/tests/test_fix390_structured_status_judgment.py", 202, "0.89.0"),
     ("skills/software-project-governance/infra/tests/test_fix390_structured_status_judgment.py", 306, "0.89.0"),
     ("skills/software-project-governance/infra/tests/test_fix393_writer_terminal_states.py", 103, "0.89.0"),
-    ("skills/software-project-governance/infra/tests/test_fix393_writer_terminal_states.py", 174, "0.89.0"),
-    ("skills/software-project-governance/infra/tests/test_fix393_writer_terminal_states.py", 311, "0.89.0"),
-    ("skills/software-project-governance/infra/tests/test_fix393_writer_terminal_states.py", 313, "0.89.0"),
+    # pins re-anchor op-13887ac590b04860a0cb410a10b7dcaf (FIX-464): writer touched (skills/software-project-governance/infra/tests/test_fix393_writer_terminal_states.py, 174, "0.89.0") — row left DELIVERY_AMNESTY_ENTRIES
+    # pins re-anchor op-ea1f2872d5d5436d93edb01c5285d665 (FIX-464): writer touched (skills/software-project-governance/infra/tests/test_fix393_writer_terminal_states.py, 311, "0.89.0") — row left DELIVERY_AMNESTY_ENTRIES
+    # pins re-anchor op-69482e0909f844c1ab6b538090f5d638 (FIX-464): writer touched (skills/software-project-governance/infra/tests/test_fix393_writer_terminal_states.py, 313, "0.89.0") — row left DELIVERY_AMNESTY_ENTRIES
     ("skills/software-project-governance/infra/tests/test_fix394_progress_suffix_refresh.py", 115, "0.89.0"),
     ("skills/software-project-governance/infra/tests/test_fix394_progress_suffix_refresh.py", 529, "0.89.0"),
 })

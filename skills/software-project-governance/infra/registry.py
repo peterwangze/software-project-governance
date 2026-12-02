@@ -220,6 +220,7 @@ LOADER_WHITELIST: Tuple[str, ...] = (
     # I/O assembly + rendering only (ArchGuard R1 discipline).
     "checks.provenance_domain",
     "checks.projection",
+    "checks.question_checks",
     "checks.review_domain",
     "checks.risk_domain",
     "checks.snapshot_domain",
@@ -420,6 +421,7 @@ _COMMANDS: Tuple[Tuple[CommandKey, str], ...] = (
     ("release-ledger", "release_validation_cli.cmd_release_ledger"),
     ("release-projection", "release_validation_cli.cmd_release_projection"),
     ("resolve-entry", "workflow_runtime_bindings.cmd_resolve_entry"),
+    ("question-batch", "workflow_guard_bindings.cmd_question_batch"),
     ("review-record", "workflow_guard_bindings.cmd_review_record"),
     ("stage", "workflow_gate_bindings.cmd_stage"),
     ("stages", "workflow_gate_bindings.cmd_stages"),
@@ -512,6 +514,7 @@ _SEGMENT_LOADERS: Tuple[Tuple[str, str], ...] = (
     # 42 rides ADVISORY_SEGMENTS (observation-window WARN posture).
     ("41", "checks.provenance_domain.check_priority_inversion"),
     ("42", "checks.provenance_domain.session_closure_rate"),
+    ("43", "checks.question_checks.check_question_channel"),
 )
 """73 segments ↔ the entry point the engine's section actually calls.
 

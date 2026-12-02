@@ -20,13 +20,13 @@ Run:
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import io
 import json
 import subprocess
 import sys
 import tempfile
-import unittest
 import unittest.mock
 from contextlib import redirect_stdout
 from datetime import date
@@ -356,8 +356,7 @@ class AggregateFieldCompletenessTests(unittest.TestCase):
         cls._tmp.cleanup()
 
     def test_schema_and_budget_faces(self):
-        self.assertEqual(self.payload["schema"], "governance-bootstrap/2")
-        self.assertEqual(self.payload["task"], "FEAT-033")
+        self.assertEqual(self.payload["schema"], "governance-bootstrap/3")
         self.assertEqual(self.payload["budget_ms"], ba.DEFAULT_BUDGET_MS)
         self.assertEqual(self.payload["deferred"], [])
 
@@ -999,6 +998,63 @@ class FailClosedRootTests(unittest.TestCase):
         self.assertTrue(payload["resolve"]["diagnostic"])
 
 
+_READ_OPEN_MODES = {"r", "rb", "rt", "br", "tr"}
+_DIRECT_MUTATION_CALLS = {
+    "mkdir", "makedirs", "popen", "rename", "rmdir", "touch", "unlink",
+    "write_bytes", "write_text",
+}
+_FILE_AND_PROCESS_MODULES = {"shutil", "subprocess"}
+_OS_MUTATION_CALLS = {"os.remove", "os.replace", "os.system"}
+
+
+def _is_read_only_open(call, target):
+    # os.open takes OS flags rather than a Python file mode. The ordinary
+    # read-only open exemption must not apply to it.
+    if target == "os.open":
+        return False
+    # open(path, mode) and Path.open(path, mode) include the file/receiver.
+    # A bound path.open(mode) has only the mode in the first slot.
+    mode_index = int(target in {"open", "builtins.open", "io.open",
+                                "Path.open", "pathlib.Path.open"})
+    positional = call.args[:mode_index + 1]
+    if (any(isinstance(arg, ast.Starred) for arg in positional)
+            or any(kw.arg is None for kw in call.keywords)):
+        return False
+    explicit_mode = next((kw.value for kw in call.keywords if kw.arg == "mode"), None)
+    if explicit_mode is None:
+        if len(positional) <= mode_index:
+            return True  # Python's documented default is "r".
+        explicit_mode = positional[mode_index]
+    return (isinstance(explicit_mode, ast.Constant)
+            and isinstance(explicit_mode.value, str)
+            and explicit_mode.value in _READ_OPEN_MODES)
+
+
+def _bootstrap_impure_operations(source):
+    """List direct prohibited operations with source lines."""
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, ast.Import):
+            prohibited = sorted({entry.name.split(".")[0] for entry in node.names}
+                                & _FILE_AND_PROCESS_MODULES)
+            for module in prohibited:
+                yield node.lineno, "import " + module
+        elif isinstance(node, ast.ImportFrom):
+            if node.module in _FILE_AND_PROCESS_MODULES:
+                yield node.lineno, "from " + node.module
+            if node.module == "os":
+                for entry in node.names:
+                    if "os." + entry.name in _OS_MUTATION_CALLS | {"os.open", "os.popen"}:
+                        yield node.lineno, "from os import " + entry.name
+        elif isinstance(node, ast.Call):
+            target = ast.unparse(node.func)
+            name = target.rsplit(".", 1)[-1]
+            if name == "open":
+                if not _is_read_only_open(node, target):
+                    yield node.lineno, target + " with an unverified read-only mode"
+            elif name in _DIRECT_MUTATION_CALLS or target in _OS_MUTATION_CALLS:
+                yield node.lineno, target
+
+
 class ModuleDisciplineTests(unittest.TestCase):
     """Structural red lines: read-only, engine-free, stdlib-only imports."""
 
@@ -1020,14 +1076,45 @@ class ModuleDisciplineTests(unittest.TestCase):
     def test_module_never_spawns_subprocesses_or_writes(self):
         source = (_INFRA_DIR / "bootstrap_aggregate.py").read_text(
             encoding="utf-8")
-        # Usage patterns, not bare words (the docstring legitimately names
-        # the boundary it enforces).
-        for forbidden in ("import subprocess", "os.system", "popen(",
-                          "write_text(", "open(", "mkdir(", "shutil",
-                          "os.remove", "os.unlink"):
-            self.assertNotIn(forbidden, source,
-                             "read-only red line: %s must not appear"
-                             % forbidden)
+        violations = list(_bootstrap_impure_operations(source))
+        self.assertFalse(violations, f"read-only red line: {violations}")
+
+    def test_read_only_guard_distinguishes_actual_file_modes(self):
+        for source in (
+            'with path.open(encoding="utf-8") as stream: pass',
+            'open(path)',
+            'open(path, "rb")',
+            'path.open(mode="tr")',
+            'Path.open(path, "rt")',
+            'io.open(path, "r")',
+            '# path.open("w") is prohibited\n"Examples: os.system()"',
+        ):
+            with self.subTest(source=source):
+                self.assertEqual(list(_bootstrap_impure_operations(source)), [])
+
+        for source in (
+            'open(path, "w")',
+            'path.open("xb")',
+            'path.open(mode="a")',
+            'io.open(path, mode="r+")',
+            'Path.open(path, "w+")',
+            'open(path, **options)',
+            'os.open(path, flags=os.O_WRONLY)',
+            'path.write_text("changed")',
+            'path.write_bytes(b"changed")',
+            'path.mkdir()',
+            'os.remove(path)',
+            'path.unlink()',
+            'import subprocess',
+            'from subprocess import run',
+            'os.system(command)',
+            'from os import system as spawn',
+            'os.popen(command)',
+            'import shutil',
+        ):
+            with self.subTest(source=source):
+                line, = list(_bootstrap_impure_operations(source))
+                self.assertEqual(line[0], 1)
 
     def test_registry_declares_the_aggregate_command(self):
         import registry as reg

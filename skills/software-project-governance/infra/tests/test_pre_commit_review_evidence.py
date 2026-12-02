@@ -24,7 +24,10 @@ def record_candidate(root, task, verdict="APPROVED", *, review_round=0, reviewer
           acceptance="The observed staged artifact matches its specification")
     tree = subprocess.check_output(["git", "write-tree"], cwd=root, text=True).strip()
     report = root / ".governance" / f"observation-{reviewer}-{review_round}.md"
-    report.write_text(f"Candidate {tree} reviewed.\n**审查结论**: **{verdict}**\n", encoding="utf-8")
+    body = f"Candidate {tree} reviewed.\n**审查结论**: **{verdict}**\n"
+    if verdict == "APPROVED_WITH_NOTES":
+        body += "unresolved_blockers=0\n"
+    report.write_text(body, encoding="utf-8")
     receipt = write_review_record(root=root, task_id=task, round_n=review_round, result=verdict, reviewer=reviewer,
                                   report_path=report.relative_to(root).as_posix(), bind_tree=None if files else tree,
                                   bind_files=files,

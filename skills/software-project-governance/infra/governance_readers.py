@@ -2,7 +2,7 @@
 
 import json
 import re
-from collections import defaultdict
+from collections import defaultdict, namedtuple
 from pathlib import Path
 
 
@@ -46,41 +46,165 @@ def _summarize_materials(loops):
             ]
 
 
-def loop_state(root, *, latest_learning_only=False):
-    """Read and validate one committed snapshot for every unit in this project."""
+def registered_lock_tasks(root):
+    """Read one dispatch registry. An unavailable or inconsistent ledger cannot prove absence."""
+    path = Path(root) / ".governance" / "agent-locks.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(data, dict) or not all(isinstance(data.get(key), dict)
+                                             for key in ("active_tasks", "file_locks")):
+        return None
+    from governance_store import _validate_locks_schema
+    if _validate_locks_schema(data):
+        return None
+    tasks = data["active_tasks"]
+    for lock in data["file_locks"].values():
+        owner = lock["locked_by"]
+        if not isinstance(owner, str) or owner not in tasks:
+            return None
+    return frozenset(tasks)
+
+
+def task_lock_remedy(task_id, registered_tasks):
+    if not task_id or registered_tasks is None or task_id in registered_tasks:
+        return None
+    from governance_store import _TASK_ID_RE
+    target = task_id if _TASK_ID_RE.fullmatch(task_id) else "<任务编号>"
+    return ("停放时释放的锁不恢复；派发前按 M7.6a 重新取锁："
+            f"agent-locks-acquire --task {target} --files <项目相对路径>。")
+
+
+def _project_wip(view, runtime, config, *, coherent):
+    """Describe capacity using only the snapshot this status query has already validated."""
+    from functools import lru_cache
+    from loop_admission import WIP_BUDGET_DEFAULTS, occupied_tier, wip_occupants
+
+    @lru_cache(maxsize=None)
+    def capacity(tier, parent=None):
+        budget = config.limits.get(tier)
+        holders = [] if coherent and view["state"] == "empty" else None
+        issue = None
+        if not coherent:
+            issue = "Cannot confirm a consistent WIP budget and occupancy snapshot; retry loop status."
+        elif budget is None:
+            issue = "No current tier is recorded for this unit."
+        elif runtime is not None:
+            try:
+                holders = wip_occupants(runtime, tier, enclosing_unit=parent)
+            except ValueError as exc:
+                issue = str(exc)
+        count = len(holders) if holders is not None else None
+        return {"budget": budget, "effective_budget": budget, "budget_source": config.source(tier),
+                "occupied": count, "occupants": holders,
+                "available": max(0, budget - count) if count is not None else None,
+                **({"reason": issue} if issue else {})}
+
+    levels = {tier: capacity(tier) for tier in WIP_BUDGET_DEFAULTS}
+    view["summary"]["wip_by_tier"] = levels
+    view["summary"]["wip_coherent"] = coherent
+    view["summary"]["wip_diagnostics"] = config.diagnostics
+    if runtime is None:
+        return
+    for unit, item in zip(runtime["flow_units"], view["units"]):
+        tier = unit["loop_state"]["active_loop_tier"]
+        # The native validator has checked the parent relation; siblings share a view.
+        slots = capacity(tier, unit["parent_unit_id"])
+        try:
+            owns_slot = occupied_tier(unit) is not None
+        except ValueError:
+            owns_slot = None
+        status = item["runtime_status"]
+        if status in ("unverified", "blocked", "withdrawn", "completed"):
+            reason = item["next_action"]
+        elif item.get("dependency_evidence_issue"):
+            status, reason = "unverified_dependency", item["dependency_evidence_issue"]
+        elif item["waiting_on"]:
+            status, reason = "waiting_on_dependencies", "Unresolved dependencies: " + ", ".join(item["waiting_on"])
+        elif slots["available"] is None:
+            status, reason = "unknown", slots["reason"]
+        elif owns_slot:
+            status, reason = "occupying", "This unit already holds a slot for continued work."
+        elif slots["available"] == 0:
+            status, reason = "budget_full", "No slot is available for this unit in the current tier."
+        elif unit.get("recheck"):
+            status, reason = "waiting_for_recheck", "The historical recheck can request a slot to resume."
+        else:
+            status, reason = "waiting_for_first_work", "Waiting to request a slot at the first work step."
+        item["wip"] = dict(slots, tier=tier, occupies_slot=owns_slot, state=status, reason=reason)
+
+
+def _read_loop_runtime(path):
+    """Return native runtime and its own validity, independently of budget settings."""
     from checks.flow_unit_runtime_v2 import missing_runtime_issue, validate_native_loop_payload
 
-    root = Path(root)
-    path = root / ".governance" / "flow-unit-runtime.json"
-    summary = {"total_units": 0, "active_loops": 0,
-               "by_tier": dict.fromkeys(("setup", "inner", "middle", "outer"), 0)}
-    view = {"state": "empty", "runtime_found": False, "no_global_stage": True,
-            "units": [], "summary": summary}
     try:
         state = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         if issue := missing_runtime_issue(path):
-            return dict(view, state="invalid", message=issue, issues=[issue])
-        view["message"] = "No work units recorded. Start a unit with loop start."
-        return view
+            return None, {"state": "invalid", "runtime_found": False, "message": issue, "issues": [issue]}
+        return None, {"state": "empty", "runtime_found": False,
+                      "message": "No work units recorded. Start a unit with loop start."}
     except (OSError, UnicodeError, ValueError, RecursionError) as exc:
-        return dict(view, state="invalid", runtime_found=True, message=f"Cannot read {path.name}: {exc}")
+        return None, {"state": "invalid", "runtime_found": True, "message": f"Cannot read {path.name}: {exc}"}
 
-    view["runtime_found"] = True
     try:
         issues = validate_native_loop_payload(state, display=path.name)
     except (TypeError, ValueError, KeyError, RecursionError) as exc:
         issues = [f"Invalid loop runtime: {exc}"]
     if issues:
-        return dict(view, state="invalid", message=issues[0], issues=issues)
+        return None, {"state": "invalid", "runtime_found": True, "message": issues[0], "issues": issues}
+    return state, {"state": "empty", "runtime_found": True}
+
+
+def _loop_wip_sample(root, path):
+    from loop_wip_budget import read_budget
+
+    for _ in range(3):
+        first = read_budget(root)
+        runtime, flags = _read_loop_runtime(path)
+        last = read_budget(root)
+        if first.identity is not None and first.identity == last.identity:
+            return runtime, flags, last, True
+    return runtime, flags, last, False
+
+
+def loop_state(root, *, latest_learning_only=False, include_wip=False):
+    """Read and validate one committed snapshot for every unit in this project."""
+    root = Path(root)
+    path = root / ".governance" / "flow-unit-runtime.json"
+    if include_wip:
+        state, flags, config, coherent = _loop_wip_sample(root, path)
+    else:
+        state, flags = _read_loop_runtime(path)
+    summary = {"total_units": 0, "active_loops": 0,
+               "by_tier": dict.fromkeys(("setup", "inner", "middle", "outer"), 0)}
+    view = {"no_global_stage": True, "units": [], "summary": summary, **flags}
+
+    def result(report, runtime=None):
+        if include_wip:
+            _project_wip(report, runtime, config, coherent=coherent)
+        return report
+
+    if state is None:
+        return result(view)
 
     units = state["flow_units"]
-    from loop_alignment import root_unit, scope_successors, acceptance_successors, view as contract_view
+    registered_tasks = registered_lock_tasks(root)
+    from loop_alignment import StatusProductFrontiers, root_unit, scope_successors, acceptance_successors, view as contract_view
     from loop_revalidation import exit_issue
     by_id = {unit["flow_unit_id"]: unit for unit in units}
     successors = scope_successors(units)
     historical = acceptance_successors(units)
     issues_by_id = {}
+    receipt_errors = {}
+    exit_errors = {}
+    product_scopes = {}
+    children = defaultdict(list)
+    for unit in units:
+        if unit.get("parent_unit_id"):
+            children[unit["parent_unit_id"]].append(unit["flow_unit_id"])
     receipts = {}
     ledger = None
     from checks.loop_receipts import PublishedReceiptScan, verify_attempt
@@ -91,16 +215,57 @@ def loop_state(root, *, latest_learning_only=False):
             continue
         key, latest = unit["flow_unit_id"], history[-1]
         receipts[key] = latest
+        receipt_verified = False
         try:
             if ledger is None and latest["evidence_ref"].startswith("review-"):
                 from authority_ledger import LedgerWriter
                 ledger = LedgerWriter(path.parent)
             verify_attempt(root, unit, latest, len(history) - 1, ledger=ledger, published_scan=published_scan)
+            receipt_verified = True
             if unit["runtime_status"] == "completed" and key not in historical:
-                if issue := exit_issue(root, unit, root_unit(unit, by_id)):
+                scan = StatusProductFrontiers(units) if include_wip else None
+                issue = exit_issue(root, unit, root_unit(unit, by_id),
+                                   prerequisites=scan if scan is not None else True)
+                if scan is not None and scan.frontiers:
+                    product_scopes[key] = scan.frontiers
+                if issue:
                     issues_by_id[key] = f"{key}: {issue}. Reopen the stale exit with loop recheck --unit {key}."
         except (ValueError, OSError, TypeError, KeyError, AttributeError) as exc:
             issues_by_id[key] = f"{key}: restore or verify {latest['evidence_ref']} ({exc})"
+        if include_wip and key in issues_by_id:
+            # A historical link may consume its signed receipt even if its current exit is stale.
+            errors = exit_errors if receipt_verified else receipt_errors
+            errors[key] = issues_by_id[key]
+
+    def check_receipt(required, history):
+        if issue := receipt_errors.get(required["flow_unit_id"]):
+            raise ValueError(issue)
+
+    def check_exit(required):
+        if issue := exit_errors.get(required["flow_unit_id"]):
+            raise ValueError(issue)
+
+    def dependency_waits(unit, *, include_children=False):
+        from loop_workflow import _dependency_waits
+        return _dependency_waits(unit, by_id, historical, children, check_receipt, check_exit,
+                                 children=include_children)
+
+    # Keep the overall warning for a product with incomplete prerequisites. A
+    # dependent consumes each signed exit separately and then follows its graph.
+    for key, frontiers in product_scopes.items():
+        if key in issues_by_id:
+            continue
+        for frontier in frontiers.values():
+            try:
+                waiting = dependency_waits(frontier, include_children=True)
+                if not waiting:
+                    continue
+                issue = "unresolved work: " + ", ".join(waiting)
+            except ValueError as exc:
+                issue = str(exc)
+            issues_by_id[key] = f"{key}: delivery scope: {issue}."
+            break
+
     if issues_by_id:
         # An exit consumes the exit receipts of its dependencies and children.
         # Propagate missing trust through those links without rereading receipts.
@@ -122,13 +287,8 @@ def loop_state(root, *, latest_learning_only=False):
                     issues_by_id[dependent] = f"{dependent}: prerequisite evidence is unverified. {issues_by_id[original]}"
                     pending.append((dependent, original))
     unfinished = {unit["flow_unit_id"] for unit in units if unit["runtime_status"] != "completed"} | set(issues_by_id)
-    children = defaultdict(list)
     selected = {(unit.get("previous_unit_id"), unit["source_learning"])
                 for unit in units if unit.get("source_learning")}
-    for unit in units:
-        if unit.get("parent_unit_id") and unit["flow_unit_id"] in unfinished:
-            children[unit["parent_unit_id"]].append(unit["flow_unit_id"])
-
     for unit in units:
         loop = unit["loop_state"]
         gate = unit["gate_state"]
@@ -139,7 +299,13 @@ def loop_state(root, *, latest_learning_only=False):
             summary["by_tier"][tier] += 1
         waiting = [key for key in unit["dependencies"] if key in unfinished and not (
             key == unit.get("continues_contract") and by_id[key]["runtime_status"] == "completed")]
-        open_children = children[unit["flow_unit_id"]]
+        dependency_issue = None
+        if include_wip and unit["dependencies"]:
+            try:
+                waiting = dependency_waits(unit)
+            except ValueError as exc:
+                dependency_issue = str(exc)
+        open_children = [child for child in children[unit["flow_unit_id"]] if child in unfinished]
         returns = loop.get("return_to") or []
         unit_id = unit["flow_unit_id"]
         previous = unit.get("previous_unit_id")
@@ -154,7 +320,8 @@ def loop_state(root, *, latest_learning_only=False):
                 learning["criterion_scope"] = unit["criterion_scope"]
         else:
             learning["root_provenance"] = "legacy: original root contract not recorded; historical goal and receipts retained"
-        next_action = issue or _unit_action(unit, waiting, open_children, return_to)
+        waiting_action = issue or _pending_unit_action(unit, waiting, open_children)
+        next_action = waiting_action or _active_unit_action(unit, return_to)
         if not issue and unit_id in successors:
             learning["scope_successors"] = successors[unit_id]
             next_action = "Historical scoped exit. Continue with " + ", ".join(successors[unit_id]) + "."
@@ -163,6 +330,9 @@ def loop_state(root, *, latest_learning_only=False):
             gaps, next_action = recovery(root, unit, owner, learning, next_action)
             if gaps:
                 learning["criterion_gaps"] = gaps
+        if not waiting_action and unit_id not in successors and unit["runtime_status"] == "active":
+            if remedy := task_lock_remedy(unit.get("task_id"), registered_tasks):
+                next_action = f"{remedy} {next_action}"
         if not issue and unit["runtime_status"] == "completed":
             opportunity = next((entry for entry in reversed(learning.get("learning", []))
                                 if entry["kind"] == "opportunity"), None)
@@ -186,6 +356,7 @@ def loop_state(root, *, latest_learning_only=False):
             "evidence_refs": gate["evidence_refs"], "blockers": unit["blockers"],
             "dependencies": unit["dependencies"], "waiting_on": waiting,
             "open_children": open_children,
+            **({"dependency_evidence_issue": dependency_issue} if dependency_issue else {}),
             "next_action": next_action,
             **learning,
             **({"state": "invalid", "recorded_runtime_status": unit["runtime_status"],
@@ -199,10 +370,10 @@ def loop_state(root, *, latest_learning_only=False):
         view["message"] = "No work units recorded. Start a unit with loop start."
     if latest_learning_only:
         _summarize_materials(view)
-    return view
+    return result(view, state)
 
 
-def _unit_action(unit, waiting, open_children, return_to):
+def _pending_unit_action(unit, waiting, open_children):
     loop, gate = unit["loop_state"], unit["gate_state"]
     if loop["fuse"]["tripped"] or gate["status"] == "escalated":
         return "Resolve the escalation before continuing this unit."
@@ -222,6 +393,11 @@ def _unit_action(unit, waiting, open_children, return_to):
         if unit.get("contract_revisions"):
             return "Recheck the affected root criteria against the recorded revision and original sample."
         return "Activate the unit when its prerequisites are met."
+    return None
+
+
+def _active_unit_action(unit, return_to):
+    loop, gate = unit["loop_state"], unit["gate_state"]
     if unit.get("delivery_goal") and gate["gate_id"] == "G9":
         return "Verify the delivered product on the user’s path. Have the host check its independent acceptance receipt and open work."
     if unit.get("release_version") and gate["gate_id"] == "G9":
@@ -335,29 +511,225 @@ def is_evidence_id(cell):
     return re.match(r"^(?:EVD-\d+|REVIEW-[A-Z]+-\d+)", cell) is not None
 
 
-def markdown_table_cells(line):
-    """Split a markdown table row while ignoring pipes inside inline code."""
+# The two readings intentionally disagree on some historical rows. Offsets in
+# this scan refer to the original line, including its surrounding whitespace.
+_LedgerScan = namedtuple(
+    "_LedgerScan",
+    "line code_span_cells readback_parts readback_cells consistent events both_hide "
+    "depth in_string in_code_span code_only_in_span unclosed cell_ranges code_ends",
+)
+_Separator = namedtuple("_Separator", "kind offset sources")
+_SharedPipe = namedtuple("_SharedPipe", "offset code_open readback_sources")
+
+
+def _collect_openers(sources, positions):
+    # The immutable bracket chain is shared by all pipes at a given depth.
+    # Visiting an opener once includes all its ancestors, even on deeply
+    # nested inputs with many hidden separators.
+    bracket, quote, backtick = sources
+    while bracket and bracket[0] not in positions:
+        position, bracket = bracket
+        positions.add(position)
+    positions.update(p for p in (quote, backtick) if p is not None)
+
+
+def scan_ledger_row(line):
+    """Read one physical ledger row using both historical separator grammars."""
     stripped = line.strip()
-    if not stripped.startswith("|"):
-        return []
-    cells = []
-    buf = []
-    in_code = False
-    i = 1 if stripped.startswith("|") else 0
-    end = len(stripped) - 1 if stripped.endswith("|") else len(stripped)
-    while i < end:
-        ch = stripped[i]
-        if ch == "`":
-            in_code = not in_code
-            buf.append(ch)
-        elif ch == "|" and not in_code:
-            cells.append("".join(buf).strip())
-            buf = []
+    bordered = stripped.startswith("|")
+    first = len(line) - len(line.lstrip()) + 1
+    last = len(line.rstrip()) - int(stripped.endswith("|"))
+    cell_start = first
+    cell_ranges = []
+    parts = []
+    part_start = 0
+    bracket = None
+    depth = 0
+    quote = readback_code = cell_code = None
+    escaped = False
+    events = []
+    both_hide = []
+    code_ends = {}
+
+    for offset, ch in enumerate(line):
+        if ch not in '`"|{}[]\\\\':
+            escaped = False
+            continue
+        inside = bordered and first <= offset < last
+        if inside and ch == "`":
+            if cell_code is None:
+                cell_code = offset
+            else:
+                code_ends[cell_code] = offset
+                cell_code = None
+
+        # In the read-back grammar a quote inside code is literal, whereas
+        # brackets inside code still change the depth. Closing brackets need
+        # not match the kind of the opener (the previous reader used a count).
+        if ch == "`" and quote is None:
+            readback_code = offset if readback_code is None else None
+        elif quote is not None:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                quote = None
+        elif ch == '"' and readback_code is None:
+            quote = offset
+        elif ch in "{[":
+            bracket = (offset, bracket)
+            depth += 1
+        elif ch in "}]" and bracket:
+            bracket = bracket[1]
+            depth -= 1
+
+        if ch != "|":
+            continue
+        readback_splits = bracket is None and quote is None and readback_code is None
+        if readback_splits:
+            parts.append(line[part_start:offset])
+            part_start = offset + 1
+        if inside:
+            if cell_code is None:
+                cell_ranges.append((cell_start, offset))
+                cell_start = offset + 1
+                if not readback_splits:
+                    sources = (bracket, quote, readback_code)
+                    events.append(_Separator("readback_swallows", offset, sources))
+            elif readback_splits:
+                events.append(_Separator("code_span_swallows", offset, (None, None, cell_code)))
+            else:
+                sources = (bracket, quote, readback_code)
+                both_hide.append(_SharedPipe(offset, cell_code, sources))
+        elif bordered and offset == last and not readback_splits:
+            sources = (bracket, quote, readback_code)
+            events.append(_Separator("border_swallowed", offset, sources))
+
+    if bordered:
+        cell_ranges.append((cell_start, last))
+    code_cells = [line[start:end].strip() for start, end in cell_ranges]
+    parts.append(line[part_start:])
+    readback_cells = [part.strip() for part in parts]
+    if readback_cells and not readback_cells[0]:
+        del readback_cells[0]
+    if readback_cells and not readback_cells[-1]:
+        readback_cells.pop()
+    openers = set()
+    _collect_openers((bracket, quote, readback_code), openers)
+    return _LedgerScan(
+        line, code_cells, parts, readback_cells, code_cells == readback_cells,
+        events, both_hide, depth, quote is not None, readback_code is not None,
+        cell_code is not None, tuple(sorted(openers)), cell_ranges, code_ends,
+    )
+
+
+def _disagreement_category(scan, expected, readback_hidden, code_hidden, border):
+    if readback_hidden and code_hidden:
+        return "both_directions"
+    if readback_hidden:
+        return "readback_to_border" if border else "paired_readback"
+    if code_hidden:
+        return "code_span_hides"
+    width = len(scan.code_span_cells)
+    if expected is not None and width < expected and scan.both_hide:
+        return "shared_code_span"
+    if border:
+        # Without a family width a closed inline span cannot identify an
+        # original caller boundary. An open span hiding an interior pipe can.
+        if expected is None and any(p.code_open not in scan.code_ends for p in scan.both_hide):
+            return "shared_code_span"
+        return "swallowed_border"
+    if expected is not None and width > expected:
+        return "extra_columns"
+    if not scan.consistent or (expected is not None and width < expected):
+        return "missing_columns"
+    return None
+
+
+def _cell_location(scan, position, column_names):
+    for index, (start, end) in enumerate(scan.cell_ranges, 1):
+        if start <= position < end:
+            break
+    else:
+        return None
+    cell = scan.code_span_cells[index - 1]
+    leading = len(scan.line[start:end]) - len(scan.line[start:end].lstrip())
+    offset = position - start - leading
+    char = scan.line[position]
+    # Treat each escaped control as a unit when clipping the visible context.
+    def visible(ch):
+        return ch if ch.isprintable() else ascii(ch)[1:-1]
+
+    left = [visible(ch) for ch in cell[max(0, offset - 12):offset]]
+    right = [visible(ch) for ch in cell[offset + 1:offset + 13]]
+    cut_left = offset > 12
+    cut_right = len(cell) - offset - 1 > 12
+    while True:
+        before = ("…" if cut_left else "") + "".join(left)
+        after = "".join(right) + ("…" if cut_right else "")
+        context = before + visible(char) + after
+        if len(context) <= 32:
+            break
+        if len(before) >= len(after):
+            left.pop(0)
+            cut_left = True
         else:
-            buf.append(ch)
-        i += 1
-    cells.append("".join(buf).strip())
-    return cells
+            right.pop()
+            cut_right = True
+    entry = {"index": index, "char": char, "codepoint": f"U+{ord(char):04X}",
+             "offset": offset, "context": context}
+    if column_names and index <= len(column_names):
+        entry["column"] = column_names[index - 1]
+    return entry
+
+
+def describe_row_disagreement(scan, *, column_names=None, expected_columns=None):
+    """Describe observable separator differences without re-parsing the row."""
+    c, j = len(scan.code_span_cells), len(scan.readback_cells)
+    readback_hidden = sum(e.kind == "readback_swallows" for e in scan.events)
+    code_hidden = sum(e.kind == "code_span_swallows" for e in scan.events)
+    border = any(e.kind == "border_swallowed" for e in scan.events)
+    category = _disagreement_category(scan, expected_columns, readback_hidden, code_hidden, border)
+    positions = set()
+    for event in scan.events:
+        if event.kind != "border_swallowed":
+            _collect_openers(event.sources, positions)
+    if border:
+        positions.add(scan.unclosed[0])
+    if category == "shared_code_span":
+        hidden_by_span = defaultdict(int)
+        for pipe in scan.both_hide:
+            hidden_by_span[pipe.code_open] += 1
+        for start, count in hidden_by_span.items():
+            if expected_columns is None:
+                implicated = start not in scan.code_ends
+            else:
+                # Only identify a particular span when the other hidden pipes
+                # cannot account for the observed shortage of columns.
+                implicated = len(scan.both_hide) - count < expected_columns - c
+            if implicated:
+                positions.add(start)
+                if start in scan.code_ends:
+                    positions.add(scan.code_ends[start])
+    locations = [_cell_location(scan, position, column_names) for position in sorted(positions)[:8]]
+    state_name = {"{": "brace", "[": "bracket", '"': "quote", "`": "backtick"}
+    different = [i for i, (a, b) in enumerate(zip(scan.code_span_cells, scan.readback_cells), 1) if a != b]
+    return {
+        "category": category,
+        "cause_key": "row_split_disagreement" if not scan.consistent else "separator_count_mismatch",
+        "expected_columns": expected_columns, "separator_count": c, "readback_count": j,
+        "shorter_view": "readback" if j < c else "code_span" if c < j else "equal",
+        "hidden_separators": readback_hidden, "code_span_hidden_separators": code_hidden,
+        "border_swallowed": border, "differing_cells": different[:8] if c == j else [],
+        "open_state": state_name[scan.line[scan.unclosed[0]]] if scan.unclosed else None,
+        "cells": [entry for entry in locations if entry is not None],
+    }
+
+
+def markdown_table_cells(line):
+    """Return the code-span reading of a ledger row."""
+    return scan_ledger_row(line).code_span_cells
 
 
 def count_evidence_rows(evidence_text):
@@ -370,61 +742,8 @@ def count_evidence_rows(evidence_text):
 
 
 def split_governance_table_row(line):
-    """Split a Markdown table row while preserving pipes inside JSON cells.
-
-    FIX-373: a ``"`` inside a code span is literal text and must NOT open
-    the JSON-string state — an unguarded quote flipped ``in_string`` on,
-    which in turn suppressed the code-span backtick toggle (backtick branch
-    requires ``not in_string``), pinned the state to end-of-line and folded
-    every remaining pipe (live: EVD-248 row folded 10 data cells -> 5).
-    """
-    parts = []
-    current = []
-    depth = 0
-    in_string = False
-    in_code_span = False
-    escape = False
-
-    for ch in line:
-        if ch == "`" and not in_string:
-            in_code_span = not in_code_span
-            current.append(ch)
-            continue
-
-        if in_string:
-            current.append(ch)
-            if escape:
-                escape = False
-            elif ch == "\\":
-                escape = True
-            elif ch == '"':
-                in_string = False
-            continue
-
-        if ch == '"' and not in_code_span:
-            in_string = True
-            current.append(ch)
-        elif ch in "{[":
-            depth += 1
-            current.append(ch)
-        elif ch in "}]":
-            if depth > 0:
-                depth -= 1
-            current.append(ch)
-        elif ch == "|" and depth == 0 and not in_code_span:
-            parts.append("".join(current))
-            current = []
-        else:
-            current.append(ch)
-
-    parts.append("".join(current))
-    return parts
+    return scan_ledger_row(line).readback_parts
 
 
 def governance_table_cells(line):
-    cells = [p.strip() for p in split_governance_table_row(line.strip())]
-    if cells and cells[0] == "":
-        cells = cells[1:]
-    if cells and cells[-1] == "":
-        cells = cells[:-1]
-    return cells
+    return scan_ledger_row(line).readback_cells

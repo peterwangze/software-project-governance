@@ -72,12 +72,20 @@ def cmd_gate_check(args):
     from loop_workflow import gate_review
     from resolve_entry import current_host_root
     if not getattr(args, "unit", None) or not getattr(args, "review", None):
-        print("gate-check requires --unit and --review from this unit and iteration", file=sys.stderr)
+        from cli_diagnostics import COMMAND_REMEDIES, refused_exc, render_text
+        render_text(
+            refused_exc(
+                ValueError(
+                    "gate-check requires --unit and --review from this unit and iteration"),
+                remedy=COMMAND_REMEDIES["gate-check"]),
+            program="gate-check")
         sys.exit(2)
     try:
         outcome = gate_review(current_host_root(), args.unit, args.gate_id.upper(), args.review)
     except (ValueError, OSError) as exc:
-        print(f"gate-check: {exc}", file=sys.stderr)
+        from cli_diagnostics import COMMAND_REMEDIES, refused_exc, render_text
+        render_text(refused_exc(exc, remedy=COMMAND_REMEDIES["gate-check"]),
+                    program="gate-check")
         sys.exit(2)
     print(json.dumps(outcome, ensure_ascii=False, indent=2))
     if outcome.get("decision") in ("escalate", "iterate") and getattr(args, "fail_on_blocked", False):
@@ -171,44 +179,22 @@ def cmd_check_sequential_ids(args, *, check_sequential_ids):
     except Exception:
         pass
     result = check_sequential_ids()
+    from ledger_identifiers import _sequential_report, sequential_baseline_proposal
+
+    if getattr(args, "print_baseline", False):
+        for detail in result["baseline_diagnostics"]:
+            print(detail, file=sys.stderr)
+        if result["proposal_read_error"]:
+            print(f"task_table_parse_error: {result['proposal_read_error']}", file=sys.stderr)
+            sys.exit(1)
+        print(json.dumps(sequential_baseline_proposal(result), indent=2, ensure_ascii=False))
+        return
+
     print()
     print("=== Sequential ID Check ===")
-    fail = False
-
-    def _report(prefix, ids, gaps):
-        nonlocal fail
-        if ids:
-            print(f"  {prefix}: {ids[0]:03d}-{ids[-1]:03d} ({len(ids)} entries)")
-        else:
-            print(f"  {prefix}: no entries found")
-        if gaps:
-            fail = True
-            print(f"    [FAIL] Gaps detected: missing {gaps}")
-        else:
-            print(f"    [PASS] No gaps.")
-
-    _report("DEC", result["dec_ids"], result["dec_gaps"])
-    _report("EVD", result["evd_ids"], result["evd_gaps"])
-    _report("RISK", result["risk_ids"], result["risk_gaps"])
-
-    orphans = (result.get("orphan_evidence_refs", []) +
-               result.get("orphan_decision_refs", []) +
-               result.get("orphan_risk_refs", []))
-    if orphans:
-        fail = True
-        print(f"\n  [FAIL] {len(orphans)} cross-reference(s) to non-existent task IDs: {orphans}")
-    else:
-        print(f"\n  [PASS] All cross-referenced task IDs exist in plan-tracker.")
-
-    missing_evd = result.get("completed_missing_evidence", [])
-    if missing_evd:
-        fail = True
-        print(f"  [FAIL] {len(missing_evd)} completed task(s) without evidence: {missing_evd}")
-    else:
-        print(f"  [PASS] All completed tasks have evidence.")
-
+    _, failed = _sequential_report(result, standalone=True)
     print()
-    if fail:
+    if failed:
         sys.exit(1)
 
 
@@ -221,9 +207,17 @@ def cmd_check_structural_validity(args, *, check_structural_validity):
     issues = check_structural_validity()
     print()
     print("=== Structural Validity Check ===")
-    if issues:
-        print(f"  [FAIL] {len(issues)} structural issue(s):")
-        for v in issues:
+    # Existing warnings and unknown kinds retain this command's nonzero exit.
+    advisory_types = {"decision_table_layout", "decision_unknown_row_shape"}
+    failures = []
+    for item in issues:
+        if item.get("type") in advisory_types and item.get("severity") == "INFO":
+            print(f"  [INFO] {item['file']}: {item['detail']}")
+        else:
+            failures.append(item)
+    if failures:
+        print(f"  [FAIL] {len(failures)} structural issue(s):")
+        for v in failures:
             ftype = v.get("type", "unknown")
             ffile = v.get("file", "?")
             detail = v.get("detail", "")

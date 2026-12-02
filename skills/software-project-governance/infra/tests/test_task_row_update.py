@@ -27,6 +27,7 @@ Run:
 """
 
 import contextlib
+import hashlib
 import importlib
 import io
 import json
@@ -144,6 +145,72 @@ class _WriterFixture(unittest.TestCase):
         )
 
 
+class AnchorPreviewTests(_WriterFixture):
+    def anchor(self, *args):
+        return self.run_cli("--file", str(self.target), "--task", "FEAT-051",
+                            "--anchor", "--basis", "reviewed original cell", *args)[:2]
+
+    def sample_row(self, core):
+        return "| P1 | FEAT-051 | Old  note | evidence | 0.1 | keep metadata |  " + core + "  |"
+
+    def snapshot(self):
+        return {p.relative_to(self.tmpdir): p.read_bytes() if p.is_file() else None
+                for p in self.tmpdir.rglob("*")}
+
+    def test_preview_confirm_replay_and_conflict(self):
+        core = "🚧 · review"
+        self.write_table(_table(self.sample_row(core), eol="\r\n"))
+        original = self.snapshot()
+        for args in ((), ("--anchor-for", "blocked"), ("--anchor-for", "committed")):
+            with self.subTest(args=args):
+                code, payload = self.anchor("--state", "dev", *args, "--dry-run")
+                self.assertNotEqual(0, code)
+                self.assertFalse(payload["would_execute"])
+                self.assertEqual(original, self.snapshot())
+        args = ("--state", "dev", "--anchor-for", "review")
+        code, dry = self.anchor(*args, "--dry-run")
+        self.assertEqual(0, code)
+        self.assertTrue(dry["would_execute"])
+        self.assertEqual(core, dry["preview"]["status_cell_before"])
+        self.assertEqual(original, self.snapshot())
+        op = dry["preview_result"]["operation_id"]
+        confirmed = (*args, "--operation-id", op, "--expected-revision", str(dry["observed_revision"]))
+        code, written = self.anchor(*confirmed)
+        self.assertEqual(0, code)
+        self.assertEqual("succeeded", written["result"]["execution"])
+        self.assertEqual(original[Path(self.target.name)].replace(
+            core.encode(), ("🔄 进行中 〔" + op + "〕").encode()), self.target.read_bytes())
+        receipt = json.loads(self.ledger.read_bytes())
+        self.assertEqual((core, "dev", "dev"), (receipt["status_cell_before"],
+                                               receipt["from_state"], receipt["to_state"]))
+        snapshot = self.snapshot()
+        code, replay = self.anchor(*confirmed, "--dry-run")
+        self.assertEqual(0, code)
+        self.assertFalse(replay["would_execute"])
+        self.assertEqual(written["result"]["new_revision"], replay["preview_result"]["new_revision"])
+        self.assertEqual(0, self.anchor(*confirmed)[0])
+        for changes in (("--state", "dev"), ("--state", "dev", "--anchor-for", "blocked")):
+            code, conflict = self.anchor(*changes, "--operation-id", op, "--dry-run")
+            self.assertEqual("operation_id_conflict", conflict["refusal"]["code"])
+        self.assertEqual(snapshot, self.snapshot())
+
+    def test_preview_both_original_classes_and_stale_revision(self):
+        for core, state in (("手写说明", ("--state", "dev")), ("committed 老备注", ())):
+            with self.subTest(core=core):
+                self.write_table(_table(self.sample_row(core)))
+                before = self.snapshot()
+                code, dry = self.anchor(*state, "--dry-run")
+                self.assertEqual(0, code)
+                self.assertEqual(core, dry["preview"]["status_cell_before"])
+                self.assertEqual(before, self.snapshot())
+                self.assertNotEqual(0, self.anchor(*state, "--anchor-for", "review", "--dry-run")[0])
+                self.target.write_bytes(b"\n" + self.target.read_bytes())
+                code, bad = self.anchor(*state, "--expected-revision", str(dry["observed_revision"]),
+                                        "--operation-id", dry["preview_result"]["operation_id"], "--dry-run")
+                self.assertEqual("revision_conflict", bad["refusal"]["code"])
+                self.assertFalse(self.ledger.exists())
+
+
 class BaselineTests(_WriterFixture):
     """Happy path + receipt/ledger/provenance contracts."""
 
@@ -210,10 +277,15 @@ class BaselineTests(_WriterFixture):
         self.assertEqual(tru.detect_row_state(flipped), "review")
 
     def test_wordform_vocabulary_matches_live_table(self):
-        """The ordered marker chain reads the live word-forms: the compound
-        '🔄 M-0 ✅' row is dev (not completed); '✅ 完成 …' is completed."""
+        """The one reader's rules on the live word-forms (REL-108 S23 v2):
+        a compound cell whose LEADING token is 🔄 is dev — the leading
+        token is the row's current state, the ✅ later in the narrative is
+        a milestone; '✅ 完成 …' is completed (leading ✅)."""
         self.assertEqual(tru.detect_row_state(_ROW_FEAT051_DEV), "dev")
         self.assertEqual(tru.detect_row_state(_ROW_FEAT049), "completed")
+        compound = ("| **P1** | FIX-001 | x | — | 0.86.0 | d | "
+                    "🔄 M-0 ✅ (2026-09-19)——双半面产出 |")
+        self.assertEqual(tru.detect_row_state(compound), "dev")
 
     def test_composition_root_assembly_and_r2_cleanliness(self):
         """The dotted path a composition root declares ('task_row_update.main',
@@ -372,11 +444,13 @@ class AnchorAndSchemaTests(_WriterFixture):
         self.assertFalse(self.ledger.exists())
 
     def test_synonym_form_refuses_ambiguous_splice(self):
-        """A residual second word-form (parenthetical echo) makes the
-        post-splice re-check ambiguous — the write refuses rather than
-        producing a row the next reader cannot parse."""
+        """A residual word-form that still decides the re-read makes the
+        post-splice check ambiguous — the write refuses rather than
+        producing a row the next reader cannot parse (v2: the target's
+        canonical form already sits in the narrative, so only the anchor is
+        added and the leading 🔄 keeps deciding dev)."""
         echo = _ROW_FEAT051_DEV.replace(
-            "🔄 M-0 ✅", "🔄 进行中（备用：进行中）")
+            "🔄 M-0 ✅", "🔄 M-0（review）")
         self.write_table(_table(echo))
         result = self.flip()
         self.assertEqual(result.code, "schema_violation")
@@ -385,7 +459,8 @@ class AnchorAndSchemaTests(_WriterFixture):
 
     def test_compound_dev_form_flips_via_anchored_span(self):
         """The live compound word-form ('🔄 M-0 ✅ …', no canonical '🔄 进行中'
-        on the row) flips by swapping exactly the matched span."""
+        on the row) flips by swapping the deciding token's span — the leading
+        🔄 (one character), leaving the milestone narrative intact."""
         self.write_table(_table(_ROW_FEAT051_DEV))
         result = self.flip()
         self.assertEqual(result.code, "ok", result.detail)
@@ -847,6 +922,153 @@ class CliSurfaceTests(_WriterFixture):
         payload = json.loads(raw_stream.getvalue().decode("utf-8"))
         self.assertTrue(payload["would_execute"])
         self.assertIn("review", payload["preview"]["row_after"])
+
+
+class InspectEnvelopeTests(_WriterFixture):
+    """S1a A.2: inspect failures carry the shared refusal envelope, exit 3.
+
+    The report keeps every pre-existing key and its exact ``error`` text;
+    the three failure branches add ``code``/``disposition``/``cause``/
+    ``remedy``/``details`` and never touch the success report.
+    """
+
+    REMEDY = ("按 `cause` 修正目标文件或任务编号后重试；`inspect` 只读，"
+              "可原样重跑")
+
+    def _inspect(self, task="FEAT-999"):
+        return self.run_cli(
+            "--task", task, "--inspect", "--file", str(self.target))
+
+    def _assert_envelope(self, payload, code, cause, cause_key=None):
+        self.assertEqual(payload["code"], code)
+        self.assertEqual(payload["disposition"], "validation")
+        self.assertEqual(payload["cause"], cause)
+        self.assertEqual(payload["remedy"], self.REMEDY)
+        expected = {} if cause_key is None else {"cause_key": cause_key}
+        self.assertEqual(payload["details"], expected)
+        self.assertEqual(payload["mode"], "inspect")
+        self.assertFalse(payload["found"])
+
+    def test_missing_target(self):
+        code, payload, _raw = self._inspect()
+        self.assertEqual(code, tru.ExitCode.VALIDATION)
+        expected = "target file not found: {0}".format(self.target)
+        self.assertEqual(payload["error"], expected)
+        self._assert_envelope(
+            payload, "schema_violation", expected,
+            cause_key="target_not_found")
+
+    def test_unreadable_target(self):
+        self.target.write_bytes(b"\xff\xfe\x00not utf-8")
+        code, payload, _raw = self._inspect()
+        self.assertEqual(code, tru.ExitCode.VALIDATION)
+        self.assertTrue(
+            payload["error"].startswith(
+                "target unreadable (UnicodeDecodeError): "),
+            payload["error"])
+        self._assert_envelope(
+            payload, "schema_violation", payload["error"],
+            cause_key="target_unreadable")
+
+    def test_missing_task_row(self):
+        text = self.write_table(_table(_ROW_FEAT049))
+        try:
+            tru.locate_task_row(text, "FEAT-999")
+        except ValueError as exc:
+            expected = str(exc)
+        code, payload, _raw = self._inspect()
+        self.assertEqual(code, tru.ExitCode.VALIDATION)
+        self.assertEqual(payload["error"], expected)
+        self._assert_envelope(
+            payload, "cross_record_violation", expected)
+
+    def test_success_report_is_exactly_unchanged(self):
+        text = self.write_table(_table(_ROW_FEAT051_DEV))
+        report = tru.inspect_target(target=self.target, task_id="FEAT-051")
+        row_line = tru.locate_task_row(text, "FEAT-051")[1]
+        self.assertEqual(report, {
+            "mode": "inspect",
+            "target_file": str(self.target),
+            "task_id": "FEAT-051",
+            "found": True,
+            "observed_revision": tru.revision_of(text),
+            "state": "dev",
+            "row_sha256": hashlib.sha256(
+                row_line.encode("utf-8")).hexdigest(),
+            "receipts_on_record": 0,
+        })
+
+
+class RefsRefusalEnvelopeTests(_WriterFixture):
+    """R4 §2.14 item 4: a ``--refs`` parse failure carries the envelope.
+
+    The hand-built ``mode: result`` refusal keeps its ``result`` face
+    byte-for-byte and gains the five envelope members at the top level
+    (the same layer as ``--inspect``'s failure report); exit 3 unchanged.
+    """
+
+    REMEDY = "按 `cause` 修正 `--refs` 的写法后重试"
+
+    def _bad_refs(self, value):
+        return self.run_cli("--task", "FIX-1", "--refs", value)
+
+    def test_malformed_refs_pair(self):
+        code, payload, _raw = self._bad_refs("not-a-kv-pair")
+        self.assertEqual(code, tru.ExitCode.VALIDATION)
+        detail = payload["result"]["detail"]
+        self.assertIn("expected 'kind=value'", detail)
+        self.assertEqual(set(payload["result"]),
+                         {"operation_id", "code", "detail"})
+        self.assertIsNone(payload["result"]["operation_id"])
+        self.assertEqual(payload["result"]["code"], "schema_violation")
+        self.assertEqual(payload["mode"], "result")
+        self.assertEqual(payload["error"], detail)
+        self.assertEqual(payload["code"], "schema_violation")
+        self.assertEqual(payload["disposition"], "validation")
+        self.assertEqual(payload["cause"], detail)
+        self.assertEqual(payload["remedy"], self.REMEDY)
+        self.assertEqual(payload["details"], {"cause_key": "refs_invalid"})
+
+    def test_unknown_refs_kind(self):
+        code, payload, _raw = self._bad_refs("bogus_kind=value")
+        self.assertEqual(code, tru.ExitCode.VALIDATION)
+        detail = payload["result"]["detail"]
+        self.assertIn("bogus_kind", detail)
+        self.assertEqual(payload["error"], detail)
+        self.assertEqual(payload["code"], "schema_violation")
+        self.assertEqual(payload["disposition"], "validation")
+        self.assertEqual(payload["cause"], detail)
+        self.assertEqual(payload["remedy"], self.REMEDY)
+        self.assertEqual(payload["details"], {"cause_key": "refs_invalid"})
+
+    def test_malformed_operation_id_same_shape(self):
+        """The census's other two hand-built ``mode: result`` refusals
+        (refresh-suffix and dry-run) share this shape and get the same
+        envelope, with the operation-id cause_key/remedy."""
+        self.write_table(_table(_ROW_FEAT051_DEV))
+        invocations = (
+            ["--task", "FEAT-051", "--reason", "r",
+             "--file", str(self.target), "--operation-id", "bad",
+             "--refresh-suffix"],
+            ["--task", "FEAT-051", "--from", "dev", "--to", "review",
+             "--reason", "r", "--file", str(self.target),
+             "--operation-id", "bad", "--dry-run"],
+        )
+        for argv in invocations:
+            with self.subTest(mode=argv[-1]):
+                code, payload, _raw = self.run_cli(*argv)
+                self.assertEqual(code, tru.ExitCode.VALIDATION)
+                detail = payload["result"]["detail"]
+                self.assertIn("malformed operation id refused", detail)
+                self.assertEqual(payload["error"], detail)
+                self.assertEqual(payload["code"], "schema_violation")
+                self.assertEqual(payload["disposition"], "validation")
+                self.assertEqual(payload["cause"], detail)
+                self.assertEqual(
+                    payload["remedy"],
+                    "按 `cause` 修正 `--operation-id` 的写法后重试")
+                self.assertEqual(payload["details"],
+                                 {"cause_key": "operation_id_invalid"})
 
 
 class EngineDispatchFaceTests(_WriterFixture):

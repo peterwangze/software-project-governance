@@ -4,7 +4,11 @@ from dataclasses import dataclass
 from collections.abc import Callable
 import hashlib
 
-from write_guard_records import _extract_ops_ledger_records
+from write_guard_records import (
+    TASK_ROW_DIGEST_MISMATCH,
+    TASK_ROW_RECEIPT_MISSING,
+    _extract_ops_ledger_records,
+)
 
 
 # ── FEAT-057: row-family reconciliation (受管行族对账) ──────────────────────
@@ -78,10 +82,19 @@ from write_guard_records import _extract_ops_ledger_records
 #     fails the test rather than silently diverging);
 #   - REVIEW rows → ``checks.review_domain.REVIEW_MACHINE_ROW_MARKER``
 #     (Check 30c V7 authority, imported above);
-#   - plan-tracker task rows → ``task_row_update.STATUS_CELL_OP_SUFFIX_PATTERN``
-#     applied to the LAST cell (the writer's own "status column = last cell"
-#     schema and its end-anchored provenance anchor — deferred import, same
-#     pattern as the ``change_triage._TASK_ID_RE`` consumption above);
+#   - plan-tracker task rows → the writer's end-anchored status-cell anchor
+#     (``task_row_update.STATUS_CELL_OP_SUFFIX_PATTERN`` applied to the LAST
+#     cell — the writer's own "status column = last cell" schema) PLUS the
+#     per-surface receipt join (FIX-581):
+#     ``write_guard_records._task_row_receipt_cause`` pairs the anchor's
+#     operation id with a ``plan-tracker.md.ops.jsonl`` receipt and compares
+#     the row's full-length write-after sha256 (the writer's
+#     ``row_sha256``) against the receipt's ``row_after_sha256``. Two causes
+#     split the disclosure — 收据缺失 (``receipt_missing``) and 写后摘要不等
+#     (``digest_mismatch``); a receipt without a digest-shaped write-after
+#     value passes (the deliberate compatibility boundary). Both halves are
+#     consumed through the ONE ``_row_credentialed`` entry point, so the
+#     WARN judge and the consumption-eligibility index judge the SAME facts;
 #   - ``*.ops.jsonl`` lines → the receipt schema anchor ``operation_id``
 #     (task_row_update ledger receipt shape).
 #
@@ -94,6 +107,58 @@ from write_guard_records import _extract_ops_ledger_records
 #     never judged);
 #   - ``governance-store-ops.json`` (the JSON-document ledger) is not
 #     line-diffable — its structural face is BT-4 adjacent, a later slice.
+
+# FIX-581 receipt-join guidance (wrapped by the existing WARN/BLOCK shells
+# unchanged — only the guidance clause differs):
+#   - the fixed substrings 「写后摘要不等」/「收据缺失」 are the contract,
+#     tests assert on them; an anchored row must never see 「状态列须携」
+#     (that sentence would be false for it), and no version number appears
+#     here (static-pin discipline).
+_TASK_ROW_DIGEST_MISMATCH_GUIDANCE = (
+    "unattributed row change — 写后摘要不等：带机器锚的任务行与锚对应的"
+    "收据记下的写后摘要不等（锚 〔{operation_id}〕；这一行在写入器最后"
+    "一次写它之后被改过，状态格以外的格不归锚盖住）；补救 = 经写入器重做"
+    "（task-row-update 改状态或刷新，落下盖住当前内容的新收据后复跑，违规"
+    "自动消费）或补记来由（证据行或决定记录；守卫的违规记录保持 open，"
+    "直到该行下一次经写入器写入）"
+)
+
+_TASK_ROW_RECEIPT_MISSING_GUIDANCE = (
+    "unattributed row change — 收据缺失：状态格的机器锚 "
+    "〔{operation_id}〕 在收据台账 .governance/plan-tracker.md.ops.jsonl"
+    " 里找不到对应收据的锚，或写入器换文件之后、追加收据之前中断"
+    "——（写入器称 effect_present_without_receipt）。台账里一条写入器收据"
+    "都没有时，先看台账在不在、读不读得出：缺失或读不出就先恢复台账再复"
+    "跑，不要撤锚；台账本来就没有（锚是手补的）才走下面的补救。补救 = 经"
+    "写入器重做（下一次改状态会换上新锚并落新收据，复跑后违规自动消费；"
+    "无锚的 committed 行用 --anchor 补锚并落收据）或撤掉手补的锚并补记来"
+    "由（证据行或决定记录）"
+)
+
+
+def _row_credentialed(record, *, surface, has_receipt, receipt_cause):
+    """THE credential verdict shared by the WARN judge and the consumption
+    index (FIX-581): ``(credentialed, cause or None, operation_id or None)``.
+
+    ``receipt_cause`` is the per-surface receipt-join judge the engine builds
+    for the surface it is reading (``None`` = this surface has no receipt
+    join, so the legacy credential source decides). When the cause judge
+    recognises the surface, an end-anchored task row is credentialed only
+    when its anchor has a receipt AND the row's write-after digest matches;
+    a detected cause is returned so the disclosure can name it. A row the
+    cause judge does not recognise (no end anchor) falls through to the
+    legacy credential source unchanged — its wording and verdict stay
+    byte-identical.
+    """
+    if receipt_cause is not None:
+        cause, operation_id = receipt_cause(record)
+        if cause is not None:
+            return False, cause, operation_id
+        if operation_id is not None:
+            return True, None, operation_id
+    if has_receipt(surface, record["key"], record["text"]):
+        return True, None, None
+    return False, None, None
 
 
 def _stamp_deferred_observation(observation):
@@ -158,6 +223,7 @@ def _build_violation_detection(surface, surface_kind, rel, record,
 def _judge_row_delta(
     surface, rel, records, baseline_rows, issues, surface_kind="text", detections_out=None,
     family_postures=None, honored_families=frozenset(), deferred_out=None, observation=None, *, has_receipt,
+    receipt_cause,
 ):
     """Multiset-diff current records against the baseline digests and emit
     one disclosure per uncredentialed added/changed row instance.
@@ -246,7 +312,10 @@ def _judge_row_delta(
                         hit_word=_hit["word"],
                         negative_context_hit=_hit["negative_context_hit"],
                     ))
-        if has_receipt(surface, record["key"], record["text"]):
+        credentialed, cause, operation_id = _row_credentialed(
+            record, surface=surface, has_receipt=has_receipt,
+            receipt_cause=receipt_cause)
+        if credentialed:
             continue
         family = write_guard_state.canonical_family(surface, record["key"])
         block_issue = (
@@ -260,7 +329,13 @@ def _judge_row_delta(
             detections_out.append(_build_violation_detection(
                 surface, surface_kind, rel, record,
                 before_hash=(pool[0] if pool else None)))
-        if surface_kind == "ops":
+        if cause == TASK_ROW_DIGEST_MISMATCH:
+            guidance = _TASK_ROW_DIGEST_MISMATCH_GUIDANCE.format(
+                operation_id=operation_id)
+        elif cause == TASK_ROW_RECEIPT_MISSING:
+            guidance = _TASK_ROW_RECEIPT_MISSING_GUIDANCE.format(
+                operation_id=operation_id)
+        elif surface_kind == "ops":
             guidance = ("unattributed row change — ops 台账行须由写入器追加"
                         "（receipt 行携 operation_id 凭证）")
         elif surface == "plan-tracker.md":
@@ -299,28 +374,40 @@ def _judge_row_delta(
             })
 
 
-def _credential_index(surface, records, surface_kind='text', *, has_receipt):
+def _credential_index(surface, records, surface_kind='text', *, has_receipt,
+                      receipt_cause):
     """FEAT-060 consumption-eligibility index for one surface:
     ``{object_id: [{"digest", "credentialed"}, …]}`` — the credential
-    verdict reuses the SAME authority the WARN judge consumes
-    (:func:`has_receipt`; no second credential source)."""
+    verdict comes from the SAME entry point the WARN judge consumes
+    (:func:`_row_credentialed`; no second credential source)."""
     index = {}
     for record in records:
+        credentialed, _cause, _operation_id = _row_credentialed(
+            record, surface=surface, has_receipt=has_receipt,
+            receipt_cause=receipt_cause)
         index.setdefault(record["key"], []).append({
             "digest": record["digest"],
-            "credentialed": has_receipt(
-                surface, record["key"], record["text"]),
+            "credentialed": credentialed,
         })
     return index
 
 
 @dataclass(frozen=True)
 class RowInspection:
-    """Readers and judgments which depend on the active task and writer contracts."""
+    """Readers and judgments which depend on the active task and writer contracts.
+
+    ``receipt_cause`` (FIX-581) is the per-surface receipt-join judge
+    factory: ``(surface, content, governance_dir) -> judge or None``. It is
+    REQUIRED (no default) so a caller that forgets it raises ``TypeError``
+    instead of silently falling back to the anchor-only judge — the
+    citation for mandatory-injection is the original blind spot this slice
+    closes.
+    """
 
     records: Callable
     credential_index: Callable
     judge_delta: Callable
+    receipt_cause: Callable
 
 
 def _reconcile_row_families(governance_dir, persist_state=False, detections_out=None,
@@ -422,10 +509,17 @@ def _reconcile_row_families(governance_dir, persist_state=False, detections_out=
                 records_index_out[surface] = {"kind": "unreadable"}
             continue
         records = inspect.records(surface, content)
+        # FIX-581: build the per-surface receipt-join judge ONCE per surface
+        # from the same content the rows were read from; the WARN judge and
+        # the consumption index then share it (None for surfaces without a
+        # receipt join — the wrappers' documented default semantics).
+        surface_receipt_cause = inspect.receipt_cause(
+            surface, content, governance_dir)
         if records_index_out is not None:
             records_index_out[surface] = {
                 "kind": "text",
-                "by_key": inspect.credential_index(surface, records),
+                "by_key": inspect.credential_index(
+                    surface, records, receipt_cause=surface_receipt_cause),
             }
         current_sha = _sha256_of(content)
         baseline = baseline_files.get(surface)
@@ -449,7 +543,8 @@ def _reconcile_row_families(governance_dir, persist_state=False, detections_out=
                          detections_out=detections_out,
                          family_postures=family_postures,
                          honored_families=honored_families,
-                         deferred_out=deferred_out, observation=observation)
+                         deferred_out=deferred_out, observation=observation,
+                         receipt_cause=surface_receipt_cause)
 
     # ops 台账 surfaces (*.ops.jsonl — line-oriented receipt ledgers).
     for path in sorted(governance_dir.glob("*.ops.jsonl")):

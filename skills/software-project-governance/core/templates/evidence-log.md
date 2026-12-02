@@ -13,13 +13,14 @@
 - 已完成事项必须至少有一条证据。
 - Gate 结论必须可追溯到证据。
 - 产品代码交付证据必须包含 `事实依据:`、`目标对齐:`、`用户影响:`。
-- 有正式审查时，在既有 `evidence-append` 命令上追加 `--review-record <REVIEW-ID>`。每轮传一次 ID。提交前以当前暂存树核对各轮覆盖和内容。事实依据只需记录用户影响的依据及实际执行的命令，例如：
+- `用户影响：` 包含 `获得=`、`感知=`、`体验变化=`、`迁移指南=`。获得值为 `plugin update`、`governance-init`、`governance-update`、`手动`、`自动生效（下次会话）`、`自动生效`、`不需要`。示例为“用户影响：获得=plugin update，感知=帮助文字，体验变化=否，迁移指南=不需要。”
+- 有正式审查时，在既有 `evidence-append` 命令上逐项传入正式回执 ID，例如 `--review-record REVIEW-FIX-301-R0 --review-record REVIEW-FIX-301-R1`。每个选项接一个 ID。提交前以当前暂存树核对各轮覆盖和内容。事实依据只需记录用户影响的依据及实际执行的命令，例如：
 
 ```json
 {"commands":[{"cmd":"python -m unittest tests.test_delivery","exit_code":0,"summary":"Two delivery regressions passed."}]}
 ```
 
-将 JSON 置于 `--basis` 的 `结构化事实:` 标记后。写入器从正式签核和 Git 补出 `files_changed`、`diff_summary`、`review` 和 `git`。在 `--artifacts` 中指向测试回执或相关交付物。
+将这一个 JSON 对象放在 `--basis` 或 `--description` 的 `结构化事实:` 标记后。写入器从正式签核和 Git 补出 `files_changed`、`diff_summary`、`review` 和 `git`。在 `--artifacts` 中指向测试回执或相关交付物。
 
 - 提交后的复核可加 `--review-commit <实际完整 SHA>`；跨提交比较可指定 `--review-base <基线>`。例如先执行 `gh run view <run-id> --json headSha,conclusion,url`，确认 `headSha` 等于目标提交，再将真实结果和 URL 加入该笔 `commands` 与 `--refs`。本地测试结果和提交前的树只证明各自实际检查的范围。
 - 既有显式 JSON 仍接受 `commands`、`files_changed`、`diff_summary` 与 `review`。无适用审查时使用 `"review":{"applicability":"NOT_REQUIRED","reason":"具体原因"}`；历史 `conclusion: NOT_REQUIRED` 记录仍然可读。

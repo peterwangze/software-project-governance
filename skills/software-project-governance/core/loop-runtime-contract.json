@@ -154,6 +154,14 @@
       "type": "array",
       "note": "strings; valid flow_unit_ids"
     },
+    "declared_dependencies": {
+      "type": "array",
+      "note": "Optional with dependency_bindings on native units. Unique references in declaration order."
+    },
+    "dependency_bindings": {
+      "type": "array",
+      "note": "One frozen {reference, kind, unit_ids} per declared dependency. A unit binds itself; a task binds its registered members at intake. Members must still belong to that reference. Flattening these nonempty lists plus previous_unit_id, in first-seen order, must yield dependencies."
+    },
     "blockers": {
       "type": "array",
       "note": "strings; active blockers"

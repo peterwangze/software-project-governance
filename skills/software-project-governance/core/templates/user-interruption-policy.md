@@ -8,7 +8,7 @@ interruption_policy:
   critical_triggers:
     - "Ask the user when product intent is unclear."
     - "Ask the user when acceptance standard or done criteria are unclear."
-    - "Ask the user before irreversible, release, risk acceptance, external dependency, or mode change decisions."
+    - "Ask the user before irreversible, release, risk acceptance, new external dependency with cost, license, or long-term operations burden, incompatible data format or external interface change, or mode change decisions."
   auto_execute:
     - "Run routine execution, local validation, focused code edits, and governance record updates when scope is known and reversible."
     - "Commit and push normal single-task changes when validation, evidence, and review gates are satisfied."
@@ -18,7 +18,7 @@ interruption_policy:
     reversibility: "Why the choice can be changed without product damage."
     validation: "Command or demo that will verify the assumption."
     rollback: "How to revert if the assumption is wrong."
-  interruption_budget: "At most one user interruption per work unit unless a new critical trigger appears."
+  interruption_budget: "At most one user interruption per work unit unless a new critical trigger appears; re-asking unanswered questions when the user returns does not count."
 ```
 
 ## Classification Examples
@@ -27,7 +27,7 @@ interruption_policy:
 - acceptance standard unclear -> `ask_user`
 - irreversible destructive action -> `ask_user`
 - release go/no-go -> `ask_user`
-- new external dependency -> `ask_user`
+- new external dependency with cost, license, or long-term operations burden -> `ask_user`
 - routine scoped edit -> `auto_execute`
 - local validation command -> `auto_execute`
 - governance record update -> `auto_execute`

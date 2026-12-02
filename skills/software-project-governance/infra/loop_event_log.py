@@ -26,7 +26,7 @@ line, UTF-8, newline-terminated). The log is the replayable audit trail;
   - **Envelope validation** (:func:`validate_event`): the §5.1 required-fields
     check + the closed ``event_type`` enum (14 types).
   - **Monotonicity check** (:func:`check_cas_monotonicity`): for one unit's
-    events sorted by timestamp, ``cas_version`` must be strictly monotonic +1
+    versioned commits sorted by timestamp, ``cas_version`` must be strictly monotonic +1
     (``from_version == previous cas_version``). Gaps/regressions = errors
     (§3.6).
   - **Phase-legality replay** (:func:`check_phase_legality`): replay the
@@ -424,24 +424,39 @@ def read_events(*, log_path=None, unit_id=None):
         file is missing/empty or contains no parseable lines. Never raises.
     """
     path = _resolve_path(log_path)
-    if not path.is_file():
-        return []
-    events = []
     try:
-        text = path.read_text(encoding="utf-8")
+        return _read_event_file(path, unit_id=unit_id)
     except (OSError, UnicodeDecodeError):
         return []
-    for line in text.splitlines():
+
+
+def _read_event_file(path, *, unit_id=None, errors=None):
+    if not path.is_file():
+        return []
+    # The public reader retains its tolerant text-splitting contract. Strict
+    # readers identify physical JSONL lines, including undecodable bytes.
+    lines = (path.read_text(encoding="utf-8").splitlines() if errors is None
+             else path.read_bytes().split(b"\n"))
+    events = []
+    for lineno, line in enumerate(lines, 1):
+        if isinstance(line, bytes):
+            try:
+                line = line.decode("utf-8")
+            except UnicodeDecodeError as exc:
+                errors.append(f"cannot read event log {path}: line {lineno}: {exc}")
+                continue
         line = line.strip()
         if not line:
             continue
         try:
             ev = json.loads(line)
-        except json.JSONDecodeError:
-            # Skip malformed lines (fail-safe read; the consistency check
-            # will flag the resulting gap).
+        except json.JSONDecodeError as exc:
+            if errors is not None:
+                errors.append(f"{path}: line {lineno}: invalid JSON: {exc.msg}")
             continue
         if not isinstance(ev, dict):
+            if errors is not None:
+                errors.append(f"{path}: line {lineno}: event must be an object")
             continue
         if unit_id is not None and ev.get("unit_id") != unit_id:
             continue
@@ -507,213 +522,388 @@ def validate_event(event):
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-def _events_in_order(events):
-    """Return ``events`` sorted by (timestamp, cas_version) for stable replay.
-
-    The log is append-only so on-disk order is the wall-clock order. But
-    concurrent appends from two processes can land in an order that does not
-    strictly match timestamp order (clock skew) — sorting by timestamp first,
-    then cas_version as a tiebreaker, gives a deterministic replay order. When
-    timestamps are identical (same second), cas_version breaks the tie so a
-    unit's events replay in version order.
-    """
-    def key(ev):
-        ts = ev.get("timestamp") or ""
+def _events_in_order(indexed_events):
+    """Preserve timestamp and CAS tie-breaking for legacy public replay."""
+    def key(row):
+        _, ev = row
+        ts = ev.get("timestamp")
+        ts = ts if isinstance(ts, str) else ""
         cv = ev.get("cas_version")
         cv = cv if isinstance(cv, int) and not isinstance(cv, bool) else -1
         return (ts, cv)
-    return sorted(events, key=key)
+    return sorted(indexed_events, key=key)
+
+
+_ADMISSION_EVENTS = frozenset(("wip_admit", "wip_deny", "dependency_block"))
+_GATE_OUTCOMES = frozenset(("loop_exit", "back_edge", "fuse_trip", "unit_blocked"))
+_RECOVERY_EVENTS = frozenset(("phase_recovery", "recovery_conflict"))
+# The original recovery hook accepts unit/version observations, optionally
+# describing a phase transition. Only this projection may omit its predecessor.
+_REDUCED_RECOVERY_FIELDS = frozenset(("unit_id", "cas_version", "event_type", "from_phase", "to_phase"))
+
+
+def _event_label(index, event):
+    return "event #{} ({} {})".format(index, event.get("event_type", "phase"), event.get("event_id", ""))
+
+
+def _admission_issues(event):
+    issues = validate_event(event)
+    for key in ("unit_id", "event_id", "timestamp", "actor"):
+        if not isinstance(event.get(key), str) or not event[key].strip():
+            issues.append(f"admission event requires a nonempty {key}")
+    payload = event.get("payload")
+    for key in ("cas_version", "from_version", "from_phase", "to_phase"):
+        if event.get(key) is not None or (isinstance(payload, dict) and payload.get(key) is not None):
+            issues.append(f"admission {key} must be empty")
+    return issues
+
+
+def _valid_commit_predecessor(version, source):
+    if version == 0:
+        return source is None or (type(source) is int and source == 0)
+    return type(source) is int and source == version - 1
+
+
+def recovery_log_versions(events, issues):
+    """Read the highest committed CAS and the versions observed by prior recovery."""
+    highest, recovered, conflicts = None, set(), set()
+    for index, event in enumerate(events, 1):
+        kind, version = event.get("event_type"), event.get("cas_version")
+        label = _event_label(index, event)
+        if kind is not None and not isinstance(kind, str):
+            issues.append(f"{label}: invalid event_type")
+            continue
+        if kind in _ADMISSION_EVENTS:
+            issues.extend(f"{label}: {msg}" for msg in _admission_issues(event))
+            continue
+        if type(version) is not int or version < 0:
+            issues.append(f"{label}: invalid cas_version {version!r}")
+            continue
+        if kind in _RECOVERY_EVENTS:
+            data = event.get("payload")
+            if not isinstance(data, dict):
+                issues.append(f"{label}: invalid recovery observation")
+            elif kind == "phase_recovery":
+                observed = data.get("recovered_version")
+                if type(observed) is int and observed == version:
+                    recovered.add(version)
+                else:
+                    issues.append(f"{label}: inconsistent recovery observation")
+            elif type(data.get("on_disk_version")) is int and data["on_disk_version"] == version:
+                ahead = data.get("last_logged_version")
+                if type(ahead) is int:
+                    conflicts.add((version, ahead))
+            else:
+                issues.append(f"{label}: inconsistent recovery observation")
+            continue
+        if (kind not in (None, "phase_enter", "phase_transition", "gate_result", "unit_withdrawn")
+                and kind not in _GATE_OUTCOMES):
+            issues.append(f"{label}: not a PARO commit")
+            continue
+        source = event.get("from_version")
+        reduced_phase = (kind in (None, "phase_enter", "phase_transition")
+                         and event.keys() <= _REDUCED_RECOVERY_FIELDS)
+        if not reduced_phase and not _valid_commit_predecessor(version, source):
+            issues.append(f"{label}: unit {event.get('unit_id')!r}: invalid from_version "
+                          f"{source!r} for cas_version {version}")
+            continue
+        highest = version if highest is None else max(version, highest)
+    return highest, recovered, conflicts
+
+
+def _replay_groups(events, errors, unit_id, *, complete):
+    """Keep physical events available for audit, grouping only views of the same CAS write."""
+    from itertools import groupby
+
+    commits = []
+    for index, ev in enumerate(events, 1):
+        kind = ev.get("event_type")
+        label = _event_label(index, ev)
+        if "event_type" in ev and (not isinstance(kind, str) or not kind):
+            errors.append(f"{label}: event_type must be a nonempty string")
+            continue
+        if "unit_id" in ev and ev.get("unit_id") != unit_id:
+            errors.append(f"{label}: unit_id differs from {unit_id!r}")
+        if kind in _ADMISSION_EVENTS:
+            errors.extend(f"{label}: {msg}" for msg in _admission_issues(ev))
+        elif kind not in _RECOVERY_EVENTS:
+            commits.append((index, ev))
+    # Every native writer commits state before appending its journal entry.
+    # Stable CAS order preserves the physical order of a gate's paired views.
+    if any("event_id" in ev or ev.get("event_type") == "gate_result" for _, ev in commits):
+        commits.sort(key=lambda row: row[1]["cas_version"] if type(row[1].get("cas_version")) is int else -1)
+    elif not complete:
+        commits = _events_in_order(commits)
+    for _, items in groupby(commits, key=lambda row: row[1].get("cas_version")):
+        group = list(items)
+        if len(group) > 1:
+            first = group[0][1]
+            second = group[1][1]
+            label = _event_label(*group[1])
+            if (len(group) != 2 or first.get("event_type") != "gate_result"
+                    or second.get("event_type") not in _GATE_OUTCOMES):
+                errors.append(f"{label}: repeated cas_version outside one gate commit")
+                yield group[:1]
+                continue
+            for key in ("unit_id", "gate_id", "tier", "cas_version", "from_version", "evidence_ref"):
+                if first.get(key) != second.get(key) or type(first.get(key)) is not type(second.get(key)):
+                    errors.append(f"{label}: gate commit has conflicting {key}")
+        yield group
+
+
+def _version_errors(event, previous, *, complete):
+    cv, fv = event.get("cas_version"), event.get("from_version")
+    errors = []
+    if type(cv) is not int or cv < 0:
+        return ["cas_version must be a non-negative integer (got {!r})".format(cv)]
+    if previous is None:
+        if complete and cv != 0:
+            errors.append(f"first event cas_version must be 0 (activation), got {cv}")
+        if not _valid_commit_predecessor(cv, fv):
+            if cv == 0:
+                errors.append("activation from_version must be empty or zero")
+            elif event.get("event_type") in EVENT_TYPES:
+                errors.append("from_version must precede the committed cas_version")
+    else:
+        # Compact, pre-envelope runtime histories carried only their destination version.
+        if "from_version" in event or not complete or "event_type" in event:
+            if type(fv) is not int or fv != previous:
+                errors.append(f"from_version ({fv}) != previous cas_version ({previous})")
+        if cv != previous + 1:
+            errors.append(f"cas_version ({cv}) is not previous+1 ({previous}+1) — not monotonic")
+    return errors
+
+
+def _forward_gate_options(registry, tier, gate_id, unit):
+    paths = [registry["iteration_paths"].get(tier, [])]
+    if tier == "middle":
+        choices = registry["middle_delivery_paths"]
+        if unit:
+            release = unit.get("release_version") or unit.get("entry_gate") == "G8"
+            paths = [choices["release" if release else "delivery"]]
+        else:
+            paths = choices.values()
+    return {(tier, following) for path in paths for current, following in zip(path, path[1:])
+            if current == gate_id}
+
+
+def _gate_destination(receipt, outcome, previous_phase, frames, *, unit, plugin_home):
+    """Recover the phase move from the gate writer's result and companion record."""
+    import loop_engine
+    import loop_gate_processor as gate
+    import loop_paro_engine as paro
+
+    gate_id = receipt.get("gate_id")
+    data = receipt.get("payload")
+    if not isinstance(data, dict) or not isinstance(data.get("result"), str) or not data["result"].strip():
+        return None, "gate result evidence is missing"
+    status = gate._map_result(data["result"])
+    if status != data.get("mapped_status"):
+        return None, "gate result contradicts mapped_status"
+    registry, problems = loop_engine.load_loop_registry(plugin_home)
+    if problems:
+        return None, "; ".join(problems)
+    rule = loop_engine._entry_by_id(registry.get("loop_gate_semantics"), "gate_id", gate_id)
+    tier = receipt.get("tier")
+    if (not rule or not isinstance(tier, str)
+            or gate_id not in registry["iteration_paths"].get(tier, [])
+            and gate_id not in registry["optional_entry_gates"].get(tier, [])):
+        return None, "gate or tier is inconsistent with registered gate semantics"
+    on_fail = rule.get("on_fail")
+    next_gate, next_tier = data.get("next_gate"), data.get("next_tier")
+    continuation = "next_gate" in data or "next_tier" in data
+    kind = outcome.get("event_type") if outcome else None
+    details = outcome.get("payload") if outcome else {}
+    if not isinstance(details, dict):
+        return None, "gate outcome payload must be an object"
+    if previous_phase != paro.REFLECT and not (
+        kind == "unit_blocked" and status in ("failed", "blocked")
+        and previous_phase in (paro.PLAN, paro.ACT, paro.OBSERVE)
+    ):
+        return None, "illegal phase transition: gate requires reflect"
+    if status == "passed":
+        options = {frames[-1]} if frames else _forward_gate_options(registry, tier, gate_id, unit)
+        if continuation:
+            if kind is not None or not isinstance(next_gate, str) or not isinstance(next_tier, str):
+                return None, "invalid passed gate continuation"
+            if (next_tier, next_gate) not in options:
+                return None, "gate continuation is not the registered next gate or return frame"
+            if frames:
+                frames.pop()
+            target = paro.PLAN
+        elif kind == "loop_exit":
+            if options:
+                return None, "gate exit has an outstanding continuation"
+            target = paro.EXIT
+        else:
+            return None, "passed gate requires exit or continuation evidence"
+    elif kind == "unit_blocked" and not continuation and (status == "blocked" or on_fail == "escalate-directly"):
+        target = "blocked"
+    elif status == "failed" and kind in ("back_edge", "fuse_trip") and on_fail != "escalate-directly":
+        if kind == "fuse_trip":
+            target = paro.ESCALATE
+            facts = details
+        else:
+            target = paro.PLAN
+            if details.get("from_phase") != previous_phase or details.get("to_phase") != target:
+                return None, "gate back_edge payload has missing or contradictory phase evidence"
+            count = details.get("new_loop_count")
+            if type(count) is not int or count < 1:
+                return None, "back_edge requires a positive new_loop_count"
+            loop_state = gate._loop_state_of(unit) if unit else {}
+            limit = gate._fuse_max_rounds(unit) if unit and loop_state.get("active_loop_tier") == tier else None
+            if limit is None:
+                limit = registry["loop_fuses"].get(rule.get("fuse_ref"), {}).get("max_rounds")
+            facts = {"loop_count": count - 1, "max_rounds": limit}
+        legal, reason = paro.validate_transition(previous_phase, target, dict(facts, gate_result=data["result"]))
+        if not legal:
+            return None, f"illegal phase transition: {reason}"
+        route = registry["rework_targets"].get(gate_id) if kind == "back_edge" else None
+        if (next_tier, next_gate) != (tuple(route) if route else (None, None)) or continuation != bool(route):
+            return None, "gate rework continuation does not match its registered target"
+        if route:
+            frames.append((tier, gate_id))
+    else:
+        return None, "gate result and outcome are inconsistent or missing"
+    # The gate writer records back-edge phases inside payload; other outcomes
+    # may have only the result and companion kind. Cross-check every recorded phase.
+    for row in (receipt, outcome):
+        if not row:
+            continue
+        payload = row["payload"]
+        for field, expected in (("from_phase", previous_phase), ("to_phase", target)):
+            for observed in (row.get(field), payload.get(field)):
+                if observed is not None and observed != expected:
+                    return None, f"gate {field} {observed!r} contradicts {expected!r}"
+    return target, None
+
+
+def _phase_destination(group, previous, frames, *, unit, plugin_home, complete):
+    import loop_paro_engine as paro
+
+    event = group[0][1]
+    kind = event.get("event_type")
+    if kind == "gate_result":
+        pending_frames = frames.copy()
+        target, issue = _gate_destination(event, group[1][1] if len(group) == 2 else None, previous,
+                                          pending_frames, unit=unit, plugin_home=plugin_home)
+        if issue is None:
+            frames[:] = pending_frames
+        return target, issue
+    if kind not in (None, "phase_enter", "phase_transition", "back_edge", "loop_exit", "fuse_trip", "unit_withdrawn"):
+        if complete:
+            return None, f"no phase transition is established for {kind!r}"
+        return previous, None
+    payload = event.get("payload") if isinstance(event.get("payload"), dict) else {}
+    source = event.get("from_phase")
+    target = event.get("to_phase")
+    if kind == "phase_transition" and source is None:
+        return None, "illegal phase transition: phase_transition has no from_phase"
+    if kind == "phase_enter" and previous in ("blocked", paro.ESCALATE):
+        # loop resume stores the resolution's evidence pointer in the phase_enter.
+        if not event.get("evidence_ref") or payload.get("evidence") != event["evidence_ref"]:
+            return None, "phase_enter after a blocked gate requires resolution evidence"
+        previous = None
+    elif kind == "phase_enter" and previous == paro.EXIT:
+        if event.get("actor") != "contract-recheck" or not event.get("evidence_ref"):
+            return None, "phase_enter after a completed gate requires contract recheck evidence"
+        previous = None
+    if source is not None and not (previous is None and not complete):
+        normalized = paro._normalize_from_phase(source)
+        if normalized != previous:
+            return None, f"illegal phase transition: from_phase {source!r} differs from cursor {previous!r}"
+    facts = dict(payload)
+    for key in ("gate_result", "loop_count", "max_rounds"):
+        if event.get(key) is not None:
+            facts[key] = event[key]
+    if kind in ("loop_exit", "fuse_trip", "back_edge") and facts.get("gate_result") is None:
+        return None, f"insufficient gate verdict evidence for unpaired {kind}"
+    source = source if source is not None else previous
+    if not isinstance(target, str) or (source is not None and not isinstance(source, str)):
+        return None, "illegal phase transition: expected a source phase and a target phase name"
+    legal, reason = paro.validate_transition(source, target, facts)
+    if not legal:
+        return None, f"illegal phase transition {source!r}→{target!r}: {reason}"
+    expected = {"phase_enter": "phase_enter", "back_edge": "back_edge+gate_result",
+                "loop_exit": "gate_result+loop_exit", "fuse_trip": "fuse_trip+gate_result",
+                "unit_withdrawn": "unit_withdrawn"}
+    if kind in expected and reason != expected[kind]:
+        return None, f"{kind} is inconsistent with phase transition {source!r}→{target!r}"
+    if kind == "phase_transition" and reason not in ("phase_transition", "phase_transition+gate_result"):
+        return None, f"phase_transition is inconsistent with {reason}"
+    return target, None
+
+
+def _replay_unit_events(events, *, versions, phases, complete=False, unit=None, plugin_home=None):
+    if not isinstance(events, (list, tuple)):
+        return ["events_for_unit must be a list"]
+    events = [event for event in events if isinstance(event, dict)]
+    unit_id = unit.get("flow_unit_id") if unit else next(
+        (event["unit_id"] for event in events if "unit_id" in event), None)
+    previous_cas, previous_phase, expected_gate = None, None, None
+    has_activation = False
+    frames, errors = [], []
+    for group in _replay_groups(events, errors, unit_id, complete=complete):
+        index, event = group[0]
+        label = _event_label(index, event)
+        before = len(errors)
+        if versions:
+            if complete and previous_cas is None and "event_type" in event and event["event_type"] != "phase_enter":
+                errors.append(f"{label}: native phase history must begin with activation")
+            errors.extend(f"{label}: {issue}" for issue in _version_errors(event, previous_cas, complete=complete))
+            if type(event.get("cas_version")) is int:
+                previous_cas = event["cas_version"]
+        if phases:
+            kind = event.get("event_type")
+            if kind == "gate_result" and expected_gate:
+                observed = (event.get("tier"), event.get("gate_id"))
+                if any(wanted is not None and actual != wanted
+                       for wanted, actual in zip(expected_gate, observed)):
+                    errors.append(f"{label}: expected gate {expected_gate!r}, got {observed!r}")
+            target, issue = _phase_destination(group, previous_phase, frames, unit=unit,
+                                               plugin_home=plugin_home, complete=complete)
+            if issue:
+                errors.append(f"{label}: {issue}")
+            else:
+                previous_phase = target
+                if event.get("cas_version") == 0 and target == "plan" and kind in (None, "phase_enter"):
+                    registered = (unit.get("entry_tier"), unit.get("entry_gate")) if unit else (None, None)
+                    recorded = (event.get("tier"), event.get("gate_id"))
+                    if any(a is not None and b is not None and a != b for a, b in zip(registered, recorded)):
+                        errors.append(f"{label}: expected gate {registered!r} at activation, got {recorded!r}")
+                    expected_gate = tuple(a if a is not None else b for a, b in zip(registered, recorded))
+                    has_activation = len(errors) == before
+                elif kind == "gate_result":
+                    data = event["payload"]
+                    if "next_gate" in data:
+                        expected_gate = (data["next_tier"], data["next_gate"])
+                    else:
+                        # Local iteration, resolution and contract recheck all
+                        # preserve the gate at which the previous attempt ended.
+                        expected_gate = (event.get("tier"), event.get("gate_id"))
+    if complete and unit is None and not has_activation:
+        for index, event in enumerate(events, 1):
+            kind = event.get("event_type")
+            if isinstance(kind, str) and kind in _ADMISSION_EVENTS:
+                errors.append(f"{_event_label(index, event)}: admission unit is absent from the runtime")
+                break
+    return errors
 
 
 def check_cas_monotonicity(events_for_unit):
-    """Check that a unit's events are strictly monotonic +1 in cas_version.
-
-    Per §3.6: for a unit's events (sorted by timestamp), ``cas_version`` must
-    be strictly monotonic +1 AND ``from_version == previous cas_version``. A
-    gap (e.g. 0 → 5 skipping 1-4) or a regression (e.g. 3 → 2) is an error.
-
-    The FIRST event is treated as the activation baseline: its
-    ``from_version`` may be None (the §3.2 "(entry)→plan" source has no
-    prior version) or 0; only its ``cas_version`` must be present. For every
-    subsequent event, ``from_version`` must equal the previous event's
-    ``cas_version``, and ``cas_version`` must be exactly previous + 1.
-
-    Args:
-        events_for_unit: list of event dicts for ONE unit (any order; this
-            function sorts them by timestamp/cas_version for stable replay).
-
-    Returns:
-        list[str]: empty iff the sequence is strictly monotonic +1. One error
-        string per violation. Never raises.
-    """
-    if not isinstance(events_for_unit, (list, tuple)):
-        return ["events_for_unit must be a list"]
-    events = [e for e in events_for_unit if isinstance(e, dict)]
-    if not events:
-        return []
-    ordered = _events_in_order(events)
-    errors = []
-    prev_cas = None
-    for idx, ev in enumerate(ordered):
-        cv = ev.get("cas_version")
-        fv = ev.get("from_version")
-        if not (isinstance(cv, int) and not isinstance(cv, bool)):
-            errors.append(
-                "event #{0}: cas_version must be an integer (got {1!r})"
-                .format(idx + 1, cv)
-            )
-            continue
-        if idx == 0:
-            # Baseline: the activation event. from_version may be None/0.
-            prev_cas = cv
-            continue
-        # Multiple events may share the same cas_version when one transition
-        # produces several audit records (e.g. FEAT-006 emits a gate_result
-        # AND a back_edge for the SAME CAS write — both stamped with the same
-        # cas_version/from_version). A run of equal cas_version values is the
-        # SAME transition viewed from different angles; only the jump to the
-        # NEXT distinct cas_version must be exactly +1.
-        if cv == prev_cas:
-            # Same transition as the previous event. from_version must still
-            # match the transition's source (== fv of the prev transition).
-            if isinstance(fv, int) and not isinstance(fv, bool):
-                # The shared transition's from_version: all events in this run
-                # should agree. We do not hard-fail a mismatch here (the
-                # cas_version monotonicity is the load-bearing check); we just
-                # advance prev_cas unchanged.
-                pass
-            continue
-        # from_version must equal the previous cas_version (the transition's
-        # source is the prior committed version).
-        if not (isinstance(fv, int) and not isinstance(fv, bool)):
-            errors.append(
-                "event #{0}: from_version must be an integer (got {1!r})"
-                .format(idx + 1, fv)
-            )
-        elif fv != prev_cas:
-            errors.append(
-                "event #{0}: from_version ({1}) != previous cas_version ({2}) "
-                "— monotonicity broken".format(idx + 1, fv, prev_cas)
-            )
-        # cas_version must be exactly previous + 1.
-        if cv != prev_cas + 1:
-            errors.append(
-                "event #{0}: cas_version ({1}) is not previous+1 ({2}+1) — "
-                "gap or regression".format(idx + 1, cv, prev_cas)
-            )
-        prev_cas = cv
-    return errors
-
-
-# ═══════════════════════════════════════════════════════════════════════════
-# Phase-legality replay (ADR-014 §3.6)
-# ═══════════════════════════════════════════════════════════════════════════
+    """Check +1 per commit, allowing closure and partial sequences to begin above zero."""
+    return _replay_unit_events(events_for_unit, versions=True, phases=False)
 
 
 def check_phase_legality(events_for_unit):
-    """Replay a unit's events and verify each phase transition is legal (§3.6).
+    """Check PARO transitions, including the multiple records of a single gate commit."""
+    return _replay_unit_events(events_for_unit, versions=False, phases=True)
 
-    For each consecutive pair of events, the ``(from_phase, to_phase)``
-    transition must be legal per the §3.2 table (delegated to
-    :func:`loop_paro_engine.validate_transition`). The replay baseline is the
-    start of history: the first event is the ``(entry) → plan`` activation
-    (``from_phase`` None / "(entry)"). An illegal jump (e.g. ``plan →
-    observe`` skipping ``act``) is an error.
 
-    The gate/fuse facts (``gate_result``, ``loop_count``, ``max_rounds``) are
-    recovered from the event envelope (top-level or nested under ``payload``)
-    and passed to the validator so the reflect→{exit, plan, escalate} branch
-    is checked correctly.
-
-    Args:
-        events_for_unit: list of event dicts for ONE unit (any order; sorted
-            by timestamp/cas_version for stable replay).
-
-    Returns:
-        list[str]: empty iff every transition is legal. One error string per
-        illegal transition. Never raises.
-    """
-    if not isinstance(events_for_unit, (list, tuple)):
-        return ["events_for_unit must be a list"]
-    events = [e for e in events_for_unit if isinstance(e, dict)]
-    if not events:
-        return []
-    # Local import: loop_paro_engine is a peer module. Deferred so this module
-    # can be imported in contexts where the engine is not needed (e.g. a pure
-    # event-log read).
-    try:
-        import loop_paro_engine as paro
-    except Exception as exc:  # pragma: no cover - defensive
-        return ["cannot load loop_paro_engine for phase-legality replay: {0}".format(exc)]
-
-    ordered = _events_in_order(events)
-    errors = []
-    prev_phase = None  # the §3.2 "(entry)" baseline
-    # Event types that ARE phase transitions (carry a real to_phase to check).
-    # gate_result / fuse_trip / escalation_resolved / unit_blocked /
-    # unit_withdrawn / dependency_block / wip_admit / wip_deny are audit
-    # records ABOUT a transition or admission decision, not phase moves
-    # themselves (FEAT-006 emits a separate phase_transition / back_edge /
-    # loop_exit / phase_enter event for the actual phase move). Only the
-    # phase-moving types are replayed here.
-    phase_moving = {
-        "phase_enter", "phase_transition", "back_edge", "loop_exit",
-    }
-    for idx, ev in enumerate(ordered):
-        et = ev.get("event_type")
-        # Skip events that are not phase transitions: audit markers and
-        # admission decisions have no (from_phase, to_phase) to validate.
-        if et in ("phase_recovery", "recovery_conflict"):
-            continue
-        if et not in phase_moving:
-            continue
-        to_phase = ev.get("to_phase")
-        if to_phase is None:
-            continue  # no target phase to validate.
-        # from_phase: prefer the event's recorded source; fall back to the
-        # replayed prev_phase so the (entry)→plan activation is checked with
-        # the entry sentinel.
-        raw_from = ev.get("from_phase")
-        if raw_from is None:
-            from_phase = prev_phase
-        else:
-            from_phase = raw_from
-
-        # Recover the gate/fuse facts the validator needs for the
-        # reflect→{exit, plan, escalate} branch.
-        payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
-        check_event = {}
-        gate_result = ev.get("gate_result")
-        if gate_result is None:
-            gate_result = payload.get("gate_result")
-        loop_count = ev.get("loop_count")
-        if loop_count is None:
-            loop_count = payload.get("loop_count")
-        max_rounds = ev.get("max_rounds")
-        if max_rounds is None:
-            max_rounds = payload.get("max_rounds")
-        if gate_result is not None:
-            check_event["gate_result"] = gate_result
-        if loop_count is not None:
-            check_event["loop_count"] = loop_count
-        if max_rounds is not None:
-            check_event["max_rounds"] = max_rounds
-
-        legal, reason = paro.validate_transition(from_phase, to_phase, check_event)
-        if not legal:
-            errors.append(
-                "event #{0} ({1}): illegal phase transition {2!r}→{3!r}: {4}"
-                .format(idx + 1, et, from_phase, to_phase, reason)
-            )
-        # Advance the replayed phase only for events that actually move the
-        # phase (terminal events exit/escalate/withdrawn move out of the
-        # forward chain; recovery markers were skipped above). For a legal
-        # transition, prev_phase becomes to_phase (so the next event's source
-        # is consistent). For an illegal one, leave prev_phase unchanged so
-        # subsequent errors are reported against the actual on-disk phase.
-        if legal and to_phase in (paro.PLAN, paro.ACT, paro.OBSERVE, paro.REFLECT):
-            prev_phase = to_phase
-    return errors
+def check_native_history(events, *, unit=None, plugin_home=None):
+    """Validate a unit's complete CAS history, including admission ownership."""
+    return _replay_unit_events(events, versions=True, phases=True, complete=True,
+                               unit=unit, plugin_home=plugin_home)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -775,6 +965,8 @@ def commit_recovery(recovery_result, *, log_path=None, actor="recover_state"):
 
     for uid in conflicts:
         state = units.get(uid, {}) if isinstance(units, dict) else {}
+        if state.get("recovery_conflict_recorded"):
+            continue
         full = build_event(
             uid, "recovery_conflict",
             cas_version=state.get("cas_version") if isinstance(state, dict) else None,
@@ -783,7 +975,7 @@ def commit_recovery(recovery_result, *, log_path=None, actor="recover_state"):
             from_phase=None,
             to_phase=None,
             payload={
-                "last_logged_version": None,  # filled by caller if known
+                "last_logged_version": state.get("last_logged_version"),
                 "on_disk_version": state.get("cas_version") if isinstance(state, dict) else None,
                 "reason": "event log ahead of on-disk state; unit fail-closed to blocked",
             },
@@ -810,6 +1002,7 @@ __all__ = [
     "validate_event",
     "check_cas_monotonicity",
     "check_phase_legality",
+    "check_native_history",
     "commit_recovery",
 ]
 

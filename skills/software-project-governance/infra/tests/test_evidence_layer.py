@@ -185,11 +185,23 @@ class FEAT076CheckFacesTests(unittest.TestCase):
         self.tempdir.cleanup()
 
     def test_check_agent_team_review_sees_cold_coverage(self):
+        import checks.review_domain as rd
+
+        cutoff = rd.S26_RELEASE_UTC_DATE
+        evidence_day = cutoff.isoformat() if cutoff else "2026-05-01"
+        cold = self.gov / "archive" / "evidence" / "evidence-v0.1.0-0.80.0.md"
+        # Keep the legacy row and add a dated writer row under the same old header.
+        with cold.open("a", encoding="utf-8") as stream:
+            stream.write(
+                "\n| EVD-901 | FIX-940 | 产品代码 | product work | "
+                "facts （机器写入：governance-store evidence-append "
+                "op-00000000000040008000000000000901；schema v1） | "
+                f"skills/foo.py | Developer | {evidence_day} | G4 | APPROVED |"
+            )
         with patch.object(vw, "EVIDENCE_PATH", self.gov / "evidence-log.md"), \
                 patch.object(vw, "SAMPLE_PATH", self.gov / "plan-tracker.md"), \
                 patch.object(vw, "GOVERNANCE_DIR", self.gov), \
                 patch.object(vw, "HOST_PROJECT_ROOT", self.root):
-            import checks.review_domain as rd
             result = rd.check_agent_team_review()
         # The cold EVD row proves FIX-940 touched product code; the cold
         # REVIEW row proves independent coverage → NOT a review gap.

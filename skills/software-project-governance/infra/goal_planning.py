@@ -12,10 +12,7 @@ from governance_store import LOCKS_FILE_NAME, StoreError, locks_load
 from task_priority import (
     DEMAND_SOURCE_CONFLICT,
     _priority_sort_key,
-    _resolve_row_demand_sources,
-    compute_unblocked_tasks,
-    parse_task_dependencies,
-    read_archive_index_completed_ids,
+    read_project_priority_report,
 )
 
 
@@ -304,10 +301,8 @@ def plan_goal_candidates(project_root: Path, goal_id: str, *, load_packets, top_
         if packet_error:
             raise ValueError(packet_error)
         packets = packet_data
-        tasks, demand_warnings = _resolve_row_demand_sources(
-            parse_task_dependencies((gov / "plan-tracker.md").read_text(encoding="utf-8")), gov,
-        )
-        report = compute_unblocked_tasks(tasks, archive_completed_ids=read_archive_index_completed_ids(gov))
+        tracker_text = (gov / "plan-tracker.md").read_text(encoding="utf-8")
+        report, demand_warnings = read_project_priority_report(tracker_text, gov)
         if active is None:
             active = _read_locks(gov)
     except (OSError, ValueError, StoreError, RecursionError) as exc:
@@ -317,7 +312,7 @@ def plan_goal_candidates(project_root: Path, goal_id: str, *, load_packets, top_
 
     if legacy_error is None:
         eligible, in_flight, exclusions = _recommendations(report, packets, active, goal, gaps, remaining, warning)
-        diagnostics = acceptance["issues"] + demand_warnings + exclusions
+        diagnostics = acceptance["issues"] + demand_warnings + list(report.dependency_warnings) + exclusions
     else:
         eligible, in_flight = [], []
         diagnostics = acceptance["issues"] + [legacy_error]

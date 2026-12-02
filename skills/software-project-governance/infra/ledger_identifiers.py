@@ -1,14 +1,286 @@
 """Verify ordered ledger identifiers and the structure of governance files."""
 import re
 
+from cli_diagnostics import Refusal
+
+
+def _ledger_table_lines(text):
+    """Yield top-level table lines and boundaries outside Markdown code examples."""
+    fence = ""
+    for line in text.split("\n"):
+        # Four columns of indentation also make a fence marker literal code.
+        if line.startswith("    ") or line.lstrip(" ").startswith("\t"):
+            yield ""
+            continue
+        line = line.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = ""
+            continue
+        opening = re.match(r"^(`{3,}|~{3,})", line)
+        if opening:
+            fence = opening[1]
+        yield line if line.startswith("|") else ""
+
+
+def _registered_requirements(data_source):
+    from governance_readers import markdown_table_cells
+    from task_priority import iter_reference_tokens
+
+    path = data_source.sample_path
+    if not path.is_file() or data_source.task_table_parse_error:
+        return set()
+    try:
+        content = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        data_source.task_table_parse_error = f"{type(exc).__name__}: {exc}"
+        return set()
+
+    requirements = set()
+    in_registry = False
+    lines = list(_ledger_table_lines(content))
+    for index, line in enumerate(lines):
+        if not line:
+            in_registry = False
+            continue
+        if not in_registry and "需求ID" not in line:
+            continue
+        cells = markdown_table_cells(line)
+        if not cells:
+            continue
+        first = cells[0].strip(" *`")
+        has_separator = (index + 1 < len(lines)
+                         and re.fullmatch(r"\|(?:\s*:?-+:?\s*\|)+\s*", lines[index + 1]))
+        if has_separator:
+            in_registry = first == "需求ID"
+        elif in_registry:
+            token = next(iter_reference_tokens(first), None)
+            if token is not None and token[0] == first:
+                requirements.add(first)
+    return requirements
+
+
+def _evidence_reference_tokens(cell, scan):
+    from governance_archive_data import expand_task_ids
+
+    for field in cell.split(","):
+        field = field.strip()
+        if re.fullmatch(r"[A-Z]+-\d+\s*~\s*\d+", field):
+            for expanded in expand_task_ids(field):
+                yield from scan(expanded)
+        else:
+            yield from scan(field)
+
+
+def _ledger_reference_rows(ds, scan):
+    from archive_indexing import iter_evidence_family_rows
+    from archive_parsing import _EVD_ID_SHAPE_RE
+    from governance_readers import markdown_table_cells
+
+    # Check 13 includes cold evidence only once the archive has an index.
+    cold = ds._cold_evidence_files() if ds._has_archive() else ()
+    for row in iter_evidence_family_rows(ds.evidence_path, cold, ds.FAMILY_ROW_PREFIXES["EVD"]):
+        if _EVD_ID_SHAPE_RE.fullmatch(row["row_id"]):
+            yield "EVD", row["row_id"], _evidence_reference_tokens(row["task_ids"], scan)
+
+    for family, path in (("DEC", ds.decision_path), ("RISK", ds.risk_path)):
+        if not path.is_file():
+            continue
+        for line in _ledger_table_lines(path.read_text(encoding="utf-8")):
+            if not line:
+                continue
+            cells = markdown_table_cells(line)
+            if len(cells) > 1 and re.fullmatch(family + r"-\d+", cells[0]):
+                yield family, cells[0], scan(" | ".join(cells[1:]))
+
+
+def _reference_classes(ds, task_ids, *, non_task_prefixes=()):
+    from functools import partial
+    from task_priority import classify_ledger_reference, iter_reference_tokens
+
+    requirements = _registered_requirements(ds)
+    other_prefixes = set(ds.FAMILY_ROW_PREFIXES) | set(non_task_prefixes)
+    groups = {group: {} for group in ("task", "requirement", "other", "orphan_task", "unregistered")}
+    registered_prefixes = other_prefixes.union(ref.partition("-")[0] for ref in task_ids | requirements)
+    scan = partial(iter_reference_tokens, registered_prefixes=registered_prefixes)
+    for family, row_id, tokens in _ledger_reference_rows(ds, scan):
+        for token in tokens:
+            group = classify_ledger_reference(token, task_ids, requirements, other_prefixes)
+            groups[group].setdefault(token[0], set()).add((family, row_id))
+    result = {}
+    for group, entries in groups.items():
+        sources = {token: sorted(entries[token]) for token in sorted(entries)}
+        result[group] = {"tokens": len(sources), "locations": sum(map(len, sources.values())),
+                         "sources": sources}
+    return result
+
+
+_BASELINE_GROUPS = ("orphan_task", "unregistered")
+_GAP_FAMILIES = ("DEC", "EVD", "RISK")
+_BASELINE_SCHEMA = "sequential-id-baseline/1"
+
+
+def _unique_json_keys(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"duplicate JSON key {key!r}")
+        result[key] = value
+    return result
+
+
+def _validate_baseline(data, evidence_families):
+    from datetime import date
+    from task_priority import _TASK_FAMILY_PREFIXES, classify_ledger_reference, iter_reference_tokens
+
+    if not isinstance(data, dict) or data.get("schema") != _BASELINE_SCHEMA:
+        raise ValueError(f"schema must be {_BASELINE_SCHEMA!r}")
+    for key in ("established_on", "basis", "notes"):
+        if not isinstance(data.get(key), str) or not data[key].strip():
+            raise ValueError(f"{key} must be nonempty text")
+    try:
+        if date.fromisoformat(data["established_on"]).isoformat() != data["established_on"]:
+            raise ValueError
+    except ValueError:
+        raise ValueError("established_on must be a calendar date in YYYY-MM-DD") from None
+
+    prefixes = data.get("non_task_prefixes")
+    if not isinstance(prefixes, list):
+        raise ValueError("non_task_prefixes must be a list")
+    for index, prefix in enumerate(prefixes):
+        if not isinstance(prefix, str) or not re.fullmatch(r"[A-Z]+", prefix) or prefix in _TASK_FAMILY_PREFIXES:
+            raise ValueError(f"non_task_prefixes[{index}]: invalid non-task prefix {prefix!r}")
+    if len(set(prefixes)) != len(prefixes):
+        raise ValueError("non_task_prefixes contains duplicates")
+    for group in _BASELINE_GROUPS:
+        if not isinstance(data.get(group), dict):
+            raise ValueError(f"{group} must be an object")
+        for token, count in data[group].items():
+            match = next(iter_reference_tokens(token), None)
+            if (match is None or match[0] != token
+                    or classify_ledger_reference(match, set(), set(), evidence_families) != group):
+                raise ValueError(f"{group}.{token}: invalid identifier or group")
+            if type(count) is not int or count < 1:
+                raise ValueError(f"{group}.{token} must be a positive integer")
+    gaps = data.get("gaps")
+    if not isinstance(gaps, dict) or set(gaps) != set(_GAP_FAMILIES):
+        raise ValueError("gaps must contain DEC, EVD and RISK")
+    for family, values in gaps.items():
+        if (not isinstance(values, list) or any(type(n) is not int or n < 1 for n in values)
+                or len(set(values)) != len(values)):
+            raise ValueError(f"gaps.{family} must contain distinct positive integers")
+
+
+def _source_witnesses(data):
+    from archive_parsing import _EVD_ID_SHAPE_RE
+
+    appendix = data.get("source_witnesses", {})
+    valid = {}
+    errors = []
+    if not isinstance(appendix, dict):
+        return valid, ["source_witnesses must be an object"]
+    for group, entries in appendix.items():
+        if group not in _BASELINE_GROUPS or not isinstance(entries, dict):
+            errors.append(f"invalid source_witnesses.{group}")
+            continue
+        for token, rows in entries.items():
+            count = data[group].get(token)
+            field = f"source_witnesses.{group}.{token}"
+            if count is None or not isinstance(rows, list) or len(rows) != count:
+                errors.append(f"{field}: missing allowance or witness count mismatch")
+                continue
+            locations = set()
+            for row in rows:
+                if (not isinstance(row, list) or len(row) != 2
+                        or not all(isinstance(cell, str) for cell in row)):
+                    break
+                family, row_id = row
+                if family == "EVD":
+                    matches = _EVD_ID_SHAPE_RE.fullmatch(row_id)
+                else:
+                    matches = family in ("DEC", "RISK") and re.fullmatch(family + r"-\d+", row_id)
+                if not matches or (family, row_id) in locations:
+                    break
+                locations.add((family, row_id))
+            else:
+                valid[group, token] = locations
+                continue
+            errors.append(f"{field}: invalid or duplicate ledger row {row!r}")
+    return valid, errors
+
+
+def _reject_baseline_json_constant(token):
+    raise ValueError(f"invalid JSON number {token!r}")
+
+
+def _read_sequential_baseline(path, evidence_families):
+    import json
+
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_json_keys,
+                          parse_constant=_reject_baseline_json_constant)
+        _validate_baseline(data, evidence_families)
+    except FileNotFoundError as exc:
+        return {}, {}, [f"{path}: {exc}"] if path.is_symlink() else []
+    except (OSError, ValueError, RecursionError) as exc:
+        return {}, {}, [f"{path}: {exc}"]
+    witnesses, errors = _source_witnesses(data)
+    return data, witnesses, [f"{path}: {detail}" for detail in errors]
+
+
+def _sequential_comparison(data, witnesses, groups, gaps):
+    references = {}
+    for group in _BASELINE_GROUPS:
+        sources = groups[group]["sources"]
+        accepted = data.get(group, {})
+        rows = {}
+        for token in sorted(set(sources) | set(accepted)):
+            current = sources.get(token, [])
+            count = len(current)
+            allowance = accepted.get(token, 0)
+            old = witnesses.get((group, token))
+            rows[token] = {
+                "current": current,
+                "stock": min(count, allowance),
+                "excess": max(count - allowance, 0),
+                "prune": max(allowance - count, 0),
+                "witness_additions": sorted(set(current) - old) if old is not None and count > allowance else None,
+            }
+        references[group] = rows
+    gap_changes = {}
+    for family, values in gaps.items():
+        current = set(values)
+        accepted = set(data.get("gaps", {}).get(family, ()))
+        gap_changes[family] = {"new": sorted(current - accepted), "stock": sorted(current & accepted),
+                               "prune": sorted(accepted - current)}
+    return references, gap_changes
+
+
+def sequential_baseline_proposal(result):
+    from datetime import date
+
+    data = result["baseline"]
+    proposal = {"schema": _BASELINE_SCHEMA,
+                "established_on": data.get("established_on") or date.today().isoformat(),
+                "basis": data.get("basis", ""), "notes": data.get("notes", ""),
+                "non_task_prefixes": sorted(data.get("non_task_prefixes", [])),
+                "gaps": {f: result[f.lower() + "_gaps"] for f in _GAP_FAMILIES},
+                "source_witnesses": {}}
+    for group in _BASELINE_GROUPS:
+        sources = result["reference_classes"][group]["sources"]
+        proposal[group] = {token: len(rows) for token, rows in sources.items()}
+        proposal["source_witnesses"][group] = sources
+    return proposal
+
+
+
 
 def check_sequential_ids(*, governance_dir, data_source):
     """Verify ID continuity in governance records:
     1. DEC-XXX: detect numbering gaps starting from 001
     2. EVD-XXX: detect numbering gaps
     3. RISK-XXX: detect numbering gaps
-    4. Cross-reference integrity: task IDs referenced in evidence/decision/risk
-       must exist in plan-tracker
+    4. Classify evidence/decision/risk references by registered task, requirement or family
     5. Completed tasks in plan-tracker must have evidence entries
     """
 
@@ -35,9 +307,7 @@ def check_sequential_ids(*, governance_dir, data_source):
             expected = num + 1
         return gaps
 
-    dec_path = governance_dir / "decision-log.md"
     evd_path = governance_dir / "evidence-log.md"
-    risk_path = governance_dir / "risk-log.md"
 
     # Use GovernanceDataSource for archive-aware ID collection.
     # Falls back to hot-file-only when archive/index.md does not exist.
@@ -68,30 +338,19 @@ def check_sequential_ids(*, governance_dir, data_source):
     # in plan-tracker.  Use GovernanceDataSource to include archived tasks.
     all_task_ids = ds.get_all_task_ids()
 
-    # Collect task IDs referenced in evidence-log (hot + archive)
-    evd_task_ids = ds.get_all_evidence_task_ids()
-
-    # Collect task IDs referenced in decision-log
-    dec_task_ids = set()
-    if dec_path.is_file():
-        dec_content = dec_path.read_text(encoding="utf-8")
-        for m in re.finditer(r"\b([A-Z]+-\d+)\b", dec_content):
-            task_id = m.group(1)
-            if re.match(r"^[A-Z]+-\d+$", task_id) and not task_id.startswith("DEC-"):
-                dec_task_ids.add(task_id)
-
-    # Collect task IDs referenced in risk-log
-    risk_task_ids = set()
-    if risk_path.is_file():
-        risk_content = risk_path.read_text(encoding="utf-8")
-        for m in re.finditer(r"\b([A-Z]+-\d+)\b", risk_content):
-            task_id = m.group(1)
-            if re.match(r"^[A-Z]+-\d+$", task_id) and not task_id.startswith("RISK-"):
-                risk_task_ids.add(task_id)
-
-    orphan_evd = sorted(evd_task_ids - all_task_ids)
-    orphan_dec = sorted(dec_task_ids - all_task_ids - evd_task_ids)  # avoid dup reporting
-    orphan_risk = sorted(risk_task_ids - all_task_ids)
+    baseline_path = governance_dir / "sequential-id-baseline.json"
+    baseline, witnesses, diagnostics = _read_sequential_baseline(baseline_path, ds.FAMILY_ROW_PREFIXES)
+    reference_classes = _reference_classes(ds, all_task_ids, non_task_prefixes=baseline.get("non_task_prefixes", ()))
+    reference_changes, gap_changes = _sequential_comparison(
+        baseline, witnesses, reference_classes, {"DEC": dec_gaps, "EVD": evd_gaps, "RISK": risk_gaps})
+    unresolved = {"EVD": set(), "DEC": set(), "RISK": set()}
+    for group in ("orphan_task", "unregistered"):
+        for token, locations in reference_classes[group]["sources"].items():
+            for family, _row_id in locations:
+                unresolved[family].add(token)
+    orphan_evd = sorted(unresolved["EVD"])
+    orphan_dec = sorted(unresolved["DEC"] - unresolved["EVD"])
+    orphan_risk = sorted(unresolved["RISK"])
 
     # Completed tasks without evidence (archive-aware). Only hot missing
     # evidence is actionable; archived gaps are historical residue.
@@ -101,7 +360,7 @@ def check_sequential_ids(*, governance_dir, data_source):
         entry["id"] for entry in completed_entries
         if entry.get("source") == "hot"
     }
-    missing_evd_all = completed - evd_task_ids
+    missing_evd_all = completed - ds.get_all_evidence_task_ids()
     missing_evd = sorted(missing_evd_all & hot_completed)
     historical_missing_evd = sorted(missing_evd_all - set(missing_evd))
 
@@ -112,11 +371,22 @@ def check_sequential_ids(*, governance_dir, data_source):
         "dec_gaps": dec_gaps,
         "evd_gaps": evd_gaps,
         "risk_gaps": risk_gaps,
+        "reference_classes": reference_classes,
+        "baseline": baseline,
+        "baseline_diagnostics": diagnostics,
+        "reference_changes": reference_changes,
+        "gap_changes": gap_changes,
+        "proposal_read_error": (getattr(ds, "task_table_parse_error", "") or
+                                ("" if ds.sample_path.is_file() else f"missing task table {ds.sample_path}")),
         "orphan_evidence_refs": orphan_evd,
         "orphan_decision_refs": orphan_dec,
         "orphan_risk_refs": orphan_risk,
         "completed_missing_evidence": missing_evd,
         "historical_completed_missing_evidence": historical_missing_evd,
+        # REL-108 S8b: the hot task-table parse error ("" when clean). A
+        # broken table must not turn into an empty task set that passes —
+        # the aggregate face WARNs, the standalone command FAILs.
+        "task_table_parse_error": getattr(ds, "task_table_parse_error", ""),
     }
 
 
@@ -127,99 +397,175 @@ def _format_id_sequence_status(prefix, ids):
     return f"{prefix}-IDs: {ids[0]:03d}-{ids[-1]:03d} ({len(ids)} entries, no gaps)"
 
 
+def _baseline_display(text):
+    """Keep project-supplied prose on one line, outside quickscan's verdict syntax."""
+    text = " ".join(text.splitlines()).replace("┌─", "┌ ─").replace("Result:", "Result：")
+    return re.sub(r"\[([A-Z_]+)\]", r"［\1］", text)
+
+
+def _print_reference_delta(result, indent):
+    data = result["baseline"]
+    basis = f"基线 {data['established_on']}，依据 {_baseline_display(data['basis'])}" if data else "无有效项目基线"
+    stock = 0
+    pruned = 0
+    prune = []
+    has_excess = False
+    for group, label in (("orphan_task", "增量孤儿任务引用"), ("unregistered", "增量未登记前缀引用")):
+        excess = []
+        for token, item in result["reference_changes"][group].items():
+            stock += item["stock"]
+            if item["prune"]:
+                pruned += item["prune"]
+                prune.append(f"{token} ×{item['prune']}")
+            if item["excess"]:
+                excess.append((token, item))
+        if not excess:
+            continue
+        has_excess = True
+        descriptions = []
+        for token, item in excess[:10]:
+            rows = "、".join(row for _, row in item["current"])
+            detail = f"{token} 净超 {item['excess']} 处，当前引用行 {rows}"
+            added = item["witness_additions"]
+            if added is not None:
+                detail += "，见证对照新增来源 " + "、".join(row for _, row in added)
+            elif item["stock"]:
+                detail += "，原基线未提供可用的完整行见证，无法唯一指出新增来源"
+            descriptions.append(detail)
+        remainder = f" ... and {len(excess) - 10} more" if len(excess) > 10 else ""
+        print(f"{indent}[WARN] {label}（{len(excess)} 个记号）：" + "；".join(descriptions) + remainder)
+
+    gap_stock = sum(len(group["stock"]) for group in result["gap_changes"].values())
+    for family, amounts in result["gap_changes"].items():
+        if amounts["prune"]:
+            pruned += len(amounts["prune"])
+            prune.append(f"{family} 缺号 {amounts['prune']}")
+    other = result["reference_classes"]["other"]
+    print(f"{indent}[INFO] 存量：引用 {stock} 处，编号缺口 {gap_stock} 个（{basis}）")
+    print(f"{indent}[INFO] 其他记号：{other['tokens']} 个，{other['locations']} 处（{basis}）")
+    print(f"{indent}[INFO] 可修剪：{pruned} 处（{basis}）" + ("：" + "；".join(prune) if prune else ""))
+    return has_excess
+
+
+def _sequential_report(result, *, standalone):
+    """Render the same comparison using the blocking rules of each public caller."""
+    indent = "  " if standalone else "│  "
+    issues = 0
+    failed = False
+    for message in result["baseline_diagnostics"]:
+        level = "INFO" if result["baseline"] else "WARN"
+        print(f"{indent}[{level}] {_baseline_display(message)}")
+    for family, change in result["gap_changes"].items():
+        new = change["new"]
+        if new:
+            failed = True
+            if family != "EVD":
+                issues += 1
+            level = "FAIL" if standalone else ("INFO" if family == "EVD" else "WARN")
+            print(f"{indent}[{level}] {family}-ID gaps: missing {new}")
+        if change["stock"]:
+            print(f"{indent}[INFO] {family}-ID gaps: {len(change['stock'])} baseline gap(s)")
+        elif not new:
+            print(f"{indent}[PASS] {_format_id_sequence_status(family, result[family.lower() + '_ids'])}")
+
+    parse_error = result["task_table_parse_error"]
+    if parse_error:
+        level = "FAIL" if standalone else "WARN"
+        print(f"{indent}[{level}] task_table_parse_error — plan-tracker task table could not be parsed: {parse_error}")
+        print(f"{indent}[未评估] cross-referenced task IDs — 任务表读不出来，先修任务表再读")
+        print(f"{indent}[未评估] completed tasks without evidence — task table unreadable")
+        failed = True
+    else:
+        has_excess = _print_reference_delta(result, indent)
+        missing = result["completed_missing_evidence"]
+        if missing:
+            issues += len(missing)
+            level = "FAIL" if standalone else "WARN"
+            print(f"{indent}[{level}] {len(missing)} completed task(s) without evidence: {missing if standalone else missing[:10]}")
+        else:
+            print(f"{indent}[PASS] All completed tasks have evidence entries.")
+        failed = failed or has_excess or bool(missing)
+
+    historical = result["historical_completed_missing_evidence"]
+    if historical and not standalone:
+        print(f"{indent}[INFO] {len(historical)} archived completed task(s) without evidence "
+              f"(historical residue): {historical[:10]}")
+    return issues, failed
+
+
 def _print_sequential_id_check(si_result):
-    """Print Check 13 details and return the blocking issue count."""
-    issue_count = 0
-    if si_result["dec_gaps"]:
-        issue_count += 1
-        print(f"│  [WARN] DEC-ID gaps: missing {si_result['dec_gaps']}")
-    else:
-        print(f"│  [PASS] {_format_id_sequence_status('DEC', si_result['dec_ids'])}")
+    """Print Check 13 details and return its existing blocking issue count."""
+    issues, _ = _sequential_report(si_result, standalone=False)
+    return issues
 
-    if si_result["evd_gaps"]:
-        print(f"│  [INFO] EVD-ID gaps: missing {si_result['evd_gaps']} "
-              f"(historical archive residue)")
-    else:
-        print(f"│  [PASS] {_format_id_sequence_status('EVD', si_result['evd_ids'])}")
 
-    if si_result["risk_gaps"]:
-        issue_count += 1
-        print(f"│  [WARN] RISK-ID gaps: missing {si_result['risk_gaps']}")
-    else:
-        print(f"│  [PASS] {_format_id_sequence_status('RISK', si_result['risk_ids'])}")
 
-    # Orphan cross-references: info-only — these are historical cleanup residues
-    # (old task IDs removed from plan-tracker during intentional cleanup, not errors)
-    orphans = (si_result.get("orphan_evidence_refs", []) +
-               si_result.get("orphan_decision_refs", []) +
-               si_result.get("orphan_risk_refs", []))
-    if orphans:
-        print(f"│  [INFO] {len(orphans)} cross-reference(s) to non-existent task ID(s)"
-              f" (historical cleanup residue): {orphans[:10]}")
-        if len(orphans) > 10:
-            print(f"│         ... and {len(orphans) - 10} more")
-    else:
-        print(f"│  [PASS] All cross-referenced task IDs exist in plan-tracker.")
 
-    missing_evd = si_result.get("completed_missing_evidence", [])
-    if missing_evd:
-        issue_count += len(missing_evd)
-        print(f"│  [WARN] {len(missing_evd)} completed task(s) without evidence: {missing_evd[:10]}")
-    else:
-        print(f"│  [PASS] All completed tasks have evidence entries.")
+# Existing reports group these separators by character, then by position.
+_LEGACY_SEPARATORS = (
+    ("U+000B", "\x0b"), ("U+000C", "\x0c"), ("U+001C", "\x1c"), ("U+001D", "\x1d"),
+    ("U+001E", "\x1e"), ("U+0085", "\x85"), ("U+2028", "\u2028"), ("U+2029", "\u2029"),
+)
+_LEGACY_CODEPOINTS = frozenset(ord(char) for _, char in _LEGACY_SEPARATORS)
+FORBIDDEN_CHARACTERS = (
+    _LEGACY_CODEPOINTS | (set(range(0x20)) - {9, 10}) | set(range(0x7F, 0xA0))
+    | {0xFEFF} | set(range(0x202A, 0x202F)) | set(range(0x2066, 0x206A))
+)
+_FORBIDDEN_PATTERN = re.compile("[" + re.escape("".join(map(chr, sorted(FORBIDDEN_CHARACTERS)))) + "]")
 
-    historical_missing_evd = si_result.get("historical_completed_missing_evidence", [])
-    if historical_missing_evd:
-        print(f"│  [INFO] {len(historical_missing_evd)} archived completed task(s) "
-              f"without evidence (historical residue): {historical_missing_evd[:10]}")
-    if issue_count == 0:
-        print(f"│  [PASS] All ID sequences are clean.")
-    return issue_count
+
+def find_forbidden_characters(text):
+    """Yield regex matches in source order, with the character and its unmodified offset."""
+    return _FORBIDDEN_PATTERN.finditer(text)
+
+
+class _ControlCharacterRefusal(Refusal):
+    def envelope(self):
+        return {**super().envelope(), "detail": self.message}
+
+
+def control_character_refusal(*fields):
+    """Return the first refusal for the named sources this writer persists."""
+    from governance_store import StoreError, _refuse_forbidden_characters
+
+    for where, value in fields:
+        try:
+            _refuse_forbidden_characters(where, value)
+        except StoreError as exc:
+            payload = exc.payload
+            return _ControlCharacterRefusal(
+                payload["code"], payload["detail"], remedy=payload["remedy"],
+                details=payload["details"])
+    return None
+
+
+def normalize_governance_text(text):
+    """Normalize raw UTF-8 or decoded ledger text, stripping exactly one file signature."""
+    if isinstance(text, bytes):
+        text = text.decode("utf-8-sig")
+    else:
+        text = text.removeprefix("\ufeff")
+    return text.replace("\r\n", "\n")
 
 
 def _scan_unicode_line_separators(*, governance_dir):
-    """FIX-349 ⑥: Unicode line/segment separators in governance hot files.
+    """Report §K3 characters as WARN. The aggregate is non-blocking; standalone validation exits 1.
 
-    EVD-890: a U+000B (VT) inside one evidence-log row silently became a line
-    boundary for splitlines-style consumers (Python ``str.splitlines``,
-    editors, markdown renderers) while the "\\n"-based governance checks saw
-    one long line — the M5.4b false positive. EVD-1063 repaired that single
-    occurrence without a systemic guard; this scan closes the class. It
-    reports every occurrence of the FIX-349 ⑥ separator family (VT, FF,
-    FS/GS/RS, NEL, LS, PS — all honored as line boundaries by splitlines-style
-    consumers) in the hot files that line-based governance checks parse.
-
-    Severity caliber (FIX-350 F-2): the WARN issues emitted here are
-    non-blocking inside the ``check-governance`` aggregation
-    (``structural_issue_is_blocking`` treats WARN as non-blocking), but the
-    standalone ``check-structural-validity`` CLI exits 1 on ANY issue,
-    WARN included — run it only when a fail-closed reading is intended.
-
-    WARN severity (same caliber as ``evidence_col_mismatch``): the
-    characters are a parsing hazard, not a broken schema, and the data fix
-    belongs to the Coordinator's governance write-back, not to this check.
+    Keep the original EVD-890 separator diagnostics first in each file. Report
+    all other forbidden characters in encounter order, using normalized line and column.
     """
     scan_files = (
         "plan-tracker.md", "evidence-log.md", "decision-log.md",
         "risk-log.md", "session-snapshot.md",
-    )
-    separators = (
-        ("U+000B", "\x0b"),    # VT  — vertical tab (EVD-890 incident character)
-        ("U+000C", "\x0c"),    # FF  — form feed (FIX-350 F-1: splitlines boundary)
-        ("U+001C", "\x1c"),    # FS  — file separator
-        ("U+001D", "\x1d"),    # GS  — group separator
-        ("U+001E", "\x1e"),    # RS  — record separator
-        ("U+0085", "\x85"),    # NEL — next line
-        ("U+2028", "\u2028"),  # LS  — line separator
-        ("U+2029", "\u2029"),  # PS  — paragraph separator
     )
     issues = []
     for name in scan_files:
         path = governance_dir / name
         if not path.is_file():
             continue  # 存在才扫 — optional hot files (e.g. session-snapshot)
-        content = path.read_text(encoding="utf-8")
-        for label, char in separators:
+        # Read bytes so universal-newline translation cannot erase an unpaired CR.
+        content = normalize_governance_text(path.read_bytes())
+        for label, char in _LEGACY_SEPARATORS:
             pos = content.find(char)
             while pos != -1:
                 issues.append({
@@ -233,6 +579,124 @@ def _scan_unicode_line_separators(*, governance_dir):
                               f"EVD-890 class)",
                 })
                 pos = content.find(char, pos + 1)
+        for line_no, line in enumerate(content.split("\n"), 1):
+            for match in find_forbidden_characters(line):
+                codepoint = ord(match.group())
+                if codepoint in _LEGACY_CODEPOINTS:
+                    continue
+                issues.append({
+                    "type": "forbidden_character",
+                    "severity": "WARN",
+                    "file": f".governance/{name}",
+                    "line": line_no,
+                    "col": match.start() + 1,
+                    "detail": f"U+{codepoint:04X} forbidden character in governance hot file (§K3)",
+                })
+    return issues
+
+
+_DECISION_TEMPLATE_FIELDS = (
+    "编号", "日期", "主题", "背景", "决策内容", "备选方案", "选择原因",
+    "影响范围", "决策人", "关联任务", "后续动作",
+)
+_DECISION_LONG_REQUIRED = ("编号", "日期", "决策内容", "决策人", "选择原因")
+
+
+def _decision_table_rows(content, split_row):
+    """Yield records with their table's optional legacy header and source line."""
+    lines = content.split("\n")
+    header = None
+    table_kind = None
+    fence = None
+    for number, raw in enumerate(lines, 1):
+        line = raw.strip()
+        if fence:
+            if line.startswith(fence) and not line.strip(fence[0]):
+                fence = None
+            continue
+        marker = re.match(r"^(`{3,}|~{3,})", line)
+        if marker:
+            fence = marker[1]
+        if not line.startswith("|"):
+            table_kind = None
+            continue
+        cells = split_row(line)
+        if not cells or all(re.fullmatch(r":?-+:?", c) for c in cells):
+            continue
+        if number < len(lines) and re.fullmatch(r"\s*\|(?:\s*:?-+:?\s*\|)+\s*", lines[number]):
+            if ({"决策内容", "选择原因"}.intersection(cells)
+                    and {"编号", "日期", "决策人"}.intersection(cells)):
+                header = tuple(cells)
+                table_kind = "decision"
+            else:
+                table_kind = "other"
+            continue
+        if table_kind == "other":
+            continue
+        # Historical ledgers can separate the header from its DEC rows with
+        # blank lines or notes. Keep its named positions for these rows only.
+        named_id = header.index("编号") if header and "编号" in header else 0
+        has_id = any(index < len(cells) and re.match(r"DEC-\d+\b", cells[index])
+                     for index in (0, named_id))
+        missing_id_with_date = (len(cells) >= 2 and not cells[0]
+                                and re.fullmatch(r"\d{4}-\d{2}-\d{2}", cells[1]))
+        if table_kind == "decision" or has_id or missing_id_with_date:
+            yield number, cells, header
+
+
+def _decision_table_issues(content, split_row):
+    from governance_store import DEC_COLUMNS, DECISION_COLUMN_NAMES, DEC_MANDATORY_CELLS, StoreError, _require_date
+
+    issues = []
+    unknown = []
+    compact = long_form = long_header = headerless = False
+    fallback_reported = False
+
+    def finding(kind, detail, **fields):
+        return dict(type=kind, file=".governance/decision-log.md", detail=detail, **fields)
+
+    for number, cells, header in _decision_table_rows(content, split_row):
+        if header and len(header) == len(_DECISION_TEMPLATE_FIELDS):
+            long_header = True
+        context = ""
+        if len(cells) == DEC_COLUMNS:
+            compact = True
+            missing = [name for name, value in zip(DECISION_COLUMN_NAMES, cells[:DEC_MANDATORY_CELLS])
+                       if not value]
+            if cells[1]:
+                try:
+                    _require_date("日期", cells[1])
+                except StoreError:
+                    missing.append("日期（需为有效 ISO 日期 YYYY-MM-DD）")
+            identifier = cells[0]
+        elif len(cells) == len(_DECISION_TEMPLATE_FIELDS):
+            long_form = True
+            if header is None or len(header) != len(_DECISION_TEMPLATE_FIELDS):
+                header = None
+                headerless = True
+                context = "（无表头，按模板列序）"
+            values = dict(zip(header or _DECISION_TEMPLATE_FIELDS, cells))
+            missing = [name for name in _DECISION_LONG_REQUIRED if not values.get(name)]
+            identifier = values.get("编号")
+        else:
+            unknown.append(f"第 {number} 行 {len(cells)} 格")
+            continue
+        if missing:
+            fallback_reported |= bool(context)
+            issues.append(finding("decision_table_fields",
+                                  f"{identifier or '决策行'} 第 {number} 行{context}："
+                                  f"缺少或无效的必填字段 — {', '.join(missing)}", line=number))
+    if unknown:
+        issues.append(finding("decision_unknown_row_shape", "未识别的行形：" + "、".join(unknown),
+                              severity="INFO"))
+    notes = []
+    if compact and (long_form or long_header):
+        other_shape = "11 列表头" if long_header else "11 格行"
+        notes.append(f"5 格行与 {other_shape}并存（E34）；归档门不按关联任务迁移 5 格行")
+    if headerless and (notes or not fallback_reported):
+        notes.append("无表头，按模板列序")
+    if notes:
+        issues.append(finding("decision_table_layout", "；".join(notes), severity="INFO"))
     return issues
 
 
@@ -336,6 +800,7 @@ def check_structural_validity(*, governance_dir, skill_file, manifest_file, extr
     required_decision_fields = ["日期", "状态", "决策", "原因"]
     if dec_path.is_file():
         dec_content = dec_path.read_text(encoding="utf-8")
+        issues.extend(_decision_table_issues(dec_content, split_markdown_table_row))
         # Parse ADR sections: each ADR starts with "## DEC-XXX"
         adr_sections = re.split(r"\n(?=## DEC-)", dec_content)
         for section in adr_sections:

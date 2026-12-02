@@ -692,7 +692,7 @@ class HistoricalFileShapeTests(unittest.TestCase):
              "✅ 完成 (2026-08-01) |\n"],
             {"review-ARCH-104.md": self._handwritten_file(
                 "APPROVED_WITH_NOTES",
-                ["（unresolved_blockers=0，P0=0/P1=0/P2×1）——备注 prose"])}
+                ["（unresolved_blockers=0，P0=0/P1=0/P2×1）"])}
         )
         self.assertEqual(r["verdict"], "WARN", r["violations"])
         v5 = [w for w in r["warnings"] if w["rule"] == "V5"
@@ -767,7 +767,7 @@ class HistoricalFileShapeTests(unittest.TestCase):
                     "APPROVED_WITH_NOTES"),
                 "review-ARCH-113.md": self._handwritten_file(
                     "APPROVED_WITH_NOTES",
-                    ["（unresolved_blockers=0，P0=0/P2×1）prose 附着"]),
+                    ["（unresolved_blockers=0，P0=0/P2×1）"]),
             })
         self.assertEqual(r["verdict"], "WARN")
         self.assertEqual(r["violations"], [])
@@ -895,16 +895,24 @@ class ReworkR1BoundaryTests(unittest.TestCase):
 
     def test_parser_ascii_letter_attachment_not_provably_zero(self):
         """Code P3-1 收窄：``0abc`` 类 ASCII 字母附着（token 边界锚定）
-        → 非 provably-zero；CJK 附着（0件）与全角逗号附着保持可证零。"""
+        → 非 provably-zero。FIX-559：CJK 附着（``0件``）默认不可证（白名单
+        只认分隔符与计数项），带 ``pre_whitelist=True`` 时按 0.102.0 判定
+        可证；全角逗号附着 ``=0，P0=0`` 在白名单内保持可证零。"""
         ev = rd._parse_unresolved_blockers_fields(
             ["unresolved_blockers=0abc"])
         self.assertEqual(ev["status"], "invalid")
         self.assertFalse(rd._blocker_evidence_provably_zero(ev))
-        for ok_field in ("unresolved_blockers=0件", "unresolved_blockers=0，P0=0"):
-            ev_ok = rd._parse_unresolved_blockers_fields([ok_field])
-            if ev_ok["status"] == "invalid":
-                self.assertTrue(
-                    rd._blocker_evidence_provably_zero(ev_ok), ok_field)
+        ev_cjk = rd._parse_unresolved_blockers_fields(
+            ["unresolved_blockers=0件"])
+        self.assertEqual(ev_cjk["status"], "invalid")
+        self.assertFalse(rd._blocker_evidence_provably_zero(ev_cjk))
+        ev_cjk_legacy = rd._parse_unresolved_blockers_fields(
+            ["unresolved_blockers=0件"], pre_whitelist=True)
+        self.assertTrue(rd._blocker_evidence_provably_zero(
+            ev_cjk_legacy, pre_whitelist=True))
+        ev_ok = rd._parse_unresolved_blockers_fields(
+            ["unresolved_blockers=0，P0=0"])
+        self.assertTrue(rd._blocker_evidence_provably_zero(ev_ok))
 
     # ── P2-1(Design)≡P2-2(Code)：机录行击穿历史分类（红→绿） ─────────
 

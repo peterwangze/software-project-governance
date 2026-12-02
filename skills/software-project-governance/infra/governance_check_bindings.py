@@ -194,6 +194,34 @@ def check_gate_consistency():
     )
 
 
+def _task_row_reader():
+    """The ONE cell entry point (REL-108 S25), deferred like the other peers."""
+    from task_priority import read_task_rows as read
+    return read
+
+
+def _task_row_is_completed():
+    """The ONE row completion predicate (REL-108 S25)."""
+    from task_priority import task_row_is_completed as read
+    return read
+
+
+def _scan_evidence_row(line):
+    from governance_readers import _cell_location, describe_row_disagreement, scan_ledger_row
+
+    scan = scan_ledger_row(line)
+    if scan.consistent:
+        return scan, None
+    facts = describe_row_disagreement(scan)
+    if scan.unclosed:
+        # The first reported site may have closed before the final unpaired
+        # opener. A historical row also need not have a trailing border.
+        tail = scan.unclosed[0]
+        facts["unclosed_cell"] = _cell_location(scan, tail, None)
+        facts["earlier_fold"] = any(e.kind == "readback_swallows" and e.offset < tail for e in scan.events)
+    return scan, facts
+
+
 def check_protocol_compliance():
     import workflow_context_bindings as context_checks
 
@@ -202,6 +230,7 @@ def check_protocol_compliance():
         governance_dir=paths.GOVERNANCE_DIR, plan_path=paths.SAMPLE_PATH, date_shape=_EVIDENCE_DATE_SHAPE_RE,
         governance_table_cells=_governance_table_cells,
         status_is_terminal_cell=context_checks._status_is_terminal_cell,
+        read_task_rows=_task_row_reader(), scan_ledger_row=_scan_evidence_row,
     )
 
 
@@ -213,31 +242,33 @@ def parse_tier_definitions():
 def parse_task_status_map():
     """Return dict mapping task_id -> status from ALL tracking tables in plan-tracker.
 
-    Scans the entire file for task rows regardless of section boundaries,
-    since tracking tables are spread across multiple subsections.
+    REL-108 S25: the rows and their 状态 cell are read through the ONE cell
+    entry point (by header name) — the pre-S25 read required >= 11 split
+    segments and read the status at segment 10, so the current seven-column
+    template (and any ID-second shape) produced an empty map. The value stays
+    the status cell's own text; the map is exported unchanged through
+    ``workflow_public_api``.
     """
+    from task_priority import read_task_rows as read
 
     content = paths.SAMPLE_PATH.read_text(encoding="utf-8")
-    status_map = {}
+    scan = read(content)
+    return {row.task_id: row.cell("状态")
+            for row in scan.rows if row.has("状态")}
 
-    for line in content.split("\n"):
-        line_stripped = line.strip()
-        if not line_stripped.startswith("| ") or "---" in line_stripped:
-            continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) >= 11:
-            task_id_match = re.match(r"([A-Z]+-\d+)", parts[1])
-            if task_id_match:
-                task_id = task_id_match.group(1)
-                status = parts[10] if len(parts) > 10 else ""
-                status_map[task_id] = status
 
-    return status_map
+def _task_status_map_unread_rows():
+    """Unread rows of the same scan ``parse_task_status_map`` consumes (S25)."""
+    from task_priority import read_task_rows as read
+
+    return read(paths.SAMPLE_PATH.read_text(encoding="utf-8")).unread_rows
 
 
 def check_tier_audit_completeness():
     from gate_consistency import check_tier_audit_completeness as read
-    return read(parse_tier_definitions, parse_task_status_map, parse_evidence_task_ids)
+    return read(parse_tier_definitions, parse_task_status_map, parse_evidence_task_ids,
+                is_completed=_task_row_is_completed(),
+                unread_rows=_task_status_map_unread_rows())
 
 
 def check_version_consistency():
@@ -255,7 +286,8 @@ def check_task_deadline():
     import workflow_context_bindings as context_checks
 
     from checks.commit import check_task_deadline as run
-    return run(plan_path=paths.SAMPLE_PATH, status_is_terminal_cell=context_checks._status_is_terminal_cell)
+    return run(plan_path=paths.SAMPLE_PATH, status_is_terminal_cell=context_checks._status_is_terminal_cell,
+               read_task_rows=_task_row_reader())
 
 
 def check_cross_references():

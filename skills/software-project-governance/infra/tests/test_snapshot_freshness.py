@@ -348,17 +348,17 @@ class Check35LiveModeTests(unittest.TestCase):
                 self.assertIsNone(check()["stats"]["session_date"])
 
     def test_live_mode_reads_patched_paths_fresh(self):
-        today_iso = _ISO
+        today = date.today()
         with tempfile.TemporaryDirectory() as td:
             gov = Path(td) / ".governance"
             gov.mkdir()
             (gov / "session-snapshot.md").write_text(
-                _snap(today_iso), encoding="utf-8")
+                _snap(today.isoformat()), encoding="utf-8")
             with mock.patch.object(vw, "SESSION_SNAPSHOT_PATH",
                                    gov / "session-snapshot.md"), \
                  mock.patch.object(sd, "_git_governance_facts",
                                    return_value={"tracked": True,
-                                                 "dates": [date.today()]}):
+                                                 "dates": [today]}):
                 r = vw.check_snapshot_freshness()
         self.assertEqual(r["verdict"], "PASS")
         self.assertTrue(r["stats"]["snapshot_found"])

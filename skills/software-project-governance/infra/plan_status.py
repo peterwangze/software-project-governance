@@ -435,7 +435,11 @@ def _status_is_writer_committed_cell(text, *, operation_anchor=_WRITER_OP_ANCHOR
     B-1 hand-edit class) and is never guessed terminal.
     """
     if state_chain is _DEFAULT_STATE_CHAIN:
-        from task_row_update import _STATE_MARKER_CHAIN as state_chain
+        # REL-108 S23: one reader for the anchored-committed rule — the
+        # chain lives only in task_priority, so this predicate delegates to
+        # its rule (1) instead of importing the retired writer chain copy.
+        from task_priority import _status_is_writer_committed as read
+        return read(text)
     if not operation_anchor.search(text):
         return False
     for state, pattern in state_chain:

@@ -98,13 +98,21 @@ def section_5_protocol_compliance(check_protocol_compliance):
     pc_issues = check_protocol_compliance()
     pc_count = 0
 
-    if pc_issues["dri_violations"]:
+    if not pc_issues.get("dri_applicable", True):
+        # REL-108 S25 §5: a face that could not read its column discloses
+        # instead of printing an unqualified PASS.
+        print(f"│  [INFO] {pc_issues['dri_reason']}")
+    elif pc_issues["dri_violations"]:
         pc_count += len(pc_issues["dri_violations"])
         print(f"│  [WARN] {len(pc_issues['dri_violations'])} active task(s) with DRI violations:")
         for v in pc_issues["dri_violations"]:
             print(f"│    - {v['task_id']} ({v['status']}): {', '.join(v['violations'])}")
+        if pc_issues.get("dri_reason"):
+            print(f"│  {pc_issues['dri_reason']}")
     else:
-        print(f"│  [PASS] All active tasks have unique DRI.")
+        # R2 Q9(b) / CR1-07(b): render the data face's reason (the unread
+        # count lives there); the fixed sentence is only the no-reason fallback.
+        print(f"│  [PASS] {pc_issues['dri_reason'] or 'All active tasks have unique DRI.'}")
 
 
 
@@ -127,11 +135,15 @@ def section_6_tier_audits(check_tier_audit_completeness):
     issue_count = 0
     print("\n┌─ Check 6: Tier Audit Completeness ───────────────────┐")
     tier_result = check_tier_audit_completeness()
-    tiers_defined = len(tier_result["all_details"])
-    if tiers_defined == 0:
-        print(f"│  [INFO] No Tier definitions found in plan-tracker — skip.")
+    if not tier_result.get("applicable", True):
+        # REL-108 S25 §5 / CR0-01: render the data face's reason — an
+        # unreadable or undefined face is 不适用, never a clean PASS.
+        print(f"│  [INFO] {tier_result['reason']}")
     else:
+        tiers_defined = len(tier_result["all_details"])
         print(f"│  Tiers defined: {tiers_defined}")
+        if tier_result.get("reason"):
+            print(f"│  {tier_result['reason']}")
         ta_issues = 0
 
         # Completed tiers WITH audit
@@ -146,13 +158,13 @@ def section_6_tier_audits(check_tier_audit_completeness):
             for tid, status in detail["task_statuses"].items():
                 print(f"│    - {tid}: {status}")
 
-        # Incomplete tiers (informational)
+        # Incomplete tiers (informational) — the pending list comes from the
+        # data face (CR0-05: no literal completion comparison on this face).
         for detail in tier_result["incomplete_tiers"]:
             pending = detail["task_count"] - detail["completed_count"]
             print(f"│  [INFO] Tier {detail['tier_id']}: {detail['completed_count']}/{detail['task_count']} completed, {pending} pending — audit not yet due.")
-            for tid, status in detail["task_statuses"].items():
-                if status != "已完成":
-                    print(f"│    - {tid}: {status}")
+            for tid, status in detail["pending_tasks"].items():
+                print(f"│    - {tid}: {status}")
 
         if ta_issues == 0 and tier_result["completed_without_audit"] == []:
             completed_tiers = len(tier_result["completed_with_audit"])
@@ -178,13 +190,18 @@ def section_9_task_deadlines(check_task_deadline):
     print("\n┌─ Check 9: Task Deadline Enforcement ─────────────────┐")
     td_result = check_task_deadline()
     overdue_tasks = td_result["overdue"]
-    if overdue_tasks:
+    if not td_result.get("applicable", True):
+        # REL-108 S25 §5: no 计划完成 column on the current template — say so
+        # instead of printing an unqualified PASS.
+        print(f"│  [INFO] {td_result['reason']}")
+    elif overdue_tasks:
         issue_count += len(overdue_tasks)
-        print(f"│  [WARN] {len(overdue_tasks)} active task(s) with plan-complete date passed:")
+        reason = td_result.get("reason") or f"{len(overdue_tasks)} active task(s) with plan-complete date passed:"
+        print(f"│  [WARN] {reason}")
         for t in overdue_tasks:
             print(f"│    - {t['task_id']} ({t['priority']}, {t['status']}): due {t['plan_complete']} ({t['days_overdue']}d overdue)")
     else:
-        print(f"│  [PASS] No active tasks with passed plan-complete dates.")
+        print(f"│  [PASS] {td_result.get('reason') or 'No active tasks with passed plan-complete dates.'}")
     print(f"│  Total active tasks checked: {td_result['total_active']}")
     print("└──────────────────────────────────────────────────────┘")
     return issue_count
@@ -535,5 +552,27 @@ def section_36_risk_mitigation(
     issue_count = 0
     print("\n┌─ Check 36: Risk Mitigation Closure (FIX-265) ───────┐")
     issue_count += emit_risk_mitigation_closure(check_risk_mitigation_closure_with_archive())
+    print("└──────────────────────────────────────────────────────┘")
+    return issue_count
+
+
+def section_43_question_channel(root, args):
+    print("\n┌─ Check 43: question_channel ──────────────────────────┐")
+    if getattr(args, "quick", False):
+        print("│  [SKIP] Check 43 仅在完整检查运行")
+        print("└──────────────────────────────────────────────────────┘")
+        return 0
+
+    from checks.question_checks import check_question_channel
+
+    failures, warnings = check_question_channel(root)
+    issue_count = 0
+    for finding in failures:
+        print(f"│  [FAIL] {finding}")
+        issue_count += 1
+    for finding in warnings:
+        print(f"│  [WARN] {finding}")
+    if not failures and not warnings:
+        print("│  [PASS] 待裁决事项及决定回指符合检查条件")
     print("└──────────────────────────────────────────────────────┘")
     return issue_count

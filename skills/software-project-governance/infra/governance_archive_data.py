@@ -1,8 +1,60 @@
 """Read hot and archived governance rows and reconcile the archive index."""
 
 import importlib.util
+import os
 from pathlib import Path
 import re
+
+
+ARCHIVE_INDEX_READER = "read_archive_index_completed_ids"
+ARCHIVE_TASK_READER = "GovernanceDataSource.get_all_completed_task_ids"
+
+
+def record_archive_read_error(errors, governance_dir, reader, path, exc):
+    """Record a source failure once, in encounter order."""
+    if errors is None:
+        return
+    path = Path(path)
+    try:
+        display_path = Path(os.path.relpath(path, Path(governance_dir).parent)).as_posix()
+    except ValueError:  # A caller-supplied archive path can use another Windows drive.
+        display_path = path.as_posix()
+    item = {"reader": reader, "path": display_path,
+            "exception_type": type(exc).__name__, "message": str(exc)}
+    if item not in errors:
+        errors.append(item)
+
+
+def archive_markdown_files(directory):
+    """Enumerate actual volume paths and let directory I/O failures propagate."""
+    return sorted(path for path in directory.iterdir() if path.match("*.md") and path.name != ".gitkeep")
+
+
+def load_completed_task_index(governance_dir, *, archive_read_errors=None):
+    """Load the index contribution, retaining failures outside the reader's own boundary."""
+    from task_priority import read_archive_index_completed_ids
+
+    kwargs = {} if archive_read_errors is None else {"archive_read_errors": archive_read_errors}
+    try:
+        return read_archive_index_completed_ids(governance_dir, **kwargs)
+    except (OSError, ValueError) as exc:
+        path = getattr(exc, "filename", None) or Path(governance_dir) / "archive" / "index.md"
+        record_archive_read_error(archive_read_errors, governance_dir, ARCHIVE_INDEX_READER, path, exc)
+        return frozenset()
+
+
+def load_completed_task_rows(governance_dir, *, plan_path=None, archive_read_errors=None):
+    """Use the data-source contribution only when its whole scan succeeds."""
+    source = GovernanceDataSource(governance_dir, sample_path=plan_path)
+    kwargs = {} if archive_read_errors is None else {"archive_read_errors": archive_read_errors}
+    recorded = len(archive_read_errors or ())
+    try:
+        return source.get_all_completed_task_ids(**kwargs)
+    except Exception as exc:  # Existing read-only consumers fail closed on the whole source.
+        if archive_read_errors is not None and len(archive_read_errors) == recorded:
+            path = getattr(exc, "filename", None) or source.archive_tasks_dir
+            record_archive_read_error(archive_read_errors, governance_dir, ARCHIVE_TASK_READER, path, exc)
+        return set()
 
 
 class GovernanceDataSource:
@@ -34,6 +86,11 @@ class GovernanceDataSource:
         self.archive_evidence_dir = self.archive_root / "evidence"
         self.archive_decisions_dir = self.archive_root / "decisions"
         self.archive_risks_dir = self.archive_root / "risks"
+        # REL-108 S8b: the hot task-table parse error ("" when clean). Both
+        # hot readers go through ONE parse source; a broken table is recorded
+        # here instead of silently degrading to an empty result, so the
+        # aggregate face can WARN and the standalone command can FAIL.
+        self.task_table_parse_error = ""
 
     @staticmethod
     def _table_cells(line):
@@ -54,30 +111,76 @@ class GovernanceDataSource:
         """Check if archive directory exists and has content."""
         return self.archive_index_path.exists()
 
-    def _scan_archive_files(self, dir_path, extract_func):
-        """Scan all .md files in archive directory (excluding .gitkeep),
-        applying extract_func to each, returning aggregated results."""
+    def _scan_archive_files(self, dir_path, extract_func, *, archive_read_errors=None):
+        """Scan .md volumes, optionally recording I/O failures with their paths."""
+        if archive_read_errors is None:
+            if not self._has_archive() or not dir_path.exists():
+                return []
+            return [value for path in sorted(dir_path.glob("*.md")) if path.name != ".gitkeep"
+                    for value in extract_func(path)]
+
+        reader = ARCHIVE_TASK_READER
+        root = self.__default_governance_dir
+        source = self.archive_index_path
+        try:
+            source.stat()  # The data source only tests index existence.
+            source = dir_path
+            files = archive_markdown_files(source)
+        except FileNotFoundError:
+            return []
+        except OSError as exc:
+            record_archive_read_error(archive_read_errors, root, reader, source, exc)
+            raise
+
         results = []
-        if not self._has_archive():
-            return results
-        if not dir_path.exists():
-            return results
-        for f in sorted(dir_path.glob("*.md")):
-            if f.name == ".gitkeep":
-                continue
-            results.extend(extract_func(f))
+        first_error = None
+        for path in files:
+            try:
+                results.extend(extract_func(path))
+            except (OSError, UnicodeError) as exc:
+                record_archive_read_error(archive_read_errors, root, reader, path, exc)
+                if first_error is None:
+                    first_error = exc
+        # A failed scan contributes no rows, even if some volumes were readable.
+        if first_error is not None:
+            raise first_error
         return results
 
     # ── Task data ──
 
-    def get_all_completed_task_ids(self):
+    def get_all_completed_task_ids(self, *, archive_read_errors=None):
         """Return set of completed task IDs from plan-tracker + archive/tasks/*."""
         return {
             entry["id"]
-            for entry in self.get_all_completed_task_entries()
+            for entry in self.get_all_completed_task_entries(archive_read_errors=archive_read_errors)
         }
 
-    def get_all_completed_task_entries(self):
+    def _parse_hot_task_rows(self):
+        """Parse the hot task table through the single parse source (S8b).
+
+        Returns ``(tasks, error)``. REL-108 §K2: the hot face of BOTH
+        ``get_all_completed_task_entries`` and ``get_all_task_ids`` reads
+        through ``task_priority.parse_task_dependencies`` — one semantic
+        source, header-driven, so an ID sitting in the SECOND column is read
+        like the pre-fix first-column regex never could.
+
+        A broken/unreadable table is NOT swallowed into an empty set: the
+        error text is returned (and kept on ``self.task_table_parse_error``)
+        so "completed tasks must have evidence" can never pass by emptiness —
+        the design's ``task_table_parse_error`` caliber.
+        """
+        try:
+            content = self.sample_path.read_text(encoding="utf-8")
+            # Deferred import, matching the module's TPA call style.
+            from task_priority import parse_task_dependencies  # noqa: WPS433
+            return parse_task_dependencies(content), ""
+        except Exception as exc:  # unreadable/unparsable → recorded, no crash
+            error = "{0}: {1}".format(type(exc).__name__, exc)
+            if not self.task_table_parse_error:
+                self.task_table_parse_error = error
+            return [], error
+
+    def get_all_completed_task_entries(self, *, archive_read_errors=None):
         """Return completed task entries with source metadata.
 
         FIX-480: the hot face reads through the SINGLE parse source —
@@ -86,26 +189,31 @@ class GovernanceDataSource:
         one TaskDep model (no second semantic source; the pre-fix
         profile-column channel mis-located the status cell on the 20-col
         shape and reported ``Completed tasks: 0`` — the python_game false
-        PASS). Completion keeps BOTH historical wordings: the ✅ semantics
-        (``TaskDep.is_completed``) and the exact ``已完成`` cell (the
-        lightweight/profile-column channel's word, kept so trackers using
-        the bare word stay counted).
+        PASS). Completion keeps BOTH historical wordings by construction of
+        the ONE row predicate (``task_priority.task_row_is_completed``): the
+        ✅ semantics and the exact ``已完成`` cell (the lightweight/profile-column
+        channel's word, kept so trackers using the bare word stay counted).
+
+        REL-108 S8b: a parse failure is recorded, not hidden — see
+        :meth:`_parse_hot_task_rows`.
         """
         completed = []
+        # REL-108 S25: the completion judgement is the ONE row predicate
+        # (task_priority.task_row_is_completed) — the pre-S25 two-clause form
+        # is not restated here (AD-2). R1 (CR0-05) also routes the archived
+        # rows through it: a comparison with the 「已完成」 literal outside the
+        # predicate's definition is now a guard failure.
+        from task_priority import task_row_is_completed  # noqa: WPS433
         if self.sample_path.is_file():
-            content = self.sample_path.read_text(encoding="utf-8")
-            try:
-                from task_priority import parse_task_dependencies  # noqa: WPS433 (deferred, matches the module's TPA call style)
-                tasks = parse_task_dependencies(content)
-            except Exception:  # unreadable/unparsable → empty, never crash
-                tasks = []
+            tasks, _error = self._parse_hot_task_rows()
             for dep in tasks:
-                if dep.is_completed() or dep.status.strip() == "已完成":
+                if task_row_is_completed(dep.status):
                     completed.append(
                         {"id": dep.task_id, "status": dep.status,
                          "source": "hot"})
-        for entry in self._scan_archive_files(self.archive_tasks_dir, self._extract_task_ids):
-            if entry.get("status") == "已完成":
+        for entry in self._scan_archive_files(self.archive_tasks_dir, self._extract_task_ids,
+                                              archive_read_errors=archive_read_errors):
+            if task_row_is_completed(str(entry.get("status") or "")):
                 completed.append({**entry, "source": "archive"})
         return completed
 
@@ -131,18 +239,22 @@ class GovernanceDataSource:
         return results
 
     def get_all_task_ids(self):
-        """Return set of all task IDs (any status) from hot + archive."""
+        """Return set of all task IDs (any status) from hot + archive.
+
+        REL-108 S8b: the hot face goes through the single parse source
+        (``task_priority.parse_task_dependencies``), same as
+        :meth:`get_all_completed_task_entries`. The pre-fix line regex
+        (``^| ID |``) only saw tables whose ID was the FIRST cell, so a
+        7-column priority table (ID in column 2) contributed nothing and
+        every live task leaked into the orphan cross-reference report. The
+        archive face keeps its first-column ID regex — an archive row with
+        the ID in column two follows with S24's reader relaxation.
+        """
         task_ids = set()
-        # Hot file
+        # Hot file — single parse source.
         if self.sample_path.is_file():
-            content = self.sample_path.read_text(encoding="utf-8")
-            for line in content.split("\n"):
-                stripped = line.strip()
-                if not stripped.startswith("| "):
-                    continue
-                m = re.match(r"\|\s*([A-Z]+-\d+)\s*\|", stripped)
-                if m:
-                    task_ids.add(m.group(1))
+            tasks, _error = self._parse_hot_task_rows()
+            task_ids.update(task.task_id for task in tasks)
         # Archive files
         for entry in self._scan_archive_files(self.archive_tasks_dir, self._extract_task_ids):
             task_ids.add(entry["id"])
@@ -470,21 +582,14 @@ def _load_archive_module(*, plugin_root, host_root):
 
 
 def parse_completed_task_ids(*, plan_path):
-    """Return set of completed task IDs from plan-tracker."""
+    """Read the project's hot, runtime and archive completion facts through S8c."""
+    from change_triage import completed_task_ids
+    from loop_workflow import _payload
+
     content = plan_path.read_text(encoding="utf-8")
-    completed = set()
-    for line in content.split("\n"):
-        line = line.strip()
-        if not line.startswith("| ") or "---" in line:
-            continue
-        m = re.search(r"\|\s*(?:\*\*)?([A-Z]+-\d+)(?:\*\*)?\s*\|", line)
-        if not m:
-            continue
-        task_id = m.group(1)
-        parts = [p.strip() for p in line.split("|")]
-        if any("已完成" in part for part in parts):
-            completed.add(task_id)
-    return completed
+    governance_dir = plan_path.parent
+    units = _payload(governance_dir / "flow-unit-runtime.json")["flow_units"]
+    return set(completed_task_ids(content, governance_dir, flow_units=units, plan_path=plan_path))
 
 
 def check_archive_integrity(*, plan_path, governance_dir, plan_directory, load_archive):

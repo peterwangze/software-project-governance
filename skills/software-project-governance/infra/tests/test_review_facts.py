@@ -36,7 +36,10 @@ class ReviewFactsTests(unittest.TestCase):
 
     def sign(self, n, *paths, verdict="APPROVED"):
         report = f"report{n}.md"
-        (self.root / report).write_text(f"review finding for round {n}\n")
+        text = f"review finding for round {n}\n"
+        if verdict == "APPROVED_WITH_NOTES":
+            text += "unresolved_blockers=0\n"
+        (self.root / report).write_text(text)
         args = {"abort_reason": "reviewer terminated"} if verdict in ("ABORTED", "UNKNOWN") else {}
         result = write_review_record(task_id="FIX-301", round_n=n, result=verdict,
                                      reviewer=f"Auditor {n}", report_path=report,

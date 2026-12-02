@@ -79,8 +79,7 @@ from risk_rows import (iter_active_risks, iter_positional_tables as _iter_positi
 import resolve_entry  # peer leaf — the dual-root authority (DEC-096)
 import task_priority  # peer leaf — pure dependency analysis (FIX-226)
 
-REPORT_SCHEMA = "governance-bootstrap/2"
-TASK_ID = "FEAT-033"
+REPORT_SCHEMA = "governance-bootstrap/3"
 
 DEFAULT_BUDGET_MS = 3000
 MAX_JSON_BYTES = 8192
@@ -504,16 +503,71 @@ class _Builder:
 
     def check_budget(self, section):
         if time.monotonic() >= self.deadline:
-            self.deferred.append({"section": section,
-                                  "reason": "budget_exhausted"})
-            raise _BudgetExhausted()
+            self.defer(section)
+
+    def defer(self, section):
+        self.deferred.append({"section": section, "reason": "budget_exhausted"})
+        raise _BudgetExhausted()
 
 
-def _build_payload(host_root, envelope, budget_ms, profile, started, *, include_session_closure=True):
+_IN_SCOPE = "product_code_completed_tasks_in_scope"
+_OUT_OF_SCOPE = "product_code_completed_tasks_out_of_scope"
+_NO_PRODUCT_IN_SCOPE = "有产品代码证据，但没有生效日及之后的产品代码证据行可查"
+
+
+def _project_product_scope(plan_path, plan_text, units, builder):
+    """Use Check 19's scope rules on this host, without scanning review coverage."""
+    from archive_indexing import evidence_archive_files
+    from change_triage import completed_task_ids
+    from checks import review_domain
+    from checks.evidence_domain import _is_audit_or_review_type
+    from governance_readers import split_governance_table_row
+
+    gov_dir = plan_path.parent
+    builder.check_budget("project.product_code_scope")
+    try:
+        cutoff, error = review_domain._project_review_effective_date(plan_path, plan_text, deadline=builder.deadline)
+    except review_domain.ReviewScopeDeadline:
+        builder.defer("project.product_code_scope")
+    builder.check_budget("project.product_code_scope")
+    if error:
+        return None, error
+
+    def budgeted_lines(stream):
+        while True:
+            builder.check_budget("project.product_code_scope")
+            line = stream.readline()
+            if not line:
+                return
+            yield line
+
+    def rows():
+        hot = gov_dir / "evidence-log.md"
+        for path in (hot, *evidence_archive_files(gov_dir / "archive" / "evidence")):
+            builder.check_budget("project.product_code_scope")
+            try:
+                with path.open(encoding="utf-8") as stream:
+                    yield from review_domain._scope_evidence_rows(
+                        budgeted_lines(stream), split_governance_table_row
+                    )
+            except UnicodeError as exc:
+                raise ValueError(f"{path}: {exc}") from exc
+
+    completed = completed_task_ids(plan_text, gov_dir, units, plan_path=plan_path)
+    _, _, stats = review_domain._product_evidence_window(rows(), completed, cutoff, _is_audit_or_review_type)
+    builder.check_budget("project.product_code_scope")
+    counts = {key: stats[key] for key in (_IN_SCOPE, _OUT_OF_SCOPE)}
+    idle = stats[_IN_SCOPE] == 0 and stats["product_code_evidence_hits"] > 0
+    return counts, _NO_PRODUCT_IN_SCOPE if idle else None
+
+
+def _build_payload(
+    host_root, envelope, budget_ms, profile, started, *,
+    include_session_closure=True, include_wip=False, include_pending_questions=False,
+):
     caps = PROFILE_CAPS[profile]
     payload = {
         "schema": REPORT_SCHEMA,
-        "task": TASK_ID,
         "generated_at": datetime.now(timezone.utc).isoformat(
             timespec="seconds").replace("+00:00", "Z"),
         "budget_ms": budget_ms,
@@ -526,12 +580,17 @@ def _build_payload(host_root, envelope, budget_ms, profile, started, *, include_
     plan_path = gov_dir / "plan-tracker.md"
     builder = _Builder(deadline=started + budget_ms / 1000.0)
 
-    plan_text = _read_text(plan_path)
+    plan_error = None
+    try:
+        plan_text = plan_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        plan_error = str(exc)
+        plan_text = _read_text(plan_path)
 
     try:
         from governance_readers import loop_state, project_name
         builder.check_budget("loops")
-        loops = loop_state(host_root, latest_learning_only=True)
+        loops = loop_state(host_root, latest_learning_only=True, include_wip=include_wip)
         payload["loops"] = loops
         has_open_units = any(unit["runtime_status"] != "completed" for unit in loops["units"])
         builder.check_budget("project")
@@ -548,6 +607,17 @@ def _build_payload(host_root, envelope, budget_ms, profile, started, *, include_
             overview = parse_overview_row(plan_text)
             project["overview"] = {key: overview[key] for key in ("project", "latest_retro") if key in overview}
         payload["project"] = project
+        builder.check_budget("project.product_code_scope")
+        note = plan_error or (loops.get("message") if loops["state"] == "invalid" else None)
+        counts = None
+        if not note:
+            try:
+                counts, note = _project_product_scope(plan_path, plan_text, loops["units"], builder)
+            except (OSError, ValueError) as exc:
+                note = str(exc)
+        project.update(counts or {_IN_SCOPE: None, _OUT_OF_SCOPE: None})
+        if note:
+            payload.setdefault("notes", []).append(note if counts else f"产品审查范围未知：{note}")
 
         if plan_text and not has_open_units and loops["state"] != "invalid":
             builder.check_budget("tasks")
@@ -587,6 +657,16 @@ def _build_payload(host_root, envelope, budget_ms, profile, started, *, include_
             payload["behavior"]["session_closure"] = session_closure_face(gov_dir)
         except _BudgetExhausted:
             pass
+    if include_pending_questions:
+        from checks.question_checks import empty_pending_questions, pending_questions_summary
+
+        try:
+            builder.check_budget("pending_questions")
+            questions = pending_questions_summary(host_root)
+            builder.check_budget("pending_questions")
+        except _BudgetExhausted:
+            questions = empty_pending_questions("unavailable")
+        payload["pending_questions"] = questions
     payload["next_actions"] = _next_actions(payload, envelope)
     payload["deferred"] = builder.deferred
     payload["duration_ms"] = int((time.monotonic() - started) * 1000)
@@ -810,6 +890,13 @@ def _enforce_projection_budget(payload, limit=MAX_JSON_BYTES):
     if not over():
         return payload
 
+    questions = payload.get("pending_questions") or {}
+    if "by_state" in questions:
+        payload["pending_questions"] = {key: questions[key] for key in ("state", "total", "blocking")}
+        disclose("pending_questions reduced to state, total and blocking")
+    if not over():
+        return payload
+
     loops = payload.get("loops") or {}
     units = loops.get("units") or []
     if units:
@@ -980,6 +1067,9 @@ def format_text(payload):
         % (project.get("name"), project.get("profile"), project.get("trigger_mode"),
            project.get("permission_mode")),
     ]
+    if project.get(_IN_SCOPE) is not None:
+        lines[-1] += " | completed product tasks: in scope %s, out of scope %s" % (
+            project[_IN_SCOPE], project[_OUT_OF_SCOPE])
     if payload.get("materials_if_needed"):
         lines.append("materials if needed: " + payload["materials_if_needed"])
     lines.extend(format_loop_lines(loops, limit=6))
@@ -1096,7 +1186,6 @@ def cmd_governance_bootstrap(args):
         # DEC-080 / RISK-038 fail-closed: refuse to present governance state.
         payload = {
             "schema": REPORT_SCHEMA,
-            "task": TASK_ID,
             "resolve": envelope,
             "health": _health_face(),
             "next_actions": ["先解决 HOST_PROJECT_ROOT 解析失败（见 diagnostic）"
@@ -1105,12 +1194,16 @@ def cmd_governance_bootstrap(args):
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         sys.exit(1)
 
-    payload = _build_payload(Path(envelope["host_project_root"]), envelope,
-                             budget_ms, profile, started,
-                             include_session_closure=not getattr(args, "_status_fast_path", False))
+    status_fast_path = getattr(args, "_status_fast_path", False)
+    report_format = getattr(args, "format", "json")
+    payload = _build_payload(
+        Path(envelope["host_project_root"]), envelope, budget_ms, profile, started,
+        include_session_closure=not status_fast_path, include_wip=status_fast_path,
+        include_pending_questions=report_format == "json" and not status_fast_path,
+    )
     payload = _enforce_projection_budget(payload)
 
-    if getattr(args, "format", "json") == "json":
+    if report_format == "json":
         print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     else:
         print(format_text(payload))

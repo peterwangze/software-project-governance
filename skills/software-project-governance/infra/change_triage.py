@@ -17,7 +17,7 @@ it is created in plan-tracker:
   a. **dependency analysis** — runs task-priority-analysis
      (:mod:`task_priority` parse + compute) and snapshots the full tool
      output (rendered text + JSON report) into the triage record;
-  b. **priority determination** — P0/P1/P2 with in-flight task counts and
+  b. **priority determination** — P0/P1/P2/P3 with in-flight task counts and
      the version-chain context from the plan-tracker roadmap;
   c. **conflict check** — same-file overlap with in-flight tasks (the
      existing triage records are the machine registry of in-flight file
@@ -39,7 +39,7 @@ it is created in plan-tracker:
 Behavior contract (ADR-017 §4.4 / FIX-237.4 / DEC-139):
 
   - **Fail-closed intake**: an unknown task-family dependency, a priority
-    outside P0/P1/P2, an empty ``files`` list, a target version lower than
+    outside P0/P1/P2/P3, an empty ``files`` list, a target version lower than
     the current version, a new-task dependency cycle, or a malformed task id
     produces NO record and a non-zero CLI exit — the task cannot be created
     without a triage record. Step-e WARN issues are advisory (exit 0) —
@@ -107,17 +107,20 @@ Usage::
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 from datetime import date, datetime
 from pathlib import Path
 
+from cli_diagnostics import (COMMAND_REMEDIES, Refusal, refused, refused_exc,
+                             with_command_remedy)
 import task_priority
 from task_priority import (
-    compute_unblocked_tasks,
     demand_source_distribution,
     format_report,
     parse_task_dependencies,
+    task_row_is_completed,
 )
 
 
@@ -126,7 +129,7 @@ __version__ = "0.77.0"
 # Record layout (relative to .governance/).
 TRIAGE_SUBDIR = "change-triage"
 TRIAGE_SCHEMA_VERSION = 1
-PRIORITIES = ("P0", "P1", "P2")
+PRIORITIES = ("P0", "P1", "P2", "P3")
 UNVERSIONED_MARKERS = ("未规划版本", "未定版本", "—", "-", "")
 
 # FEAT-077 / ADR-021 §2.2.1 — demand_source (M1 provenance) 三值封闭枚举 +
@@ -146,12 +149,15 @@ DEFAULT_LOCK_TTL_SECONDS = 14400  # 4h — matches the live M7.6a practice
 
 _TASK_ID_RE = re.compile(r"^[A-Z]+-\d+$")
 _SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
-_ID_TOKEN_RE = re.compile(r"(?<![-A-Z])([A-Z]+)-(\d+)\b")
 
-# Task-family prefixes (FIX-171 precedent, mirrored from task_priority.py so
-# this module stays a thin analysis layer with no peer import beyond the
-# pure task_priority module). Cross-entity refs (RISK/DEC/REVIEW/EVD/...) are
-# descriptive context, NEVER dependencies, and are dropped from --depends-on.
+# Task-family prefixes — REL-108 CR0-10: this mirror now serves the MIRROR
+# GUARD only (tests/test_rel108_s8_identity.py pins it equal to
+# task_priority._TASK_FAMILY_PREFIXES and to archive_parsing's table minus DOC). Task
+# identity at runtime goes through ``task_priority.is_task_reference``
+# (K2 rule one); the classification below reads task_priority's copy. The
+# cross-entity mirror below is in the same position (CR1-05): the
+# classifier (``classify_dep_refs``) reads task_priority's two tables,
+# this copy only feeds the guard.
 _TASK_FAMILY_PREFIXES = frozenset({
     "FIX", "REL", "AUDIT", "REQ", "FMT", "DIAG", "MAINT", "SYSGAP", "TD",
     "DESIGN", "VAL", "CLEANUP", "PRINCIPLE", "TASK", "RESEARCH", "ACCEPT",
@@ -221,32 +227,93 @@ def split_cli_items(raw) -> list:
             if item.strip()]
 
 
-def split_dep_ids(raw: str) -> list:
-    """Extract task-family dependency IDs from a raw ``--depends-on`` cell.
+def _recorded_entry_hints(record):
+    """Index only per-entry explanations the original intake actually recorded."""
+    analysis = record.get("analysis")
+    dependency = analysis.get("dependency") if isinstance(analysis, dict) else None
+    hints = dependency.get("dependency_entry_hints") if isinstance(dependency, dict) else None
+    if not isinstance(hints, list):
+        return {}
+    return {hint["entry"]: hint for hint in hints if isinstance(hint, dict)
+            and isinstance(hint.get("entry"), str) and isinstance(hint.get("detail"), str)
+            and isinstance(hint.get("matched_ids"), list)
+            and all(isinstance(ref, str) for ref in hint["matched_ids"])}
 
-    Cross-entity references (RISK-/DEC-/REVIEW-/EVD-/... — FIX-171
-    precedent) are descriptive context and are dropped; only task-family IDs
-    (FIX/REL/AUDIT/REQ/...) are returned, de-duplicated, in first-seen order.
 
-    Args:
-        raw: comma/semicolon/whitespace separated dependency list.
+def classify_dep_refs(raw, known_task_ids=frozenset(), live_task_ids=None, *, unit_ids=(), native_task_ids=(),
+                      previous_intake=None) -> dict:
+    """Classify each entry, keeping exact unit IDs before reading task tokens.
 
-    Returns:
-        list of task-family IDs (e.g. ``["FIX-100"]``).
+    The existing prefix and cross-entity hints still describe task tokens.
+    The same ID can be a unit in one entry and a cross-entity hint in
+    another. ID lists are deduplicated only after that classification.
+    Entry hints account for unrecognized text and partial token matches.
     """
-    seen = set()
-    result = []
-    for m in _ID_TOKEN_RE.finditer(str(raw or "")):
-        prefix, number = m.group(1), m.group(2)
-        if prefix in _CROSS_ENTITY_PREFIXES:
-            continue
-        if prefix not in _TASK_FAMILY_PREFIXES:
-            continue
-        task_id = "{0}-{1}".format(prefix, number)
-        if task_id not in seen:
-            seen.add(task_id)
-            result.append(task_id)
-    return result
+    live = frozenset(live_task_ids) if live_task_ids is not None else frozenset(known_task_ids)
+    known_units = frozenset(unit_ids)
+    native_tasks = frozenset(native_task_ids)
+    old_hints = _recorded_entry_hints(previous_intake) if previous_intake else {}
+    registered = previous_intake.get("depends_on", []) if old_hints else ()
+    items = [str(item) for item in raw] if isinstance(raw, (list, tuple)) else str(raw or "")
+    deps, exact_units, unregistered, cross_entity, entry_hints = [], [], [], [], []
+    for entry in split_cli_items(items):
+        previous_hint = old_hints.get(entry)
+        tokens = list(task_priority.iter_reference_tokens(entry, simple_only=True))
+        whole_entry = bool(tokens and tokens[0][0] == entry)
+        exact = entry in known_units and previous_hint is None
+        if previous_hint is not None:
+            # Match the original lexical tokens, never a later alias of the whole entry.
+            # matched_ids also contains non-task references, so it alone cannot establish an edge.
+            entry_hints.append(previous_hint)
+            tokens = [token for token in tokens if token[0] in previous_hint["matched_ids"]
+                      and isinstance(registered, list) and token[0] in registered]
+        elif exact:
+            exact_units.append(entry)
+            deps.append(entry)
+            # A numbered unit still carries its established prefix hint.
+            if not whole_entry:
+                tokens.clear()
+        elif entry in native_tasks:
+            deps.append(entry)
+            if not whole_entry:
+                tokens.clear()
+        elif not whole_entry:
+            entry_hints.append({
+                "entry": entry,
+                "matched_ids": list(dict.fromkeys(token[0] for token in tokens)),
+                "detail": ("只按取出的编号处理，其余部分未读取。"
+                           if tokens else "未匹配现有流程单元或编号，未登记为依赖。"),
+            })
+        for token in tokens:
+            task_id = token[0]
+            prefix = token["prefix"]
+            if task_priority.is_task_reference(task_id, known_task_ids):
+                deps.append(task_id)
+                if (task_id in live
+                        and prefix not in task_priority._TASK_FAMILY_PREFIXES
+                        and prefix not in task_priority._CROSS_ENTITY_PREFIXES):
+                    unregistered.append(task_id)
+            elif prefix in task_priority._CROSS_ENTITY_PREFIXES:
+                if not exact:
+                    cross_entity.append(task_id)
+            else:
+                unregistered.append(task_id)
+    return {
+        "deps": list(dict.fromkeys(deps)),
+        "exact_units": list(dict.fromkeys(exact_units)),
+        "unregistered_prefix_deps": list(dict.fromkeys(unregistered)),
+        "cross_entity_refs": list(dict.fromkeys(cross_entity)),
+        "dependency_entry_hints": entry_hints,
+    }
+
+
+def split_dep_ids(raw, known_task_ids=frozenset()) -> list:
+    """Thin wrapper over :func:`classify_dep_refs` — the kept deps only.
+
+    Kept for the historical call sites; the classification itself lives in
+    one place (REL-108 CR0-02).
+    """
+    return list(classify_dep_refs(raw, known_task_ids)["deps"])
 
 
 def _report_to_json(report) -> dict:
@@ -270,10 +337,13 @@ def _report_to_json(report) -> dict:
         "cycles": [list(c) for c in report.cycles],
         "cycle_warning": report.cycle_warning,
         "demand_source_distribution": demand_source_distribution(report),
+        "no_dependency_source": report.no_dependency_source,
+        "dependency_warnings": list(report.dependency_warnings),
     }
 
 
-def _would_create_cycle(task_id: str, depends_on: list, report) -> bool:
+def _would_create_cycle(task_id: str, depends_on: list, report, *,
+                        intake_unit_id=None, exact_units=(), flow_units=()) -> bool:
     """True when adding ``task_id -> depends_on`` edges closes a cycle.
 
     The new task is not in the table yet, so a cycle can only form when
@@ -284,8 +354,24 @@ def _would_create_cycle(task_id: str, depends_on: list, report) -> bool:
     graph = dict(report.dependency_graph or {})
     if task_id not in graph:
         return False
-    # Replace the existing edges of task_id with the new dependency edges.
-    graph[task_id] = tuple(dep for dep in depends_on if dep != task_id)
+    # A validated native declaration may order two units of the same task.
+    # A completed sibling satisfies that unit edge without a task self-edge.
+    completed_siblings = set()
+    if intake_unit_id and exact_units:
+        observed = {}
+        for unit in flow_units:
+            unit_id = unit.get("flow_unit_id") if isinstance(unit, dict) else None
+            if unit_id in exact_units and unit_id not in (intake_unit_id, task_id):
+                # Duplicate IDs cannot establish a unique owner's completed unit.
+                observed[unit_id] = None if unit_id in observed else unit
+        completed_siblings = {
+            unit_id for unit_id, unit in observed.items()
+            if unit is not None and unit.get("task_id") == task_id
+            and unit.get("runtime_status") == "completed"
+        }
+    targets = tuple(report.dependency_aliases.get(dep, dep) for dep in depends_on
+                    if dep not in completed_siblings)
+    graph[task_id] = targets
 
     def _reaches(start: str, target: str, seen) -> bool:
         if start == target:
@@ -295,18 +381,193 @@ def _would_create_cycle(task_id: str, depends_on: list, report) -> bool:
         seen.add(start)
         return any(_reaches(dep, target, seen) for dep in graph.get(start, ()))
 
-    return any(_reaches(dep, task_id, set()) for dep in depends_on)
+    return any(_reaches(dep, task_id, set()) for dep in targets)
+
+
+def _live_completion_rows(plan_tracker_text: str) -> dict:
+    """``{task_id: (completed, status_cell)}`` for the live task-table rows.
+
+    The completion predicate is the ONE row predicate both faces use
+    (:func:`task_priority.task_row_is_completed`, REL-108 S25 / AD-2) — never
+    a second handwritten ``is_completed() or … == "已完成"``.
+    """
+    rows = {}
+    for task in task_priority.parse_task_dependencies(plan_tracker_text):
+        rows[task.task_id] = (
+            task_row_is_completed(task.status),
+            task.status,
+        )
+    return rows
+
+
+def _archive_completion(governance_dir, *, plan_path=None, archive_read_errors=None):
+    """Read sources independently; a failed reader contributes no completion facts."""
+    from governance_archive_data import load_completed_task_index, load_completed_task_rows
+
+    index_ids = load_completed_task_index(governance_dir, archive_read_errors=archive_read_errors)
+    source_ids = load_completed_task_rows(governance_dir, plan_path=plan_path,
+                                         archive_read_errors=archive_read_errors)
+    return index_ids, frozenset(index_ids | source_ids)
+
+
+def _archive_completed_ids(governance_dir, *, plan_path=None) -> frozenset:
+    """Return the completion union, including the data source's eligible hot rows."""
+    return _archive_completion(governance_dir, plan_path=plan_path)[1]
+
+
+def _intake_archive(governance_dir, plan_path):
+    """Share one lazy archive sample and its diagnostics within an evaluation."""
+    errors = []
+    sample = None
+
+    def read():
+        nonlocal sample
+        if sample is None:
+            sample = _archive_completion(governance_dir, plan_path=plan_path,
+                                         archive_read_errors=errors)
+        return sample
+
+    return read, errors
+
+
+def _with_archive_read_errors(result, errors):
+    if not errors:
+        return result
+    if result.get("error"):
+        return {**result, "details": {**result.get("details", {}), "archive_read_errors": errors}}
+    return {**result, "archive_read_errors": errors}
+
+def completed_task_ids(plan_tracker_text: str, governance_dir,
+                       flow_units=None, *, plan_path=None, archive_completed_ids=None) -> frozenset:
+    """REL-108 §K2 rule two — ONE completion predicate for every consumer.
+
+    A task is completed when ANY of these three branches holds:
+
+      (a) its live task row passes the completion predicate (``is_completed``
+          — ✅, or the FIX-393 anchored ``committed`` form — or the status
+          cell is exactly 「已完成」);
+      (b) it has flow units and ALL of them are ``completed`` (zero units
+          does not count). Units are mapped to the task through the unit's
+          ``task_id`` — a unit id is never used as a task id;
+      (c) an archive reader proves it completed AND the live table has no
+          row for it that fails the completion predicate — a row reading
+          in-progress / blocked / paused / unreadable keeps the task in
+          flight; the archive claim does not override an unfinished row
+          (FIX-341's orientation; the old union form is retired — see S8c).
+
+    NOT a union: branch (c) is ruled out by an unfinished live row. The
+    dependency face and the conflict face both consume THIS result, and
+    :func:`status_contradictions` names the (c)-blocked cases so each face
+    can say 「状态矛盾」.
+
+    A task with several units where only some are closed is NOT completed
+    (the conflict check excludes by whole task, not by unit).
+
+    Args:
+        plan_tracker_text: raw plan-tracker markdown.
+        plan_path: optional physical hot plan for the archive reader to consult.
+        governance_dir: ``.governance`` root for the two archive readers.
+        flow_units: optional iterable of unit dicts (``task_id`` +
+            ``runtime_status``); omit it when the caller has no unit state.
+
+    Returns:
+        frozenset of completed task IDs (never raises; unreadable archives
+        degrade to an empty contribution).
+    """
+    live = _live_completion_rows(plan_tracker_text)
+    done = {task_id for task_id, (completed, _status) in live.items()
+            if completed}
+    done.update(units_completed_task_ids(flow_units))
+    if archive_completed_ids is None:
+        archive_completed_ids = _archive_completed_ids(governance_dir, plan_path=plan_path)
+    for task_id in archive_completed_ids:
+        if task_id in live and not live[task_id][0]:
+            continue  # (c) needs "no unfinished live row"
+        done.add(task_id)
+    return frozenset(done)
+
+
+def status_contradictions(plan_tracker_text: str, governance_dir, *,
+                          plan_path=None, archive_completed_ids=None) -> frozenset:
+    """Tasks whose live row is unfinished while an archive reader says done.
+
+    These stay in flight (unless every unit is closed) and both output faces
+    carry one 「状态矛盾」 sentence for them (design S8c case 10/11).
+    """
+    live = _live_completion_rows(plan_tracker_text)
+    if archive_completed_ids is None:
+        archive_completed_ids = _archive_completed_ids(governance_dir, plan_path=plan_path)
+    return frozenset(task_id for task_id in archive_completed_ids if task_id in live and not live[task_id][0])
+
+
+def units_completed_task_ids(flow_units) -> frozenset:
+    """The flow-unit face of §K2 rule two: tasks whose units are ALL closed.
+
+    Exposed separately because the dependency face needs it apart from the
+    archive claim: a hot in-progress row outranks a STALE archive claim
+    (FIX-341 layering, kept), but an all-units-closed task outranks the row
+    (E31 — the row write-back was simply missed).
+    """
+    by_task: dict = {}
+    for unit in flow_units or ():
+        if not isinstance(unit, dict):
+            continue
+        task_id = str(unit.get("task_id") or "").strip()
+        if not task_id:
+            continue
+        by_task.setdefault(task_id, []).append(
+            str(unit.get("runtime_status") or ""))
+    return frozenset(
+        task_id for task_id, states in by_task.items()
+        if states and all(state == "completed" for state in states))
+
+
+def _in_flight_notes(plan_tracker_text: str, contradicted_ids) -> dict:
+    """``{task_id: {"reason"[, "remedy"]}}`` — why a conflict entry is in flight.
+
+    Two classes share the ONE reason column (design S8c/S8d):
+      - hand-written ``committed`` with no ops anchor (FIX-393: still in
+        flight) — carries the anchor remedy;
+      - 「状态矛盾」: the live row is unfinished while an archive reader says
+        completed (and not every unit is closed, or the task would be done).
+        Both texts join into the same reason rather than overwriting.
+    """
+    notes = {}
+    for task in task_priority.parse_task_dependencies(plan_tracker_text):
+        reasons = []
+        remedy = None
+        if task_priority.status_is_unanchored_committed(task.status):
+            reasons.append("任务行显示 committed，但没有操作锚；按 FIX-393 该行"
+                           "不算已收口，仍算在途")
+            remedy = ("确认已完成时用 `task-row-update --anchor` 补一次"
+                      "操作锚；或等该任务的全部流程单元完成")
+        if task.task_id in contradicted_ids:
+            reasons.append("状态矛盾：任务表行未完成而归档记为完成")
+        if reasons:
+            entry = {"reason": "；".join(reasons)}
+            if remedy:
+                entry["remedy"] = remedy
+            notes[task.task_id] = entry
+    return notes
 
 
 def run_dependency_analysis(plan_tracker_text: str, depends_on: list,
                             task_id: str = "",
-                            archive_completed_ids=None, native_status=None) -> dict:
+                            archive_completed_ids=None,
+                            proven_completed_ids=None,
+                            unit_completed_ids=None,
+                            unit_status=None,
+                            contradicted_ids=None,
+                            unregistered_prefix_deps=None,
+                            cross_entity_refs=None, *, exact_units=(), report_tasks=None,
+                            records=(), flow_units=(), source_warnings=(), intake_unit_id=None, dependency_bindings=()) -> dict:
     """Step a — run task-priority-analysis and snapshot its full output.
 
     Args:
         plan_tracker_text: raw plan-tracker markdown (passed as text so the
             compute path stays I/O-free).
-        depends_on: task-family dependency IDs of the new task.
+        depends_on: the KEPT task dependency IDs (from
+            :func:`classify_dep_refs`).
         task_id: the new task id (used only for new-task cycle detection).
         archive_completed_ids: optional set of task IDs proven completed by
             ``.governance/archive/index.md`` (FIX-341 — the caller loads it
@@ -314,39 +575,83 @@ def run_dependency_analysis(plan_tracker_text: str, depends_on: list,
             function stays pure). A dep with NO hot-table row that appears in
             the set is resolved instead of fail-closed unknown. Omitting it
             keeps the pre-FIX-341 behavior exactly.
+        proven_completed_ids: REL-108 §K2 rule two — the completion predicate
+            from :func:`completed_task_ids` (three branches). Injected, not
+            computed here, so this function keeps its purity.
+        unit_completed_ids: the unit-only face of the same predicate
+            (:func:`units_completed_task_ids`). Precedence, documented once:
+            a hot unfinished row still outranks a stale ARCHIVE claim
+            (FIX-341's orientation, kept), while an all-units-closed task
+            outranks the row (E31).
+        unit_status: ``{unit_id: runtime_status}`` for deps that ARE unit ids
+            (the ``--depends-on`` unit face). An existing unit id resolves by
+            its own status — completed satisfies, anything else blocks —
+            exactly the pre-S8c behavior for those deps.
+        exact_units: direct declarations which exactly match an existing unit;
+            the unit's own status takes precedence over an equally named task.
+        intake_unit_id: source unit whose declaration passed native preview.
+        contradicted_ids: tasks whose live row is unfinished while an archive
+            reader says completed. A dep of that class is blocked AND gets
+            one 「状态矛盾」 sentence in ``status_contradictions``.
+        unregistered_prefix_deps / cross_entity_refs: the two hint faces from
+            :func:`classify_dep_refs`, passed through to the output/record —
+            hints never change the intake result.
+        report_tasks / records / flow_units / source_warnings: the project
+            inputs observed before this intake. They feed the global report;
+            checks of the new declaration use their own completion facts.
 
     Returns:
         dict with ``unblocked`` / ``blocked`` / ``blocked_by`` /
-        ``unknown_deps`` / ``archive_resolved_deps`` / ``cycles`` /
-        ``cycle_warning`` / ``new_task_cycle`` and the ``snapshot`` (``tool``,
+        ``unknown_deps`` / ``archive_resolved_deps`` /
+        ``unregistered_prefix_deps`` / ``cross_entity_refs`` /
+        ``status_contradictions`` / ``cycles`` / ``cycle_warning`` /
+        ``new_task_cycle`` and the ``snapshot`` (``tool``,
         ``module_version``, ``report_json``, ``report_text``). Never raises.
     """
-    tasks = parse_task_dependencies(plan_tracker_text)
-    report = compute_unblocked_tasks(
-        tasks, archive_completed_ids=archive_completed_ids)
+    tasks = parse_task_dependencies(plan_tracker_text) if report_tasks is None else report_tasks
+    report = task_priority.compute_registered_task_report(
+        tasks, records, flow_units, archive_completed_ids=archive_completed_ids,
+        source_warnings=source_warnings)
     status_map = {t.task_id: t for t in tasks}
     # FIX-341: second resolution layer — hot table first, then the injected
     # archive-completed set, then fail-closed (FIX-171 conservative default).
     archive_done = frozenset(archive_completed_ids or ())
+    proven_done = frozenset(proven_completed_ids or ())
+    # No-row deps may resolve through the archive-only face (FIX-341) or the
+    # unified predicate; deps WITH a row must clear the predicate itself —
+    # the archive claim alone never satisfies an unfinished live row.
+    no_row_done = archive_done | proven_done
+    unit_done = frozenset(unit_completed_ids or ())
+    units = dict(unit_status or {})
+    exact_unit_ids = frozenset(exact_units)
+    contradicted = frozenset(contradicted_ids or ())
 
+    bound = {item["reference"]: item["unit_ids"] for item in dependency_bindings}
     unknown_deps = []
     blocked_by = []
     archive_resolved = []
+    contradictions = []
     for dep in depends_on:
-        if native_status is not None:
-            if dep not in native_status:
-                unknown_deps.append(dep)
-            elif native_status[dep] != "completed":
-                blocked_by.append(dep)
-            continue
         task = status_map.get(dep)
-        if task is None:
-            if dep in archive_done:
-                archive_resolved.append(dep)  # archived-completed (FIX-341)
+        if dep in bound:
+            is_blocked = any(units.get(uid) != "completed" for uid in bound[dep])
+        elif dep in units and (dep in exact_unit_ids or task is None):
+            is_blocked = units[dep] != "completed"
+        elif task is None:
+            if dep in no_row_done:
+                archive_resolved.append(dep)  # archived/in-unit proved done
             else:
                 unknown_deps.append(dep)  # fail-closed (FIX-171 conservative)
-        elif not task.is_completed():
+            continue
+        else:
+            # The shared task completion predicate still applies to extracted
+            # task references and callers without an exact-unit declaration.
+            is_blocked = dep not in proven_done and not task_row_is_completed(task.status)
+        if is_blocked:
             blocked_by.append(dep)
+            if task is not None and dep in contradicted:
+                contradictions.append(
+                    "依赖 {0}：状态矛盾：任务表行未完成而归档记为完成".format(dep))
 
     report_json = _report_to_json(report)
     return {
@@ -355,10 +660,14 @@ def run_dependency_analysis(plan_tracker_text: str, depends_on: list,
         "blocked_by": blocked_by,
         "unknown_deps": unknown_deps,
         "archive_resolved_deps": archive_resolved,
+        "unregistered_prefix_deps": list(unregistered_prefix_deps or ()),
+        "cross_entity_refs": list(cross_entity_refs or ()),
+        "status_contradictions": contradictions,
         "cycles": [list(c) for c in report.cycles],
         "cycle_warning": report.cycle_warning,
         "new_task_cycle": bool(task_id) and _would_create_cycle(
-            task_id, depends_on, report),
+            task_id, depends_on, report, intake_unit_id=intake_unit_id,
+            exact_units=exact_unit_ids, flow_units=flow_units),
         "snapshot": {
             "tool": "task-priority-analysis",
             "module_version": getattr(task_priority, "__version__", "unknown"),
@@ -425,21 +734,21 @@ def analyze_priority_context(plan_tracker_text: str, priority: str) -> dict:
 
     Args:
         plan_tracker_text: raw plan-tracker markdown.
-        priority: proposed priority, MUST be P0/P1/P2.
+        priority: proposed priority, MUST be P0/P1/P2/P3.
 
     Returns:
         dict with ``proposed``, ``in_flight`` (per-priority counts of
         non-completed tasks) and ``version_chain``.
 
     Raises:
-        ValueError: priority outside P0/P1/P2.
+        ValueError: priority outside P0/P1/P2/P3.
     """
     priority = str(priority or "").strip().upper()
     if priority not in PRIORITIES:
         raise ValueError(
-            "priority must be one of P0/P1/P2 (got {0!r})".format(priority))
+            "priority must be one of {0} (got {1!r})".format("/".join(PRIORITIES), priority))
     tasks = parse_task_dependencies(plan_tracker_text)
-    in_flight = {"P0": 0, "P1": 0, "P2": 0}
+    in_flight = dict.fromkeys(PRIORITIES, 0)
     for task in tasks:
         if not task.is_completed() and task.priority in in_flight:
             in_flight[task.priority] += 1
@@ -591,23 +900,35 @@ def validate_version(target_version: str, current_version: str,
     }
 
 
-def check_conflicts(files: list, records: list, completed_ids: set) -> list:
+def check_conflicts(files: list, records: list, completed_ids: set,
+                    in_flight_notes=None) -> list:
     """Step c — same-file conflict check against in-flight triage records.
 
     Args:
         files: product files the new task will modify (normalized to
             forward slashes).
         records: existing triage records (list of dicts).
-        completed_ids: task ids that are completed in plan-tracker —
-            completed tasks never conflict.
+        completed_ids: the REL-108 §K2 rule two completion set
+            (:func:`completed_task_ids`) — a completed task never conflicts.
+            The pre-S8c caller passed "unit ids whose status is completed";
+            that whole replacement is gone, so an archived task with no unit,
+            a unit-id-different task and an anchored committed row all drop
+            out here.
+        in_flight_notes: optional ``{task_id: {"reason", "remedy"}}`` for rows
+            that are in flight for a non-obvious reason (hand-written
+            ``committed`` without the ops anchor — S8c case 6 / S8d). The
+            note is copied into the conflict entry.
 
     Returns:
         list of ``{"task_id", "files", "overlap"}`` for each in-flight task
-        whose recorded file set intersects the new task's files.
+        whose recorded file set intersects the new task's files. ``files`` is
+        the record's FULL file set (the record face); the CLI output narrows
+        it to ``overlap`` (S8d).
     """
     def _norm(path):
         return str(path).replace("\\", "/").strip().lower()
 
+    notes = in_flight_notes or {}
     new_files = {_norm(f) for f in (files or []) if str(f).strip()}
     conflicts = []
     for record in records or []:
@@ -618,11 +939,17 @@ def check_conflicts(files: list, records: list, completed_ids: set) -> list:
             _norm(f) for f in (record.get("files") or []) if str(f).strip()}
         overlap = sorted(new_files & recorded)
         if overlap:
-            conflicts.append({
+            entry = {
                 "task_id": task_id,
                 "files": sorted(recorded),
                 "overlap": overlap,
-            })
+            }
+            note = notes.get(task_id)
+            if note:
+                entry["reason"] = note["reason"]
+                if note.get("remedy"):
+                    entry["remedy"] = note["remedy"]
+            conflicts.append(entry)
     return conflicts
 
 
@@ -793,8 +1120,29 @@ def analyze_side_effects(files, reason="", acceptance="", declared=""):
     }
 
 
-def load_triage_records(governance_dir) -> list:
+def prepare_intake_report_record(record, warnings, *, filename=None):
+    """Keep usable conflict paths without discarding an intake record's other facts."""
+    if "files" not in record:
+        return record
+    paths = record["files"]
+    if isinstance(paths, list):
+        usable = [path for path in paths if isinstance(path, str)]
+        if len(usable) == len(paths):
+            return record
+        issue = "含非字符串路径，已忽略无效成员"
+    else:
+        usable = []
+        issue = "不是路径列表，已忽略该字段"
+    source = filename or Path(str(record.get("_record_path") or record.get("task_id") or "受理记录")).name
+    warnings.append(f"[WARN] {source} 的 files {issue}")
+    return {**record, "files": usable}
+
+
+def load_triage_records(governance_dir, *, warnings=None) -> list:
     """Load all existing triage records under ``<governance_dir>/change-triage``.
+
+    An optional warnings list receives dependency-source diagnostics for the
+    priority snapshot, while the conflict check reuses the same records.
 
     Returns:
         list of record dicts; malformed JSON files are skipped (Check 32
@@ -805,16 +1153,23 @@ def load_triage_records(governance_dir) -> list:
     """
     records = []
     rec_dir = Path(governance_dir) / TRIAGE_SUBDIR
-    if not rec_dir.is_dir():
+    try:
+        paths = sorted(path for path in rec_dir.iterdir() if path.suffix == ".json")
+    except OSError as exc:
+        if warnings is not None:
+            warnings.append(f"[WARN] change-triage 依赖来源不可读：{exc}")
         return records
-    for path in sorted(rec_dir.glob("*.json")):
+    for path in paths:
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            if not isinstance(payload, dict) or not isinstance(payload.get("task_id"), str):
+                raise ValueError("缺少任务标识")
+        except (OSError, ValueError, RecursionError) as exc:
+            if warnings is not None:
+                warnings.append(f"[WARN] {path.name} 受理记录不可读：{exc}")
             continue
-        if isinstance(payload, dict):
-            payload["_record_path"] = str(path)
-            records.append(payload)
+        payload["_record_path"] = str(path)
+        records.append(payload)
     return records
 
 
@@ -946,34 +1301,41 @@ def append_demand_revision(*, task_id: str, to: str, demand_basis: str,
     """
     task_id = str(task_id or "").strip()
     if not _TASK_ID_RE.match(task_id):
-        return {"error": "task_id must match PREFIX-NNN (e.g. FIX-241)"}
+        return refused("task_id must match PREFIX-NNN (e.g. FIX-241)")
     to = str(to or "").strip().lower()
     if to not in DEMAND_SOURCES:
-        return {"error": "revision target 'to' must be one of "
+        return refused("revision target 'to' must be one of "
                          "user-named/active-defect/machine-signal (got "
                          "{0!r}) — ADR-021 §2.2.1 修订通道 fail-closed"
-                         .format(to)}
-    demand_basis = str(demand_basis or "").strip()
+                         .format(to))
+    from ledger_identifiers import control_character_refusal
+
+    raw_basis = str(demand_basis or "")
+    raw_actor = str(revised_by or "")
+    refusal = control_character_refusal(("--basis", raw_basis), ("--authorized-by", raw_actor))
+    if refusal:
+        return refusal.envelope()
+    demand_basis = raw_basis.strip()
     if not demand_basis:
-        return {"error": "demand_basis is required for a demand_source "
+        return refused("demand_basis is required for a demand_source "
                          "revision（修订即重新主张需求源，溯源义务与初次"
-                         "标注相同——BC-4；ADR-021 §2.2.1）"}
+                         "标注相同——BC-4；ADR-021 §2.2.1）")
     basis_kind = str(basis_kind or "session-record").strip().lower()
     if basis_kind not in BASIS_KINDS:
-        return {"error": "basis_kind must be one of user-quote/dec-ref/"
+        return refused("basis_kind must be one of user-quote/dec-ref/"
                          "session-record (got {0!r}) — ADR-021 §2.2.1"
-                         .format(basis_kind)}
-    revised_by = str(revised_by or "").strip()
+                         .format(basis_kind))
+    revised_by = raw_actor.strip()
 
     if records_dir is None:
         records_dir = Path(governance_dir) / TRIAGE_SUBDIR
     records_dir = Path(records_dir)
     record_path = records_dir / "{0}.json".format(task_id)
     if not record_path.is_file():
-        return {"error": "task {0} has no triage record — a demand_source "
+        return refused("task {0} has no triage record — a demand_source "
                          "revision rides on an existing intake (revising a "
                          "nonexistent task is fail-closed; ADR-021 §2.2.1)"
-                         .format(task_id)}
+                         .format(task_id))
 
     # `from` derivation — the WRITER resolves the current effective value
     # (latest revision event > triage record; 行内标注 lives in the
@@ -1006,8 +1368,8 @@ def append_demand_revision(*, task_id: str, to: str, demand_basis: str,
         with events_path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(event, ensure_ascii=False) + "\n")
     except OSError as exc:
-        return {"error": "cannot append demand-revision event: {0}".format(
-            exc)}
+        return refused("cannot append demand-revision event: {0}".format(
+            exc))
 
     if evidence_path is None:
         evidence_path = Path(governance_dir) / "evidence-log.md"
@@ -1027,10 +1389,10 @@ def append_demand_revision(*, task_id: str, to: str, demand_basis: str,
                     fh.truncate(prior_size)
         except OSError:
             pass  # disclosed below — never silently swallowed
-        return {"error": "cannot append revision evidence row: {0} (the "
+        return refused("cannot append revision evidence row: {0} (the "
                          "event line was rolled back; if the stream still "
                          "shows the event, remove the trailing line "
-                         "manually)".format(exc)}
+                         "manually)".format(exc))
 
     return {
         "event_id": event["event_id"],
@@ -1166,28 +1528,42 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
     """
     task_id = str(task_id or "").strip()
     if not _TASK_ID_RE.match(task_id):
-        return {"error": "task_id must match PREFIX-NNN (e.g. FIX-210)"}
+        return refused("task_id must match PREFIX-NNN (e.g. FIX-210)")
 
-    lock_files = [_normalize_lock_path(f) for f in (files or [])]
+    from ledger_identifiers import control_character_refusal
+
+    raw_files = [str(path or "") for path in (files or [])]
+    raw_new = [str(path or "") for path in (expected_new or [])]
+    agent_role = str(agent_role or "")
+    coordinator_session = str(coordinator_session or "")
+    description = str(description or "")
+    ttl_reason = str(ttl_reason or "")
+    refusal = control_character_refusal(
+        ("--role", agent_role), ("--session", coordinator_session),
+        ("--description", description), ("--ttl-reason", ttl_reason),
+        ("--files", raw_files), ("--expected-new", raw_new))
+    if refusal:
+        return refusal.envelope()
+    lock_files = [_normalize_lock_path(f) for f in raw_files]
     lock_files = [f for f in lock_files if f]
     if not lock_files:
-        return {"error": "files is required and must be non-empty — a "
-                         "dispatch lock without targets is RISK-046 drift"}
-    new_files = {_normalize_lock_path(f) for f in (expected_new or [])}
+        return refused("files is required and must be non-empty — a "
+                         "dispatch lock without targets is RISK-046 drift")
+    new_files = {_normalize_lock_path(f) for f in raw_new}
     new_files.discard("")
     unknown = sorted(new_files - set(lock_files))
     if unknown:
-        return {"error": "expected_new must be a subset of files — "
+        return refused("expected_new must be a subset of files — "
                          "undeclared target(s): {0}".format(
-                             ", ".join(unknown))}
+                             ", ".join(unknown)))
 
     try:
         ttl_seconds = int(ttl_seconds)
     except (TypeError, ValueError):
-        return {"error": "ttl_seconds must be an integer"}
+        return refused("ttl_seconds must be an integer")
     if ttl_seconds <= 0:
-        return {"error": "ttl_seconds must be positive (got {0})".format(
-            ttl_seconds)}
+        return refused("ttl_seconds must be positive (got {0})".format(
+            ttl_seconds))
 
     if locks_path is None:
         locks_path = Path(governance_dir) / LOCK_FILE_NAME
@@ -1198,24 +1574,24 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
         try:
             loaded = json.loads(locks_path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            return {"error": "agent-locks.json is unreadable ({0}) — "
+            return refused("agent-locks.json is unreadable ({0}) — "
                              "refusing to merge fail-closed; fix or remove "
-                             "the file first".format(exc)}
+                             "the file first".format(exc))
         if not isinstance(loaded, dict):
-            return {"error": "agent-locks.json root must be a JSON object "
-                             "— refusing to merge fail-closed"}
+            return refused("agent-locks.json root must be a JSON object "
+                             "— refusing to merge fail-closed")
         for key in ("active_tasks", "file_locks"):
             value = loaded.get(key, {})
             if not isinstance(value, dict):
-                return {"error": "agent-locks.json '{0}' must be a JSON "
+                return refused("agent-locks.json '{0}' must be a JSON "
                                  "object — refusing to merge "
-                                 "fail-closed".format(key)}
+                                 "fail-closed".format(key))
             data[key] = dict(value)
 
     if task_id in data["active_tasks"]:
-        return {"error": "task {0} already holds an active dispatch lock "
+        return refused("task {0} already holds an active dispatch lock "
                          "— release it before re-acquiring (M7.6a)".format(
-                             task_id)}
+                             task_id))
 
     held = []
     for f in lock_files:
@@ -1226,21 +1602,21 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
             held.append("{0} (locked_by {1})".format(
                 f, entry.get("locked_by")))
     if held:
-        return {"error": "file lock conflict — target(s) already locked by "
+        return refused("file lock conflict — target(s) already locked by "
                          "another active task: {0}; serialize or isolate "
-                         "(worktree) per M7.6".format("; ".join(held))}
+                         "(worktree) per M7.6".format("; ".join(held)))
 
     # Face 1 — pre-write path existence validation (RISK-046 ①).
     repo_root = Path(repo_root) if repo_root is not None else Path.cwd()
     missing = [f for f in lock_files
                if f not in new_files and not (repo_root / f).is_file()]
     if missing:
-        return {"error": "lock target(s) do not exist as files — {0}. "
+        return refused("lock target(s) do not exist as files — {0}. "
                          "先创建文件或修正路径；若该文件是本任务将新建的预创建"
                          "目标，须显式声明 expected_new（CLI --expected-new，"
                          "锁条目落 expected_new: true）——FEAT-013 / RISK-046 "
                          "写前校验：拒绝锁定不存在的路径".format(
-                             "; ".join(missing))}
+                             "; ".join(missing)))
 
     # Face 2 — same-day change-triage files cross-check (RISK-046 ②).
     moment = now if now is not None else datetime.now()
@@ -1260,11 +1636,11 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
 
     timestamp = moment.replace(microsecond=0).isoformat()
     data["active_tasks"][task_id] = {
-        "agent_role": str(agent_role or ""),
+        "agent_role": agent_role,
         "spawned_at": timestamp,
-        "coordinator_session": str(coordinator_session or ""),
+        "coordinator_session": coordinator_session,
         "target_files": list(lock_files),
-        "description": str(description or ""),
+        "description": description,
         "acquired": timestamp,
         "files": list(lock_files),
     }
@@ -1273,7 +1649,7 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
             "locked_by": task_id,
             "locked_at": timestamp,
             "ttl_seconds": ttl_seconds,
-            "ttl_reason": str(ttl_reason or ""),
+            "ttl_reason": ttl_reason,
         }
         if f in new_files:
             entry["expected_new"] = True
@@ -1284,7 +1660,14 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
             json.dumps(data, ensure_ascii=False, indent=4) + "\n",
             encoding="utf-8")
     except OSError as exc:
-        return {"error": "cannot write agent-locks.json: {0}".format(exc)}
+        from governance_store import root_hint_for_refusal
+
+        payload = refused("cannot write agent-locks.json: {0}".format(exc))
+        hint = root_hint_for_refusal(locks_path)
+        if hint is not None:
+            payload["details"].update(hint["details"])
+            payload["remedy"] = hint["remedy"]
+        return payload
 
     return {
         "task_id": task_id,
@@ -1318,10 +1701,19 @@ def agent_locks_acquire_cli(args, *, governance_dir, repo_root,
     except Exception:
         pass
 
+    from ledger_identifiers import control_character_refusal
+
+    files = getattr(args, "files", "")
+    expected_new = getattr(args, "expected_new", "")
+    # This boundary sees the original spelling before split_cli_items strips it.
+    refusal = control_character_refusal(("--files", files), ("--expected-new", expected_new))
+    if refusal:
+        print(json.dumps(refusal.envelope(), ensure_ascii=False, indent=2))
+        sys.exit(2)
     summary = acquire_dispatch_locks(
         task_id=getattr(args, "task", ""),
-        files=split_cli_items(getattr(args, "files", "")),
-        expected_new=split_cli_items(getattr(args, "expected_new", "")),
+        files=split_cli_items(files),
+        expected_new=split_cli_items(expected_new),
         agent_role=getattr(args, "role", "") or "Developer",
         coordinator_session=getattr(args, "session", "") or "",
         description=getattr(args, "description", "") or "",
@@ -1349,7 +1741,7 @@ def agent_locks_acquire_cli(args, *, governance_dir, repo_root,
 
 
 def _evidence_row(task_id: str, record_name: str, date_str: str,
-                  demand_zh: str = "") -> str:
+                  demand_zh: str = "") -> tuple[str, list[str]]:
     """Evidence-log row in the machine-write contract (mirrors review_record).
 
     Column shape: | id | task_ref | type | description | basis | artifacts |
@@ -1381,7 +1773,7 @@ def _evidence_row(task_id: str, record_name: str, date_str: str,
         "G11",
         "TRIAGED",
     ]
-    return "| " + " | ".join(cells) + " |\n"
+    return "| " + " | ".join(cells) + " |\n", cells
 
 
 def _intake_demand_source(task_id, priority, demand_source, demand_basis):
@@ -1412,16 +1804,64 @@ def _intake_demand_source(task_id, priority, demand_source, demand_basis):
             "user-named（防 BC-4 出身洗白——用户点名判定必须可"
             "追溯：用户原话/DEC 引用/活性缺陷证据锚；"
             "ADR-021 §2.2.1）")
-    if (demand_source == "user-named"
-            and str(priority or "").strip().upper() == "P2"):
+    proposed = str(priority or "").strip().upper()
+    if demand_source == "user-named" and proposed in ("P2", "P3"):
         # FEAT-077 规则（ADR-021 R0 返工版 §2.2.1 已正式收编该条款：
         # P2 化是倒挂以降级形态复活的路径）。拒绝而非静默升级：升级会篡改申报优先级，拒绝保持
         # 记录如实 + 调用方重新申报 ≥P1。
         return demand_source, demand_basis, (
-            "user-named 需求优先级强制 ≥P1（P2+user-named 拒绝"
-            "——用户点名需求以 P2 顺延即倒挂入口；请以 P0/P1 "
+            f"user-named 需求优先级强制 ≥P1（{proposed}+user-named 拒绝"
+            f"——用户点名需求以 {proposed} 顺延即倒挂入口；请以 P0/P1 "
             "重新申报，FEAT-077 / DEC-286(7)）")
     return demand_source, demand_basis, None
+
+
+TASK_ROW_REMEDY = (
+    "任务表里还没有 {0} 的行：受理记录已写入 {1}。请先在计划跟踪的优先级表里"
+    "补上这一行（任务号、事项、依赖、目标版本、状态格），再继续该任务")
+
+
+def _task_row_hints(live_task_ids, task_id, record_path) -> dict:
+    """The two task-row output columns — ONE formula for both call paths.
+
+    Design S8d / CR0-08: the accepted ticket's row may be missing; the
+    hint is a success-output column (beside ``record_path``), never an
+    error code. ``task_row_remedy`` appears ONLY when the row is missing.
+    """
+    missing = task_id not in live_task_ids
+    hints = {"task_row_missing": missing}
+    if missing:
+        hints["task_row_remedy"] = TASK_ROW_REMEDY.format(task_id, record_path)
+    return hints
+
+
+def _narrow_version_chain(version_chain, current, target, planned_next) -> list:
+    """REL-108 S8d — the OUTPUT chain carries at most three roadmap rows.
+
+    The roadmap can be long; the triage output only needs the decision
+    context: the current version, the target version and the planned next
+    one. Only rows that EXIST in the roadmap are kept — no synthesized row
+    is invented for a version the roadmap does not carry (CR0-09). The
+    record file keeps the full chain.
+    """
+    wanted = [v for v in (current, target, planned_next) if v]
+    kept = [dict(row) for row in (version_chain or [])
+            if row.get("version") in wanted]
+    return kept[:3]
+
+
+def _narrow_conflict_files(conflicts) -> list:
+    """REL-108 S8d — the OUTPUT lists only the intersecting files.
+
+    The record keeps each in-flight task's complete file set; the operator
+    only needs the files that collide with the new ticket.
+    """
+    narrowed = []
+    for entry in conflicts or []:
+        item = dict(entry)
+        item["files"] = list(entry.get("overlap") or [])
+        narrowed.append(item)
+    return narrowed
 
 
 def _build_triage_record(task_id, title, priority_context, version_result,
@@ -1456,6 +1896,9 @@ def _build_triage_record(task_id, title, priority_context, version_result,
                 "blocked_by": dependency["blocked_by"],
                 "unknown_deps": dependency["unknown_deps"],
                 "archive_resolved_deps": dependency["archive_resolved_deps"],
+                "unregistered_prefix_deps": dependency["unregistered_prefix_deps"],
+                "cross_entity_refs": dependency["cross_entity_refs"],
+                "status_contradictions": dependency["status_contradictions"],
                 "cycles": dependency["cycles"],
                 "cycle_warning": dependency["cycle_warning"],
                 "new_task_cycle": dependency["new_task_cycle"],
@@ -1480,6 +1923,8 @@ def _build_triage_record(task_id, title, priority_context, version_result,
         },
         "snapshot": dependency["snapshot"],
     }
+    if dependency.get("dependency_entry_hints"):
+        record["analysis"]["dependency"]["dependency_entry_hints"] = dependency["dependency_entry_hints"]
     record["demand_source"] = demand_source
     record["demand_basis"] = demand_basis
     if isinstance(acceptance, str) and acceptance.strip():
@@ -1492,8 +1937,7 @@ def _build_triage_record(task_id, title, priority_context, version_result,
     return record
 
 
-def _write_triage_record(record, records_dir, record_name, evidence_path,
-                         task_id, demand_source):
+def _write_triage_record(record, records_dir, record_name, evidence_path, evidence_row):
     """FIX-417 (moved verbatim from run_triage): machine-write the record
     + evidence row.
 
@@ -1505,31 +1949,30 @@ def _write_triage_record(record, records_dir, record_name, evidence_path,
     Returns None on success, else an error message.
     """
     try:
-        (records_dir / record_name).write_text(
-            json.dumps(record, ensure_ascii=False, indent=2) + "\n",
-            encoding="utf-8")
+        with (records_dir / record_name).open("x", encoding="utf-8") as target:
+            created = os.fstat(target.fileno())
+            target.write(json.dumps(record, ensure_ascii=False, indent=2) + "\n")
     except OSError as exc:
         return "cannot write triage record: {0}".format(exc)
-    today = record["created_at"]
+    opened = False
     try:
         with evidence_path.open("a", encoding="utf-8") as fh:
-            fh.write("\n" + _evidence_row(
-                task_id, record_name, today,
-                demand_zh=DEMAND_SOURCE_ZH.get(demand_source, "")))
+            opened = True
+            fh.write("\n" + evidence_row)
     except OSError as exc:
-        # P2-2: the record write above already succeeded, so a failed
-        # evidence append would leave a half-written triage (record without
-        # its evidence row). Best-effort roll back the record so the two
-        # writes stay all-or-nothing.
-        try:
-            (records_dir / record_name).unlink()
-        except OSError:
-            pass
+        # Once append began, its bytes may already be durable. Preserve ownership for recovery.
+        if not opened:
+            try:
+                actual = records_dir / record_name
+                if os.path.samestat(created, actual.lstat()):
+                    actual.unlink()
+            except OSError:
+                pass
         return "cannot append evidence row: {0}".format(exc)
     return None
 
 
-def _archive_evidence_has_task(volume, task_id):
+def _archive_evidence_has_task(volume, task_id, *, skip_own_intake=False):
     from archive_parsing import _EVD_ID_SHAPE_RE, _ROW_FAMILY_LINE_PREFIXES, _parse_family_row
     from governance_archive_data import expand_task_ids
 
@@ -1543,6 +1986,8 @@ def _archive_evidence_has_task(volume, task_id):
             if len(parts) < 3:
                 continue
             row_id, owners = parts[1].strip(), parts[2].strip()
+            if skip_own_intake and row_id == "TRIAGE-" + task_id:
+                continue
             family = row_id.partition("-")[0]
             if family == "EVD":
                 if not _EVD_ID_SHAPE_RE.fullmatch(row_id):
@@ -1558,7 +2003,7 @@ def _archive_evidence_has_task(volume, task_id):
     return False
 
 
-def archived_task_origin(governance_dir, task_id: str) -> str | None:
+def archived_task_origin(governance_dir, task_id: str, *, skip_own_intake=False) -> str | None:
     """Look up ownership in standard task/evidence volumes, including unindexed ones."""
     if not _TASK_ID_RE.fullmatch(task_id):
         return None
@@ -1576,7 +2021,7 @@ def archived_task_origin(governance_dir, task_id: str) -> str | None:
             if family == "tasks":
                 found = any(owner == task_id for owner, _, _ in _extract_tasks_from_archive_file(volume))
             else:
-                found = _archive_evidence_has_task(volume, task_id)
+                found = _archive_evidence_has_task(volume, task_id, skip_own_intake=skip_own_intake)
             if found:
                 return volume.relative_to(gov.parent).as_posix()
     return None
@@ -1614,10 +2059,11 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
                target_version: str, depends_on, files, reason: str = "",
                acceptance: str = "", declared_side_effects: str = "",
                demand_source: str = "machine-signal", demand_basis: str = "",
-               prior_art=None, plan_tracker_text: str,
+               prior_art=None, plan_tracker_text: str, plan_path=None,
                current_version: str = "",
                governance_dir, existing_records=None, records_dir=None,
-               evidence_path=None, native_intake=None, native_status=None,
+               evidence_path=None, native_intake=None, flow_units=None,
+               dep_classification=None,
                _checked_native_intake=False) -> dict:
     """Run the mandatory five-step triage and write the machine record.
 
@@ -1637,7 +2083,7 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
         maps it to exit 2);
       - ``user-named`` REQUIRES ``demand_basis`` (溯源依据：用户原话/DEC
         引用/活性缺陷证据锚 — 防 BC-4 出身洗白：user-named 判定必须可追溯);
-      - ``user-named`` enforces a P1 priority floor (P2+user-named →
+      - ``user-named`` enforces a P1 priority floor (P2/P3+user-named →
         rejected, FEAT-077 task rule: 用户点名需求被 P2 顺延即倒挂入口 —
         NOTE: ADR-021 §2.2.1 carries no such clause; reported to the
         Coordinator as an ADR gap pending amendment);
@@ -1653,9 +2099,19 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
     Args:
         task_id: new task id (PREFIX-NNN).
         title: one-line task title.
-        priority: proposed priority (P0/P1/P2).
+        priority: proposed priority (P0/P1/P2/P3).
         target_version: target version (semver or unversioned marker).
-        depends_on: iterable of task-family dependency IDs.
+        depends_on: the raw ``--depends-on`` declaration — a string, or a
+            list or tuple of entries (joined with commas). Kept entries are
+            the task IDs read from it by :func:`classify_dep_refs` (K2 rule
+            one). This function does not refuse a kept entry for not being
+            the ID of an existing flow unit: the entry goes to the dependency
+            analysis like any task ID (blocked while in flight, refused as
+            unknown when nothing proves it). On the CLI path
+            ``cmd_change_triage`` has already refused every kept entry that
+            is not the ID of an existing flow unit. Unless
+            ``dep_classification`` is given, the kept dependencies and the
+            two hint faces are all read here from it.
         files: product files the task will modify (MUST be non-empty for
             product-code tasks; quick-lane .governance/-only work does not
             use this command).
@@ -1679,24 +2135,112 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
         existing_records: optional pre-loaded triage records (defaults to
             :func:`load_triage_records`).
         records_dir / evidence_path: explicit overrides for tests.
+        flow_units: optional flow-unit records (dicts with ``task_id`` and
+            ``runtime_status``). They are the unit face of the completion
+            predicate (§K2 rule two b) — mapped to the task by ``task_id``.
+        dep_classification: the :func:`classify_dep_refs` result computed by
+            the caller (the CLI entry does this so the declaration's
+            dependencies and the output hints share one reading). Omitted by
+            direct library callers, who then get the same classification
+            computed here.
+
+    When ``dep_classification`` is given it is the only reading of the declaration: ``depends_on`` is not read, and the kept dependencies, the two hint faces and the record's dependency list all come from it. ``None`` (the default) keeps the library behavior — the classification is computed here from ``depends_on``.
 
     Returns:
         dict summary (record_path, evidence_row_written, analysis,
-        snapshot_ref, wiring-free). ``error`` key present on fail-closed
-        input. Never raises.
+        snapshot_ref, wiring-free). ``task_row_missing`` is always present
+        as a success-output column and ``task_row_remedy`` only when the
+        row is missing (S8d / CR0-08). ``analysis.dependency`` additionally
+        carries ``unregistered_prefix_deps`` / ``cross_entity_refs`` (hints,
+        CR0-02) and ``status_contradictions`` (S8c). ``error`` key present
+        on fail-closed input. Never raises.
 
     FIX-417: the intake validation, the record assembly, and the
     record+evidence write/rollback are extracted to _intake_demand_source /
     _build_triage_record / _write_triage_record; this function keeps the
     five-step analysis flow.
     """
+    options = dict(
+        task_id=task_id, title=title, priority=priority, target_version=target_version,
+        depends_on=depends_on, files=files, reason=reason, acceptance=acceptance,
+        declared_side_effects=declared_side_effects, demand_source=demand_source, demand_basis=demand_basis,
+        prior_art=prior_art, plan_tracker_text=plan_tracker_text, plan_path=plan_path, current_version=current_version,
+        governance_dir=governance_dir, existing_records=existing_records, records_dir=records_dir,
+        evidence_path=evidence_path, native_intake=native_intake, flow_units=flow_units,
+        dep_classification=dep_classification, _checked_native_intake=_checked_native_intake)
+
+    def prepare(read_archive, archive_read_errors):
+        if native_intake is not None:
+            from loop_workflow import (_dependency_definition, _formal_start_options, _original_unit_intake,
+                                       _payload, _prepare_start)
+            state = _payload(runtime)
+            units = state["flow_units"]
+            native_options = _formal_start_options(task_id, native_intake)
+            uid = native_options["unit_id"]
+            original = next((u for u in units if u["flow_unit_id"].casefold() == uid.casefold()), {})
+            root = runtime.parent.parent
+            owner = _original_unit_intake(root, uid, task_id, {})
+            if owner and owner["task_id"] != task_id:
+                return refused(f"{uid} belongs to original intake {owner['task_id']}")
+
+            known = {row.task_id for row in parse_task_dependencies(plan_tracker_text)}
+            _, archive_completed = read_archive()
+            classified = classify_dep_refs(depends_on, known | archive_completed,
+                                           known, unit_ids=(u["flow_unit_id"] for u in units),
+                                           native_task_ids=(u["task_id"] for u in units))
+            if classified["deps"] != native_intake.get("dependencies", []):
+                return refused(f"{uid}: native intake dependencies differ from depends_on")
+            result = _dependency_definition(runtime.parent.parent, state, uid, classified["deps"], None, original, {})
+            if "dependency_bindings" in result:
+                classified["dependency_bindings"] = result["dependency_bindings"]
+            options.update(flow_units=units, dep_classification=classified)
+        prepared = _prepare_triage(**options, read_archive=read_archive, archive_read_errors=archive_read_errors)
+        if not isinstance(prepared, dict):
+            _require_intake_row(governance_dir, task_id, None)
+            if native_intake:
+                _prepare_start(root, state, prepared[0], **native_options)
+            _validate_formal_intake_text(prepared[0])
+
+        return prepared
+
+    from loop_event_log import _cross_process_lock
+    from loop_paro_engine import _commit_lock
+    runtime = Path(governance_dir) / "flow-unit-runtime.json"
+    try:
+        prepared = prepare(*_intake_archive(governance_dir, plan_path))
+        if isinstance(prepared, dict):
+            return prepared
+        with _cross_process_lock(runtime), _commit_lock(runtime):
+            read_archive, archive_read_errors = _intake_archive(governance_dir, plan_path)
+            prepared = prepare(read_archive, archive_read_errors)
+            if isinstance(prepared, dict):
+                return prepared
+            result = _publish_triage(*prepared)
+            return result if result.get("error") else _with_archive_read_errors(result, archive_read_errors)
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, Refusal) and exc.code == "control_character":
+            return refused_exc(exc)
+        return refused(str(exc))
+
+
+def _prepare_triage(*, task_id: str, title: str = "", priority: str,
+               target_version: str, depends_on, files, reason: str = "",
+               acceptance: str = "", declared_side_effects: str = "",
+               demand_source: str = "machine-signal", demand_basis: str = "",
+               prior_art=None, plan_tracker_text: str, plan_path=None,
+               current_version: str = "",
+               governance_dir, existing_records=None, records_dir=None,
+               evidence_path=None, native_intake=None, flow_units=None,
+               dep_classification=None, read_archive, archive_read_errors,
+               _checked_native_intake=False):
+    """Return either a refusal or the exact record and arguments for its single publication."""
     task_id = str(task_id or "").strip()
     if not _TASK_ID_RE.match(task_id):
-        return {"error": "task_id must match PREFIX-NNN (e.g. FIX-241)"}
+        return refused("task_id must match PREFIX-NNN (e.g. FIX-241)")
     if not files:
-        return {"error": "files is required and must be non-empty for a "
+        return refused("files is required and must be non-empty for a "
                          "product-code task (quick lane covers .governance/ "
-                         "records only — FIX-228 boundary)"}
+                         "records only — FIX-228 boundary)")
 
     # ── prior-art intake gate (FEAT-111 / DEC-377④, fail-closed) ──
     prior_art_entries = normalize_prior_art_entries(prior_art)
@@ -1705,8 +2249,7 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
         placeholders = [e for e in prior_art_entries
                         if is_prior_art_placeholder(e)]
         if not prior_art_entries or placeholders:
-            return {"error":
-                    "prior-art external-input face is REQUIRED for "
+            return refused("prior-art external-input face is REQUIRED for "
                     "design/research family task {0} (PRIOR_ART_REQUIRED_"
                     "FAMILIES — DEC-377④ 终结自嗨)：entries MUST 引用先例/"
                     "竞品/外部证据（如 Rust RFC Prior art 节、专利审查 "
@@ -1715,13 +2258,13 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
                         task_id,
                         "占位/无效条目: {0}".format(
                             "; ".join(repr(e) for e in placeholders))
-                        if placeholders else "当前无任何条目")}
+                        if placeholders else "当前无任何条目"))
 
     # ── demand_source intake (FEAT-077 / ADR-021 §2.2.1, fail-closed) ──
     demand_source, demand_basis, intake_error = _intake_demand_source(
         task_id, priority, demand_source, demand_basis)
     if intake_error is not None:
-        return {"error": intake_error}
+        return refused(intake_error)
 
     # FIX-249 P3-3/P3-4: resolve the record path up front and reject a
     # re-triage BEFORE the pure dependency/priority/version analysis. The
@@ -1734,57 +2277,98 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
     records_dir = Path(records_dir)
     record_name = "{0}.json".format(task_id)
     if (records_dir / record_name).exists():
-        return {"error": "task {0} already has a triage record — re-triage "
+        return refused("task {0} already has a triage record — re-triage "
                          "is rejected (the machine record is immutable; use "
-                         "a new task id or resolve manually)".format(task_id)}
+                         "a new task id or resolve manually)".format(task_id))
 
     if not _checked_native_intake:
         try:
+            _require_intake_row(governance_dir, task_id, None)
             origin = archived_task_origin(governance_dir, task_id)
         except (OSError, ValueError) as exc:
-            return {"error": f"cannot verify archived ownership of {task_id}: {exc}"}
+            return refused(f"cannot verify archived ownership of {task_id}: {exc}")
         if origin and not planned_task_matches(plan_tracker_text, task_id, title, acceptance):
-            return {"error": f"{task_id} already belongs to archived work in {origin}. "
-                             "Use an unused task ID or resume the original task."}
+            return refused(f"{task_id} already belongs to archived work in {origin}. "
+                             "Use an unused task ID or resume the original task.")
 
-    depends_on = list(split_dep_ids(depends_on))
+    record_tasks = parse_task_dependencies(plan_tracker_text)
+    live_task_ids = frozenset(t.task_id for t in record_tasks)
+    archive_done, archive_completed = read_archive()
+    # Classify the raw declaration once. The CLI passes the result of its
+    # native unit check; a library caller can supply the units it observed.
+    unit_status = {unit.get("flow_unit_id"): unit.get("runtime_status")
+                   for unit in (flow_units or ())
+                   if isinstance(unit, dict) and unit.get("flow_unit_id")}
+    if dep_classification is None:
+        dep_classification = classify_dep_refs(
+            depends_on, live_task_ids | archive_completed,
+            live_task_ids, unit_ids=unit_status)
+    classified = dep_classification
+    depends_on = list(classified["deps"])
     try:
         priority_context = analyze_priority_context(
             plan_tracker_text, priority)
     except ValueError as exc:
-        return {"error": str(exc)}
+        return refused(str(exc))
 
     version_result = validate_version(
         target_version, current_version,
         version_chain=priority_context["version_chain"])
     if not version_result["ok"]:
-        return {"error": "version adaptation failed: {0}".format(
-            "; ".join(version_result["issues"]))}
+        return refused("version adaptation failed: {0}".format(
+            "; ".join(version_result["issues"])))
 
-    # FIX-341: load the archive-index completed set here (the I/O layer of
-    # the triage flow) and inject it into the pure step-a analysis — a dep
-    # with no hot row but proven archived-completed no longer fails closed.
-    dependency = run_dependency_analysis(
-        plan_tracker_text, depends_on, task_id=task_id, native_status=native_status,
-        archive_completed_ids=task_priority.read_archive_index_completed_ids(
-            governance_dir))
-    if dependency["unknown_deps"]:
-        return {"error": "dependency analysis failed — unknown task-family "
-                         "dependency id(s): {0} (fail-closed, FIX-171 "
-                         "conservative default)".format(
-                             ", ".join(dependency["unknown_deps"]))}
-    if dependency["new_task_cycle"]:
-        return {"error": "dependency analysis failed — new task {0} would "
-                         "create a dependency cycle".format(task_id)}
-
+    # REL-108 §K2 rule two: ONE completion predicate (three branches) feeds
+    # the dependency analysis AND the conflict check. FIX-341's archive-index
+    # set is still injected for its dedicated ``archive_resolved_deps`` face;
+    # the contradictions face tells both outputs WHY a task stays in flight.
+    completion = completed_task_ids(plan_tracker_text, governance_dir, flow_units=flow_units,
+                                    plan_path=plan_path, archive_completed_ids=archive_completed)
+    contradicted_ids = status_contradictions(plan_tracker_text, governance_dir, plan_path=plan_path,
+                                            archive_completed_ids=archive_completed)
+    source_warnings = []
     records = existing_records
     if records is None:
-        records = load_triage_records(governance_dir)
-    tasks = parse_task_dependencies(plan_tracker_text)
-    completed_ids = {t.task_id for t in tasks if t.is_completed()}
-    if native_status is not None:
-        completed_ids = {uid for uid, status in native_status.items() if status == "completed"}
-    conflicts = check_conflicts(files, records, completed_ids)
+        records = load_triage_records(governance_dir, warnings=source_warnings)
+    records = [prepare_intake_report_record(record, source_warnings) for record in records]
+    # A first native preview may validly return an empty unit list before the
+    # project's runtime exists. The report still discloses this missing source.
+    if native_intake and not flow_units:
+        runtime = Path(governance_dir) / "flow-unit-runtime.json"
+        if not runtime.is_file():
+            try:
+                with runtime.open("rb"):
+                    pass  # Existence probe only; never replace the verified unit list.
+            except OSError as exc:
+                source_warnings.append(f"[WARN] flow-unit-runtime.json 依赖来源不可读：{exc}")
+    report_tasks, _ = task_priority._resolve_row_demand_sources(
+        record_tasks, governance_dir, records)
+    dependency = run_dependency_analysis(
+        plan_tracker_text, depends_on, task_id=task_id,
+        report_tasks=report_tasks, records=records, flow_units=flow_units or (),
+        source_warnings=source_warnings, archive_completed_ids=archive_done,
+        proven_completed_ids=completion,
+        unit_completed_ids=units_completed_task_ids(flow_units),
+        unit_status=unit_status, exact_units=classified.get("exact_units", ()),
+        dependency_bindings=classified.get("dependency_bindings", ()),
+        intake_unit_id=native_intake["unit_id"] if _checked_native_intake and native_intake else None,
+        contradicted_ids=contradicted_ids,
+        unregistered_prefix_deps=classified["unregistered_prefix_deps"],
+        cross_entity_refs=classified["cross_entity_refs"])
+    dependency["dependency_entry_hints"] = classified.get("dependency_entry_hints", [])
+    if dependency["unknown_deps"]:
+        result = refused("dependency analysis failed — unknown task-family "
+                         "dependency id(s): {0} (fail-closed, FIX-171 "
+                         "conservative default)".format(
+                             ", ".join(dependency["unknown_deps"])))
+        return _with_archive_read_errors(result, archive_read_errors)
+    if dependency["new_task_cycle"]:
+        return refused("dependency analysis failed — new task {0} would "
+                         "create a dependency cycle".format(task_id))
+
+    conflicts = check_conflicts(
+        files, records, completion,
+        in_flight_notes=_in_flight_notes(plan_tracker_text, contradicted_ids))
 
     # Step e (FIX-271 / AUDIT-146 §7.2 R2): execution side-effect
     # declaration — purely additive analysis appended AFTER the four
@@ -1799,35 +2383,79 @@ def run_triage(*, task_id: str, title: str = "", priority: str,
         files, reason, demand_source, demand_basis, dependency, conflicts,
         side_effect, prior_art_entries, prior_art_required, acceptance)
 
-    # Machine-write the triage record + evidence row.
+    # The exact rendered evidence row must be valid before either file is written.
+    from governance_store import validate_machine_evidence_row
+
+    evidence_row, cells = _evidence_row(
+        task_id, record_name, record["created_at"],
+        demand_zh=DEMAND_SOURCE_ZH.get(demand_source, ""))
+    try:
+        validate_machine_evidence_row(evidence_row, source_cells=cells)
+    except Refusal as exc:
+        return refused_exc(exc)
+
+    # Machine-write the triage record and the checked evidence row.
     if evidence_path is None:
         evidence_path = Path(governance_dir) / "evidence-log.md"
     evidence_path = Path(evidence_path)
-    try:
-        records_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        return {"error": "cannot create triage record dir: {0}".format(exc)}
-
     if native_intake is not None:
         record["loop_intake"] = native_intake
-    write_error = _write_triage_record(
-        record, records_dir, record_name, evidence_path, task_id,
-        demand_source)
-    if write_error is not None:
-        return {"error": write_error}
-
-    return {
+        if "dependency_bindings" in classified:
+            record["dependency_bindings"] = classified["dependency_bindings"]
+    # REL-108 S8d — the record keeps the FULL data; the returned summary is
+    # the distilled view (version chain ≤ 3, conflicts with intersecting
+    # files only). The record path is in the summary for the full read.
+    output_analysis = dict(record["analysis"])
+    output_analysis["priority_context"] = dict(
+        record["analysis"]["priority_context"])
+    output_analysis["priority_context"]["version_chain"] = (
+        _narrow_version_chain(
+            record["analysis"]["priority_context"]["version_chain"],
+            version_result["current"], version_result["target"],
+            version_result["planned_next"]))
+    output_analysis["conflicts"] = _narrow_conflict_files(conflicts)
+    summary = {
         "task_id": task_id,
         "record_path": str(records_dir / record_name),
-        "evidence_row_written": True,
+        "evidence_row_written": False,
         "record_id": "TRIAGE-{0}".format(task_id),
-        "analysis": record["analysis"],
+        "analysis": output_analysis,
         "snapshot": {
             "tool": dependency["snapshot"]["tool"],
             "module_version": dependency["snapshot"]["module_version"],
             "ref": "{0}/{1}".format(TRIAGE_SUBDIR, record_name),
         },
     }
+    # REL-108 S8d — the accepted ticket may have no task-table row yet. A
+    # success-output column, never an error: the triage is booked.
+    summary.update(_task_row_hints(
+        live_task_ids, task_id, summary["record_path"]))
+    return record, records_dir, evidence_path, summary, evidence_row
+
+
+def _validate_formal_intake_text(record):
+    """Check the new intake record and any embedded unit declaration before publication."""
+    from ledger_identifiers import control_character_refusal
+
+    declaration = record.get("loop_intake", {})
+    refusal = control_character_refusal(
+        ("title", record["title"]), ("acceptance", record.get("acceptance")),
+        ("loop_intake.goal", declaration.get("goal")), ("loop_intake.acceptance", declaration.get("acceptance")),
+        ("demand_basis", record.get("demand_basis")), ("prior_art", record.get("prior_art")))
+    if refusal:
+        raise refusal
+
+
+def _publish_triage(record, records_dir, evidence_path, summary, evidence_row):
+    try:
+        records_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        return refused("cannot create triage record dir: {0}".format(exc))
+    write_error = _write_triage_record(record, records_dir, Path(summary["record_path"]).name,
+                                       evidence_path, evidence_row)
+    if write_error is not None:
+        return refused(write_error)
+    return {**summary, "evidence_row_written": True}
 
 
 __all__ = [
@@ -1838,7 +2466,11 @@ __all__ = [
     "DEFAULT_LOCK_TTL_SECONDS",
     "split_cli_items",
     "split_dep_ids",
+    "classify_dep_refs",
     "run_dependency_analysis",
+    "completed_task_ids",
+    "units_completed_task_ids",
+    "status_contradictions",
     "parse_version_chain",
     "derive_project_current_version",
     "analyze_priority_context",
@@ -1861,6 +2493,102 @@ __all__ = [
     "is_prior_art_placeholder",
     "normalize_prior_art_entries",
 ]
+
+
+def _dependency_without_unit(dependencies, flow_units, live_task_ids,
+                             archive_completed_ids):
+    """Identify a declaration without a native unit or a native owner."""
+    existing = {value for unit in flow_units for value in (unit.get("flow_unit_id"), unit.get("task_id"))}
+    for dependency in dependencies:
+        if dependency in existing:
+            continue
+        if dependency in live_task_ids or dependency in archive_completed_ids:
+            return refused(
+                "依赖 {0} 是任务，但还没有流程单元".format(dependency),
+                cause_key="dependency_without_unit",
+                remedy=("先给它建流程单元：loop start --unit {0} --tier <tier> "
+                        "--goal <goal> --acceptance <acceptance>（该任务已登记"
+                        "验收时可省后两项；产品代码任务经 change-triage 受理也会"
+                        "建）；已完成的依赖从 --depends-on 里去掉").format(
+                            dependency),
+                details={"dependency": dependency,
+                         "dependency_kind": "task_without_unit"})
+        return refused(
+            "依赖 {0}：任务表与归档里都没有这个号".format(dependency),
+            cause_key="dependency_without_unit",
+            remedy=("核对依赖号，改正笔误；它确是任务，先给它建流程单元；"
+                    "不是就从 --depends-on 里去掉"),
+            details={"dependency": dependency,
+                     "dependency_kind": "unknown_id"})
+    return None
+
+
+def _require_intake_row(governance_dir, task, record):
+    """Require a stable count of all physical candidates before deciding ownership."""
+    from archive_indexing import evidence_archive_files
+    from delivery_acceptance import _project_path, _regular_stat
+    from governance_readers import scan_ledger_row
+
+    gov = Path(governance_dir)
+    root = gov.parent
+    record_id = "TRIAGE-" + task
+    hot = gov / "evidence-log.md"
+    archive = gov / "archive" / "evidence"
+
+    def sample():
+        files = []
+        try:
+            _regular_stat(_project_path(root, hot.relative_to(root).as_posix()))
+        except FileNotFoundError:
+            pass
+        else:
+            files.append(("hot", hot))
+        try:
+            archive_dir = _project_path(root, archive.relative_to(root).as_posix())
+        except FileNotFoundError:
+            pass
+        else:
+            files.extend(("cold", p) for p in evidence_archive_files(archive_dir))
+        rows = []
+        for source, path in files:
+            try:
+                _regular_stat(_project_path(root, path.relative_to(root).as_posix()))
+                for number, line in enumerate(path.read_text(encoding="utf-8").split("\n"), 1):
+                    first = line.lstrip().split("|", 2)
+                    if len(first) > 1 and first[0] == "" and first[1].strip() == record_id:
+                        rows.append((source, path, number, line))
+            except (ValueError, OSError) as exc:
+                raise ValueError(f"cannot verify {record_id} in {path}: {exc}") from exc
+        return files, rows
+
+    previous = None
+    for _ in range(3):
+        try:
+            current = sample()
+        except ValueError:
+            if _ == 2:
+                raise
+            previous = None
+            continue
+        if current == previous:
+            break
+        previous = current
+    else:
+        raise ValueError(f"{record_id}: evidence changed during verification of {hot} and {archive}")
+    _, rows = current
+    locations = ", ".join(f"{source} {path.as_posix()}:{n}" for source, path, n, line in rows)
+    if record is None:
+        if rows:
+            raise ValueError(f"{record_id}: missing original {gov / TRIAGE_SUBDIR / (task + '.json')}; preserve {locations}")
+        return None
+    if len(rows) != 1:
+        raise ValueError(f"{record_id} requires its unique original evidence row; found {len(rows)}: {locations}")
+    _, cells = _evidence_row(task, f"{task}.json", record.get("created_at", ""),
+                              DEMAND_SOURCE_ZH.get(record.get("demand_source"), ""))
+    scan = scan_ledger_row(rows[0][3])
+    if scan.code_span_cells != cells or scan.readback_cells != cells:
+        raise ValueError(f"{record_id} evidence at {locations} does not match the original intake record")
+    return rows[0][0]
 
 
 def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_rows, check_write, output_json):
@@ -1900,95 +2628,162 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
     read before FIX-288; that mismatch fail-closed-rejected legal target
     versions on older or roadmap-less hosts — router REL-002 after
     EVO-004/EV-038).
+
+    A declaration first matches a complete native unit ID, otherwise a complete
+    native task ID binds every current member. Replays retain the original
+    membership. Unknown IDs and registered tasks without units are refused
+    before publication. Dependency hints remain advisory.
     """
     try:
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except Exception:
         pass
-    from loop_workflow import start, _payload, runtime_path
-    plan_tracker_text = plan_path.read_text(encoding="utf-8") if plan_path.is_file() else ""
-    if not args.title:
-        args.title = next((r["title"] for r in read_task_rows(plan_tracker_text)
-                           if r["id"] == args.task and r.get("title")), "")
-    dependencies = list(split_dep_ids(args.depends_on))
-    declaration = dict(unit_id=args.task, goal=args.title, acceptance=args.acceptance,
-                       tier=getattr(args, "tier", "inner"), gate=getattr(args, "gate", None),
-                       parent=getattr(args, "parent", None), dependencies=dependencies)
-    record_path = governance_dir / "change-triage" / (args.task + ".json")
-    try:
-        start(host_root, **declaration, dry_run=True)
-        state = _payload(runtime_path(host_root))
-        statuses = {u["flow_unit_id"]: u["runtime_status"] for u in state["flow_units"]}
-        if record_path.is_file():
-            stored = json.loads(record_path.read_text(encoding="utf-8"))
+    from loop_workflow import (_check_archived_task, _dependency_definition, _original_unit_intake, _payload,
+                               _prepare_start, _registration_locks_exist, _start_identity, _start_transaction,
+                               _triage_intake, _validate_new_unit_text, runtime_path)
+
+    root = Path(host_root)
+    path = runtime_path(root)
+    gov = Path(governance_dir)
+    record_path = gov / TRIAGE_SUBDIR / (args.task + ".json")
+    evidence_path = gov / "evidence-log.md"
+    declared_side_effects = str(getattr(args, "side_effects", "") or "").strip()
+
+    def evaluate(state, commit=None):
+        # Index rebuilds can finish between preflight and this transaction.
+        read_archive, archive_read_errors = _intake_archive(gov, plan_path)
+        plan = plan_path.read_text(encoding="utf-8") if plan_path.is_file() else ""
+        title = args.title or next((r["title"] for r in read_task_rows(plan)
+                                    if r["id"] == args.task and r.get("title")), "")
+        live_ids = frozenset(task.task_id for task in parse_task_dependencies(plan))
+        _, archived = read_archive()
+        units = state["flow_units"]
+        identity = _start_identity(args.task, None, getattr(args, "tier", "inner"), getattr(args, "gate", None))
+        reread = _check_archived_task(root, path, args.task, args.task, shared=False, after=None,
+                                      goal=title, acceptance=args.acceptance, state=state,
+                                      defer_intake_error=commit is None)
+        exists = os.path.lexists(record_path)
+        if commit is None and (exists or reread) and _registration_locks_exist(path):
+            # Another cooperating writer may be between its JSON and its evidence row.
+            return None
+        stored = _triage_intake(root, args.task) if exists else {}
+        classified = classify_dep_refs(args.depends_on, live_ids | archived, live_ids,
+                                       unit_ids=(unit["flow_unit_id"] for unit in units),
+                                       native_task_ids=(unit["task_id"] for unit in units), previous_intake=stored)
+        declaration = dict(unit_id=args.task, goal=title, acceptance=args.acceptance,
+                           tier=getattr(args, "tier", "inner"), gate=getattr(args, "gate", None),
+                           parent=getattr(args, "parent", None), dependencies=list(classified["deps"]))
+        options = {**declaration, **identity}
+        owner = _original_unit_intake(root, args.task, args.task, stored)
+        if owner and owner["task_id"] != args.task:
+            raise ValueError(f"{args.task} belongs to original intake {owner['task_id']}")
+        if exists:
+            if stored.get("loop_intake") != declaration:
+                refusal = _dependency_without_unit(classified["deps"], units, live_ids, archived)
+                if refusal is not None:
+                    return _with_archive_read_errors(refusal, archive_read_errors)
             if (stored.get("loop_intake") != declaration or stored.get("files") != split_cli_items(args.files)
                     or stored.get("priority") != args.priority or stored.get("demand_source") != args.demand_source
                     or stored.get("reason") != args.reason or stored.get("target_version") != args.version
                     or stored.get("demand_basis") != args.demand_basis
                     or stored.get("prior_art", []) != split_cli_items(args.prior_art)):
                 raise ValueError("an immutable intake record already exists with different scope")
-            issues = check_write(governance_dir / "evidence-log.md", record_path,
-                                                  record_id="TRIAGE-" + args.task)
-            if issues:
-                raise ValueError("; ".join(issues))
-            unit = start(host_root, **declaration)
-            output_json({"record_path": str(record_path), "unit": unit["flow_unit_id"], "replayed": True})
-            return
-    except (ValueError, OSError) as exc:
-        output_json({"error": str(exc)})
-        sys.exit(2)
-    # FIX-288 ⑨: project current version from the host roadmap — two-layer
-    # version semantics (workflow version ≠ project version).
-    current_version = derive_project_current_version(plan_tracker_text)
-    summary = run_triage(
-        task_id=args.task,
-        title=getattr(args, "title", "") or "",
-        priority=args.priority,
-        target_version=getattr(args, "version", "未规划版本") or "未规划版本",
-        depends_on=getattr(args, "depends_on", "") or "",
-        files=split_cli_items(args.files),
-        reason=getattr(args, "reason", "") or "",
-        acceptance=getattr(args, "acceptance", "") or "",
-        declared_side_effects=getattr(args, "side_effects", "") or "",
-        demand_source=getattr(args, "demand_source", "") or "",
-        demand_basis=getattr(args, "demand_basis", "") or "",
-        prior_art=split_cli_items(getattr(args, "prior_art", None)),
-        plan_tracker_text=plan_tracker_text,
-        current_version=current_version,
-        governance_dir=governance_dir, native_intake=declaration, native_status=statuses,
-        # start(dry_run=True) verified the declaration and archive ownership.
-        # A terminal native unit with no remaining intake is not an open registration.
-        _checked_native_intake=statuses.get(args.task) != "completed",
-    )
-    if summary.get("error"):
-        output_json(summary)
-        sys.exit(2)
-    # FIX-278 G3: write-time structural guard over the artifacts just written.
-    # ``record_id`` identifies the JUST-WRITTEN evidence row (append semantics:
-    # the written row is the LAST TRIAGE row — matching by id prevents both
-    # false-pass on an earlier row and false-fail behind an old-format row).
-    guard_issues = check_write(
-        governance_dir / "evidence-log.md",
-        summary.get("record_path", ""),
-        record_id=summary.get("record_id") or "")
-    if guard_issues:
-        for issue in guard_issues:
-            print("change-triage write guard: {0}".format(issue),
-                  file=sys.stderr)
-        print("change-triage write guard: remediation — 修复写入产物（证据行/"
-              "记录 JSON）后重新入账；记录已存在时先人工处置 "
-              "(change-triage/{0}.json + TRIAGE-{0} evidence row) 再重试；"
-              "列数标准来源=evidence-log 行族首行（首个非本次写入的 TRIAGE 行，"
-              "无行族时 EVD fallback——DEC-168 行族权威），历史异构库中该标准行"
-              "可能为旧行（列数漂移）——写入行符合当前格式时先核对标准行本身"
-              .format(summary.get("task_id", "?")), file=sys.stderr)
-        sys.exit(2)
+            unit, candidate = _prepare_start(root, state, stored, validate_new_text=False, **options)
+            source = _require_intake_row(gov, args.task, stored)
+            if source == "hot":
+                issues = check_write(evidence_path, record_path, record_id="TRIAGE-" + args.task)
+                if issues:
+                    raise ValueError("; ".join(issues))
+            if candidate is not None:
+                # Recovery will create the missing unit. Match any declaration recorded by its writer.
+                analysis = stored.get("analysis")
+                effects = analysis.get("side_effect") if isinstance(analysis, dict) else None
+                if isinstance(effects, dict) and "declared" in effects and effects["declared"] != declared_side_effects:
+                    raise ValueError("the original intake has a different --side-effects declaration")
+            _validate_new_unit_text(unit, candidate)
+            if commit is None:
+                return None
+            commit(unit, candidate)
+            hints = _task_row_hints(live_ids, args.task, str(record_path))
+            if entry_hints := classified["dependency_entry_hints"]:
+                hints["analysis"] = {"dependency": {"dependency_entry_hints": entry_hints}}
+            return _with_archive_read_errors(
+                {"record_path": str(record_path), "unit": unit["flow_unit_id"], "replayed": True, **hints},
+                archive_read_errors)
+
+        existing = next((u for u in units if u["flow_unit_id"].casefold() == args.task.casefold()), {})
+        if not existing and args.task not in classified["deps"]:
+            refusal = _dependency_without_unit(classified["deps"], units, live_ids, archived)
+            if refusal is not None:
+                return _with_archive_read_errors(refusal, archive_read_errors)
+        resolved = _dependency_definition(root, state, args.task, classified["deps"], None, existing, {})
+        if "dependency_bindings" in resolved:
+            classified["dependency_bindings"] = resolved["dependency_bindings"]
+        prepared = _prepare_triage(
+            task_id=args.task, title=title, priority=args.priority,
+            target_version=getattr(args, "version", "未规划版本") or "未规划版本",
+            depends_on=args.depends_on, files=split_cli_items(args.files), reason=getattr(args, "reason", "") or "",
+            acceptance=args.acceptance or "", declared_side_effects=declared_side_effects,
+            demand_source=getattr(args, "demand_source", "") or "", demand_basis=getattr(args, "demand_basis", "") or "",
+            prior_art=split_cli_items(getattr(args, "prior_art", None)), plan_tracker_text=plan, plan_path=plan_path,
+            current_version=derive_project_current_version(plan), governance_dir=gov, native_intake=declaration,
+            flow_units=units, dep_classification=classified,
+            read_archive=read_archive, archive_read_errors=archive_read_errors,
+            _checked_native_intake=not any(u["flow_unit_id"] == args.task and u["runtime_status"] == "completed"
+                                           for u in units))
+        if isinstance(prepared, dict):
+            if commit is None and os.path.lexists(record_path):
+                return None
+            # Preserve start's earlier invalid parent/gate/acceptance diagnostic.
+            _prepare_start(root, state, {}, validate_new_text=False, **options)
+            return with_command_remedy("change-triage", prepared)
+        record = prepared[0]
+        # The original evidence-row ownership refusal keeps its precedence.
+        unit, candidate = _prepare_start(root, state, record, validate_new_text=False, **options)
+        try:
+            _require_intake_row(gov, args.task, None)
+        except ValueError:
+            if commit is None and os.path.lexists(record_path):
+                return None
+            raise
+        _validate_new_unit_text(unit, candidate)
+        _validate_formal_intake_text(record)
+        if commit is None:
+            return None
+        summary = _publish_triage(*prepared)
+        if summary.get("error"):
+            return with_command_remedy("change-triage", summary)
+        issues = check_write(evidence_path, record_path, record_id=summary["record_id"])
+        if issues:
+            return {**summary, **refused(
+                "change-triage write guard: " + "; ".join(issues),
+                remedy=(
+                    "修复写入产物（证据行/记录 JSON）后重新入账；记录已存在时"
+                    "先人工处置 (change-triage/{0}.json + TRIAGE-{0} evidence "
+                    "row) 再重试；列数标准来源=evidence-log 行族首行（首个非本次"
+                    "写入的 TRIAGE 行，无行族时 EVD fallback——DEC-168 行族权威），"
+                    "历史异构库中该标准行可能为旧行（列数漂移）——写入行符合当前"
+                    "格式时先核对标准行本身".format(args.task)), details={"guard_issues": issues})}
+        try:
+            commit(unit, candidate)
+        except (OSError, ValueError) as exc:
+            return {**summary, **refused_exc(exc, remedy=COMMAND_REMEDIES["change-triage"])}
+        return _with_archive_read_errors({**summary, "unit": unit["flow_unit_id"]}, archive_read_errors)
+
     try:
-        unit = start(host_root, **declaration)
-    except (OSError, ValueError) as exc:
-        output_json({**summary, "error": str(exc)})
+        result = evaluate(_payload(path))
+        if result is None:
+            with _start_transaction(root) as (state, commit):
+                result = evaluate(state, commit)
+    except (ValueError, OSError) as exc:
+        result = refused_exc(exc, remedy=COMMAND_REMEDIES["change-triage"])
+    if result.get("error"):
+        output_json(result)
         sys.exit(2)
-    output_json({**summary, "unit": unit["flow_unit_id"]}, indent=2)
+    if result.get("replayed"):
+        output_json(result)
+    else:
+        output_json(result, indent=2)
 
 
 def cmd_demand_source_revise(args, *, governance_dir):

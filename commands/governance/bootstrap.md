@@ -6,7 +6,7 @@
 
 ## 定位与恢复
 
-优先取本次宿主技能清单中主技能 `software-project-governance` 的 `SKILL.md` 所在目录或该技能的 resourceBase 为 `<plugin_home>`。ZCode 可用 `zcode skills list --json` 查当前作用域内本插件技能的 `path`（见[安装与排错](../../docs/marketplace/zcode-marketplace-install.md)）。
+优先取本次宿主技能清单中主技能 `software-project-governance` 的 `SKILL.md` 所在目录为 `<plugin_home>`。ZCode 可用 `zcode skills list --json` 查当前作用域内本插件技能的 `path`（见[安装与排错](../../docs/marketplace/zcode-marketplace-install.md)）。
 
 仅有包位置时，从本次命令文件所在的 `commands/` 上一级或宿主提供的本插件安装目录取 `<plugin_root>`，再取 `<plugin_home> = <plugin_root>/skills/software-project-governance`。Claude 命令正文中的 `${CLAUDE_PLUGIN_ROOT}` 可由宿主展开；仍为变量原文时不能当作路径。
 

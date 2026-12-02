@@ -128,6 +128,7 @@ Zero injection surface: subprocess use is one argv-list ``git rev-parse
 commands.  Cells containing a raw ``|`` or a newline are REFUSED (they
 would change the column shape); the refusal message documents the two
 safe spellings (inline-code span, full-width ｜).
+New cells, their structured facts, lock reasons and added lock paths reject forbidden governance characters.
 """
 
 from __future__ import annotations
@@ -146,8 +147,14 @@ import urllib.parse
 from datetime import datetime
 from pathlib import Path
 
-from checks.evidence_domain import read_structured_fact, requires_impact_evidence, structured_fact_result
-from contracts import (  # L0 — consumed read-only, never redefined
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
+from checks.evidence_domain import read_structured_fact, requires_impact_evidence, structured_fact_result  # noqa: E402
+from contracts import (  # L0 — consumed read-only, never redefined  # noqa: E402
     ERROR_CODE_DISPOSITIONS,
     EVIDENCE_REF_KINDS,
     ContractViolation,
@@ -167,12 +174,14 @@ from contracts import (  # L0 — consumed read-only, never redefined
 # underscore name is imported deliberately: growing task_priority a public
 # accessor is out of this ticket's file surface, and a third hand-copy of
 # the list here would re-create the drift the alignment removes.
-from task_priority import _TASK_FAMILY_PREFIXES as _TASK_FAMILY_PREFIXES_SOURCE
+from task_priority import _TASK_FAMILY_PREFIXES as _TASK_FAMILY_PREFIXES_SOURCE  # noqa: E402
 
 __all__ = [
     "COMMANDS",
     "DEC_COLUMNS",
+    "DECISION_COLUMN_NAMES",
     "EVIDENCE_COLUMNS",
+    "EVIDENCE_COLUMN_NAMES",
     "LEDGER_FILE_NAME",
     "SCHEMA_VERSION",
     "SCHEMA_WINDOW",
@@ -185,6 +194,16 @@ __all__ = [
     "locks_release",
     "main",
 ]
+
+
+def __getattr__(name):
+    """Keep explicit scanner imports compatible without loading them at startup."""
+    if name in ("FORBIDDEN_CHARACTERS", "find_forbidden_characters"):
+        import ledger_identifiers
+
+        return getattr(ledger_identifiers, name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
 
 # ── constants ────────────────────────────────────────────────────────────────
 
@@ -203,12 +222,15 @@ SCHEMA_WINDOW = SchemaVersionWindow(minimum=1, current=1)
 #: TRIAGE family shape — id | task_ref | type | description | basis |
 #: artifacts | actor | date | gate | conclusion).
 EVIDENCE_COLUMNS = 10
+EVIDENCE_COLUMN_NAMES = ("id", "task_ref", "type", "description", "basis", "artifacts",
+                         "actor", "date", "gate", "conclusion")
 
 #: The live decision-log row shape (DEC-147…DEC-221 hot-file convention):
 #: 编号 | 日期 | 决策人 | 决策内容 | 依据.  The file's 11-column header is a
 #: legacy projection; live hot rows are 5 cells and Check 13/14 do not read
 #: decision rows by position — this writer follows the live shape.
 DEC_COLUMNS = 5
+DECISION_COLUMN_NAMES = ("编号", "日期", "决策人", "决策内容", "依据")
 
 #: Mandatory non-empty decision cells: 编号 / 日期 / 决策人 / 决策内容.
 DEC_MANDATORY_CELLS = 4
@@ -245,13 +267,13 @@ _GIT_OBJECT_RE = re.compile(r"^[0-9a-f]{7,40}$|^HEAD(?:~[0-9]+)?$")
 #:   * RECORD families (rows live in the other hot files) — kept
 #:     explicit: these are record registries, not task ids, and are
 #:     deliberately NOT part of the task-family vocabulary.
-#: Ad-hoc prefixes outside BOTH layers (the M-2 ``MES-001`` incident)
-#: remain unknown-family refusals.  The triage-side entry gate itself
-#: (shape-only ``PREFIX-NNN`` validation in change_triage.py, both the
-#: triage-record and the agent-locks-acquire paths) is unchanged —
-#: constraining it to the task-family vocabulary is a behavior change
-#: that belongs to its own triaged ticket (out of this one's file
-#: surface), see the proposed follow-up in the FIX-379 result.
+#: Ad-hoc prefixes outside BOTH layers are refused as unknown families UNLESS
+#: the ID has a live task-table row (or a proven archived completion) — REL-108
+#: §K2 rule one: the row wins over the prefix convention, and only an ID with
+#: no row anywhere stays the honest unknown-family refusal.  The triage-side
+#: entry gate is unchanged (shape-only ``PREFIX-NNN`` validation in
+#: change_triage.py, both the triage-record and the agent-locks-acquire
+#: paths).
 _PLAN_TRACKER_ID_FAMILIES = {
     family: ("plan-tracker.md",)
     for family in sorted(_TASK_FAMILY_PREFIXES_SOURCE)
@@ -265,6 +287,12 @@ _RECORD_ID_FAMILIES = {
     "TRIAGE": ("evidence-log.md",),
 }
 _GOVERNANCE_ID_FAMILIES = {**_RECORD_ID_FAMILIES, **_PLAN_TRACKER_ID_FAMILIES}
+
+#: REL-108 S8a — review receipt shape ``REVIEW-<task>-R<n>[-<slug>]``
+#: (``review_record.py:1010-1013``). A receipt is resolved from the review id
+#: in the ledger or from the receipt FILE — never from the task table.
+_REVIEW_RECEIPT_RE = re.compile(
+    r"^REVIEW-([A-Z]+-\d+)-R(\d+)(?:-([A-Za-z0-9][A-Za-z0-9._-]*))?$")
 
 #: CLI aliases for the contract kinds (documented shorthand, normalized to
 #: the frozen enum — the contract spelling is what gets stored).
@@ -397,14 +425,105 @@ def _returns_payload(fn):
     return wrapper
 
 
+_ROOT_REMEDY = "从用户项目根运行，或传 --project-root <项目根>"
+_MISSING_HOT_FILE_REMEDIES = {
+    LOCKS_FILE_NAME: (
+        "缺少 .governance/agent-locks.json。首次实际派工时由 agent-locks-acquire 创建锁表。"
+        "若此前已有锁记录，请先从可核对的备份恢复。"
+    ),
+    EVIDENCE_FILE_NAME: (
+        "缺少 .governance/evidence-log.md。已有证据记录请先从项目历史或备份恢复。"
+        "首次接入可按 /governance 初始化规程，从 core/templates/evidence-log.md 补齐此文件。"
+    ),
+    DECISION_FILE_NAME: (
+        "缺少 .governance/decision-log.md。已有决策记录请先从项目历史或备份恢复。"
+        "首次接入可按 /governance 初始化规程，从 core/templates/decision-log.md 补齐此文件。"
+    ),
+}
+
+
+def _root_hint(path: Path, *, check_missing=False):
+    """Root-resolution note for a refusal about a governance hot file.
+
+    REL-108 S11a: ``_read_bytes`` and ``_append_context`` receive only the
+    path, and the writers' ``--project-root`` defaults to ``.`` — a refusal
+    used to name a relative path with no way to tell which root it was
+    resolved against.  The root is inferred from the ``<root>/.governance``
+    shape; a path outside a ``.governance`` directory (library callers
+    passing their own ``locks_path``) gets no note at all.
+    """
+    path = Path(path)
+    if path.parent.name != GOVERNANCE_DIR_NAME:
+        return None
+    root = os.path.abspath(path.parent.parent)
+    governance_dir = os.path.abspath(path.parent)
+    cwd = os.path.abspath(os.getcwd())
+    root_source = "cwd" if os.path.normcase(root) == os.path.normcase(cwd) \
+        else "project_root"
+    detail = (f" — 治理目录按当前目录（或按 --project-root）解析：{root}"
+              f"（{governance_dir}）")
+    try:
+        from resolve_entry import PLUGIN_HOME  # the consumer-project misuse
+        if Path.cwd().resolve().is_relative_to(Path(PLUGIN_HOME).resolve()):
+            detail += "；当前目录是插件目录，不是项目根"
+    except Exception:  # noqa: BLE001 — the hint never breaks the refusal
+        pass
+    remedy = _ROOT_REMEDY
+    if check_missing and path.name in _MISSING_HOT_FILE_REMEDIES:
+        # An existing entry may be unreadable or a link with no usable target.
+        # Only an absent directory entry in an existing governance directory
+        # needs recovery or initialization instructions.
+        try:
+            if path.parent.is_dir():
+                try:
+                    path.lstat()
+                except FileNotFoundError:
+                    remedy = _MISSING_HOT_FILE_REMEDIES[path.name]
+        except OSError:
+            pass
+    detail += f"；补救：{remedy}"
+    return {
+        "detail": detail,
+        "details": {"root": root, "root_source": root_source},
+        "remedy": remedy,
+    }
+
+
+def root_hint_for_refusal(path, *, check_missing=False):
+    """Return the root hint without obscuring the original refusal."""
+    try:
+        return _root_hint(path, check_missing=check_missing)
+    except Exception:  # noqa: BLE001 — the hint never breaks the refusal
+        return None
+
+
+def _apply_root_hint(payload, path, *, check_missing=False):
+    """Attach the root-resolution hint to a refusal payload, best effort.
+
+    REL-108 S11a CR0-01/CR0-02: the hint must never break the refusal it
+    annotates.  If it cannot be produced (``_root_hint`` returns ``None``,
+    or raises — an unavailable cwd included), the original payload comes
+    back unchanged: no ``details``, no ``remedy``, the old ``detail``.
+    """
+    hint = root_hint_for_refusal(path, check_missing=check_missing)
+    if hint is None:
+        return payload
+    payload["detail"] += hint["detail"]
+    payload["details"] = hint["details"]
+    payload["remedy"] = hint["remedy"]
+    return payload
+
+
 def _read_bytes(path: Path) -> bytes:
     try:
         return path.read_bytes()
     except OSError as exc:
-        _refuse({
+        payload = {
             "code": "manual_intervention",
             "detail": f"cannot read {path}: {exc}",
-        })
+        }
+        payload = _apply_root_hint(payload, path, check_missing=isinstance(exc, FileNotFoundError))
+        _refuse(payload)
 
 
 def _decode_utf8(path: Path, data: bytes) -> str:
@@ -459,34 +578,29 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         raise
 
 
-def _split_row(line: str):
-    """Split a markdown table row ignoring pipes inside inline code spans.
+def _ledger_scan(line, *, expected_columns=None, ledger=None, source_cells=None):
+    import governance_readers as readers
 
-    Same semantics as the engine's Check-14 splitter (code-span aware, no
-    backslash-escape support): the leading/trailing empty parts of the
-    ``| … |`` form are dropped and cell text is stripped.
-    """
-    stripped = line.strip()
-    if not stripped.startswith("|"):
-        return []
-    cells = []
-    buf = []
-    in_code = False
-    end = len(stripped) - 1 if stripped.endswith("|") else len(stripped)
-    i = 1
-    while i < end:
-        ch = stripped[i]
-        if ch == "`":
-            in_code = not in_code
-            buf.append(ch)
-        elif ch == "|" and not in_code:
-            cells.append("".join(buf).strip())
-            buf = []
-        else:
-            buf.append(ch)
-        i += 1
-    cells.append("".join(buf).strip())
-    return cells
+    scan = readers.scan_ledger_row(line)
+    if expected_columns is not None and (len(scan.code_span_cells) != expected_columns or not scan.consistent):
+        names = {"evidence": EVIDENCE_COLUMN_NAMES, "decision": DECISION_COLUMN_NAMES}.get(ledger)
+        facts = readers.describe_row_disagreement(scan, column_names=names, expected_columns=expected_columns)
+        tail_site = None
+        earlier_fold = False
+        if facts["category"] == "readback_to_border":
+            # Earlier folded pipes may have closed, even when their openers
+            # occupy every slot in the bounded list of diagnostic sites.
+            tail = scan.unclosed[0]
+            tail_site = readers._cell_location(scan, tail, names)
+            earlier_fold = any(e.kind == "readback_swallows" and e.offset < tail for e in scan.events)
+        if source_cells is not None:
+            _locate_writer_separators(scan, facts, source_cells, names, readers._cell_location, tail_site)
+        _refuse_row_shape(facts, ledger, tail_site=tail_site, earlier_fold=earlier_fold)
+    return scan
+
+
+def _split_row(line: str):
+    return _ledger_scan(line).code_span_cells
 
 
 def _render_row(cells) -> str:
@@ -532,10 +646,13 @@ class _TargetLock:
     not to wiring.
     """
 
+    @staticmethod
+    def path_for(target: Path) -> Path:
+        return target.parent / LOCK_DIR_NAME / (target.name + ".lock")
+
     def __init__(self, target: Path, timeout_seconds: float = 10.0):
-        lock_dir = target.parent / LOCK_DIR_NAME
-        lock_dir.mkdir(parents=True, exist_ok=True)
-        self.path = lock_dir / (target.name + ".lock")
+        self.path = self.path_for(target)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
         self.timeout_seconds = timeout_seconds
         self._inproc = _inproc_mutex(str(self.path))
         self._acquired = False
@@ -661,6 +778,9 @@ def _ledger_transaction(governance_dir: Path, mutate, timeout_seconds=10.0):
         return result
 
 
+_REPLAY_SOURCES = {"ledger", "resume", "world_recovery"}
+
+
 def _replay_payload(entry: dict, source="ledger") -> dict:
     stored = entry["result"]
     result = WriterResult(
@@ -675,7 +795,7 @@ def _replay_payload(entry: dict, source="ledger") -> dict:
         result,
         disposition=ERROR_CODE_DISPOSITIONS.get(result.code),
         error=result.code != RESULT_OK,
-        replayed=True,
+        replayed=source in _REPLAY_SOURCES,
         replay_source=source,
     )
 
@@ -715,11 +835,13 @@ def _append_context(governance_dir, repo_root, file_name):
     governance_dir = Path(governance_dir)
     target = governance_dir / file_name
     if not target.is_file():
-        _refuse({
+        payload = {
             "code": "manual_intervention",
             "detail": f"{target} does not exist — governance hot files are "
                       f"created by governance init, never by an append",
-        })
+        }
+        payload = _apply_root_hint(payload, target, check_missing=True)
+        _refuse(payload)
     root = Path(repo_root) if repo_root is not None else Path.cwd()
     return governance_dir, target, root
 
@@ -748,24 +870,146 @@ def _hot_id_numbers(text: str, prefix: str):
 
 
 def _next_row_id(governance_dir: Path, text: str, prefix: str):
-    """max(hot) + 1 with a hot∪archive collision refusal (Check 13 caliber:
-    appending max+1 can only shrink existing gaps, never create one, and a
-    collision with an archived id is refused instead of duplicated)."""
+    """max(hot) + 1; refuse when the candidate number is already carried by
+    a hot record row or by an archived record (Check 13 caliber: appending
+    max+1 can only shrink existing gaps, never create one, and an id that
+    already has a record is refused instead of duplicated).
+
+    The hot side is judged ROW-ANCHORED, the same caliber as
+    :func:`_hot_id_numbers`: only a line whose record key is ``PREFIX<n>``
+    counts.  A mention of the next id inside another row's body (a forward
+    reference) is prose, not a record — the SQLite unique-key caliber:
+    uniqueness is judged on the row's key value, not on the characters
+    present anywhere in the file.  The archive side keeps its
+    word-boundary scan (archive files are prose-shaped, not row-shaped).
+
+    Under a real scan the hot leg is unreachable: the candidate is
+    max(hot)+1, so it can never already be a hot row number.  It is kept
+    as an independent check that does not lean on the numbering arithmetic
+    (the max() and the regex agreeing on the same row set), not as a
+    reachable production path.
+    """
     numbers = _hot_id_numbers(text, prefix)
     next_number = (max(numbers) + 1) if numbers else 1
     candidate = f"{prefix}{next_number}"
+    candidate_row = re.compile(
+        r"^\s*\|?\s*" + re.escape(candidate) + r"\b", re.M)
     if next_number in _scan_archive_ids(governance_dir, prefix) \
-            or candidate in text:
+            or candidate_row.search(text) is not None:
         _refuse({
             "code": "cross_record_violation",
             "detail": f"next id {candidate} collides with an existing "
-                      f"record (hot text or archive) — ID continuity would "
-                      f"break; resolve the collision manually",
+                      f"record (a hot record row or the archive) — ID "
+                      f"continuity would break; resolve the collision "
+                      f"manually",
         })
     return candidate
 
 
-def _validate_row_shape(row_text, *, expected_columns, mandatory):
+def _locate_writer_separators(scan, facts, source_cells, names, locate, tail_site):
+    """Only the renderer knows which separators were inserted between its inputs."""
+    # These ranges match _render_row's leading "| " and middle " | ".
+    start = 2
+    ranges = []
+    for cell in source_cells:
+        end = start + len(cell)
+        ranges.append((start, end))
+        start = end + 3
+    boundaries = {end + 1 for _, end in ranges[:-1]}
+    if facts["category"] == "shared_code_span":
+        # Genuine inline spans may also contain pipes. Only spans swallowing
+        # an actual argument boundary caused distinct inputs to merge.
+        openers = {pipe.code_open for pipe in scan.both_hide if pipe.offset in boundaries}
+        positions = openers | {scan.code_ends[p] for p in openers if p in scan.code_ends}
+        if facts["border_swallowed"]:
+            positions.add(scan.unclosed[0])
+        facts["cells"] = [locate(scan, p, names) for p in sorted(positions)[:8]]
+
+    # The scanner's indices and offsets describe its code-span reading. The
+    # originating writer column may differ after an earlier split or merge.
+    if names:
+        sites = facts["cells"] if tail_site is None else [*facts["cells"], tail_site]
+        for site in sites:
+            start, end = scan.cell_ranges[site["index"] - 1]
+            segment = scan.line[start:end]
+            position = start + len(segment) - len(segment.lstrip()) + site["offset"]
+            for name, (left, right) in zip(names, ranges):
+                if left <= position < right:
+                    site["column"] = name
+                    break
+
+    # A separator seen by both grammars in the middle of an input is a raw
+    # pipe. It belongs to neither parsed cell, so locate it in the original
+    # argument using the same code-point and context rules as the scanner.
+    if len(facts["cells"]) < 8:
+        hidden = {event.offset for event in scan.events if event.kind == "readback_swallows"}
+        original = scan._replace(cell_ranges=ranges, code_span_cells=[cell.strip() for cell in source_cells])
+        for _, position in scan.cell_ranges[:-1]:
+            if position not in boundaries and position not in hidden:
+                facts["cells"].append(locate(original, position, names))
+                if len(facts["cells"]) == 8:
+                    break
+
+
+def _refuse_row_shape(facts, ledger, *, tail_site, earlier_fold):
+    category = facts.pop("category")
+    count, expected = facts["separator_count"], facts["expected_columns"]
+    if count != expected:
+        detail = (f"row has {count} columns, expected {expected} — a raw '|' outside an inline "
+                  f"code span changes the shape; reword, use the full-width ｜, or wrap the segment in backticks")
+    else:
+        detail = f"row has {facts['readback_count']} columns on read-back, expected {expected} — the two readings disagree"
+    if ledger is not None:
+        facts["ledger"] = ledger
+    sites = facts["cells"]
+    where = ""
+    first = tail_site or next(iter(sites), None)
+    if first:
+        column = f"（{first['column']}）" if "column" in first else ""
+        where = f"第 {first['index']} 格{column}偏移 {first['offset']} 的 {first['char']}（{first['codepoint']}）"
+    if category == "both_directions":
+        cause = "两种读法不一致，两个方向各有分隔竖线被当作格内文字"
+        if facts["shorter_view"] == "equal":
+            cause += "，格数相同但文字不同"
+        remedy = "改写带竖线的格，或把竖线改用全角 ｜"
+    elif category == "readback_to_border":
+        cause = f"{where} 落单，读回折格直至行尾"
+        remedy = "补全配对的括号或引号；只把它包进反引号没有用"
+        if earlier_fold:
+            cause = f"先前已闭合的成对区段内有竖线，读回折格；{where} 落单，行尾边框竖线被并入末格"
+            remedy = "把成对区段内的竖线写成全角 ｜；" + remedy
+    elif category == "paired_readback":
+        cause = "两种读法不一致，成对的引号或括号内有竖线"
+        remedy = "把整段包进反引号，或把竖线改用全角 ｜"
+    elif category == "code_span_hides":
+        cause = "两种读法不一致，引号里的反引号使代码跨度吞入分隔竖线"
+        remedy = "去掉或补配这个反引号，或把竖线改用全角 ｜"
+    elif category == "shared_code_span":
+        cause = "反引号的代码跨度把两种读法一起折格"
+        if facts["border_swallowed"]:
+            cause += "，落单的开字符吞入行尾边框竖线"
+        remedy = "把反引号补配在同一格，或改用全角字符"
+    elif category == "swallowed_border":
+        cause = "两种读法不一致，行尾边框竖线被并入末格"
+        remedy = "补全末格的配对，或改用全角字符"
+        if count > expected or any(site["char"] == "|" for site in sites):
+            cause += "，另有裸竖线"
+            remedy += "；把裸竖线改写、写全角 ｜ 或包进反引号"
+    elif category == "extra_columns":
+        cause = f"裸竖线多分出格子：{where}" if where else "多出的分隔符可能是格内裸竖线，单凭行文本无法定位原入参"
+        remedy = "改写裸竖线、写全角 ｜ 或包进反引号"
+    else:
+        cause = "格数少于期望"
+        remedy = "补足缺的格"
+    detail += f": {cause}"
+    if where and where not in cause:
+        detail += f"（{where}）"
+    _refuse({"code": "schema_violation", "detail": detail, "cause": cause,
+             "remedy": remedy, "details": facts})
+
+
+
+def _validate_row_shape(row_text, *, expected_columns, mandatory, ledger=None, source_cells=None):
     """The ONE row validator — used pre-write and post-write (DoD 1/4)."""
     if "\n" in row_text.strip():
         _refuse({
@@ -773,15 +1017,8 @@ def _validate_row_shape(row_text, *, expected_columns, mandatory):
             "detail": "rendered row spans multiple lines — a newline got "
                       "into a cell",
         })
-    cells = _split_row(row_text)
-    if len(cells) != expected_columns:
-        _refuse({
-            "code": "schema_violation",
-            "detail": f"row has {len(cells)} columns, expected "
-                      f"{expected_columns} — a raw '|' outside an inline "
-                      f"code span changes the shape; reword, use the "
-                      f"full-width ｜, or wrap the segment in backticks",
-        })
+    cells = _ledger_scan(row_text, expected_columns=expected_columns, ledger=ledger,
+                         source_cells=source_cells).code_span_cells
     for index in range(mandatory):
         if not cells[index]:
             _refuse({
@@ -792,14 +1029,178 @@ def _validate_row_shape(row_text, *, expected_columns, mandatory):
     return cells
 
 
+# The ledger and evidence readers split records at all these boundaries.
+_LEDGER_LINE_BREAK = re.compile(r"[\r\n\v\f\x1c-\x1e\x85\u2028\u2029]")
+
+
+def validate_machine_evidence_row(row_text, *, with_notes=False, source_cells=None):
+    """Check a REVIEW or TRIAGE row before the writer begins its transaction."""
+    from cli_diagnostics import Refusal
+
+    expected = EVIDENCE_COLUMNS + int(with_notes)
+    column_names = EVIDENCE_COLUMN_NAMES + ("unresolved_blockers",)
+    row = row_text.removesuffix("\n")
+    newline = _LEDGER_LINE_BREAK.search(row)
+    if newline:
+        index = next((i for i, cell in enumerate(source_cells or (), 1)
+                      if _LEDGER_LINE_BREAK.search(cell)), None)
+        if index is None:
+            position = newline.start()
+            scan = _ledger_scan(row)
+            index = next((i for i, (start, end) in enumerate(scan.cell_ranges, 1)
+                          if start <= position < end), None)
+        column = column_names[index - 1] if index and index <= expected else None
+        codepoint = f"U+{ord(newline.group()):04X}"
+        detail = f"evidence row contains an embedded line break ({codepoint})"
+        if column:
+            detail = f"{detail} in column {index} ({column})"
+        raise Refusal("command_refused", detail,
+                      remedy="Keep all evidence fields on a single physical line.",
+                      details={"column": column, "index": index, "codepoint": codepoint})
+
+    try:
+        cells = _validate_row_shape(row, expected_columns=expected, mandatory=expected,
+                                    ledger="evidence", source_cells=source_cells)
+    except StoreError as exc:
+        payload = exc.payload
+        if "details" in payload:
+            raise Refusal("command_refused", payload["detail"], cause=payload.get("cause"),
+                          remedy=payload.get("remedy"), details=payload["details"]) from exc
+        cells = _ledger_scan(row).code_span_cells
+        index = next(i for i, cell in enumerate(cells, 1) if not cell)
+        column = column_names[index - 1]
+        detail = f"evidence row column {index} ({column}) is empty"
+        raise Refusal("command_refused", detail, remedy="Fill the required evidence field.",
+                      details={"column": column, "index": index, "codepoint": None}) from exc
+
+    # Both readers can agree on the same wrong cells if a delimiter spans
+    # two writer fields and a literal pipe replaces the swallowed boundary.
+    for index, (parsed, source) in enumerate(zip(cells, source_cells or ()), 1):
+        if parsed != source.strip():
+            column = column_names[index - 1]
+            detail = f"evidence row readback crosses the original boundary of column {index} ({column})"
+            raise Refusal("command_refused", detail,
+                          remedy="Balance Markdown delimiters within each field and protect literal pipes.",
+                          details={"column": column, "index": index, "codepoint": "U+007C",
+                                   "category": "source_cell_mismatch"})
+
+
+def _refuse_forbidden_characters(where, value):
+    """Report up to twenty examples, retaining the full count for this source."""
+    from ledger_identifiers import FORBIDDEN_CHARACTERS, find_forbidden_characters
+
+    def strings(location, obj):
+        if isinstance(obj, str):
+            yield location, obj
+        elif isinstance(obj, list):
+            for index, item in enumerate(obj):
+                yield from strings(f"{location}[{index}]", item)
+        elif isinstance(obj, dict):
+            # Number fields so an unsafe key cannot reach the diagnostic path.
+            for index, (key, item) in enumerate(obj.items()):
+                field = f"{location}[{index}]"
+                yield from strings(field, key)
+                yield from strings(field, item)
+
+    count = 0
+    occurrences = []
+    for location, text in strings(where, value):
+        for match in find_forbidden_characters(text):
+            count += 1
+            if count > 20:
+                continue
+            pos = match.start()
+            cp = ord(match.group())
+            if count == 1:
+                if cp == 0xFEFF:
+                    cause = "byte_order_mark"
+                elif 0x202A <= cp <= 0x202E or 0x2066 <= cp <= 0x2069:
+                    cause = "bidi"
+                elif cp in (0x2028, 0x2029):
+                    cause = "line_separator"
+                else:
+                    cause = "control"
+            context = text[max(0, pos - 8):pos + 9]
+            occurrences.append({
+                "where": location,
+                "line": 1 + text.count("\n", 0, pos),
+                "col": pos - text.rfind("\n", 0, pos),
+                "codepoint": f"U+{cp:04X}",
+                "context": "".join(f"U+{ord(c):04X}" if ord(c) in FORBIDDEN_CHARACTERS else c
+                                   for c in context),
+            })
+    if count:
+        _refuse({"error": True, "code": "control_character", "disposition": "validation",
+                 "detail": f"{where} contains forbidden governance characters",
+                 "remedy": "路径用正斜杠；不要在内容里放转义序列",
+                 "details": {"cause_key": cause, "occurrence_count": count, "occurrences": occurrences}})
+
+
 def _cells_no_newline(where, cells):
+    _validate_input_cells(where, cells, cells)
+
+
+def _validate_input_cells(where, cells, raw_cells):
     for index, cell in enumerate(cells):
-        if "\n" in cell or "\r" in cell:
+        if "\n" in cell or "\r" in raw_cells[index]:
             _refuse({
                 "code": "schema_violation",
                 "detail": f"{where}[{index}]: newline in cell — a row is a "
                           f"single line; reword the payload",
             })
+    _refuse_forbidden_characters(where, raw_cells)
+    for index, cell in enumerate(raw_cells):
+        while cell:
+            span, decoded, _ = read_structured_fact(cell)
+            if span is None:
+                break
+            if decoded is not None:
+                _refuse_forbidden_characters(f"{where}[{index}].json", decoded)
+                cell = cell[span.stop:]
+            elif cell.startswith("{", span.start):
+                # A malformed object spans the entire remainder. Look past its opening brace.
+                cell = cell[span.start + 1:]
+            else:
+                break
+
+
+def _read_append_base(target, op_id, expected_revision, *, json_store=False):
+    original = _read_bytes(target)
+    if not original.strip():
+        if json_store:
+            detail = (f"{target} is empty — not a valid JSON store; refuse to append "
+                      "(create it via the migration activation first)")
+        else:
+            detail = (f"{target} is empty — not a valid governance hot file; refuse to append "
+                      "(create it via governance init first)")
+        _refuse({"code": "schema_violation", "detail": detail})
+    if expected_revision is not None and expected_revision != len(original):
+        _refuse(_error_result(
+            op_id, "revision_conflict",
+            f"expected revision {expected_revision} != observed "
+            f"{len(original)} — re-read the target and re-judge",
+            observed_revision=len(original)))
+    return original
+
+
+def _validate_before_append(target, op_id, expected_revision, prepare_cells, *, dry_run=False, json_store=False):
+    """Keep target errors ahead of input refusals without acquiring a writer lock."""
+    try:
+        return prepare_cells()
+    except StoreError as exc:
+        rejection = exc
+    # A target failure must keep its original exception chain as well as its code.
+    if dry_run:
+        _decode_utf8(target, _read_bytes(target))
+    else:
+        original = _read_append_base(target, op_id, expected_revision, json_store=json_store)
+        if json_store:
+            from decision_repository import load_json_store
+
+            load_json_store(target)
+        else:
+            _decode_utf8(target, original)
+    raise rejection
 
 
 def _post_write_append_check(target, original, row_text, op_id, marker,
@@ -899,7 +1300,7 @@ def _parse_refs(raw) -> list:
     return refs
 
 
-def _validate_ref(ref: EvidenceRef, repo_root: Path, governance_dir: Path):
+def _validate_ref(ref: EvidenceRef, repo_root: Path, governance_dir: Path, *, archive_read_errors=None):
     """Machine-check one typed reference → (state, detail).
 
     Resolvability ONLY (never a sufficiency verdict); URL refs are never
@@ -942,7 +1343,7 @@ def _validate_ref(ref: EvidenceRef, repo_root: Path, governance_dir: Path):
             return "resolvable", "object parses"
         return "unresolvable", "git rev-parse could not verify the object"
     if kind == "governance_id":
-        return _validate_governance_id(value, governance_dir)
+        return _validate_governance_id(value, governance_dir, archive_read_errors=archive_read_errors)
     if kind == "url":
         parts = urllib.parse.urlsplit(value)
         if (parts.scheme in ("http", "https") and parts.netloc
@@ -964,7 +1365,68 @@ def _validate_ref(ref: EvidenceRef, repo_root: Path, governance_dir: Path):
     })
 
 
-def _validate_governance_id(value, governance_dir: Path):
+def _known_task_ids(governance_dir: Path, *, archive_read_errors=None) -> frozenset:
+    """REL-108 §K2 rule one input: live task rows ∪ archive-completed IDs.
+
+    The live face reads through the single parse source
+    (``task_priority.parse_task_dependencies``); the archived face uses both
+    existing archive readers. A read failure degrades to the empty set — the
+    caller then reports the honest "unknown family" refusal (never raises).
+    """
+    from governance_archive_data import load_completed_task_index, load_completed_task_rows
+
+    ids = set()
+    plan = Path(governance_dir) / "plan-tracker.md"
+    try:
+        from task_priority import parse_task_dependencies
+        if plan.is_file():
+            ids.update(
+                task.task_id
+                for task in parse_task_dependencies(
+                    plan.read_text(encoding="utf-8")))
+        ids.update(load_completed_task_index(governance_dir, archive_read_errors=archive_read_errors))
+    except (OSError, ValueError, ImportError):
+        pass  # Preserve the existing hot-table failure and its effect on this branch.
+    ids.update(load_completed_task_rows(governance_dir, archive_read_errors=archive_read_errors))
+    return frozenset(ids)
+
+
+def _resolve_review_receipt(value, match, governance_dir: Path):
+    """Resolve ``REVIEW-<task>-R<n>[-<slug>]`` → (state, detail).
+
+    Two faces, neither of them the task table: the receipt FILE
+    (``review-<task>-R<n>[-<slug>].md`` beside the hot ledger) and the review
+    id recorded in the ledger (mention caliber, same as every other
+    governance_id row).
+    """
+    task_id, round_n, slug = match.group(1), match.group(2), match.group(3)
+    names = ["review-{0}-R{1}.md".format(task_id, round_n)]
+    if slug:
+        names.append("review-{0}-R{1}-{2}.md".format(task_id, round_n, slug.lower()))
+        names.append("review-{0}-R{1}-{2}.md".format(task_id, round_n, slug.upper()))
+    for name in names:
+        if (Path(governance_dir) / name).is_file():
+            return "resolvable", f"found review receipt file {name}"
+    pattern = re.compile(r"\b" + re.escape(value) + r"\b")
+    for name in _GOVERNANCE_ID_FAMILIES.get("REVIEW", ("evidence-log.md",)):
+        path = Path(governance_dir) / name
+        if path.is_file() and pattern.search(
+                _decode_utf8(path, _read_bytes(path))):
+            return "resolvable", f"found in {name}"
+    archive = Path(governance_dir) / ARCHIVE_DIR_NAME
+    if archive.is_dir():
+        for path in archive.rglob("*.md"):
+            try:
+                if pattern.search(path.read_text(
+                        encoding="utf-8", errors="replace")):
+                    return "resolvable", f"found in archive: {path.name}"
+            except OSError:
+                continue
+    return ("unresolvable",
+            f"{value} not found in the review receipts or the review ledger")
+
+
+def _validate_governance_id(value, governance_dir: Path, *, archive_read_errors=None):
     """Mention-level hot+archive search → (state, detail).
 
     P3-3 disclosure (batch-2.0 FEAT-055): the match is a ``\\b``-delimited
@@ -974,13 +1436,28 @@ def _validate_governance_id(value, governance_dir: Path):
     resolvability-only contract this cannot fabricate a sufficiency verdict;
     row-anchored tightening would change the resolvable face of existing
     legitimate references and is therefore deferred deliberately.
+
+    REL-108 S8a (design K2 rule one) adds two identity faces, both still
+    resolvability-only:
+
+      - a review receipt ``REVIEW-<task>-R<n>[-<slug>]`` resolves from its
+        receipt file or its ledger row (:func:`_resolve_review_receipt`);
+      - an UNREGISTERED prefix resolves when the id is a live task row (or a
+        proven archived completion) — the row beats the prefix convention;
+        with no row it stays the honest unknown-family refusal.
     """
     match = re.match(r"^([A-Z]+)-(\d+)$", value)
     if match is None:
+        receipt = _REVIEW_RECEIPT_RE.match(value)
+        if receipt is not None:
+            return _resolve_review_receipt(value, receipt, governance_dir)
         return "unresolvable", "expected FAMILY-NUMBER form (e.g. DEC-221)"
     family = match.group(1)
     files = _GOVERNANCE_ID_FAMILIES.get(family)
     if files is None:
+        if value in _known_task_ids(governance_dir, archive_read_errors=archive_read_errors):
+            return ("resolvable",
+                    f"{value} is a task row in plan-tracker.md or its archive")
         return ("unresolvable",
                 f"unknown governance id family {family!r} "
                 f"(known: {sorted(_GOVERNANCE_ID_FAMILIES)})")
@@ -1005,7 +1482,11 @@ def _validate_governance_id(value, governance_dir: Path):
 def _validate_refs(refs, repo_root, governance_dir):
     checked = []
     for ref in refs:
-        state, detail = _validate_ref(ref, repo_root, governance_dir)
+        archive_read_errors = []
+        if ref.kind == "governance_id":
+            state, detail = _validate_ref(ref, repo_root, governance_dir, archive_read_errors=archive_read_errors)
+        else:
+            state, detail = _validate_ref(ref, repo_root, governance_dir)
         if state not in REFERENCE_VALIDATION_STATES:
             _refuse({
                 "code": "schema_violation",
@@ -1014,14 +1495,17 @@ def _validate_refs(refs, repo_root, governance_dir):
                           f"{REFERENCE_VALIDATION_STATES} — contract drift",
             })
         if state == "unresolvable":
-            _refuse({
+            refusal = {
                 "code": "cross_record_violation",
                 "detail": f"reference {ref.kind}:{ref.value} is "
                           f"unresolvable ({detail}) — fix or drop the ref "
                           f"(per-kind refusal: machine-checkable kinds must "
                           f"resolve; url is syntax-only; human observation "
                           f"is never machine-refused)",
-            })
+            }
+            if archive_read_errors:
+                refusal["details"] = {"archive_read_errors": archive_read_errors}
+            _refuse(refusal)
         checked.append({"kind": ref.kind, "value": ref.value,
                         "validation": state, "detail": detail})
     return checked
@@ -1040,20 +1524,31 @@ def _evidence_artifacts(artifacts, refs):
     return refs_cell
 
 
-def _build_evidence_row(*, evd_id, task_id, evd_type, description, basis,
-                        artifacts, actor, date_str, gate, conclusion, refs,
-                        op_id):
+def _evidence_cells(*, evd_id, task_id, evd_type, description, basis,
+                    artifacts, actor, date_str, gate, conclusion, refs, op_id):
     marker = (f"（机器写入：governance-store evidence-append {op_id}；"
               f"schema v{SCHEMA_VERSION}）")
     basis_cell = f"事实依据：{basis} {marker}".strip()
     refs_cell = _evidence_artifacts(artifacts, refs)
-    cells = [evd_id, task_id, evd_type, description, basis_cell, refs_cell,
-             actor, date_str, gate, conclusion]
-    _cells_no_newline("evidence cell", cells)
+    return [evd_id, task_id, evd_type, description, basis_cell, refs_cell,
+            actor, date_str, gate, conclusion]
+
+
+def _render_evidence_row(cells):
     row_text = _render_row(cells)
     _validate_row_shape(row_text, expected_columns=EVIDENCE_COLUMNS,
-                        mandatory=EVIDENCE_COLUMNS)
-    return row_text, cells
+                        mandatory=EVIDENCE_COLUMNS, ledger="evidence", source_cells=cells)
+    return row_text
+
+
+def _build_evidence_row(*, evd_id, task_id, evd_type, description, basis,
+                        artifacts, actor, date_str, gate, conclusion, refs,
+                        op_id):
+    cells = _evidence_cells(evd_id=evd_id, task_id=task_id, evd_type=evd_type, description=description,
+                            basis=basis, artifacts=artifacts, actor=actor, date_str=date_str, gate=gate,
+                            conclusion=conclusion, refs=refs, op_id=op_id)
+    _cells_no_newline("evidence cell", cells)
+    return _render_evidence_row(cells), cells
 
 
 def _validate_evidence_content(cells):
@@ -1159,28 +1654,46 @@ def _validate_user_impact_passage(description):
         })
 
 
-def _review_evidence(description, basis, root, task_id, review_records, review_base, review_commit,
-                     fingerprint):
-    from review_record import derive_review_facts
+_REVIEW_RECORD_EXAMPLE = "--review-record REVIEW-FIX-301-R0"
+_REVIEW_COMMANDS_EXAMPLE = ('结构化事实：{"commands":[{"cmd":"python --version","exit_code":0,'
+                            '"summary":"Interpreter version was printed"}]}')
 
-    cells = [description, basis]
+
+def _locate_review_object(description, basis):
+    """Return the replaceable commands object or the strict input error for a new receipt."""
     inputs = []
-    for index, cell in enumerate(cells):
+    for index, cell in enumerate((description, basis)):
         span, supplied, error = read_structured_fact(cell)
         if span is None:
             continue
         if error:
-            _refuse({"code": "schema_violation", "detail": error})
+            return None, error
         if read_structured_fact(cell[span.stop:])[0] is not None:
-            _refuse({"code": "schema_violation", "detail": "multiple 结构化事实 fields are ambiguous"})
+            return None, "multiple 结构化事实 fields are ambiguous"
         inputs.append((index, span, supplied))
     if len(inputs) != 1:
-        _refuse({"code": "schema_violation",
-                 "detail": "--review-record requires one 结构化事实 JSON object containing commands"})
+        return None, ("--review-record requires one 结构化事实 JSON object containing commands "
+                      f"in --basis or --description, for example {_REVIEW_COMMANDS_EXAMPLE}")
     index, span, supplied = inputs[0]
     if not isinstance(supplied, dict) or set(supplied) != {"commands"}:
-        _refuse({"code": "schema_violation", "detail": "only commands may be supplied with --review-record; "
-                 "the review and Git facts come from the referenced records"})
+        return None, ("only commands may be supplied with --review-record; "
+                      "the review and Git facts come from the referenced records. "
+                      f"Place {_REVIEW_COMMANDS_EXAMPLE} in --basis or --description")
+    return (index, span, supplied), None
+
+
+def _review_evidence(description, basis, root, task_id, review_records, review_base, review_commit,
+                     fingerprint, review_object):
+    from review_record import derive_review_facts
+
+    if any(str(review_id).lstrip().startswith(("{", "[")) for review_id in review_records):
+        _refuse({"code": "schema_violation", "detail":
+                 f"Pass one formal review ID per --review-record, for example {_REVIEW_RECORD_EXAMPLE}. "
+                 f"Put command evidence in --basis or --description as {_REVIEW_COMMANDS_EXAMPLE}"})
+    match, error = review_object
+    if error:
+        _refuse({"code": "schema_violation", "detail": error})
+    index, span, supplied = match
     try:
         facts = derive_review_facts(root, task_id, review_records, base=review_base, commit=review_commit)
     except (ValueError, OSError) as exc:
@@ -1192,6 +1705,7 @@ def _review_evidence(description, basis, root, task_id, review_records, review_b
     encoded = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
     # Keep arbitrary Git paths and shell commands inside a single Markdown cell.
     encoded = encoded.replace("|", r"\u007c").replace("`", r"\u0060")
+    cells = [description, basis]
     cells[index] = cells[index][:span.start] + encoded + cells[index][span.stop:]
     return cells
 
@@ -1204,7 +1718,7 @@ def _validate_declared_evidence(description, basis):
 
 def _evidence_row_validator(row_text, op_id):
     cells = _validate_row_shape(row_text, expected_columns=EVIDENCE_COLUMNS,
-                                mandatory=EVIDENCE_COLUMNS)
+                                mandatory=EVIDENCE_COLUMNS, ledger="evidence")
     _validate_evidence_content(cells)
     if requires_impact_evidence(cells[1], cells[2], cells[5]):
         _validate_declared_evidence(cells[3], cells[4])
@@ -1278,22 +1792,44 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
         already_written = (not dry_run and operation_id and
                            (op_id in _load_ledger(governance_dir)["operations"]
                             or marker.encode() in _read_bytes(target)))
+        review_object = _locate_review_object(description, basis)
         if not already_written:
             description, basis = _review_evidence(description, basis, governance_dir.parent,
                                                   task_id, review_records, review_base,
-                                                  review_commit, fingerprint)
+                                                  review_commit, fingerprint, review_object)
             _validate_declared_evidence(description, basis)
     elif requires_impact_evidence(task_id, evd_type, _evidence_artifacts(artifacts, checked_refs)):
         _validate_declared_evidence(description, basis)
 
+    def input_cells(description, basis):
+        return _evidence_cells(evd_id="", task_id=task_id, evd_type=evd_type, description=description,
+                               basis=basis, artifacts=artifacts, actor=actor, date_str=date_str,
+                               gate=gate, conclusion=conclusion, refs=checked_refs, op_id=op_id)
+
+    def prepare_cells():
+        if review_records:
+            source = [request["description"], request["basis"]]
+            raw_cells = input_cells(*source)
+            layout_cells = raw_cells
+            match, _ = review_object
+            if match is not None:
+                index, span, _ = match
+                # Only JSON formatting inside this exact replacement span disappears from the row.
+                text = source[index]
+                source[index] = text[:span.start] + "{}" + text[span.stop:]
+                layout_cells = input_cells(*source)
+            _validate_input_cells("evidence cell", layout_cells, raw_cells)
+            if already_written:
+                return None  # Only replay or fingerprint-checked recovery is possible under the lock.
+        cells = input_cells(description, basis)
+        _cells_no_newline("evidence cell", cells)
+        return cells
+
+    cells = _validate_before_append(target, op_id, expected_revision, prepare_cells, dry_run=dry_run)
+
     def build(text):
-        row, _cells = _build_evidence_row(
-            evd_id=_next_row_id(governance_dir, text, EVD_ROW_PREFIX),
-            task_id=task_id,
-            evd_type=evd_type, description=description, basis=basis,
-            artifacts=artifacts, actor=actor, date_str=date_str, gate=gate,
-            conclusion=conclusion, refs=checked_refs, op_id=op_id)
-        return row
+        cells[0] = _next_row_id(governance_dir, text, EVD_ROW_PREFIX)
+        return _render_evidence_row(cells)
 
     if dry_run:
         return _dry_run_append(
@@ -1302,25 +1838,7 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
             fingerprint=fingerprint, checked_refs=checked_refs)
 
     with _TargetLock(target, timeout_seconds):
-        original = _read_bytes(target)
-        if not original.strip():
-            # An empty hot file is a degenerate world (the init template
-            # carries a header): refuse at entry — an empty world also
-            # cannot back the CAS observed-revision channel (observed 0
-            # violates the positive-int invariant).
-            _refuse({
-                "code": "schema_violation",
-                "detail": f"{target} is empty — not a valid governance hot "
-                          f"file; refuse to append (create it via "
-                          f"governance init first)",
-            })
-        if expected_revision is not None \
-                and expected_revision != len(original):
-            _refuse(_error_result(
-                op_id, "revision_conflict",
-                f"expected revision {expected_revision} != observed "
-                f"{len(original)} — re-read the target and re-judge",
-                observed_revision=len(original)))
+        original = _read_append_base(target, op_id, expected_revision)
         text = _decode_utf8(target, original)
         ledger = _load_ledger(governance_dir)
         existing = ledger["operations"].get(op_id)
@@ -1341,14 +1859,15 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
         if marker in text:
             stored_line = next(line for line in text.splitlines() if marker in line)
             stored_cells = _split_row(stored_line)
+            saved = None
             if len(stored_cells) == EVIDENCE_COLUMNS:
                 _, facts, _ = structured_fact_result(stored_cells[3], stored_cells[4], machine_attested=True)
                 saved_review = facts.get("review") if isinstance(facts, dict) else None
                 saved = saved_review.get("input_fingerprint") if isinstance(saved_review, dict) else None
-                if (review_records or saved) and saved != fingerprint:
-                    _refuse(_error_result(op_id, "operation_id_conflict",
-                                          "persisted review evidence belongs to a different request",
-                                          observed_revision=len(original)))
+            if (review_records or saved) and saved != fingerprint:
+                _refuse(_error_result(op_id, "operation_id_conflict",
+                                      "persisted review evidence belongs to a different request",
+                                      observed_revision=len(original)))
             _recover_append(
                 governance_dir, op_id, "evidence-append", task_id,
                 fingerprint, marker, len(original), now)
@@ -1358,12 +1877,13 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
                             "observed_revision": None,
                             "execution": "succeeded", "detail": None}},
                 source="world_recovery")
+        if cells is None:
+            _refuse(_error_result(op_id, "revision_conflict",
+                                  "review evidence disappeared before replay; re-read the target and retry",
+                                  observed_revision=len(original)))
         evd_id = _next_row_id(governance_dir, text, EVD_ROW_PREFIX)
-        row_text, _cells = _build_evidence_row(
-            evd_id=evd_id, task_id=task_id, evd_type=evd_type,
-            description=description, basis=basis, artifacts=artifacts,
-            actor=actor, date_str=date_str, gate=gate, conclusion=conclusion,
-            refs=checked_refs, op_id=op_id)
+        cells[0] = evd_id
+        row_text = _render_evidence_row(cells)
         # FIX-439: the FULL row validator runs BEFORE any byte is written
         # (DoD 1 as written: fully validated before the target is opened for
         # writing). Until this fix the content checks (目标对齐 skeleton,
@@ -1413,8 +1933,8 @@ def _recover_append(governance_dir, op_id, command, task_id, fingerprint,
 # ── decision-append (B-2) ────────────────────────────────────────────────────
 
 
-def _build_decision_row(*, dec_id, date_str, decider, content, basis, op_id,
-                        premise=None):
+def _decision_cells(*, dec_id, date_str, decider, content, basis, op_id,
+                    premise=None):
     marker = (f"（机器写入：governance-store decision-append {op_id}；"
               f"schema v{SCHEMA_VERSION}）")
     # FIX-463: the premise declaration rides INSIDE the machine marker tail
@@ -1425,18 +1945,28 @@ def _build_decision_row(*, dec_id, date_str, decider, content, basis, op_id,
                   f"schema v{SCHEMA_VERSION}；"
                   f"premise={{observable:{premise['observable']},"
                   f"threshold:{premise['threshold']}}}）")
-    basis_cell = f"{basis} {marker}".strip() if basis else marker
-    cells = [dec_id, date_str, decider, content, basis_cell]
-    _cells_no_newline("decision cell", cells)
+    raw_basis = f"{basis} {marker}" if basis else marker
+    cells = [dec_id, date_str, decider, content, raw_basis.strip()]
+    _validate_input_cells("decision cell", cells, [*cells[:-1], raw_basis])
+    return cells
+
+
+def _render_decision_row(cells):
     row_text = _render_row(cells)
     _validate_row_shape(row_text, expected_columns=DEC_COLUMNS,
-                        mandatory=DEC_MANDATORY_CELLS)
+                        mandatory=DEC_MANDATORY_CELLS, ledger="decision", source_cells=cells)
     return row_text
+
+
+def _build_decision_row(*, dec_id, date_str, decider, content, basis, op_id, premise=None):
+    cells = _decision_cells(dec_id=dec_id, date_str=date_str, decider=decider, content=content,
+                            basis=basis, op_id=op_id, premise=premise)
+    return _render_decision_row(cells)
 
 
 def _decision_row_validator(row_text, op_id):
     cells = _validate_row_shape(row_text, expected_columns=DEC_COLUMNS,
-                                mandatory=DEC_MANDATORY_CELLS)
+                                mandatory=DEC_MANDATORY_CELLS, ledger="decision")
     if not _DATE_RE.match(cells[1]):
         _refuse({
             "code": "schema_violation",
@@ -1560,12 +2090,15 @@ def decision_append(*, decider, content, basis="", date=None,
     governance_dir, target, _root = _append_context(
         governance_dir, repo_root, DECISION_FILE_NAME)
 
+    def prepare_cells():
+        return _decision_cells(dec_id="", date_str=date_str, decider=decider, content=content,
+                               basis=basis, op_id=op_id, premise=premise)
+
+    cells = _validate_before_append(target, op_id, expected_revision, prepare_cells, dry_run=dry_run)
+
     def build(text):
-        return _build_decision_row(
-            dec_id=_next_row_id(governance_dir, text, DEC_ROW_PREFIX),
-            date_str=date_str,
-            decider=decider, content=content, basis=basis, op_id=op_id,
-            premise=premise)
+        cells[0] = _next_row_id(governance_dir, text, DEC_ROW_PREFIX)
+        return _render_decision_row(cells)
 
     if dry_run:
         return _dry_run_append(
@@ -1584,25 +2117,7 @@ def decision_append(*, decider, content, basis="", date=None,
         # under lock hold the marker cannot move again).
         authority = _revalidate_authority_in_lock(
             governance_dir, authority, timeout_seconds)
-        original = _read_bytes(target)
-        if not original.strip():
-            # An empty hot file is a degenerate world (the init template
-            # carries a header): refuse at entry — an empty world also
-            # cannot back the CAS observed-revision channel (observed 0
-            # violates the positive-int invariant).
-            _refuse({
-                "code": "schema_violation",
-                "detail": f"{target} is empty — not a valid governance hot "
-                          f"file; refuse to append (create it via "
-                          f"governance init first)",
-            })
-        if expected_revision is not None \
-                and expected_revision != len(original):
-            _refuse(_error_result(
-                op_id, "revision_conflict",
-                f"expected revision {expected_revision} != observed "
-                f"{len(original)} — re-read the target and re-judge",
-                observed_revision=len(original)))
+        original = _read_append_base(target, op_id, expected_revision)
         text = _decode_utf8(target, original)
         ledger = _load_ledger(governance_dir)
         existing = ledger["operations"].get(op_id)
@@ -1627,9 +2142,8 @@ def decision_append(*, decider, content, basis="", date=None,
                             "execution": "succeeded", "detail": None}},
                 source="world_recovery")
         dec_id = _next_row_id(governance_dir, text, DEC_ROW_PREFIX)
-        row_text = _build_decision_row(
-            dec_id=dec_id, date_str=date_str, decider=decider,
-            content=content, basis=basis, op_id=op_id, premise=premise)
+        cells[0] = dec_id
+        row_text = _render_decision_row(cells)
         # FIX-439: same pre-write validation order the JSON leg already has
         # (it validates at build time) — a refusal must leave zero bytes
         # persisted on the md leg too, never a written row plus an error.
@@ -1788,6 +2302,12 @@ def _decision_append_json(*, decider, content, basis, date_str,
             "error": False,
         }
 
+    def prepare_cells():
+        return _decision_cells(dec_id="", date_str=date_str, decider=decider, content=content,
+                               basis=basis, op_id=op_id, premise=premise)
+
+    cells = _validate_before_append(json_target, op_id, expected_revision, prepare_cells, json_store=True)
+
     with _TargetLock(json_target, timeout_seconds):
         # ── FEAT-061 / REVIEW-FEAT-061-CODE-R0 P0-F1 (json leg): the same
         # in-lock authority revalidation as the md leg — the entry check
@@ -1795,21 +2315,7 @@ def _decision_append_json(*, decider, content, basis, date_str,
         # scheduling gap before this critical section is entered.
         authority = _revalidate_authority_in_lock(
             governance_dir, authority, timeout_seconds)
-        original = _read_bytes(json_target)
-        if not original.strip():
-            _refuse({
-                "code": "schema_violation",
-                "detail": f"{json_target} is empty — not a valid JSON "
-                          f"store; refuse to append (create it via the "
-                          f"migration activation first)",
-            })
-        if expected_revision is not None \
-                and expected_revision != len(original):
-            _refuse(_error_result(
-                op_id, "revision_conflict",
-                f"expected revision {expected_revision} != observed "
-                f"{len(original)} — re-read the target and re-judge",
-                observed_revision=len(original)))
+        original = _read_append_base(json_target, op_id, expected_revision, json_store=True)
         store = load_json_store(json_target)
         ledger = _load_ledger(governance_dir)
         existing = ledger["operations"].get(op_id)
@@ -1841,9 +2347,8 @@ def _decision_append_json(*, decider, content, basis, date_str,
         archive_numbers = _scan_archive_ids(governance_dir, DEC_ROW_PREFIX)
         dec_id = next_decision_id(store["records"],
                                   archive_numbers=archive_numbers)
-        row_text = _build_decision_row(
-            dec_id=dec_id, date_str=date_str, decider=decider,
-            content=content, basis=basis, op_id=op_id, premise=premise)
+        cells[0] = dec_id
+        row_text = _render_decision_row(cells)
         _decision_row_validator(row_text, op_id)
         cells = _split_row(row_text)
         new_record = {
@@ -2080,6 +2585,23 @@ def _state_matches(data, state) -> bool:
     return True
 
 
+def _dispatch_target_lock(governance_dir, timeout_seconds):
+    """Refuse a missing locks file before creating the first writer artifact."""
+    target = governance_dir / LOCKS_FILE_NAME
+    try:
+        target.stat()
+    except FileNotFoundError:
+        # An existing holder may be publishing the target. Preserve its normal
+        # wait/retry path, and let the transaction read the world under the lock.
+        if not os.path.lexists(_TargetLock.path_for(target)):
+            _load_ledger(governance_dir)  # The existing ledger diagnosis has precedence.
+            _read_bytes(target)  # Same refusal and root hint; a newly appeared target proceeds.
+    except OSError:
+        # Only definite absence takes the early path. Keep all other lock/read diagnostics.
+        pass
+    return _TargetLock(target, timeout_seconds)
+
+
 def _locks_execute(governance_dir, op_id, fingerprint, task_id, mutator,
                    effects_of, *, command, now, timeout_seconds,
                    holds_lock=None):
@@ -2195,6 +2717,15 @@ def _complete_pending(governance_dir, op_id, entry, *, source,
 
     def complete(operation_ledger):
         stored = operation_ledger["operations"].get(op_id)
+        released_files = None
+        if (stored is not None and stored.get("status") == "pending"
+                and stored.get("command") == entry.get("command") == "locks-release"
+                and stored.get("input_fingerprint") == entry["input_fingerprint"]):
+            # Preserve the registered deletion evidence in the same replacement as OK.
+            effects = stored.get("pending_effects")
+            if isinstance(effects, dict) and isinstance(effects.get("file_locks"), dict):
+                released_files = sorted(effects["file_locks"])
+                stored["released_files"] = released_files
         if stored is None:
             stored = entry
             operation_ledger["operations"][op_id] = stored
@@ -2205,12 +2736,17 @@ def _complete_pending(governance_dir, op_id, entry, *, source,
         stored["baseline_effects"] = None
         stored["updated_at"] = now.replace(microsecond=0).isoformat()
 
-    _ledger_transaction(governance_dir, complete, timeout_seconds)
-    return _replay_payload(
+        return released_files
+
+    released_files = _ledger_transaction(governance_dir, complete, timeout_seconds)
+    payload = _replay_payload(
         {"result": {"operation_id": op_id, "code": RESULT_OK,
                     "new_revision": revision, "observed_revision": None,
                     "execution": "succeeded", "detail": None}},
         source=source)
+    if released_files is not None:
+        payload["released_files"] = released_files
+    return payload
 
 
 @_returns_payload
@@ -2230,6 +2766,7 @@ def locks_extend(*, task_id, files, ttl_seconds=None, extend_by=None,
     SCHEMA_WINDOW.require_supported("locks_extend", SCHEMA_VERSION)
     task_id = _locks_common(task_id)
     _require_text("--reason", reason)
+    _refuse_forbidden_characters("--reason", reason)
     _locks_ttl_args(ttl_seconds, extend_by, required=True)
     lock_files = sorted({_normalize_path(f) for f in (files or []) if f})
     if not lock_files:
@@ -2267,7 +2804,7 @@ def locks_extend(*, task_id, files, ttl_seconds=None, extend_by=None,
     def effects_of(data):
         return {"file_locks": _snapshot_lock_fields(data, lock_files)}
 
-    with _TargetLock(governance_dir / LOCKS_FILE_NAME, timeout_seconds):
+    with _dispatch_target_lock(governance_dir, timeout_seconds):
         return _locks_execute(
             governance_dir, op_id, fingerprint, task_id, mutate, effects_of,
             command="locks-extend", now=now, timeout_seconds=timeout_seconds)
@@ -2281,14 +2818,17 @@ def _task_reference_entry(data, task_id):
     return {"ttl_seconds": 14400}
 
 
+_AMEND_TTL_SCOPE = "调档作用于该任务名下全部锁，理由随之改写"
+
+
 @_returns_payload
-def locks_amend(*, task_id, add_file=None, expected_new=False,
+def locks_amend(*, task_id, add_file=None, add_files=(), expected_new=False,
                 ttl_seconds=None, extend_by=None, reason,
                 governance_dir, repo_root=None, operation_id=None,
                 now=None, timeout_seconds=10.0):
     """B-3: amend an existing dispatch lock — add a file or fix TTL fields.
 
-    ``--add-file`` appends the target to the task's ``active_tasks``
+    Each ``--add-file`` appends one target to the task's ``active_tasks``
     ``target_files``/``files`` lists AND writes a schema-correct
     ``file_locks`` entry (``locked_by``/``locked_at``/``ttl_seconds``/
     ``ttl_reason``, ``expected_new`` when declared) — the same shape the
@@ -2300,38 +2840,54 @@ def locks_amend(*, task_id, add_file=None, expected_new=False,
     SCHEMA_WINDOW.require_supported("locks_amend", SCHEMA_VERSION)
     task_id = _locks_common(task_id)
     _require_text("--reason", reason)
-    if not add_file and ttl_seconds is None and extend_by is None:
+    _refuse_forbidden_characters("--reason", reason)
+    raw_files = [add_files] if isinstance(add_files, (str, Path)) else list(add_files or ())
+    if add_file:
+        raw_files.append(add_file)
+    if not raw_files and ttl_seconds is None and extend_by is None:
         _refuse({
             "code": "schema_violation",
             "detail": "nothing to amend — give --add-file and/or exactly "
                       "one of --ttl-seconds / --extend-by",
         })
     _locks_ttl_args(ttl_seconds, extend_by, required=False)
-    if expected_new and not add_file:
+    if expected_new and not raw_files:
         _refuse({
             "code": "schema_violation",
             "detail": "--expected-new requires --add-file",
         })
     governance_dir = Path(governance_dir)
     root = Path(repo_root) if repo_root is not None else Path.cwd()
-    normalized_add = _normalize_path(add_file) if add_file else None
-    if normalized_add and not expected_new \
-            and not (root / normalized_add).is_file():
-        _refuse({
-            "code": "cross_record_violation",
-            "detail": f"add-file target {normalized_add} does not exist — "
-                      f"declare --expected-new for a to-be-created file "
-                      f"(RISK-046 pre-write path rule)",
-        })
+    paths = set()
+    for raw in raw_files:
+        _refuse_forbidden_characters("--add-file", str(raw))
+        path = _normalize_path(raw)
+        if not path:
+            _refuse({"code": "schema_violation", "detail": "--add-file requires a nonempty path"})
+        paths.add(path)
+    additions = sorted(paths)
+    if not expected_new:
+        missing = [path for path in additions if not (root / path).is_file()]
+        if missing:
+            label = "target" if len(missing) == 1 else "targets"
+            verb = "does" if len(missing) == 1 else "do"
+            _refuse({
+                "code": "cross_record_violation",
+                "detail": f"add-file {label} {', '.join(missing)} {verb} not exist — "
+                          f"declare --expected-new for a to-be-created file "
+                          f"(RISK-046 pre-write path rule)",
+            })
     fingerprint = _fingerprint({
-        "command": "locks-amend", "task": task_id, "add_file": normalized_add,
+        "command": "locks-amend", "task": task_id, "add_files": additions,
         "expected_new": bool(expected_new), "ttl_seconds": ttl_seconds,
         "extend_by": extend_by, "reason": reason,
     })
 
+    locked_at = now.replace(microsecond=0).isoformat()
+
     def mutate(data, owner):
         active = data["active_tasks"][owner]
-        if normalized_add:
+        for normalized_add in additions:
             existing = data["file_locks"].get(normalized_add)
             if isinstance(existing, dict) \
                     and existing.get("locked_by") != owner:
@@ -2342,7 +2898,7 @@ def locks_amend(*, task_id, add_file=None, expected_new=False,
             if not isinstance(existing, dict):
                 entry = {
                     "locked_by": owner,
-                    "locked_at": now.replace(microsecond=0).isoformat(),
+                    "locked_at": locked_at,
                     "ttl_seconds": _task_reference_entry(data, owner)[
                         "ttl_seconds"],
                     "ttl_reason": reason,
@@ -2373,53 +2929,38 @@ def locks_amend(*, task_id, add_file=None, expected_new=False,
         return None
 
     def effects_of(data):
-        state = {"file_locks": {}}
-        if normalized_add:
-            state["file_locks"][normalized_add] = _snapshot_lock_fields(
-                data, [normalized_add]).get(normalized_add, {})
+        affected = set(additions)
+        if ttl_seconds is not None or extend_by is not None:
+            affected.update(path for path, entry in data["file_locks"].items()
+                            if isinstance(entry, dict) and entry.get("locked_by") == task_id)
+        snapshot = _snapshot_lock_fields(data, affected)
+        state = {"file_locks": {path: snapshot.get(path, {}) for path in sorted(affected)}}
+        if additions:
             owner_entry = data["active_tasks"].get(task_id, {})
             state["active_tasks"] = {
                 task_id: {key: list(owner_entry.get(key, []))
                           for key in ("target_files", "files")}}
-        else:
-            owned = [f for f, e in data["file_locks"].items()
-                     if isinstance(e, dict)
-                     and e.get("locked_by") == task_id]
-            state["file_locks"] = _snapshot_lock_fields(data, owned)
         return state
 
-    with _TargetLock(governance_dir / LOCKS_FILE_NAME, timeout_seconds):
-        return _locks_execute(
+    with _dispatch_target_lock(governance_dir, timeout_seconds):
+        if additions and operation_id:
+            prior = _load_ledger(governance_dir)["operations"].get(op_id)
+            if (prior and prior.get("status") == "pending"
+                    and prior.get("input_fingerprint") == fingerprint
+                    and isinstance(prior.get("recorded_at"), str)):
+                # Reapplying the registered baseline must reproduce the original lock timestamp.
+                locked_at = prior["recorded_at"]
+        payload = _locks_execute(
             governance_dir, op_id, fingerprint, task_id, mutate, effects_of,
             command="locks-amend", now=now, timeout_seconds=timeout_seconds)
-
-
-def _pending_released_files(governance_dir, op_id, fingerprint):
-    """FIX-375 边缘③ + F-1 (REVIEW-FIX-370 F-1): the release recovery
-    legs' audit source.  BOTH cross-crash recovery legs complete the
-    release WITHOUT running ``effects_of`` — the resume leg (world already
-    at the recorded target) and the re-apply leg (world at baseline →
-    re-apply → complete with source="apply") — so the caller's
-    ``owned_files`` stays empty by construction and the fresh-apply stamp
-    condition never fires on either.  The pending entry carried the exact
-    list in its registered ``pending_effects`` (B-10 登记先行), but
-    ``_complete_pending`` nulls the effects in the same transaction that
-    marks the entry ok — the list must therefore be captured BEFORE the
-    pipeline completes the entry.  This is a read-only pre-read of the
-    caller's own operation id, guarded by command AND input fingerprint so
-    a foreign or mutated entry can never feed the audit stamp (a mismatch
-    is simply not stamped — the pipeline itself refuses it independently)."""
-    entry = _load_ledger(governance_dir)["operations"].get(op_id)
-    if not isinstance(entry, dict) or entry.get("status") != "pending":
-        return []
-    if entry.get("command") != "locks-release" \
-            or entry.get("input_fingerprint") != fingerprint:
-        return []
-    effects = entry.get("pending_effects")
-    if not isinstance(effects, dict) \
-            or not isinstance(effects.get("file_locks"), dict):
-        return []
-    return sorted(effects["file_locks"])
+        if not payload.get("error"):
+            _, current = locks_load(governance_dir)
+            held = sorted(path for path, entry in current["file_locks"].items()
+                          if isinstance(entry, dict) and entry.get("locked_by") == task_id)
+            payload.update(held_files=held, held_count=len(held))
+            if ttl_seconds is not None or extend_by is not None:
+                payload.update(ttl_scope=_AMEND_TTL_SCOPE, retuned_count=len(held))
+        return payload
 
 
 @_returns_payload
@@ -2450,9 +2991,6 @@ def locks_release(*, task_id, governance_dir, repo_root=None,
     fingerprint = _fingerprint({
         "command": "locks-release", "task": task_id,
     })
-    # FIX-375 边缘③: capture the recovery legs' audit list BEFORE the
-    # pipeline completes the pending entry (completion nulls the recorded
-    # effects); a fresh operation reads an empty ledger and gets [].
 
     def holds_lock(data):
         if task_id in data["active_tasks"]:
@@ -2491,53 +3029,19 @@ def locks_release(*, task_id, governance_dir, repo_root=None,
             state["active_tasks"] = {task_id: None}  # absence marker
         return state
 
-    with _TargetLock(governance_dir / LOCKS_FILE_NAME, timeout_seconds):
-        # F-4 (review R0): the pre-read sits UNDER the target lock — a
-        # same-op-id concurrent re-run can no longer slip between the
-        # pending registration and the locks write — and still BEFORE the
-        # pipeline call (completion nulls the recorded effects, so the
-        # capture must precede it; read-only, no ledger lock taken).
-        resume_released = _pending_released_files(governance_dir, op_id,
-                                                  fingerprint)
+    with _dispatch_target_lock(governance_dir, timeout_seconds):
         payload = _locks_execute(
             governance_dir, op_id, fingerprint, task_id, mutate, effects_of,
             command="locks-release", now=now, timeout_seconds=timeout_seconds,
             holds_lock=holds_lock)
-    stamped_files = None
-    if payload.get("replay_source") == "apply" and owned_files:
-        # B-10 留痕: the shared pipeline drops effect payloads on the ok
-        # row (family convention); for a DELETION the released file list
-        # is the audit record, so the completed entry is stamped with it.
-        # Fresh apply leg: the list is the effects_of closure's live
-        # capture (the "ledger" replay re-judges an already-applied world
-        # where owned_files is empty by construction).  The pending row
-        # already carried the full detail BEFORE the locks write (登记先
-        # 行); this stamp only persists it past completion.
-        stamped_files = list(owned_files)
-    elif payload.get("replay_source") == "apply" \
-            and not owned_files and resume_released:
-        # F-1 (review R0 / REVIEW-FIX-370 F-1, 探针⑤): the re-apply
-        # recovery leg (world == recorded baseline → the pipeline re-applies
-        # the mutator and completes with source="apply") never runs
-        # effects_of either, so owned_files is empty by construction and
-        # the fresh-apply branch above short-circuits — this leg takes its
-        # list from the SAME pre-read capture (登记先行).  A fresh apply
-        # reads resume_released == [] and never enters this branch.
-        stamped_files = list(resume_released)
-    elif payload.get("replay_source") == "resume" and resume_released:
-        # FIX-375 边缘③ (REVIEW-FIX-370 F-1): the resume leg (world ==
-        # recorded target) completes WITHOUT running effects_of — same
-        # empty owned_files, same pre-read audit source.  With the re-apply
-        # branch above, the released-file audit is identical across ALL
-        # THREE completion legs (fresh apply / re-apply / resume).
-        stamped_files = list(resume_released)
-    if stamped_files is not None:
-        def stamp(operation_ledger):
-            stored = operation_ledger["operations"].get(op_id)
-            if stored is not None and stored.get("status") == "ok":
-                stored["released_files"] = stamped_files
-
-        _ledger_transaction(governance_dir, stamp, timeout_seconds)
+        if not payload.get("error"):
+            if payload["replay_source"] == "ledger":
+                stored = _load_ledger(governance_dir)["operations"][op_id]
+                # Historical successful releases may not have retained a file list.
+                released = stored.get("released_files", [])
+            else:
+                released = payload.get("released_files", [])
+            payload.update(released_files=released, released_count=len(released))
     return payload
 
 
@@ -2601,6 +3105,23 @@ def _emit(payload) -> int:
     canonical per-family table lives at the verify_workflow.py dispatch
     comment) — differences stay DOCUMENTED, not silently unified.
     """
+    if payload.get("error"):
+        # REL-108 S1a: this family's refusal shape keeps its boolean
+        # ``error`` flag and ``detail`` string (re-typing ``error`` would
+        # break every structured caller); the shared envelope members are
+        # added from ONE table so the refusal still carries code + remedy.
+        # A payload the table cannot describe (variable/unregistered code)
+        # must NOT turn one refusal into a traceback: fall back to the
+        # original output and keep the family's exit code.
+        try:
+            from cli_diagnostics import GOVERNANCE_STORE_REMEDY, envelope_fields
+            message = payload.get("detail") or payload.get("error")
+            for key, value in envelope_fields(
+                    payload.get("code") or "command_refused", message,
+                    remedy=GOVERNANCE_STORE_REMEDY).items():
+                payload.setdefault(key, value)
+        except Exception:
+            pass
     print(json.dumps(payload, ensure_ascii=False, indent=2))
     if payload.get("error"):
         return 3 if payload.get("disposition") == "retryable" else 2
@@ -2627,10 +3148,11 @@ def add_locks_amend_arguments(parser: argparse.ArgumentParser) -> None:
     """Option fact source for ``locks-amend`` (see
     :func:`add_locks_extend_arguments`)."""
     parser.add_argument("--task", required=True)
-    parser.add_argument("--add-file", default="")
+    parser.add_argument("--add-file", action="append", default=[],
+                        help="每个 --add-file 只给一个仓库相对路径，多个路径重复给该选项")
     parser.add_argument("--expected-new", action="store_true")
-    parser.add_argument("--ttl-seconds", type=int, default=None)
-    parser.add_argument("--extend-by", type=int, default=None)
+    parser.add_argument("--ttl-seconds", type=int, default=None, help=_AMEND_TTL_SCOPE)
+    parser.add_argument("--extend-by", type=int, default=None, help=_AMEND_TTL_SCOPE)
     parser.add_argument("--reason", required=True)
     parser.add_argument("--operation-id", default="")
     parser.add_argument("--timeout", type=float, default=10.0)
@@ -2652,12 +3174,18 @@ def add_evidence_append_arguments(parser: argparse.ArgumentParser) -> None:
     :func:`add_locks_extend_arguments`)."""
     parser.add_argument("--task", required=True)
     parser.add_argument("--type", dest="evd_type", required=True)
+    impact_labels = "、".join(label for label, _ in USER_IMPACT_SUBFIELD_RES)
+    obtain_values = "、".join(VALID_OBTAIN_VALUES)
     parser.add_argument("--description", required=True,
-                        help="description cell; must carry 目标对齐： >= 30 chars")
+                        help="description cell with 目标对齐： >= 30 chars. "
+                             f"If a 用户影响： section is supplied, include {impact_labels}. 获得= accepts {obtain_values}.")
     parser.add_argument("--basis", required=True,
-                        help="factual basis (after 事实依据：)")
+                        help="factual basis (after 事实依据：). With --review-record, pass one "
+                             "结构化事实 object of actual commands here or in --description, "
+                             f"for example {_REVIEW_COMMANDS_EXAMPLE}")
     parser.add_argument("--review-record", dest="review_records", action="append", default=[],
-                        help="derive impact evidence from this formal review ID (repeat for each round)")
+                        help="derive impact evidence from one formal review ID per option, for example "
+                             f"{_REVIEW_RECORD_EXAMPLE} --review-record REVIEW-FIX-301-R1")
     parser.add_argument("--review-base", help="Git baseline (default HEAD for staged changes, parent for a commit)")
     parser.add_argument("--review-commit", help="full commit SHA; omit to use the staged tree")
     parser.add_argument("--artifacts", required=True,
@@ -2774,11 +3302,14 @@ def cmd_locks_extend(args) -> int:
 def cmd_locks_amend(args) -> int:
     """Engine dispatch face (see :func:`cmd_locks_extend`)."""
     _configure_stdio()
+    raw = args.add_file
+    files = [raw] if isinstance(raw, str) else list(raw or ())
+    governance_dir = _governance_dir_from(args)
     payload = _run(locks_amend, dict(
-        task_id=args.task, add_file=args.add_file or None,
+        task_id=args.task, add_files=[path for path in files if path],
         expected_new=args.expected_new,
         ttl_seconds=args.ttl_seconds, extend_by=args.extend_by,
-        reason=args.reason, governance_dir=_governance_dir_from(args),
+        reason=args.reason, governance_dir=governance_dir, repo_root=governance_dir.parent,
         operation_id=args.operation_id or None,
         timeout_seconds=args.timeout))
     return _emit(payload)

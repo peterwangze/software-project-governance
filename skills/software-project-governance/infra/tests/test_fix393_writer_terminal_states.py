@@ -124,16 +124,44 @@ class TestWriterContractAuthority(unittest.TestCase):
         terminal = [s for s in TASK_STATES if not TASK_TRANSITIONS[s]]
         self.assertEqual(terminal, ["committed"])
 
-    def test_task_priority_mirror_equals_writer_chain(self):
-        self.assertEqual(
-            [(name, p.pattern) for name, p in tp._WRITER_STATE_MARKER_CHAIN],
-            [(name, p.pattern) for name, p in tru._STATE_MARKER_CHAIN])
+    def test_writer_entry_and_reader_judge_every_live_shape_alike(self):
+        """REL-108 S23: the retired two-chain mirror guard becomes a
+        same-judgment guard — the writer entry and task_priority's ONE
+        reader return the same state for every live shape of this file."""
+        for cell in (COMMITTED_LOCKED_ANCHORED, COMMITTED_LOCKED_ANCHORED_MIDCELL,
+                     COMMITTED_RELEASED_ANCHORED, COMMITTED_REVIEWING_ANCHORED,
+                     COMMITTED_REVIEWING_NO_ANCHOR, COMMITTED_RELEASED_NO_ANCHOR,
+                     TRIAGED_ANCHORED, IN_PROGRESS, PENDING, COMPLETED_DOGFOOD,
+                     UNKNOWN_TOKEN, MIXED_CHAIN_REOPENED):
+            row = ("| **P1** | FIX-9900 | x | — | 0.89.0 | d | "
+                   + cell + " |")
+            self.assertEqual(tp.read_task_state(cell),
+                             tru.detect_row_state(row), cell)
+
+    def test_chain_definition_lives_in_exactly_two_places(self):
+        """REL-108 S23: the writer no longer DEFINES a chain; the only two
+        definitions under infra are task_priority's one chain and
+        archive_parsing's standalone copy (fence nine — a third is red)."""
+        hits = []
+        for path in sorted(_INFRA_DIR.rglob("*.py")):
+            source = path.read_text(encoding="utf-8")
+            if re.search(r"^\s*_WRITER_STATE_MARKER_CHAIN\s*=\s*\(",
+                         source, re.M):
+                hits.append(path.relative_to(_INFRA_DIR).as_posix())
+        self.assertEqual(hits, ["archive_parsing.py", "task_priority.py"])
+        self.assertNotIn("_STATE_MARKER_CHAIN: Tuple[",
+                         (_INFRA_DIR / "task_row_update.py").read_text(
+                             encoding="utf-8"))
+        self.assertIs(tru._STATE_MARKER_CHAIN, tp._WRITER_STATE_MARKER_CHAIN)
 
     def test_archive_mirror_equals_writer_chain(self):
+        # archive_parsing.py keeps its own standalone copy (no peer import,
+        # outside S23's authorized surface); the pin stays so that copy
+        # cannot drift from task_priority's one chain silently.
         self.assertEqual(
             [(name, p.pattern) for name, p in
              archive_mod._WRITER_STATE_MARKER_CHAIN],
-            [(name, p.pattern) for name, p in tru._STATE_MARKER_CHAIN])
+            [(name, p.pattern) for name, p in tp._WRITER_STATE_MARKER_CHAIN])
 
     def test_verify_workflow_reuses_writer_chain_by_identity(self):
         """verify_workflow imports task_row_update already — it must consume

@@ -298,6 +298,7 @@ _IMPORTED_EXPORTS = {
         'cmd_check_manifest_consistency expand_manifest_to_canonical_set scan_actual_files '
         'scan_manifest_visible_files '
     ).split(),
+    'checks.question_checks': ('check_question_channel',),
     'checks.review_domain': (
         'DEGRADED_MARKERS DEGRADED_REVIEW_MARKERS FIX173_NAMING_NORMALIZATION_DATE M5_CHOICE_CONTEXT_WORDS '
         'M5_NOTIFICATION_PREFIXES M5_OPTION_MENU_RE M5_QUESTION_WORDS REQ107_MACHINE_PROVENANCE_DATE '

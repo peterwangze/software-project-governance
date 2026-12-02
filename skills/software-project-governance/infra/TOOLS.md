@@ -539,6 +539,8 @@
 
 #### question-batch 提问单
 
+`governance-bootstrap --format json` 汇总待裁决事项。`check-governance --scope full` 中的 Check 43 检查冻结题面、复核、等待时限、暂行假设和决定回指。
+
 以项目为根运行 `verify_workflow.py --project-root <项目> question-batch <动作>`。输出为 JSON；成功退出 0，拒绝退出 2。提问单草稿是 UTF-8 JSON，用 `--sheet <文件>` 指定，省略或传 `-` 时读标准输入。相对文件路径从项目根解析。
 
 | 动作 | 操作与回读 |

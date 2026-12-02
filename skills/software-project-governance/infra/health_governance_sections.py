@@ -554,3 +554,25 @@ def section_36_risk_mitigation(
     issue_count += emit_risk_mitigation_closure(check_risk_mitigation_closure_with_archive())
     print("└──────────────────────────────────────────────────────┘")
     return issue_count
+
+
+def section_43_question_channel(root, args):
+    print("\n┌─ Check 43: question_channel ──────────────────────────┐")
+    if getattr(args, "quick", False):
+        print("│  [SKIP] Check 43 仅在完整检查运行")
+        print("└──────────────────────────────────────────────────────┘")
+        return 0
+
+    from checks.question_checks import check_question_channel
+
+    failures, warnings = check_question_channel(root)
+    issue_count = 0
+    for finding in failures:
+        print(f"│  [FAIL] {finding}")
+        issue_count += 1
+    for finding in warnings:
+        print(f"│  [WARN] {finding}")
+    if not failures and not warnings:
+        print("│  [PASS] 待裁决事项及决定回指符合检查条件")
+    print("└──────────────────────────────────────────────────────┘")
+    return issue_count

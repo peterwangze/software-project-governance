@@ -561,7 +561,10 @@ def _project_product_scope(plan_path, plan_text, units, builder):
     return counts, _NO_PRODUCT_IN_SCOPE if idle else None
 
 
-def _build_payload(host_root, envelope, budget_ms, profile, started, *, include_session_closure=True, include_wip=False):
+def _build_payload(
+    host_root, envelope, budget_ms, profile, started, *,
+    include_session_closure=True, include_wip=False, include_pending_questions=False,
+):
     caps = PROFILE_CAPS[profile]
     payload = {
         "schema": REPORT_SCHEMA,
@@ -654,6 +657,16 @@ def _build_payload(host_root, envelope, budget_ms, profile, started, *, include_
             payload["behavior"]["session_closure"] = session_closure_face(gov_dir)
         except _BudgetExhausted:
             pass
+    if include_pending_questions:
+        from checks.question_checks import empty_pending_questions, pending_questions_summary
+
+        try:
+            builder.check_budget("pending_questions")
+            questions = pending_questions_summary(host_root)
+            builder.check_budget("pending_questions")
+        except _BudgetExhausted:
+            questions = empty_pending_questions("unavailable")
+        payload["pending_questions"] = questions
     payload["next_actions"] = _next_actions(payload, envelope)
     payload["deferred"] = builder.deferred
     payload["duration_ms"] = int((time.monotonic() - started) * 1000)
@@ -874,6 +887,13 @@ def _enforce_projection_budget(payload, limit=MAX_JSON_BYTES):
         candidates["items"] = items[:1]
         payload["candidates"] = candidates
         disclose("candidates trimmed to the first item")
+    if not over():
+        return payload
+
+    questions = payload.get("pending_questions") or {}
+    if "by_state" in questions:
+        payload["pending_questions"] = {key: questions[key] for key in ("state", "total", "blocking")}
+        disclose("pending_questions reduced to state, total and blocking")
     if not over():
         return payload
 
@@ -1175,12 +1195,15 @@ def cmd_governance_bootstrap(args):
         sys.exit(1)
 
     status_fast_path = getattr(args, "_status_fast_path", False)
-    payload = _build_payload(Path(envelope["host_project_root"]), envelope,
-                             budget_ms, profile, started,
-                             include_session_closure=not status_fast_path, include_wip=status_fast_path)
+    report_format = getattr(args, "format", "json")
+    payload = _build_payload(
+        Path(envelope["host_project_root"]), envelope, budget_ms, profile, started,
+        include_session_closure=not status_fast_path, include_wip=status_fast_path,
+        include_pending_questions=report_format == "json" and not status_fast_path,
+    )
     payload = _enforce_projection_budget(payload)
 
-    if getattr(args, "format", "json") == "json":
+    if report_format == "json":
         print(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
     else:
         print(format_text(payload))

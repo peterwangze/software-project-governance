@@ -288,7 +288,10 @@ class CheckSegmentsFaceTests(unittest.TestCase):
 
     def test_freeze_point_count(self):
         stored = _stored_snapshot()["faces"]["check_segments"]
-        self.assertEqual(stored["count"], FROZEN_CHECK_SEGMENT_COUNT)
+        self.assertEqual(stored["count"], FROZEN_CHECK_SEGMENT_COUNT + 1)
+        self.assertEqual(stored["ids"][-1], "43")
+        self.assertEqual(len(stored["ids"][:-1]), FROZEN_CHECK_SEGMENT_COUNT)
+        self.assertEqual(stored["titles"]["43"], "question_channel")
         self.assertEqual(stored["count"], len(stored["ids"]))
         self.assertEqual(stored["count"], len(stored["titles"]))
         self.assertEqual(len(stored["ids"]), len(set(stored["ids"])))

@@ -33,6 +33,110 @@ def _markdown_face(path, filename, issue_type, validate):
     return {"status": "FAIL" if issues else "PASS", "issues": issues}
 
 
+def _ledger_row_detail(scan, facts, unclosed):
+    """Explain only the separator and character positions observable in this line."""
+    c, j = facts["separator_count"], facts["readback_count"]
+    category = facts["category"]
+    counts = f"按分隔符为 {c} 格，读回为 {j} 格"
+    if c == j:
+        counts += "，格数相同，文字不同的格序包括 " + "、".join(map(str, facts["differing_cells"]))
+    descriptions = {
+        "both_directions": "两个方向的分隔竖线均有分歧",
+        "readback_to_border": "读回折格",
+        "paired_readback": "读回折格" if unclosed else "成对区段内的竖线使读回折格",
+        "code_span_hides": "引号内的反引号使只认代码跨度的读法折格",
+        "shared_code_span": "反引号的代码跨度使两种读法一起折格",
+        "swallowed_border": "两种读法对末格的文字不同",
+        "missing_columns": "两种读法所得格数不同",
+    }
+    parts = [counts, descriptions[category]]
+    if facts["hidden_separators"]:
+        parts.append(f"读回吞入 {facts['hidden_separators']} 个内分隔竖线")
+    if facts["code_span_hidden_separators"]:
+        parts.append(f"只认代码跨度的读法吞入 {facts['code_span_hidden_separators']} 个内分隔竖线")
+
+    def location(site):
+        return f"第 {site['index']} 格偏移 {site['offset']} 的 {site['char']!r} {site['codepoint']}"
+
+    if facts["cells"]:
+        parts.append("涉及" + "、".join(location(site) for site in facts["cells"]))
+    if facts["border_swallowed"]:
+        parts.append(f"行尾未闭合的是{location(unclosed)}，行尾边框竖线并入末格")
+    elif unclosed:
+        parts.append(f"行尾未闭合的是{location(unclosed)}，至少一个内分隔竖线位于该区段内")
+    if scan.readback_cells:
+        parts.append(f"末格读回为 {scan.readback_cells[-1]!r}")
+    else:
+        parts.append("读回没有数据格")
+    return "；".join(parts)
+
+
+def _ledger_rows_unreadable(source, exc):
+    return {"type": "ledger_rows_unreadable", "file": source, "line": None,
+            "task_id": "", "detail": f"{source} 无法读取：{exc}",
+            "expected": "请核对文件可读且为 UTF-8，再复跑守卫。"}
+
+
+def _ledger_rows_face(governance_dir):
+    from archive_indexing import evidence_archive_files
+    from governance_readers import _cell_location, describe_row_disagreement, scan_ledger_row
+
+    issues = []
+    status = "SKIPPED"
+    paths = [governance_dir / "evidence-log.md", governance_dir / "decision-log.md"]
+    archive_dir = governance_dir / "archive" / "evidence"
+    try:
+        volumes = evidence_archive_files(archive_dir)
+        if not volumes and archive_dir.is_symlink():
+            archive_dir.stat()  # A dangling link looks absent to the enumerator.
+        paths.extend(volumes)
+    except OSError as exc:
+        issues.append(_ledger_rows_unreadable(".governance/archive/evidence", exc))
+        status = "PASS"
+
+    for path in paths:
+        source = ".governance/" + path.relative_to(governance_dir).as_posix()
+        archived = path.parent == archive_dir
+        try:
+            content = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeError) as exc:
+            # An enumerated volume that vanished cannot be certified as read.
+            if not archived and isinstance(exc, FileNotFoundError) and not path.is_symlink():
+                continue
+            status = "PASS"
+            issues.append(_ledger_rows_unreadable(source, exc))
+            continue
+        status = "PASS"
+        lines = content.split("\n") if archived else content.splitlines()
+        for number, line in enumerate(lines, 1):
+            stripped = line.lstrip()
+            if not stripped.startswith("|"):
+                continue
+            # Without an opener both grammars split on every pipe. A lone
+            # border still needs the scanner (one empty cell versus no cells).
+            if archived and len(stripped.rstrip()) > 1 and not any(c in stripped for c in ('"', "`", "[", "{")):
+                continue
+            scan = scan_ledger_row(line)
+            if scan.consistent:
+                continue
+            facts = describe_row_disagreement(scan)
+            unclosed = None
+            if scan.unclosed:
+                opener = scan.unclosed[0]
+                # An opener still active at end cannot have hidden an earlier pipe.
+                if facts["border_swallowed"] or (
+                    facts["category"] == "paired_readback"
+                    and any(e.kind == "readback_swallows" and opener < e.offset for e in scan.events)
+                ):
+                    unclosed = _cell_location(scan, opener, None)
+            issues.append({"type": "ledger_row_split_disagreement", "file": source, "line": number,
+                           "task_id": stripped[1:].partition("|")[0].strip(),
+                           "detail": _ledger_row_detail(scan, facts, unclosed),
+                           "expected": "两种读法逐格相同；处置 = DEC-450 只追加：后续行补全配对或改写这一段，原行不改"})
+    return {"status": status, "issues": issues}
+
+
+
 def _lock_face(governance_dir, check_locks):
     locks_path = governance_dir / "agent-locks.json"
     if locks_path.is_file():
@@ -283,7 +387,9 @@ def check_governance_write_shapes(governance_dir, plan_path, plugin_root, *, che
          hand-edit alarm for entries outside the delivery amnesty that
          carry no ``pins`` provenance comment
          (:func:`pin_ledger.exemption_face_issues`); probe callers are
-         read-only over the plugin-tree ledger.
+         read-only over the plugin-tree ledger;
+      7. ledger rows in the two hot logs — report differences between their
+         separator readings without failing the face or changing a record.
 
     ``session_id`` (FEAT-064 R3 wiring): explicit session identity for the
     violation state machine's same-session escalation rule — overrides the
@@ -310,7 +416,7 @@ def check_governance_write_shapes(governance_dir, plan_path, plugin_root, *, che
     rewrite).
 
     Returns a dict ``{plan_tracker, evidence_log, agent_locks,
-    execution_packets, row_families}``, each ``{"status":
+    execution_packets, row_families, pin_ledger, ledger_rows}``, each ``{"status":
     PASS|FAIL|SKIPPED, "issues": …}`` (face 5 additionally carries
     ``baselined``). Never raises.
     """
@@ -323,6 +429,7 @@ def check_governance_write_shapes(governance_dir, plan_path, plugin_root, *, che
         "row_families": {"status": "SKIPPED", "issues": [], "baselined": []},
     }
     result["pin_ledger"] = _pin_face(plugin_root, pin_ledger)
+    result["ledger_rows"] = _ledger_rows_face(governance_dir)
     detections = [] if persist_state else None
     records_index = {} if persist_state else None
     deferred_entries = [] if persist_state and deferred_ledger else None

@@ -75,6 +75,7 @@ def cmd_governance_write_guard(args, *, governance_dir, check_shapes):
         ("pin_ledger",
          "pin 豁免台账（FIX-462：STATIC_PIN_EXEMPTIONS 结构 FAIL + 手改无 "
          "provenance WARN vs 交付 amnesty）"),
+        ("ledger_rows", "台账行逐格读回（证据与决定热账、证据归档卷）"),
     )
     print()
     print("=== Governance Write Guard (G3 扩展 — FEAT-011, Coordinator 直写路径) ===")
@@ -93,7 +94,10 @@ def cmd_governance_write_guard(args, *, governance_dir, check_shapes):
                 where = "L{0} ".format(issue["line"])
             if issue.get("task_id"):
                 where += "{0} ".format(issue["task_id"])
-            print("    - {0}: {1}".format(where.strip(), issue["detail"]))
+            detail = issue["detail"]
+            if key == "ledger_rows" and issue["type"] == "ledger_row_split_disagreement":
+                detail = f"{issue['file']} — {detail}"
+            print("    - {0}: {1}".format(where.strip(), detail))
             if issue.get("expected"):
                 print("      期望列形: {0}".format(issue["expected"]))
     baselined = result["row_families"].get("baselined") or []
@@ -101,6 +105,17 @@ def cmd_governance_write_guard(args, *, governance_dir, check_shapes):
         print("  [BASELINE] {0} — 首见受管面建立状态基线（存量行不追溯——amnesty，"
               "零 WARN）".format(rel))
     print()
+    ledger_issues = result["ledger_rows"]["issues"]
+    disagreements = sum(issue["type"] == "ledger_row_split_disagreement" for issue in ledger_issues)
+    unreadable = len(ledger_issues) - disagreements
+    disclosures = []
+    if disagreements:
+        disclosures.append(f"台账行两种读法不一致 {disagreements} 条")
+        print(f"{disclosures[-1]}——披露不阻断；证据行与决定行的写入命令已按此拒绝这类行，"
+              "存量行原行不改，处置见上方各条的期望列形。")
+    if unreadable:
+        disclosures.append(f"台账无法读取 {unreadable} 份")
+        print(f"{disclosures[-1]}——此面未能核验其中的行，请按上方提示复查。")
     if failed:
         print("Result: FAIL — {0} issue(s)。守卫只检不改（零 .governance 修复——"
               "状态基线 .write-guard-state.json 为守卫自身工件，FEAT-057）；"
@@ -115,6 +130,10 @@ def cmd_governance_write_guard(args, *, governance_dir, check_shapes):
               "凭证或由写入者复核后复跑本命令即基线翻新；分族 BLOCK 机制已"
               "交付未激活——FEAT-064，姿态经 --show-posture 查看）。"
               "守卫只检不改（零 .governance 治理记录写入）。".format(warn_total))
+        return
+    if disclosures:
+        print("Result: PASS — 0 FAIL issue(s)，" + "，".join(disclosures)
+              + "（披露不阻断）。守卫只检不改（零 .governance 治理记录写入）。")
         return
     print("Result: PASS — 0 issue(s)（SKIPPED = 产物缺席，非缺陷）。"
           "守卫只检不改（零 .governance 治理记录写入；状态基线 "

@@ -113,9 +113,58 @@ def _unit_learning_issues(unit, unit_by_id):
             yield f"{uid}: source_learning must match the previous unit's opportunity, goal and acceptance"
 
 
+def frozen_dependency_edges(declarations, bindings, units, previous=None):
+    """Validate saved membership against ownership without looking up new members."""
+    if (not _string_list(declarations) or len(set(declarations)) != len(declarations)
+            or not isinstance(bindings, list) or len(bindings) != len(declarations)):
+        raise ValueError("declared_dependencies and dependency_bindings must correspond in order")
+    edges = []
+    for ref, binding in zip(declarations, bindings):
+        if not isinstance(binding, dict) or binding.get("reference") != ref:
+            raise ValueError(f"dependency_bindings: missing or mismatched reference {ref}")
+        ids = binding.get("unit_ids")
+        if not _string_list(ids) or len(set(ids)) != len(ids):
+            raise ValueError(f"dependency_bindings: invalid or duplicate members for {ref}")
+        kind = binding.get("kind")
+        if kind == "unit":
+            if ids != [ref] or ref not in units:
+                raise ValueError(f"dependency_bindings: missing exact unit {ref}")
+        elif kind == "task":
+            if any(uid not in units or units[uid].get("task_id") != ref for uid in ids):
+                raise ValueError(f"dependency_bindings: {ref} does not own every saved member")
+        else:
+            raise ValueError(f"dependency_bindings: unknown reference kind for {ref}")
+        edges.extend(ids)
+    if previous is not None:
+        if not isinstance(previous, str) or not previous.strip():
+            raise ValueError("invalid previous_unit_id for frozen dependencies")
+        edges.append(previous)
+    return list(dict.fromkeys(edges))
+
+
+def _binding_issue(unit, unit_by_id):
+    if "declared_dependencies" not in unit and "dependency_bindings" not in unit:
+        return None
+    try:
+        edges = frozen_dependency_edges(unit.get("declared_dependencies"), unit.get("dependency_bindings"),
+                                        unit_by_id, unit.get("previous_unit_id"))
+        if edges != unit.get("dependencies"):
+            raise ValueError("dependencies differ from the frozen binding and previous unit")
+    except ValueError as exc:
+        return f"{unit.get('flow_unit_id')}: {exc}"
+    return None
+
+
 def native_origin_issue(state, display="flow-unit-runtime.json"):
     if not isinstance(state, dict) or state.get("origin") != "native-loop":
         return f"{display}: expected origin=native-loop; the existing file cannot authorize current work"
+    units = state.get("flow_units")
+    if isinstance(units, list) and any(isinstance(u, dict) and
+            ("dependency_bindings" in u or "declared_dependencies" in u) for u in units):
+        by_id = {u["flow_unit_id"]: u for u in units if isinstance(u, dict) and isinstance(u.get("flow_unit_id"), str)}
+        for unit in units:
+            if isinstance(unit, dict) and (issue := _binding_issue(unit, by_id)):
+                return f"{display}: {issue}"
     return None
 
 
@@ -131,9 +180,8 @@ def missing_runtime_issue(path):
 
 
 def validate_native_loop_payload(state, display="flow-unit-runtime.json", plugin_home=None):
-    origin = native_origin_issue(state, display)
-    if origin:
-        return [origin]
+    if not isinstance(state, dict) or state.get("origin") != "native-loop":
+        return [native_origin_issue(state, display)]
     return validate_flow_unit_runtime_payload_v2(state, display, plugin_home)
 
 
@@ -497,6 +545,8 @@ def validate_flow_unit_runtime_payload_v2(state, display=".governance/flow-unit-
         except CycleError as exc:
             failures.append(f"{display}: cyclic child/dependency waits: {' -> '.join(exc.args[1])}")
         for unit_id, unit in unit_by_id.items():
+            if issue := _binding_issue(unit, unit_by_id):
+                failures.append(f"{display}: {issue}")
             failures.extend(f"{display}: {issue}" for issue in _unit_learning_issues(unit, unit_by_id))
             for key in ("goal", "acceptance", "task_id"):
                 if not isinstance(unit.get(key), str) or not unit[key].strip():
@@ -647,7 +697,7 @@ def validate_loop_runtime_v2_with_transitions(payload, event_log=None,
          migration; they have no transitions to version). Must be a
          non-negative integer (not bool) when present.
       2. **Event-log consistency** (the FEAT-007 hook): if ``event_log`` is
-         supplied, check (a) ``cas_version`` monotonicity (+1 per event per
+         supplied, check (a) ``cas_version`` monotonicity (+1 per commit per
          unit) and (b) phase legality (replay the event log, verify every
          transition is legal per the §3.2 table). If ``event_log`` is None,
          SKIP (FEAT-005 does not require the event log; FEAT-007 provides it).
@@ -712,153 +762,46 @@ def validate_loop_runtime_v2_with_transitions(payload, event_log=None,
 
     # ── Addition 2 + 3: event-log consistency (FEAT-007 hook). ───────────────
     # FEAT-005 passes event_log=None → skip (state file alone is sufficient per
-    # §3.5). When supplied, replay it: monotonic cas_version per unit + every
+    # §3.5). When supplied, replay it: monotonic cas_version per commit + every
     # transition legal per the §3.2 table.
     if event_log is not None:
-        failures.extend(_replay_event_log(event_log, flow_units, display))
+        failures.extend(_replay_event_log(event_log, flow_units, display, plugin_home))
 
     return failures
 
 
-def _replay_event_log(event_log, flow_units, display):
-    """Replay ``event_log`` against the units; return violation strings.
-
-    Checks:
-      - cas_version monotonic (+1 per consecutive event per unit, starting from
-        the unit's on-disk cas_version before the first logged event).
-      - phase legality: every event's (from_phase, to_phase) is a legal §3.2
-        transition given the event's gate/fuse facts.
-      - unification: after each gate-bearing transition, the event's recorded
-        gate result is consistent (the writer always writes both fields).
-
-    Returns a list of failure strings (empty if consistent). Never raises.
-    """
-    # Local import to avoid a hard module-level dependency on loop_paro_engine
-    # (which itself only depends on the stdlib, so the import is cheap, but
-    # keeping it local makes the additive boundary explicit and lets the 0.67.0
-    # validator stand alone if loop_paro_engine is ever moved).
+def _replay_event_log(event_log, flow_units, display, plugin_home=None):
+    """Replay each complete native history in append order, from CAS zero."""
     import sys
-    import os as _os
-    try:
-        # loop_paro_engine lives one directory up from checks/.
-        _checks_parent = Path(__file__).resolve().parent.parent
-        if str(_checks_parent) not in sys.path:
-            sys.path.insert(0, str(_checks_parent))
-        import loop_paro_engine  # noqa: WPS433 deferred additive import
-    except Exception as exc:  # pragma: no cover - defensive
-        return ["{0}: cannot load loop_paro_engine for transition replay: {1}".format(
-            display, exc)]
+    infra = str(PLUGIN_HOME / "infra")
+    if infra not in sys.path:
+        sys.path.insert(0, infra)
+    import loop_event_log
 
     failures = []
-
-    # Normalize the event log to a {unit_id: [events]} map.
-    events = []
-    if isinstance(event_log, (list, tuple)):
-        events = [e for e in event_log if isinstance(e, dict)]
-    elif isinstance(event_log, (str, Path)):
+    if isinstance(event_log, (str, Path)):
         try:
-            p = Path(event_log)
-            if p.is_file():
-                for line in p.read_text(encoding="utf-8").splitlines():
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        ev = json.loads(line)
-                        if isinstance(ev, dict):
-                            events.append(ev)
-                    except json.JSONDecodeError:
-                        continue
-        except OSError:
-            events = []
+            events = loop_event_log._read_event_file(Path(event_log), errors=failures)
+        except (OSError, UnicodeDecodeError) as exc:
+            return [f"{display}: cannot read event log {event_log}: {exc}"]
+    elif isinstance(event_log, (list, tuple)):
+        events = event_log
     else:
-        return failures  # unknown shape — nothing to replay.
+        return []
 
-    # Group events by unit, preserving order.
+    units = {unit["flow_unit_id"]: unit for unit in flow_units
+             if isinstance(unit, dict) and isinstance(unit.get("flow_unit_id"), str)}
     by_unit = {}
-    for ev in events:
-        uid = ev.get("unit_id")
-        if isinstance(uid, str):
-            by_unit.setdefault(uid, []).append(ev)
-
-    for uid, unit_events in by_unit.items():
-        label = "{0}: flow unit {1}".format(display, uid)
-        # The replay verifies the INTERNAL consistency of this unit's event
-        # history: cas_version is a monotonic +1 sequence starting from 0 (the
-        # activation), and every (from_phase, to_phase) is legal per the §3.2
-        # table. The baseline is therefore the START OF HISTORY — prev_cas=None
-        # (so the first event must be the activation at cas=0) and prev_phase
-        # None (entry, so the first event (entry)→plan is legal). The on-disk
-        # current state is a separate concern, handled by the recovery path; it
-        # is NOT the replay baseline (the log is the history being replayed).
-        prev_cas = None
-        prev_phase = None
-
-        for idx, ev in enumerate(unit_events):
-            ev_label = "{0} (event #{1})".format(label, idx + 1)
-            ev_cas = ev.get("cas_version")
-            # from_phase: the event's recorded source phase. An activation event
-            # omits from_phase (or sets it to None/"(entry)") — fall back to the
-            # replayed prev_phase so the validator sees the (entry)→plan source.
-            raw_from = ev.get("from_phase", None)
-            if raw_from is None:
-                from_phase = prev_phase
-            else:
-                from_phase = raw_from
-            to_phase = ev.get("to_phase")
-            # gate_result may legitimately be a falsy string; loop_count may be 0.
-            # Use explicit None checks (NOT `or`) so falsy-but-valid values survive.
-            payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else {}
-            gate_result = ev.get("gate_result")
-            if gate_result is None:
-                gate_result = payload.get("gate_result")
-            loop_count = ev.get("loop_count")
-            if loop_count is None:
-                loop_count = payload.get("loop_count")
-            max_rounds = ev.get("max_rounds")
-            if max_rounds is None:
-                max_rounds = payload.get("max_rounds")
-
-            # ── cas_version monotonicity (+1 per event per unit). ─────────────
-            if not (isinstance(ev_cas, int) and not isinstance(ev_cas, bool)):
-                failures.append(
-                    "{0}: event cas_version must be a non-negative integer "
-                    "(got {1!r})".format(ev_label, ev_cas)
-                )
-            else:
-                if prev_cas is None:
-                    # First event for this unit: must be the activation (cas 0).
-                    if ev_cas != 0:
-                        failures.append(
-                            "{0}: first event cas_version must be 0 (activation), "
-                            "got {1}".format(ev_label, ev_cas)
-                        )
-                elif ev_cas != prev_cas + 1:
-                    failures.append(
-                        "{0}: cas_version not monotonic: expected {1} (+1 from "
-                        "{2}), got {3}".format(ev_label, prev_cas + 1, prev_cas, ev_cas)
-                    )
-                prev_cas = ev_cas
-
-            # ── phase legality (replay via the §3.2 table). ───────────────────
-            eval_event = {}
-            if gate_result is not None:
-                eval_event["gate_result"] = gate_result
-            if loop_count is not None:
-                eval_event["loop_count"] = loop_count
-            if max_rounds is not None:
-                eval_event["max_rounds"] = max_rounds
-            legal, reason = loop_paro_engine.validate_transition(
-                from_phase, to_phase, eval_event
-            )
-            if not legal:
-                failures.append(
-                    "{0}: illegal phase transition {1!r}→{2!r}: {3}".format(
-                        ev_label, from_phase, to_phase, reason)
-                )
-            # Advance the replayed phase (terminals don't advance further).
-            if to_phase in (loop_paro_engine.PLAN, loop_paro_engine.ACT,
-                            loop_paro_engine.OBSERVE, loop_paro_engine.REFLECT):
-                prev_phase = to_phase
-
+    for index, event in enumerate(events, 1):
+        if not isinstance(event, dict):
+            failures.append(f"{display}: event #{index} must be an object")
+            continue
+        uid = event.get("unit_id")
+        if not isinstance(uid, str) or not uid.strip():
+            failures.append(f"{display}: event #{index} {event.get('event_id')} has unknown unit_id {uid!r}")
+            continue
+        by_unit.setdefault(uid, []).append(event)
+    for uid, history in by_unit.items():
+        issues = loop_event_log.check_native_history(history, unit=units.get(uid), plugin_home=plugin_home)
+        failures.extend(f"{display}: flow unit {uid}: {issue}" for issue in issues)
     return failures

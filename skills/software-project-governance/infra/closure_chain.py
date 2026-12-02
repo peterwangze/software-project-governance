@@ -349,14 +349,20 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from contracts import (  # L0 — consumed read-only, frozen at revision m0-r1
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
+from contracts import (  # L0 — consumed read-only, frozen at revision m0-r1  # noqa: E402
     ERROR_CODE_DISPOSITIONS,
     RESULT_OK,
     SchemaVersionWindow,
     new_operation_id,
     require_operation_id,
 )
-import loop_event_log  # module machine — append/read/monotonicity REUSED
+import loop_event_log  # module machine — append/read/monotonicity REUSED  # noqa: E402
 
 __all__ = [
     "CANCELLABLE_STATUSES",
@@ -2596,11 +2602,11 @@ def _cancel_locks_leg(root: Path, closure_id: str, task: str,
            "world_before": world, "world_after": world_after}
     if not payload.get("error") and not world_after["held_files"] \
             and not world_after["active_task_entry"]:
-        # the locks family's _complete_pending marks EVERY ok completion
-        # replayed=True (source="apply" for a fresh apply — the effect-based
-        # pipeline convention); the leg discriminator is replay_source:
-        # "ledger" = a true writer replay, any other source converged THIS
-        # run.
+        # Only an already completed ledger entry makes this leg done_replayed.
+        # A fresh or recovered apply executes the mutation; resume completes a
+        # pending operation from the observed world without repeating the write.
+        # Both kinds of pending operation converge during this cancellation.
+        # Keep the writer's replayed value for audit and classify by its source.
         leg["state"] = ("done_replayed"
                         if payload.get("replay_source") == "ledger"
                         else "done")
@@ -3526,6 +3532,44 @@ def _builtin_spec(chain_id: str) -> Dict[str, Any]:
     return json.loads(json.dumps(template))  # deep copy
 
 
+def _emit_envelope(payload, exit_code, *, cause=None):
+    """Add the shared envelope members to a refusal or verdict payload.
+
+    §2.1 T1 for this module: a refusal keeps its boolean ``error`` and
+    ``detail``; a non-error verdict (non-zero exit without ``error``) gets
+    ``code``/``disposition``/``cause``/``remedy``/``details`` but NOT
+    ``error: true``.  Callers compute ``exit_code`` from the ORIGINAL
+    payload BEFORE calling this (ADR1R1-04.3), so a disposition added here
+    never feeds the exit-code math.  The remedy is selected by disposition
+    (ADR1R3-03), never by the ``detail`` text: a validation refusal gets the
+    input-correction line, every other refusal and every verdict row (a
+    non-error stop is the command's normal answer) keeps the family status
+    line.  Any construction failure leaves the payload untouched — a
+    refusal must not become a traceback.
+    """
+    try:
+        if not (payload.get("error") or exit_code):
+            return
+        from cli_diagnostics import (CLOSURE_VALIDATION_REMEDY,
+                                     COMMAND_REMEDIES, variant_envelope)
+        members = variant_envelope(
+            payload, remedy=COMMAND_REMEDIES["closure-chain"], cause=cause)
+        # ``variant_envelope`` derives ``disposition`` from the code; select
+        # after it runs.  Only a refusal can take the input-correction line:
+        # a verdict's derived code is ``command_refused`` (validation) but
+        # it is not a refused request, so it keeps the status line.  A
+        # missing disposition takes the safe sentence — never the
+        # ID-lookup one.
+        if payload.get("error") and members.get("disposition") in (
+                None, "validation"):
+            members["remedy"] = CLOSURE_VALIDATION_REMEDY
+        for key, value in members.items():
+            if value is not None and payload.get(key) is None:
+                payload[key] = value
+    except Exception:
+        pass
+
+
 def cmd_run(args: argparse.Namespace) -> int:
     _configure_stdio()
     CLOSURE_SCHEMA_WINDOW.require_supported("closure_chain", 
@@ -3553,14 +3597,21 @@ def cmd_run(args: argparse.Namespace) -> int:
     except ValueError as exc:
         payload = {"error": True, "code": "schema_violation",
                    "disposition": "validation", "detail": str(exc)}
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
     if payload.get("error"):
-        return 3 if payload.get("disposition") == "retryable" else 2
-    if payload.get("status") in ("blocked", "awaiting-world-check"):
+        exit_code = 3 if payload.get("disposition") == "retryable" else 2
+        cause = None
+    elif payload.get("status") in ("blocked", "awaiting-world-check"):
         # a halted chain is a structured non-zero stop (the caller branches
         # on the status/code, never on prose); retryable contention is 3
-        return 2
-    return 0
+        exit_code = 2
+        cause = "closure chain stopped with status {0}".format(
+            payload.get("status"))
+    else:
+        exit_code = 0
+        cause = None
+    _emit_envelope(payload, exit_code, cause=cause)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return exit_code
 
 
 def cmd_status(args: argparse.Namespace) -> int:
@@ -3570,8 +3621,10 @@ def cmd_status(args: argparse.Namespace) -> int:
     except ValueError as exc:
         payload = {"error": True, "code": "schema_violation",
                    "disposition": "validation", "detail": str(exc)}
+    exit_code = 2 if payload.get("error") else 0
+    _emit_envelope(payload, exit_code)
     print(json.dumps(payload, ensure_ascii=False, indent=2))
-    return 2 if payload.get("error") else 0
+    return exit_code
 
 
 def cmd_finalize(args: argparse.Namespace) -> int:
@@ -3592,10 +3645,13 @@ def cmd_finalize(args: argparse.Namespace) -> int:
         payload = {"closure_id": args.closure_id, "error": True,
                    "code": "schema_violation", "disposition": "validation",
                    "detail": str(exc)}
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
     if payload.get("error"):
-        return 3 if payload.get("disposition") == "retryable" else 2
-    return 0
+        exit_code = 3 if payload.get("disposition") == "retryable" else 2
+    else:
+        exit_code = 0
+    _emit_envelope(payload, exit_code)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return exit_code
 
 
 def cmd_cancel(args: argparse.Namespace) -> int:
@@ -3614,15 +3670,21 @@ def cmd_cancel(args: argparse.Namespace) -> int:
         payload = {"closure_id": args.closure_id, "error": True,
                    "code": "schema_violation", "disposition": "validation",
                    "detail": str(exc)}
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
     if payload.get("error"):
-        return 3 if payload.get("disposition") == "retryable" else 2
-    if not (payload.get("reconciliation") or {}).get("consistent", False):
+        exit_code = 3 if payload.get("disposition") == "retryable" else 2
+        cause = None
+    elif not (payload.get("reconciliation") or {}).get("consistent", False):
         # terminal recorded, a convergence leg is pending — re-run the
         # SAME command (deterministic operation ids make the retry a
         # writer replay/apply that converges)
-        return 3
-    return 0
+        exit_code = 3
+        cause = "a convergence leg is still pending (reconciliation is not consistent)"
+    else:
+        exit_code = 0
+        cause = None
+    _emit_envelope(payload, exit_code, cause=cause)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return exit_code
 
 
 def cmd_reopen(args: argparse.Namespace) -> int:
@@ -3638,10 +3700,13 @@ def cmd_reopen(args: argparse.Namespace) -> int:
         payload = {"closure_id": args.closure_id, "error": True,
                    "code": "schema_violation", "disposition": "validation",
                    "detail": str(exc)}
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
     if payload.get("error"):
-        return 3 if payload.get("disposition") == "retryable" else 2
-    return 0
+        exit_code = 3 if payload.get("disposition") == "retryable" else 2
+    else:
+        exit_code = 0
+    _emit_envelope(payload, exit_code)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return exit_code
 
 
 def cmd_takeover(args: argparse.Namespace) -> int:
@@ -3656,10 +3721,13 @@ def cmd_takeover(args: argparse.Namespace) -> int:
         # refusal, same convention as cmd_cancel
         payload = {"error": True, "code": "schema_violation",
                    "disposition": "validation", "detail": str(exc)}
-    print(json.dumps(payload, ensure_ascii=False, indent=2))
     if payload.get("error"):
-        return 3 if payload.get("disposition") == "retryable" else 2
-    return 0
+        exit_code = 3 if payload.get("disposition") == "retryable" else 2
+    else:
+        exit_code = 0
+    _emit_envelope(payload, exit_code)
+    print(json.dumps(payload, ensure_ascii=False, indent=2))
+    return exit_code
 
 
 def main(argv: Optional[List[str]] = None) -> int:

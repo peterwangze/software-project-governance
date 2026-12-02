@@ -16,6 +16,8 @@ Run:
     python -m pytest skills/software-project-governance/infra/tests/test_decision_migration.py -v
 """
 
+import contextlib
+import io
 import json
 import subprocess
 import sys
@@ -919,6 +921,175 @@ class TestGateSemantics(unittest.TestCase, PostconditionsMixin):
         self.assertTrue(declaration["shared_dependencies"])
         self.assertTrue(declaration["residual_risks"])
         self.assertIn("shared", declaration["declaration"].lower())
+
+
+class EmitEnvelopeTests(unittest.TestCase):
+    """S1a A.3 / R4 §2.14: the module exit adds the shared envelope.
+
+    ``decision_migration`` refusals are ``StoreError`` payloads of
+    ``code``/``detail``; ``_run`` adds ``error: true`` and ``disposition``.
+    ``_emit`` adds ``cause``/``remedy``/``details`` (and fills a missing
+    ``code``/``disposition``) without changing the exit ladder; success
+    output stays byte-identical.  One end-to-end per code: the five
+    ``_fail`` literals plus the lock-contention path.
+    """
+
+    REMEDY = ("按 `cause` 处理后重试；授权状态与迁移新鲜度用本命令的 "
+              "`status` 子命令查看")
+
+    def _emit(self, payload):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = dmig._emit(payload)
+        return code, buffer.getvalue()
+
+    @staticmethod
+    def _run_raising(payload):
+        def refuse(**_kwargs):
+            raise StoreError(payload)
+        return dmig._run(refuse, {})
+
+    def test_refusal_gains_members_and_keeps_the_ladder(self):
+        payload = self._run_raising(
+            {"code": "revision_conflict", "detail": "base revision moved"})
+        original = dict(payload)
+        code, stdout = self._emit(payload)
+        printed = json.loads(stdout)
+        self.assertEqual(code, 2)
+        for key in ("error", "code", "disposition", "detail"):
+            self.assertEqual(printed[key], original[key], key)
+        self.assertEqual(printed["code"], "revision_conflict")
+        self.assertEqual(printed["disposition"], "conflict")
+        self.assertEqual(printed["cause"], "base revision moved")
+        self.assertEqual(printed["remedy"], self.REMEDY)
+        self.assertEqual(printed["details"], {})
+
+    def test_refusal_without_a_code_defaults_to_command_refused(self):
+        payload = self._run_raising({"detail": "no code in the payload"})
+        self.assertIsNone(payload["disposition"])
+        code, stdout = self._emit(payload)
+        printed = json.loads(stdout)
+        self.assertEqual(code, 2)
+        self.assertEqual(printed["code"], "command_refused")
+        self.assertEqual(printed["disposition"], "validation")
+        self.assertEqual(printed["cause"], "no code in the payload")
+        self.assertEqual(printed["remedy"], self.REMEDY)
+
+    def _main(self, argv):
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            code = dmig.main(argv)
+        return code, json.loads(buffer.getvalue())
+
+    def _assert_family_envelope(self, payload, code, exit_code):
+        from contracts import ERROR_CODE_DISPOSITIONS
+        disposition = ERROR_CODE_DISPOSITIONS[code]
+        self.assertEqual(exit_code,
+                         3 if disposition == "retryable" else 2)
+        self.assertIs(payload["error"], True)
+        self.assertEqual(payload["code"], code)
+        self.assertEqual(payload["disposition"], disposition)
+        self.assertTrue(str(payload["cause"] or "").strip())
+        self.assertEqual(payload["remedy"], self.REMEDY)
+        self.assertEqual(payload["details"], {})
+
+    def test_freeze_lock_contention_is_retryable_exit_3(self):
+        """CR1-01: the md target lock is the family's reachable exit-3 path.
+
+        A held ``.governance-store-locks/decision-log.md.lock`` makes
+        ``freeze``'s ``_TargetLock`` time out with ``lock_contention``;
+        ``_run`` marks it retryable and ``_emit`` exits 3 — with the shared
+        envelope's ``cause`` (equal to ``detail``).
+        """
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="feat061-lock-") as tmp:
+            world = MigrationWorld(Path(tmp))
+            world.sample()
+            lock = (world.gov / ".governance-store-locks"
+                    / "decision-log.md.lock")
+            lock.parent.mkdir(parents=True, exist_ok=True)
+            lock.write_text("held by another process", encoding="utf-8")
+            payload = dmig._run(dmig.freeze, {
+                "governance_dir": world.gov,
+                "migration_id": world.migration_id,
+                "timeout_seconds": 0.01,
+            })
+        code, stdout = self._emit(payload)
+        printed = json.loads(stdout)
+        self.assertEqual(code, 3)
+        self.assertIs(printed["error"], True)
+        self.assertEqual(printed["code"], "lock_contention")
+        self.assertEqual(printed["disposition"], "retryable")
+        self.assertEqual(printed["cause"], printed["detail"])
+        self.assertEqual(printed["remedy"], self.REMEDY)
+        self.assertEqual(printed["details"], {})
+
+    def test_illegal_transition_envelope(self):
+        """activate on a world still in MD_ACTIVE."""
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="feat061-illegal-") as tmp:
+            world = MigrationWorld(Path(tmp))
+            code, payload = self._main([
+                "--gov-dir", str(world.gov), "activate",
+                "--migration-id", "M-X", "--owner-token", "tok"])
+        self._assert_family_envelope(payload, "illegal_transition", code)
+
+    def test_manual_intervention_envelope(self):
+        """activate with the frozen owner token but no verify-verdict.json
+        (the reviewer's missing-authorization JSON path — not the
+        decision-log.md traceback path)."""
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="feat061-manual-") as tmp:
+            world = MigrationWorld(Path(tmp))
+            world.sample()
+            frozen = world.freeze()
+            code, payload = self._main([
+                "--gov-dir", str(world.gov), "activate",
+                "--migration-id", world.migration_id,
+                "--owner-token", frozen["owner_token"]])
+        self._assert_family_envelope(payload, "manual_intervention", code)
+
+    def test_operation_id_conflict_envelope(self):
+        """activate with a foreign owner token on a frozen world."""
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="feat061-opid-") as tmp:
+            world = MigrationWorld(Path(tmp))
+            world.sample()
+            world.freeze()
+            code, payload = self._main([
+                "--gov-dir", str(world.gov), "activate",
+                "--migration-id", world.migration_id,
+                "--owner-token", "not-the-owner"])
+        self._assert_family_envelope(payload, "operation_id_conflict", code)
+
+    def test_revision_conflict_envelope(self):
+        """verify with a foreign migration id."""
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="feat061-revision-") as tmp:
+            world = MigrationWorld(Path(tmp))
+            code, payload = self._main([
+                "--gov-dir", str(world.gov), "verify",
+                "--migration-id", "M-X"])
+        self._assert_family_envelope(payload, "revision_conflict", code)
+
+    def test_schema_violation_envelope(self):
+        """freeze with an empty migration id."""
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="feat061-schema-") as tmp:
+            world = MigrationWorld(Path(tmp))
+            code, payload = self._main([
+                "--gov-dir", str(world.gov), "freeze",
+                "--migration-id", ""])
+        self._assert_family_envelope(payload, "schema_violation", code)
+
+    def test_success_output_is_byte_identical(self):
+        payload = {"code": "ok", "error": False, "operation": "status",
+                   "authority": {"state": "MD_ACTIVE"}}
+        expected = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+        code, stdout = self._emit(dict(payload))
+        self.assertEqual(code, 0)
+        self.assertEqual(stdout, expected)
+        self.assertNotIn("cause", stdout)
 
 
 if __name__ == "__main__":

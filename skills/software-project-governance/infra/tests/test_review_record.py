@@ -136,7 +136,7 @@ class PublishedObjectVerificationTests(unittest.TestCase):
             start(self.root, unit_id=unit, tier="inner", goal="Review " + unit,
                   acceptance="Reviewed code matches the candidate", dependencies=dependencies)
         predecessor_report = self.root / "predecessor.md"
-        predecessor_report.write_text("Verified prerequisite. **APPROVED**", encoding="utf-8")
+        predecessor_report.write_text("Verified prerequisite.\n\n**APPROVED**\n", encoding="utf-8")
         completed = review_record.write_review_record(
             root=self.root, task_id=dependency, unit_id=dependency, gate_id="G6", round_n=0,
             require_loop=True, result="APPROVED", report_path=predecessor_report.name,
@@ -522,6 +522,129 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
         kwargs.update(overrides)
         return review_record.write_review_record(**kwargs)
 
+
+
+    def test_scoped_approval_uses_the_current_report_outside_list_examples(self):
+        from loop_workflow import start
+
+        task = "FIX-236"
+        start(self.root, unit_id=task, tier="inner", goal="Review the artifact",
+              acceptance="Verify only the current verdict")
+        report = self.root / "report.md"
+        options = dict(unit_id=task, gate_id="G6", require_loop=True, bind_files=["subject.txt"])
+        evidence = self.root / ".governance"
+
+        def snapshot():
+            return {p.name: p.read_bytes() for p in evidence.rglob("*")
+                    if p.is_file() and not p.name.endswith(".lock")}
+
+        bad_reports = (
+            "# Reader example\nText describing **APPROVED**.\n",
+            "10. Input demonstration\r\n\r\n    ```sh\r\n    **APPROVED**\r\n    ```\r\n",
+            "10. Input demonstration\r\n\r\n    ~~~text\r\n    审查结论：APPROVED\r\n    ~~~\r\n",
+            "10. Input demonstration\r\nThe same example continues here.\r\n\r\n"
+            "    ```sh\r\n    **APPROVED**\r\n    ```\r\n",
+            "10. Outer list\n    - Nested example\nThe same example continues here.\n\n"
+            "      ~~~text\n      审查结论：APPROVED\n      ~~~\n",
+            "10. > Previous round example\r\n    ===\r\nThe quote continues here.\r\n\r\n"
+            "    ~~~text\r\n    审查结论：APPROVED\r\n    ~~~\r\n",
+            "审查裁决：**APPROVED**_UNKNOWN\n",
+            "结论：APPROVED\n裁决：NEEDS_CHANGE\n",
+        )
+        before = snapshot()
+        for text in bad_reports:
+            with self.subTest(report=text):
+                report.write_bytes(text.encode("utf-8"))
+                refused = self._write(**options)
+                self.assertEqual(refused["code"], "review_verdict")
+                self.assertIn("审查结论：APPROVED", refused["remedy"])
+                self.assertEqual(snapshot(), before)
+
+        report.write_text("10. Previous round command\nThe example continues on this line.\n\n"
+                          "    ~~~text\n    审查结论：NEEDS_CHANGE\n\n结论：APPROVED\n", encoding="utf-8")
+        accepted = self._write(**options)
+        self.assertNotIn("error", accepted)
+        self.assertTrue(accepted["artifacts"]["gate_applied"])
+        self.assertEqual(accepted["wiring"]["decision"], "exit")
+        self.assertEqual(accepted["artifacts"]["evidence_id"], accepted["review_id"])
+        self.assertIn("loop status", accepted["notes"][0])
+
+    def test_quoted_setext_requires_the_open_paragraph_quote_markers(self):
+        tail = ("The explanation continues here.\n\n"
+                "    ~~~text\n    审查结论：NEEDS_CHANGE\n    ~~~\n\n"
+                "结论：APPROVED\n")
+        for beginning, expected in (
+            ("10. > Earlier review\n    ===\n", {"APPROVED"}),
+            ("10. > > Earlier review\n    > More detail\n    ===\n", {"APPROVED"}),
+            ("10. > Heading\n    > ===\n", {"APPROVED", "NEEDS_CHANGE"}),
+            ("10. Heading\n    ===\n", {"APPROVED", "NEEDS_CHANGE"}),
+            ("10. > Earlier review\n    ---\n", {"APPROVED", "NEEDS_CHANGE"}),
+        ):
+            with self.subTest(beginning=beginning):
+                self.assertEqual(review_record._registration_verdict_tokens(beginning + tail), expected)
+
+    def test_saved_report_text_keeps_legacy_compatibility(self):
+        history = "A report recorded a completed check.\n裁决：NEEDS_CHANGE\n"
+        self.assertEqual(review_record._report_verdict_tokens(history), set())
+        new = "结论：APPROVED\n\n~~~text\n审查结论：NEEDS_CHANGE\n~~~\n"
+        self.assertEqual(review_record._registration_verdict_tokens(new), {"APPROVED"})
+        self.assertEqual(review_record._report_verdict_tokens(new), {"APPROVED", "NEEDS_CHANGE"})
+        conflict = new + "审查裁决：BLOCKED\n"
+        self.assertEqual(review_record._report_verdict_tokens(conflict), {"NEEDS_CHANGE"})
+
+    def test_awaiting_user_invalid_inputs_do_not_create_a_lock(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            report = root / "report.md"
+            report.write_text("Waiting for a real decision.\n", encoding="utf-8")
+            for invalid in ("true", 1, 0, None):
+                with self.subTest(value=invalid):
+                    result = self._write(root=root, report_path=report, result="BLOCKED",
+                                         require_loop=True, awaiting_user=invalid)
+                    self.assertEqual(result["code"], "command_refused")
+                    self.assertIn("boolean", result["error"])
+                    self.assertEqual(list(root.iterdir()), [report])
+            result = self._write(root=root, report_path=report, result="APPROVED",
+                                 require_loop=True, awaiting_user=True)
+            self.assertEqual(result["code"], "command_refused")
+            self.assertIn("BLOCKED", result["error"])
+            self.assertEqual(list(root.iterdir()), [report])
+
+    def test_awaiting_user_observation_preserves_both_recheck_scopes(self):
+        from authority_ledger import LedgerWriter, obligation_key
+        from loop_workflow import start
+
+        gov = self.root / ".governance"
+        start(self.root, unit_id="FIX-236", tier="inner", goal="Review the artifact",
+              acceptance="Inspect the pinned revision")
+        bound = self._write(result="NEEDS_CHANGE", unit_id="FIX-236", bind_files=["subject.txt"])
+        unbound = self._write(result="NEEDS_CHANGE", reviewer="Observer", unit_id="FIX-236",
+                              record_only=True)
+        self.assertTrue(bound["wiring"]["wired"])
+        self.assertFalse(unbound["wiring"]["wired"])
+        task_key = unbound["obligations"][0]["id"]
+        gate_key = bound["obligations"][0]["id"]
+        runtime = gov / "flow-unit-runtime.json"
+        journal = gov / "loop-event-log.jsonl"
+        before = runtime.read_bytes(), journal.read_bytes()
+        parked = self._write(result="BLOCKED", round_n=1, reviewer="Coordinator",
+                             unit_id="FIX-236", record_only=True, awaiting_user=True)
+        self.assertFalse(parked["artifacts"]["gate_applied"])
+        self.assertIs(parked["awaiting_user"], True)
+        self.assertEqual(parked["obligations"],
+                         [{"id": task_key, "state": "kept_open", "by": parked["review_id"]}])
+        self.assertEqual((runtime.read_bytes(), journal.read_bytes()), before)
+        reread = LedgerWriter(gov)
+        self.assertEqual({obligation_key(item) for item in reread.state["open_recheck_obligations"]},
+                         {task_key, gate_key})
+        txn = [event for event in reread.events if event["transaction_id"] == parked["ledger"]["transaction_id"]]
+        self.assertEqual([event["kind"] for event in txn], ["review_recorded"])
+        record = txn[0]["payload"]
+        self.assertIs(record["awaiting_user"], True)
+        self.assertNotIn("loop_binding", record)
+        self.assertEqual(record["observed_loop"]["unit"], "FIX-236")
+        self.assertNotIn("awaiting_user", (gov / "evidence-log.md").read_text(encoding="utf-8"))
+
     def test_approved_writes_file_and_evidence_row(self):
         summary = self._write()
         self.assertFalse(summary.get("error"))
@@ -542,7 +665,10 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
         self.assertNotIn(mock.call(self.root, "rev-parse", "--verify", "--quiet", "HEAD"), git.call_args_list)
 
     def test_approved_with_notes_writes_blocker_token(self):
-        # Legacy source reports with no field can still be recorded.
+        # AWN now requires one declared zero in the source report (FIX-559).
+        (self.root / "report.md").write_text(
+            "**APPROVED_WITH_NOTES**\n\nunresolved_blockers=0\n",
+            encoding="utf-8")
         summary = self._write(result="APPROVED_WITH_NOTES")
         self.assertFalse(summary.get("error"))
         ev = (self.root / ".governance" / "evidence-log.md").read_text(encoding="utf-8")
@@ -552,8 +678,9 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
     def test_notes_accept_zero_and_ignore_markdown_examples(self):
         report = self.root / "report.md"
         report.write_text(
-            "**APPROVED_WITH_NOTES**\n\nThe guide illustrates `unresolved_blockers=8`.\n"
-            "> unresolved_blockers=7\n    unresolved_blockers=6\n"
+            "**APPROVED_WITH_NOTES**\n\nThe guide illustrates `unresolved_blockers` inline.\n"
+            "> the previous round's counts are quoted without the key\n"
+            "    an indented guide line without the key\n"
             "````markdown\n```\nunresolved_blockers=5\n```\n````\n"
             "- ~~~text\n  unresolved_blockers=4\n  ~~~\n"
             "1. ```yaml\n   unresolved_blockers=2\n   ```\n"
@@ -751,6 +878,8 @@ class ReviewRecordWiringTests(unittest.TestCase):
         self.assertTrue(wiring["wired"])
         self.assertEqual(wiring["decision"], "exit")
         self.assertEqual(wiring["status"], "success")
+        self.assertTrue(summary["artifacts"]["gate_applied"])
+        self.assertTrue(any("loop status --unit " + unit_id in note for note in summary["notes"]))
         payload = json.loads(runtime_path.read_text(encoding="utf-8"))
         unit = [u for u in payload["flow_units"] if u["flow_unit_id"] == unit_id][0]
         self.assertEqual(unit["gate_state"]["status"], "passed")
@@ -810,6 +939,13 @@ class ReviewRecordCliTests(unittest.TestCase):
             self.assertFalse(payload["wiring"]["wired"])
             self.assertFalse((root / ".governance" / "flow-unit-runtime.json").exists())
             self.assertEqual(payload["review_id"], "REVIEW-FIX-236-R0")
+            self.assertEqual(payload["artifacts"], {
+                "report": str(report),
+                "record": payload["review_file"],
+                "evidence_id": payload["review_id"],
+                "gate_applied": False,
+            })
+            self.assertTrue(any(payload["review_id"] in note for note in payload["notes"]))
             self.assertTrue((root / ".governance" / "review-FIX-236-R0.md").is_file())
             self.assertIn(
                 "REVIEW-FIX-236-R0",
@@ -921,8 +1057,9 @@ class ReviewRecordOverwriteGuardTests(unittest.TestCase):
             len(list(self.gov.glob("review-FIX-236-R0.pre-*.md"))), 0)
 
     def test_cli_duplicate_round_fails_closed_exit_2(self):
-        # The review-record thin entry never passes force — a duplicate
-        # task+round must exit 2 (fail-closed) without touching the record.
+        # No --force on this command line: a duplicate task+round must
+        # exit 2 (fail-closed) without touching the record. --force is
+        # effective on the command line only with --record-only (REL-108 S4).
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             (root / ".governance").mkdir()

@@ -19,7 +19,7 @@ import json
 import os
 import sys
 from pathlib import Path
-from typing import Dict, List, Optional, Set
+from typing import Dict, List, NoReturn, Optional, Set
 
 
 # ─── Error codes ──────────────────────────────────────────────
@@ -27,6 +27,9 @@ ERR_NOTHING_TO_CLEAN  = 1   # CLEANUP-ERR-002
 ERR_MANIFEST_NOT_FOUND = 2  # CLEANUP-ERR-003
 ERR_TARGET_NOT_FOUND   = 3  # CLEANUP-ERR-001
 ERR_INVALID_CLEANUP_SCOPE = 4  # CLEANUP-ERR-004
+# Same code value: a project directory is refused with the existing
+# "invalid cleanup scope" exit code (FIX-585, CLEANUP-ERR-004).
+ERR_PROJECT_DIRECTORY_REFUSED = 4  # CLEANUP-ERR-004
 
 
 # ─── Constants ────────────────────────────────────────────────
@@ -296,6 +299,7 @@ def compute_redundant(manifest_path: Path, target_root: Path) -> dict:
 
     Returns a dict with keys:
         manifest_version, total_actual, total_canonical,
+        canonical (expanded set, including "dir/" strings),
         redundant_count, redundant_files (sorted list).
     """
     # Check target existence FIRST (before manifest) so the right error
@@ -332,6 +336,7 @@ def compute_redundant(manifest_path: Path, target_root: Path) -> dict:
         "manifest_version": manifest.get("version", "unknown"),
         "total_actual": len(actual),
         "total_canonical": len(canonical_files),
+        "canonical": canonical,
         "cleanup_scope_dirs": sorted(scope_dirs),
         "redundant_count": len(redundant),
         "redundant_files": redundant,
@@ -396,36 +401,83 @@ def classify_redundant(
     return {"P0": p0, "P1": p1, "P2": p2}
 
 
-def _cleanup_empty_dirs(root: Path) -> int:
-    """Remove empty directories in *root* (bottom-up traversal).
+def compute_dirs_to_delete(
+    target_root: Path,
+    files_to_delete: List[str],
+    scope_dirs: List[str],
+) -> List[str]:
+    """Return the directories that will be empty once *files_to_delete* is gone.
 
-    Returns the number of directories removed.  Protected directories
-    (``.git``, ``.governance``) are always skipped.
+    Only the manifest-declared cleanup scope is traversed (FIX-577).  A
+    directory qualifies when every entry is either a file scheduled for
+    deletion or a qualifying subdirectory.  Any other entry -- another
+    file, a link, a non-qualifying subdirectory -- keeps the directory.
+
+    A link is not a directory: the entry rule above (a link keeps its
+    directory and is not descended) also applies to a boundary directory
+    itself.  A symlinked boundary dir is skipped -- never walked, never
+    listed; its target lives outside the target root.
+
+    The result is ordered children-first (reverse lexicographic), so
+    removing them in order works bottom-up.  An empty deletion list yields
+    an empty list (the caller's gate).
+    """
+    if not files_to_delete:
+        return []
+
+    scheduled = {_resolve_path(path).rstrip("/") for path in files_to_delete}
+    removable: Set[str] = set()
+
+    for scope_dir in sorted(scope_dirs):
+        scope_path = target_root / scope_dir
+        if scope_path.is_symlink() or not scope_path.is_dir():
+            continue
+        for dirpath_str, _dirnames, _filenames in os.walk(
+            str(scope_path), topdown=False
+        ):
+            dirpath = Path(dirpath_str)
+            try:
+                entries = list(dirpath.iterdir())
+            except OSError:
+                continue
+            keep = False
+            for entry in entries:
+                entry_rel = _resolve_path(str(entry.relative_to(target_root)))
+                if entry.is_symlink():
+                    keep = True
+                    break
+                if entry.is_dir():
+                    if entry_rel not in removable:
+                        keep = True
+                        break
+                elif entry_rel not in scheduled:
+                    keep = True
+                    break
+            if not keep:
+                removable.add(
+                    _resolve_path(str(dirpath.relative_to(target_root)))
+                )
+
+    return sorted(removable, reverse=True)
+
+
+def _cleanup_empty_dirs(root: Path, directories: List[str]) -> int:
+    """Remove the directories listed by :func:`compute_dirs_to_delete`.
+
+    Only directories inside the manifest cleanup scope are ever passed in
+    (FIX-577), children first.  ``rmdir`` failures -- e.g. a directory that
+    a failed file deletion left non-empty -- are not errors and are not
+    counted.
+
+    Returns the number of directories removed.
     """
     removed = 0
-    try:
-        for dirpath_str, dirnames, _filenames in os.walk(str(root), topdown=False):
-            dirpath = Path(dirpath_str)
-            if dirpath == root:
-                continue
-            rel = _resolve_path(str(dirpath.relative_to(root)))
-            rel_normalized = rel.rstrip("/")
-            # Never touch protected dirs
-            if (
-                rel_normalized == ".git"
-                or rel_normalized.startswith(".git/")
-                or rel_normalized == ".governance"
-                or rel_normalized.startswith(".governance/")
-            ):
-                continue
-            try:
-                if not any(dirpath.iterdir()):
-                    dirpath.rmdir()
-                    removed += 1
-            except OSError:
-                pass
-    except OSError:
-        pass
+    for rel_dir in directories:
+        try:
+            (root / rel_dir).rmdir()
+            removed += 1
+        except OSError:
+            pass
     return removed
 
 
@@ -440,6 +492,123 @@ def _strip_protected(files: List[str]) -> List[str]:
             continue
         result.append(f)
     return result
+
+
+def project_directory_evidence(
+    target_root: Path,
+    canonical: Set[str],
+    owned_dirs: Set[str],
+    scope_dirs: List[str],
+) -> List[str]:
+    """Return evidence that *target_root* is a project directory (FIX-585).
+
+    Rules (design addendum 4.1):
+      M1 -- a top-level ``.git`` (directory or file).
+      M2 -- a top-level ``.governance`` (directory or file).
+      F1 -- a top-level directory that is not declared.
+      F2 -- a boundary directory that is not itself declared as a whole
+            (today only ``skills``) has a first-level entry that is not
+            declared; files, directories and empty directories all count.
+
+    Top-level files are never evidence.  An entry name counts as declared
+    when the name itself, ``name/`` or some ``name/...`` path is in
+    *canonical*; ``owned_dirs`` are the manifest's directory entries.
+
+    Evidence strings are ``"<rule> <relative posix path>"``; a listing
+    failure is recorded as ``"X <path>"`` (``"X ."`` for the root).  Order:
+    X (sorted), M1, M2, F1 (sorted), F2 (sorted).
+    """
+    failures: List[str] = []
+    m1: List[str] = []
+    m2: List[str] = []
+    f1: List[str] = []
+    f2: List[str] = []
+
+    def is_declared(rel_path: str) -> bool:
+        rel = _resolve_path(rel_path).rstrip("/")
+        return (
+            rel in canonical
+            or (rel + "/") in canonical
+            or any(path.startswith(rel + "/") for path in canonical)
+        )
+
+    try:
+        top_entries = sorted(target_root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        failures.append("X .")
+        top_entries = []
+
+    for entry in top_entries:
+        if entry.name == ".git":
+            m1.append("M1 .git")
+        elif entry.name == ".governance":
+            m2.append("M2 .governance")
+        elif entry.is_dir() and not is_declared(entry.name):
+            f1.append(f"F1 {entry.name}")
+
+    for scope_dir in sorted(scope_dirs):
+        rel_scope = _resolve_path(scope_dir).rstrip("/")
+        if rel_scope in owned_dirs:
+            continue
+        scope_path = target_root / rel_scope
+        if not scope_path.is_dir():
+            continue
+        try:
+            children = sorted(scope_path.iterdir(), key=lambda p: p.name)
+        except OSError:
+            failures.append(f"X {rel_scope}")
+            continue
+        for child in children:
+            if not is_declared(f"{rel_scope}/{child.name}"):
+                f2.append(f"F2 {rel_scope}/{child.name}")
+
+    return sorted(failures) + m1 + m2 + f1 + f2
+
+
+def _project_evidence_if_deleting(
+    manifest: dict,
+    result: dict,
+    target_root: Path,
+    files_to_delete: List[str],
+) -> List[str]:
+    """Return project-directory evidence only when files are to be deleted."""
+    if not files_to_delete:
+        return []
+    owned_dirs: Set[str] = {
+        _resolve_path(entry["path"]).rstrip("/")
+        for section_key in ("product", "repo_only")
+        for entry in manifest.get(section_key, {}).get("entries", [])
+        if entry.get("type") == "dir"
+    }
+    owned_dirs |= {
+        _resolve_path(dir_entry).rstrip("/")
+        for dir_entry in manifest.get("root_entries", {}).get(
+            "directories", []
+        )
+    }
+    return project_directory_evidence(
+        target_root,
+        result["canonical"],
+        owned_dirs,
+        result["cleanup_scope_dirs"],
+    )
+
+
+def _refuse_project_directory(evidence: List[str]) -> NoReturn:
+    """Print the refusal envelope to stderr and exit (FIX-585)."""
+    sys.stdout.flush()
+    print(
+        "[CLEANUP-ERR-004] Real cleanup refused: the target root is a "
+        "project directory, not an exclusive plugin install root.\n"
+        f"  Evidence: {'; '.join(evidence)}\n"
+        "  Nothing was deleted. The list printed on stdout is not a "
+        "deletion list for this directory: it mixes this plugin's\n"
+        "  leftovers with files that are not this plugin's. To clean for "
+        "real, run this tool on the plugin's own install root (a "
+        "directory that contains only this plugin).",
+        file=sys.stderr,
+    )
+    sys.exit(ERR_PROJECT_DIRECTORY_REFUSED)
 
 
 # ─── Main entry ───────────────────────────────────────────────
@@ -457,6 +626,9 @@ def run_cleanup(
     2. Classify into P0 / P1 / P2.
     3. Print (or JSON-emit) the report.
     4. If not dry-run, delete files in the requested categories.
+
+    For a nonempty deletion list in a project directory, a real text run prints
+    the refusal envelope and exits 4, and JSON mode only adds project_evidence to the report.
 
     Returns the report dict.
     """
@@ -499,7 +671,13 @@ def run_cleanup(
     # ── 4. Hard safety strip ──
     files_to_delete = _strip_protected(files_to_delete)
 
+    # ── 4b. Project-directory evidence (read-only) ──
+    project_evidence = _project_evidence_if_deleting(manifest, result, target_root, files_to_delete)
+
     # ── 5. Build report ──
+    directories_to_delete = compute_dirs_to_delete(
+        target_root, files_to_delete, result["cleanup_scope_dirs"]
+    )
     report = {
         "manifest_version": result["manifest_version"],
         "dry_run": dry_run,
@@ -513,8 +691,11 @@ def run_cleanup(
             "P2_caution": len(classified.get("P2", [])),
         },
         "files_to_delete": files_to_delete,
+        "directories_to_delete": directories_to_delete,
         "details": classified,
     }
+    if project_evidence:
+        report["project_evidence"] = project_evidence
 
     if json_output:
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -563,7 +744,24 @@ def run_cleanup(
             f"[DRY-RUN] Would delete {len(files_to_delete)} file(s). "
             f"No changes made."
         )
+        if directories_to_delete:
+            print(
+                f"[DRY-RUN] Would remove {len(directories_to_delete)} "
+                f"empty director(y/ies):"
+            )
+            for rel_dir in directories_to_delete:
+                print(f"  - {rel_dir}")
+        if project_evidence:
+            print(
+                "[NOTE] Target root looks like a project directory "
+                f"({'; '.join(project_evidence)}). A real run would be "
+                "refused here. The list above is not a deletion list for "
+                "this directory."
+            )
         return report
+
+    if project_evidence:
+        _refuse_project_directory(project_evidence)
 
     deleted = 0
     errors = 0
@@ -577,8 +775,8 @@ def run_cleanup(
             print(f"  ERROR deleting {rel_path}: {e}", file=sys.stderr)
             errors += 1
 
-    # Remove empty directories left behind
-    empty_dirs_removed = _cleanup_empty_dirs(target_root)
+    # Remove empty directories left behind (cleanup scope only)
+    empty_dirs_removed = _cleanup_empty_dirs(target_root, directories_to_delete)
 
     print("Cleanup complete:")
     print(f"  Deleted {deleted} file(s)")

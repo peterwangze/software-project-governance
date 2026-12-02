@@ -1291,10 +1291,26 @@ def _parse_new_limits(raw):
 
 
 def _emit(payload, *, refused=None) -> int:
+    """Print the JSON payload; exit 0 ok / 2 refusal or verdict (§2.1 T1).
+
+    A refusal keeps its boolean ``error``/``detail`` and gains the shared
+    envelope members; a non-error verdict (non-zero exit without ``error``:
+    accept-delivery's ``decision != exit``, check-completion's ``pass``,
+    judge's ``any_danger``) gains the members but NOT ``error: true``.
+    Envelope-construction failures print the payload unchanged."""
+    exit_code = 2 if (payload.get("error") or refused) else 0
+    try:
+        if payload.get("error") or (exit_code and "error" not in payload):
+            from cli_diagnostics import COMMAND_REMEDIES, variant_envelope
+            members = variant_envelope(
+                payload, remedy=COMMAND_REMEDIES["goal-bridge"])
+            for key, value in members.items():
+                if value is not None and payload.get(key) is None:
+                    payload[key] = value
+    except Exception:
+        pass
     print(json.dumps(payload, ensure_ascii=False, indent=2))
-    if payload.get("error") or refused:
-        return 2
-    return 0
+    return exit_code
 
 
 def _check_completion(goal_id, governance_dir):

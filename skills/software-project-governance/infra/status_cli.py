@@ -1,5 +1,6 @@
 """Render host status, gate and stage views and capability diagnostics."""
 
+import codecs
 import json
 from pathlib import Path
 import sys
@@ -14,12 +15,19 @@ def cmd_status(args, *, host_root):
     return cmd_governance_bootstrap(args)
 
 
+def _print_read_json(report):
+    encoding = getattr(sys.stdout, "encoding", None)
+    # Legacy pipes must also be readable by consumers that decode UTF-8.
+    unicode_output = not encoding or codecs.lookup(encoding).name == "utf-8"
+    print(json.dumps(report, ensure_ascii=not unicode_output, indent=2))
+
+
 def cmd_governance_context(args, *, host_root):
     """Recover the unit's actual objective, last decision and next action."""
     from governance_readers import loop_state
     root = Path(getattr(args, "fixture", None) or host_root)
     report = loop_state(root)
-    print(json.dumps(report, ensure_ascii=False, indent=2))
+    _print_read_json(report)
     if report["state"] == "invalid":
         sys.exit(2)
 
@@ -31,7 +39,7 @@ def cmd_gates(args, *, host_root):
     report = loop_state(host_root)
     units = [unit for unit in report["units"] if (not unit_id or unit.get("flow_unit_id") == unit_id)
              and (not gate or unit.get("gate_id") == gate.upper())]
-    print(json.dumps({"state": report["state"], "units": units, "message": report.get("message")}, ensure_ascii=False, indent=2))
+    _print_read_json({"state": report["state"], "units": units, "message": report.get("message")})
     if report["state"] == "invalid" or ((unit_id or gate) and not units):
         sys.exit(2)
 

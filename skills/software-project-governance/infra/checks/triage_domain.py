@@ -61,6 +61,7 @@ from datetime import date
 from pathlib import Path
 
 from change_triage import (
+    PRIORITIES,
     PRIOR_ART_NORMALIZATION_DATE,
     PRIOR_ART_REQUIRED_FAMILIES,
     is_prior_art_placeholder,
@@ -103,6 +104,17 @@ TRIAGE_PRODUCT_CODE_PATTERNS = (
 )
 
 _ISO_DATE_RE = re.compile(r"\b(\d{4}-\d{2}-\d{2})\b")
+
+
+def _date_from_evidence_cell(cell: str) -> date | None:
+    """Parse the first ISO calendar date in a selected evidence date cell."""
+    match = _ISO_DATE_RE.search(cell)
+    if not match:
+        return None
+    try:
+        return date.fromisoformat(match.group(1))
+    except ValueError:
+        return None
 
 
 def _verify_workflow_path(root: Path) -> Path:
@@ -185,9 +197,9 @@ def validate_triage_record(record: dict) -> list:
     for field in RECORD_REQUIRED_FIELDS:
         if field not in record:
             issues.append("record missing required field {0!r}".format(field))
-    if "priority" in record and record.get("priority") not in ("P0", "P1", "P2"):
-        issues.append("record priority {0!r} not in P0/P1/P2".format(
-            record.get("priority")))
+    if "priority" in record and record.get("priority") not in PRIORITIES:
+        issues.append("record priority {0!r} not in {1}".format(
+            record.get("priority"), "/".join(PRIORITIES)))
     analysis = record.get("analysis")
     if not isinstance(analysis, dict):
         issues.append("record analysis must be an object")
@@ -255,12 +267,9 @@ def _evidence_dates_by_task(evidence_text: str, task_id: str) -> list:
             continue
         if task_id not in cells[1]:
             continue
-        match = _ISO_DATE_RE.search(cells[7])
-        if match:
-            try:
-                dates.append(date.fromisoformat(match.group(1)))
-            except ValueError:
-                continue
+        observed = _date_from_evidence_cell(cells[7])
+        if observed is not None:
+            dates.append(observed)
     return sorted(dates)
 
 

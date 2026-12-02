@@ -103,6 +103,12 @@ import time
 from pathlib import Path
 from typing import Iterable, Optional, Sequence
 
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
 # FEAT-113 S2 (design §9.1/§10.2): the bounded walk's traversal moved to
 # `dsh_walk` — the same loop, behind injectable `fs`/`clock`/budget seams.
 # These three names are re-exported so every existing reader keeps working
@@ -111,7 +117,7 @@ from typing import Iterable, Optional, Sequence
 # module's `discover_compositions` resolves its default budget from ITS OWN
 # namespace, which is what makes patching it here still steer the walk. The
 # single source of all three definitions is `dsh_walk`.
-import dsh_walk
+import dsh_walk  # noqa: E402
 from dsh_walk import DEFAULT_SCAN_BUDGET, CompositionScanOverflow, ScanBudget  # noqa: E402,F401
 
 __all__ = [

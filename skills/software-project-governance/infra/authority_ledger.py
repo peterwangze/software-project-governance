@@ -277,6 +277,20 @@ def _event_hash(event: dict) -> str:
         _canonical_event(body).encode("utf-8")).hexdigest()
 
 
+def _review_payload_issue(event):
+    """Identify unreadable native review facts without changing migration events."""
+    if event.get("kind") != "review_recorded" or event.get("actor") != "review_record":
+        return None
+    value = event.get("payload")
+    if isinstance(value, dict):
+        return None
+    types = {list: "array", str: "string", int: "number", float: "number",
+             bool: "boolean", type(None): "null"}
+    return {"code": "review_payload_not_object", "seq": event.get("seq"),
+            "event_id": event.get("event_id"), "transaction_id": event.get("transaction_id"),
+            "payload_type": types.get(type(value), type(value).__name__) if "payload" in event else "missing"}
+
+
 def _read_events_raw(events_path: Path):
     """(events, integrity) — validate JSON, seq monotonicity and the hash
     chain line by line.  A torn/corrupt tail is REPORTED (fail-closed for
@@ -287,6 +301,7 @@ def _read_events_raw(events_path: Path):
     if not events_path.is_file():
         return events, integrity
     text = events_path.read_text(encoding="utf-8", errors="strict")
+    payload_issues = []
     expected_seq = 1
     prev_hash = GENESIS_HASH
     for lineno, line in enumerate(text.splitlines(), start=1):
@@ -317,11 +332,24 @@ def _read_events_raw(events_path: Path):
             integrity["problems"].append(
                 "line {0}: hash mismatch (content rewritten?)".format(lineno))
             break
+        # Continue checking the physical chain past a malformed review. The
+        # original event, its hash, and any physically valid suffix stay visible.
+        if issue := _review_payload_issue(event):
+            issue.update(path=str(events_path), line=lineno)
+            payload_issues.append(issue)
+            integrity["problems"].append(
+                "{path}: line {line}, seq {seq}, event {event_id}, transaction "
+                "{transaction_id}: review payload is {payload_type}, expected object".format(**issue))
         events.append(event)
         expected_seq += 1
         prev_hash = event["hash"]
         integrity["last_seq"] = event["seq"]
         integrity["last_event_hash"] = event["hash"]
+    if payload_issues:
+        integrity["hash_chain_ok"] = integrity["ok"]
+        integrity["ok"] = False
+        integrity["review_payload_issues"] = payload_issues
+        integrity["folded_through_seq"] = payload_issues[0]["seq"] - 1
     return events, integrity
 
 
@@ -387,8 +415,14 @@ def fold_state(events):
                   "other": 0},
         "risks": {"recorded": 0, "open": 0, "closed": 0, "unknown": 0},
     }
+    incomplete_review = None
+    last_folded = 0
     for event in events:
         kind = event.get("kind")
+        if kind == "review_recorded" and (issue := _review_payload_issue(event)):
+            incomplete_review = dict(issue, folded_through_seq=last_folded)
+            break
+        last_folded = event.get("seq")
         payload = event.get("payload") or {}
         if kind == "task_registered":
             tid = payload["task_id"]
@@ -503,6 +537,7 @@ def fold_state(events):
         "goal_budgets": goal_budgets,
         "conflict_keys": conflict_keys,
         "counts": counts,
+        **({"incomplete_review": incomplete_review} if incomplete_review else {}),
     }
 
 
@@ -931,6 +966,8 @@ class LedgerWriter:
 def build_snapshot(state, events, integrity):
     """The rebuildable snapshot cache (a projection of the log, never a
     second source of truth)."""
+    if "incomplete_review" in state or integrity.get("review_payload_issues"):
+        raise LedgerIntegrityError("cannot snapshot an incomplete review ledger projection")
     return {
         "schema": LEDGER_SCHEMA,
         "writer": WRITER_ID,
@@ -1480,7 +1517,8 @@ def status(governance_dir, *, plan_tracker=None):
             snapshot_face.update({
                 "event_count": snapshot.get("event_count"),
                 "last_seq": snapshot.get("last_seq"),
-                "stale": snapshot.get("last_seq") != integrity["last_seq"],
+                "stale": ("incomplete_review" in state
+                          or snapshot.get("last_seq") != integrity["last_seq"]),
             })
         except (ValueError, OSError) as exc:
             snapshot_face["error"] = "{0}: {1}".format(
@@ -1494,7 +1532,10 @@ def status(governance_dir, *, plan_tracker=None):
         "integrity": {"ok": integrity["ok"],
                       "problems": integrity["problems"][:5],
                       "lines": integrity["lines"],
-                      "last_seq": integrity["last_seq"]},
+                      "last_seq": integrity["last_seq"],
+                      **{key: integrity[key] for key in
+                         ("hash_chain_ok", "review_payload_issues", "folded_through_seq")
+                         if key in integrity}},
         "counts": _fold_counts_facets(state),
         "open_recheck_obligations": len(
             state["open_recheck_obligations"]),

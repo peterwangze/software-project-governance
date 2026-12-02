@@ -32,13 +32,13 @@ Claude 选 `CLAUDE.md`，Codex 和读取 AGENTS 指引的宿主选 `AGENTS.md`�
 ```markdown
 ## Governance Bootstrap（由 software-project-governance 插件注入）
 
-> @bootstrap-version: 0.102.0
+> @bootstrap-version: 0.102.1
 
 ### 每次会话第一动作
 
 复用同次启动、同一项目的结果。首次运行时把 `<plugin_home>` 换成本次宿主技能清单中主技能 `software-project-governance` 的 `SKILL.md` 所在绝对目录；仅给插件包根时取其 `skills/software-project-governance` 子目录。确认技能名和脚本存在，从用户项目根运行 `python "<plugin_home>/infra/verify_workflow.py" governance-bootstrap --format json`。须成功退出、JSON 有效且 `resolve.resolved_root_ok == true`，否则 MUST STOP 并显示诊断。 仅当旧 CLI 明报未知子命令才用 `resolve_entry.py --json` 定位安装根。根或运行记录无效时停止并显示诊断。 从 `loops` 找到本次目标、单元及父单元、层级、轮次、最新裁决和证据。无单元时从用户的第一项交付登记工作；数据损坏或目标有歧义时保留原件并报告。
 
-always-on 显示本次目标、工作单元、循环层、轮次及尚需的验收或裁决；on-demand 按用户请求展开；silent-track 仅在阻塞、权限边界或风险到期时打断。 从 `project` 读取权限模式。已授权的日常执行沿同一单元继续。关键方向、范围、架构、风险接受及发布决策使用 AskUserQuestion。`health.state="deferred"` 显示「待检查」；会话摘要用 `check-governance --summary-only --scope quick`，实质推进前按主技能执行 full 深检。
+always-on 显示本次目标、工作单元、循环层、轮次及尚需的验收或裁决；on-demand 按用户请求展开；silent-track 仅在阻塞、权限边界或风险到期时打断。 从 `project` 读取权限模式。已授权的日常执行沿同一单元继续。要什么、哪些结果不可反悔、愿不愿担风险、给不给授权四类事项使用 AskUserQuestion，每问带推荐与得失（要您提供事实的开放题除外），提问单先过 question-batch check。既有事务全部收尾或被阻断时按行为协议 M5.8 做下一步导航。`health.state="deferred"` 显示「待检查」；会话摘要用 `check-governance --summary-only --scope quick`，实质推进前按主技能执行 full 深检。
 
 ### 干活前检查
 
@@ -46,7 +46,7 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 
 ### 收工前检查
 
-记录工件和独立验收，本轮结论仅对该单元有效。用新进程恢复单元，核对继续、再试或阻塞的原因。完整规则见 `skills/software-project-governance/SKILL.md`。
+记录工件和独立验收，本轮结论仅对该单元有效。用新进程恢复单元，核对继续、再试或阻塞的原因。收工前按 M5.8 留最后一条导航快照。完整规则见 `skills/software-project-governance/SKILL.md`。
 
 关键行为契约第 5/6 条（完整规则 SKILL.md「关键行为契约」段）：5. **推荐必标需求源**：推荐与排序呈现逐项标注需求源（用户点名、活性缺陷、机器信号三选一标注），不标即违规；同优先级内 user-named 未闭合时 machine-signal 不得排前（DEC-286(7)）。6. **发现即闭环**：问题在触发点当场闭环（FAIL 即修/发现即改/风险即决/发布即结账）；「登记待以后」=违规；付不起闭环成本的动作不开始（DEC-286）。
 关键行为契约第 7~9 条（FEAT-090，完整规则 M7.8）：7. 并行优先派发——独立任务单步批量 spawn，等待期间禁 Start-Sleep/轮询。8. 健康检查事件化——全量深检仅会话首检/推进类动作前/异常三类触发。9. 热路径单源——热数据唯一读取路径 governance-bootstrap，直读热面文件=违规。
@@ -57,7 +57,7 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 ```markdown
 ## Governance Bootstrap（强制 — 每次会话第一动作）
 
-> @bootstrap-version: 0.102.0
+> @bootstrap-version: 0.102.1
 
 **SELF-CHECK**：先核实根、工作单元、目标、父子关系、轮次和证据。缺少事实则标为待验证。需要用户取舍时使用 AskUserQuestion。
 
@@ -83,7 +83,7 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 
 ### Step 4: 优先级确认
 
-从用户目标、当前阻塞、依赖和候选的需求来源选择下一项工作。
+从用户目标、当前阻塞、依赖和候选的需求来源选择下一项工作。本 session 的既有事务全部收尾或被阻断时，发下一步导航简报；default-confirm 下用 AskUserQuestion 确认下一步，maximum-autonomy 下有真选择才问（行为协议 M5.8）。
 
 关键行为契约第 5/6 条（完整规则 SKILL.md「关键行为契约」段）：5. **推荐必标需求源**：推荐与排序呈现逐项标注需求源（用户点名、活性缺陷、机器信号三选一标注），不标即违规；同优先级内 user-named 未闭合时 machine-signal 不得排前（DEC-286(7)）。6. **发现即闭环**：问题在触发点当场闭环（FAIL 即修/发现即改/风险即决/发布即结账）；「登记待以后」=违规；付不起闭环成本的动作不开始（DEC-286）。
 关键行为契约第 7~9 条（FEAT-090，完整规则 M7.8）：7. 并行优先派发——独立任务单步批量 spawn，等待期间禁 Start-Sleep/轮询。8. 健康检查事件化——全量深检仅会话首检/推进类动作前/异常三类触发。9. 热路径单源——热数据唯一读取路径 governance-bootstrap，直读热面文件=违规。
@@ -95,11 +95,11 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 
 ## 提问规则（强制）
 
-已授权的可逆执行沿当前单元推进。范围、架构、发布、风险接受或外部权限发生变化时使用 AskUserQuestion。
+已授权的可逆执行沿当前单元推进。要什么、哪些结果不可反悔、愿不愿担风险、给不给授权四类事项使用 AskUserQuestion，每问带推荐与得失（要您提供事实的开放题除外），提问单先过 question-batch check。
 
 ## 收工前检查（session 结束前）
 
-写入实物与独立回执，记录待决问题；从新进程复读该单元并核对快照。按权限模式与用户授权提交结果。
+写入实物与独立回执，记录待决问题；从新进程复读该单元并核对快照。按权限模式与用户授权提交结果。写快照前按 M5.8 留最后一条导航快照。
 
 ## 详细规则
 
@@ -126,7 +126,7 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 ```markdown
 ## Governance Bootstrap（强制 — 每次会话第一动作 · 次要平台入口薄指针）
 
-> @bootstrap-version: 0.102.0
+> @bootstrap-version: 0.102.1
 
 主入口 `{PRIMARY_ENTRY}` 承接完整规则，或加载 `skills/software-project-governance/SKILL.md`。
 
@@ -136,7 +136,7 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 
 ### SELF-CHECK
 
-核对本轮对象、证据和可执行动作。待用户的关键决策使用 AskUserQuestion。`GOVERNANCE_LEGACY_BEHAVIOR=1` 仅调整性能。always-on 显示本次目标、工作单元、循环层、轮次及尚需的验收或裁决；on-demand 按用户请求展开；silent-track 仅在阻塞、权限边界或风险到期时打断。
+核对本轮对象、证据和可执行动作。待用户的关键决策使用 AskUserQuestion。只问要什么、哪些结果不可反悔、愿不愿担风险、给不给授权四类，每问带推荐与得失（要您提供事实的开放题除外），提问单先过 question-batch check。既有事务全部收尾或被阻断时按行为协议 M5.8 做下一步导航。`GOVERNANCE_LEGACY_BEHAVIOR=1` 仅调整性能。always-on 显示本次目标、工作单元、循环层、轮次及尚需的验收或裁决；on-demand 按用户请求展开；silent-track 仅在阻塞、权限边界或风险到期时打断。
 
 ### 治理状态快速入口
 

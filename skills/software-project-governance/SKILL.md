@@ -1,7 +1,7 @@
 ---
 name: software-project-governance
 metadata:
-  version: "0.102.0"
+  version: "0.102.1"
 description: 软件项目治理工作流——加载后主 agent 即 Coordinator。用户入口：/governance（一条命令覆盖全部场景）
 ---
 
@@ -99,7 +99,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 ### B1 Step 1 规程明细（读 plan-tracker + 跨会话恢复）
 
-**1. 读取运行状态。** `<plugin_home>` 取本次宿主技能清单中本技能 `SKILL.md` 的父目录或本技能的 resourceBase。仅给插件包根时取其 `skills/software-project-governance` 子目录。核实技能名和脚本存在，将绝对路径代入并保持用户项目根为工作目录，运行 `python "<plugin_home>/infra/verify_workflow.py" governance-bootstrap --format json`。同次启动复用已验证的结果。退出失败、JSON 无效、`resolve.resolved_root_ok` 不为 true 时停止并展示诊断。按 `loops` 恢复目标、单元、层级、当前轮次、最新判定与待办。数据缺失时按[多层循环](core/lifecycle.md)登记第一项实际工作，内容损坏时保留原件。`loop status --unit <id> --json` 可独立复读同一状态。
+**1. 读取运行状态。** `<plugin_home>` 取本次宿主技能清单中本技能 `SKILL.md` 的父目录。仅给插件包根时取其 `skills/software-project-governance` 子目录。核实技能名和脚本存在，将绝对路径代入并保持用户项目根为工作目录，运行 `python "<plugin_home>/infra/verify_workflow.py" governance-bootstrap --format json`。同次启动复用已验证的结果。退出失败、JSON 无效、`resolve.resolved_root_ok` 不为 true 时停止并展示诊断。按 `loops` 恢复目标、单元、层级、当前轮次、最新判定与待办。数据缺失时按[多层循环](core/lifecycle.md)登记第一项实际工作，内容损坏时保留原件。`loop status --unit <id> --json` 可独立复读同一状态。
 
 从 `root_contract` 核对用户原话、来源及原验收，子项的 `acceptance` 只描述本地操作。旧单元读取既有 `intent` 和来源。成品任务用 `--criteria` 登记用户能复验的结果，待契约就绪后用 `loop bind-product` 绑定。已有可复现失败时先从用户入口重现，直接验证能解决问题的最小修改；同一制品的既有证据在输入、判据和证据仍有效时可复用。只有新观察会改变取舍时，才用 `loop learn --kind decision` 登记候选、受影响判据与复验方法，一般观察可用 `--kind note`。交付时汇报成品通过和未通过的操作、证据及代价。把有依据的后续方向与成功条件记为 `opportunity`，选定后在授权范围内开后继单元。工作流自身的改动也用真实失败任务和正常对照重放。[参数及实测示例](core/lifecycle.md)
 
@@ -132,7 +132,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 ### B3 提问规则三清单（entry 模板「提问规则」承接）
 
-范围、架构、发布、风险接受、外部依赖、Profile/模式变更或接受未解决风险，无论权限模式都用 AskUserQuestion 确认。已确认范围内的实现、测试和记录自动推进。附件或长文本按 M5.1c 提供聊天框回退选项。
+范围、用户可见行为、发布、风险接受、「带成本、许可证或长期运维负担的外部依赖」与「数据格式或对外接口的不兼容变更」、Profile/模式变更或接受未解决风险，无论权限模式都用 AskUserQuestion 确认。已确认范围内的实现、测试和记录自动推进。附件或长文本按 M5.1c 提供聊天框回退选项。
 
 破坏性 Git 或文件操作、外部副作用及不可逆操作按 `permission_mode` 处理。default-confirm 先取得确认。maximum-autonomy 在已授权范围内自动执行，仍受上述关键决策和升级确认门约束。具体适用条件见[交互边界](references/interaction-boundary.md)和[行为协议](references/behavior-protocol.md) M5。
 
@@ -140,7 +140,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 **干活前检查（每次收到任务时）**：这个任务在计划跟踪表里吗？不在就先入账。做完后需要补什么证据？先想清楚。这个任务会不会影响依赖方？影响就先记风险。**用户视角三问**：①用户怎么获得变更（update/init/手动？）②用户怎么知道变更存在？③用户体验真的变了吗？
 
-**收工前检查（session 结束前）**：1. 输出本轮完成事项摘要。2. 补证据到 `.governance/evidence-log.md`。3. 更新 plan-tracker 任务状态（已完成/进行中）。4. **生成跨会话快照**：写入 `.governance/session-snapshot.md`。5. **auto git commit + push**（maximum-autonomy 模式）或 **auto git commit**（default-confirm 模式——push 需确认）。commit message 必须引用 task ID。6. 用 AskUserQuestion 确认下一步优先级。
+**收工前检查（session 结束前）**：1. 输出本轮完成事项摘要。2. 补证据到 `.governance/evidence-log.md`。3. 更新 plan-tracker 任务状态（已完成/进行中）。4. **最后一次导航**：按 M5.8 写下本 session 的导航快照（处置为收工，吸收本 session 全部的收口快照）；确认用静止点导航已经问过的那一次，不另起提问（M4.2 Step 0）。5. **生成跨会话快照**：写入 `.governance/session-snapshot.md`，「下次会话优先级」节引用第 4 项的导航快照。6. **auto git commit + push**（maximum-autonomy 模式）或 **auto git commit**（default-confirm 模式——push 需确认）；按 M7.4 第 4 步暂行提交、用户尚未答复的成品不推送。commit message 必须引用 task ID。
 
 ### B5 故障排除四步（Agent 行为异常时）
 
@@ -157,7 +157,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 以下十一条均为强制契约。触发时须先读[对应 C1–C11 完整细则](references/behavior-contract-details.md)，细则不可读即停止。
 
 1. **复审必达**：NEEDS_CHANGE 且 round<3 → 立即同一 Reviewer 复审，不跳过、不询问；round≥3/BLOCKED → escalation AskUserQuestion。仅 APPROVED 或 APPROVED_WITH_NOTES 且 unresolved_blockers=0 通过。R2+ 默认 delta，结构变更可全量（C1）。
-2. **完成必推荐的适用条件**：子项收口回已授权父目标，目标完成即交付。另启未授权目标时，用 `task-priority-analysis` 核实依赖并留快照（fail-closed），三要素推荐卡说明服务目标、解决问题、方案要点及依赖理由，经 AskUserQuestion 取得授权（C2）。
+2. **完成必推荐与下一步导航**：每次任务收口写机器快照（`task-priority-analysis --evidence-task`，fail-closed）。本会话受理过事务且均收尾或受阻时按 M5.8 导航：推进、演进候选，建议续做或收工换会话，default-confirm 下用 AskUserQuestion 确认下一步，maximum-autonomy 下有真选择才问。三要素推荐卡列服务目标、解决问题、方案要点及依赖理由（C2）。
 3. **选项必带依据**：下一步选项 MUST 追溯依赖分析的排序及逐项状态理由，禁止机械枚举（C3）。
 4. **真实环境必防护**：涉及 HOME/DSH_HOME/仓库外测试验收安装，执行前三选一留痕：隔离/完整备份+操作后校验/用户逐项授权；皆缺禁止。每条命令 MUST 逐条上报，Coordinator 收到当下机写证据（仅预授权 incidents log 追加例外）。验收用「隔离环境安装冒烟（环境变量重定向至临时目录）通过」，禁止无限定真实安装措辞（C4）。
 5. **推荐必标需求源**：推荐与排序呈现逐项标注需求源（用户点名、活性缺陷、机器信号三选一标注），不标即违规；同优先级内 user-named 未闭合时 machine-signal 不得排前（DEC-286(7)）。

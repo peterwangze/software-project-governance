@@ -53,6 +53,12 @@ import sys
 from datetime import date
 from pathlib import Path
 
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
 
 # ── Dual-root model (FIX-242 / DEC-080 / RISK-038; mirrors verify_workflow.py FIX-187) ──
 # The plugin installs under a per-version cache dir (e.g.
@@ -135,12 +141,12 @@ FALLBACK_ARCHIVE_DAYS = 90
 # verdicts/parsing/indexing; no sibling imports archive (that would mint a
 # second, un-rebound instance under the isolated spec_from_file_location
 # load — verify_workflow._load_archive_module).
-import archive_cli as _archive_cli
-import archive_entity_migration as _entity
-import archive_migration_engine as _engine
-import archive_verdicts as _verdicts
+import archive_cli as _archive_cli  # noqa: E402
+import archive_entity_migration as _entity  # noqa: E402
+import archive_migration_engine as _engine  # noqa: E402
+import archive_verdicts as _verdicts  # noqa: E402
 
-from archive_verdicts import (
+from archive_verdicts import (  # noqa: E402
     _EVIDENCE_KEEP_MARKERS,
     _EVIDENCE_REF_ENTITY_TYPES,
     _EXPLAIN_UNKNOWN_REASONS,
@@ -152,7 +158,7 @@ from archive_verdicts import (
     _format_explain_report,
     _sha256_text,
 )
-from archive_migration_engine import (
+from archive_migration_engine import (  # noqa: E402
     BIG_TABLE_MIGRATION_BATCH_SIZE,
     BigTableMigrationError,
     DecisionStoreAuthorityConflict,
@@ -178,7 +184,7 @@ from archive_migration_engine import (
     format_family_scan_summary,
     format_family_scan_tsv,
 )
-from archive_cli import _build_archive_arg_parser
+from archive_cli import _build_archive_arg_parser  # noqa: E402
 
 
 
@@ -188,7 +194,7 @@ from archive_cli import _build_archive_arg_parser
 # with no ROOT/PLUGIN_ROOT dependency and no function-level patch use,
 # so moving them cannot change behavior under the FIX-187/FIX-242
 # dual-root patch semantics. See archive_parsing.py's module docstring.
-from archive_parsing import (
+from archive_parsing import (  # noqa: E402
     _DECISION_ID_TOKEN_RE,
     _DECISION_RELATED_COLUMN_HEADER,
     _DECISION_SCHEMA_COLUMNS,
@@ -238,7 +244,7 @@ from archive_parsing import (
     compose_task_archive_lines,
     rewrite_hot_tracker_lines,
 )
-from archive_indexing import (
+from archive_indexing import (  # noqa: E402
     _UNSTRUCTURED_ARCHIVE_PREFIXES,
     _archive_file_damage,
     _damage_description,

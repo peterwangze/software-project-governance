@@ -68,21 +68,28 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import subprocess
 import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
 
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
+
 # Reused primitives (single lock/atomic-write source discipline).
-from contracts import ERROR_CODE_DISPOSITIONS
-from governance_store import (
+from contracts import ERROR_CODE_DISPOSITIONS  # noqa: E402
+from governance_store import (  # noqa: E402
     StoreError,
     _TargetLock,
     _atomic_write_bytes,
     _line_ending_of,
 )
-import decision_repository as drepo
+import decision_repository as drepo  # noqa: E402
 
 __all__ = [
     "COMMANDS",
@@ -975,12 +982,34 @@ def proof_pack(*, governance_dir, migration_id, crash_test_report=None):
 #    grown by this ticket — FEAT-046 precedent) ────────────────────────────
 
 
+#: S1a A.3: the one remedy for every refusal of this command family.
+_REFUSAL_REMEDY = ("按 `cause` 处理后重试；授权状态与迁移新鲜度用本命令的 "
+                   "`status` 子命令查看")
+
+
 def _emit(payload) -> int:
     import json as _json
-    print(_json.dumps(payload, ensure_ascii=False, indent=2))
+    # The exit ladder reads the ORIGINAL payload (the envelope may add a
+    # disposition for a code that arrived without one).
     if payload.get("error"):
-        return 3 if payload.get("disposition") == "retryable" else 2
-    return 0
+        exit_code = 3 if payload.get("disposition") == "retryable" else 2
+    else:
+        exit_code = 0
+    try:
+        if payload.get("error"):
+            from cli_diagnostics import envelope_fields
+            detail = payload.get("detail")
+            members = envelope_fields(
+                payload.get("code") or "command_refused",
+                detail if detail is not None else payload.get("error"),
+                remedy=_REFUSAL_REMEDY)
+            for key, value in members.items():
+                if value is not None and payload.get(key) is None:
+                    payload[key] = value
+    except Exception:  # noqa: BLE001 — a refusal must never become a traceback
+        pass
+    print(_json.dumps(payload, ensure_ascii=False, indent=2))
+    return exit_code
 
 
 def _run(fn, kwargs):

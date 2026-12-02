@@ -9,7 +9,10 @@ This module makes the dependency graph **executable** and enforces a per-tier
 ADR's "stacked loops / parallel review loops" discipline (bounded concurrency,
 no unbounded fan-out).
 
-**Scope (FEAT-007):**
+As of 0.102.1, first work claims a slot. Only active units in the tier with a
+committed positive integer CAS version occupy a slot.
+
+**Historical scope (FEAT-007, 0.68.0):**
 
   - :func:`check_admission` — the §5.3 admission check. For each dep in the
     unit's ``dependencies`` whose ``gate_state.status != "passed"``, the unit
@@ -22,12 +25,10 @@ no unbounded fan-out).
 
 **Constraints honored:**
 
-  - PURE READS (admission checks do NOT mutate the runtime file). The
-    ``dependency_block`` / ``wip_deny`` / ``wip_admit`` events are APPENDED to
-    the event log (an audit trail), not used to mutate runtime status. The
-    caller decides whether to actually activate a denied unit (admission
-    denial leaves the unit ``dormant``/``blocked`` — it is queued, not
-    failed; §5.4: "WIP denial is not a fuse trip").
+  - Admission checks leave runtime state unchanged. They can record an audit
+    event when a log is supplied. A native first-work quota denial preserves
+    an active unit at plan/CAS 0. Registration with unmet dependencies keeps
+    the unit dormant. A WIP denial does not trip the fuse.
   - The event-log append is best-effort: when ``log_path`` is None or the
     caller does not want events written, the checks still return correct
     results (the events are returned in the result for the caller to append).
@@ -47,12 +48,21 @@ The default WIP budgets (§5.4 table) are the module-level
 """
 
 import json
+import os
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Optional
+
+# ``python -I`` does not put the script directory on sys.path; re-add it before
+# the first local import so direct invocation starts (FIX-556).
+_INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
+if _INFRA_DIR not in sys.path:
+    sys.path.insert(0, _INFRA_DIR)
 
 # loop_event_log is a peer module. The admission check records
 # dependency_block / wip_admit / wip_deny events there.
-import loop_event_log
+import loop_event_log  # noqa: E402
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -69,12 +79,6 @@ WIP_BUDGET_DEFAULTS = {
     "outer": 1,
 }
 
-# The runtime statuses that count as "active" for WIP (a unit holding a slot
-# in its tier's WIP budget). A dormant unit is not yet admitted; a
-# withdrawn/escalated unit has released its slot.
-_WIP_ACTIVE_STATUSES = frozenset({"active"})
-
-
 # ═══════════════════════════════════════════════════════════════════════════
 # Result dataclasses
 # ═══════════════════════════════════════════════════════════════════════════
@@ -89,7 +93,7 @@ class WIPResult:
             join).
         reason: short diagnostic.
         tier: the tier this check was for.
-        active_count: the number of currently-active units in this tier.
+        active_count: the measured number of occupants, or None when unmeasured.
         budget: the tier's WIP budget.
         event: the ``wip_admit`` / ``wip_deny`` event dict that would be
             appended to the log (None when no event is produced).
@@ -97,9 +101,11 @@ class WIPResult:
     admitted: bool
     reason: str = ""
     tier: object = None
-    active_count: int = 0
+    active_count: Optional[int] = None
     budget: int = 0
     event: dict = None
+    occupants: list = field(default_factory=list)
+    budget_source: str = "default"
 
 
 @dataclass
@@ -114,7 +120,7 @@ class AdmissionResult:
             not passed (empty when the unit was not dependency-blocked).
         wip_tier: the tier used for the WIP check (the unit's
             ``active_loop_tier``, or the ``tier`` arg if the unit has none).
-        wip_active_count: active units in the tier at check time.
+        wip_active_count: measured active units, or None if no measurement was made.
         wip_budget: the tier's WIP budget.
         events: the list of event dicts (dependency_block / wip_deny /
             wip_admit) produced by this check, for the caller to append.
@@ -123,7 +129,7 @@ class AdmissionResult:
     reason: str = ""
     blocking_dependencies: list = field(default_factory=list)
     wip_tier: object = None
-    wip_active_count: int = 0
+    wip_active_count: Optional[int] = None
     wip_budget: int = 0
     events: list = field(default_factory=list)
 
@@ -133,17 +139,21 @@ class AdmissionResult:
 # ═══════════════════════════════════════════════════════════════════════════
 
 
+_UNREADABLE = object()
+_MISSING_PARENT = object()
+
+
 def _load_runtime(runtime_path):
-    """Load the runtime payload (None if missing/corrupt). Never raises."""
+    """Keep a failed read distinct from a successfully parsed JSON null."""
     if runtime_path is None:
-        return None
-    path = Path(runtime_path) if not isinstance(runtime_path, Path) else runtime_path
-    if not path.is_file():
-        return None
+        return _UNREADABLE
     try:
+        path = Path(runtime_path)
+        if not path.is_file():
+            return _UNREADABLE
         return json.loads(path.read_text(encoding="utf-8"))
     except (json.JSONDecodeError, OSError, UnicodeDecodeError):
-        return None
+        return _UNREADABLE
 
 
 def _find_unit(payload, unit_id):
@@ -186,8 +196,7 @@ def check_wip_budget(tier, *, runtime_file, budgets=None, actor="admission",
                      unit_id=None, log_path=None, count_self=False, enclosing_unit=None):
     """Check whether a new active unit may join ``tier`` (§5.4).
 
-    Counts the currently-active units in ``tier`` (``runtime_status ==
-    "active"`` AND ``loop_state.active_loop_tier == tier``). When the count is
+    Counts the active units in ``tier`` that have committed a positive CAS. When the count is
     at or above the tier's budget, admission is DENIED (the unit would exceed
     the WIP cap); a ``wip_deny`` event is recorded (or returned in
     :attr:`WIPResult.event`). When the count is below budget, admission is
@@ -210,84 +219,130 @@ def check_wip_budget(tier, *, runtime_file, budgets=None, actor="admission",
             against the budget). Default False (a NEW unit is being admitted).
 
     Returns:
-        WIPResult. Never raises — a missing/corrupt runtime yields
-        ``admitted=True`` with an explanatory reason (fail-OPEN: admission is
-        not a safety mechanism, and a missing runtime means there are zero
-        active units so the budget is trivially satisfied). The budget for an
-        unknown tier defaults to :data:`WIP_BUDGET_DEFAULTS`[tier] if present,
-        else 0 (deny) — unknown tiers get no implicit budget.
+        WIPResult. A read or JSON decoding failure is advisory for a known
+        tier. A decoded snapshot with invalid occupancy facts is refused.
+        Both have an unknown count and no audit event. Unknown tiers have
+        budget zero and are always denied.
     """
-    budgets = budgets if isinstance(budgets, dict) else WIP_BUDGET_DEFAULTS
-    budget = budgets.get(tier, 0) if isinstance(tier, str) else 0
-    runtime_path = Path(runtime_file) if not isinstance(runtime_file, Path) else runtime_file
+    runtime_path = Path(runtime_file) if runtime_file is not None else None
+    project_budget = None
+    if not isinstance(budgets, dict) and runtime_path is not None:
+        from loop_wip_budget import budget_for_runtime
+        project_budget = budget_for_runtime(runtime_path)
+    budget, source = _budget_limit(budgets, tier, project_budget)
     payload = _load_runtime(runtime_path)
 
-    from checks.flow_unit_runtime_v2 import native_origin_issue
-    if runtime_path.exists() and (origin := native_origin_issue(payload, runtime_path.name)):
-        return WIPResult(admitted=False, reason=origin, tier=tier, active_count=0, budget=budget)
-    if not isinstance(payload, dict):
-        # No runtime → no active units → budget trivially satisfied (fail-open).
+    if payload is _UNREADABLE:
         return WIPResult(
-            admitted=True,
-            reason="runtime file missing/corrupt; WIP budget trivially satisfied",
-            tier=tier, active_count=0, budget=budget,
-            event=None,
+            admitted=isinstance(tier, str) and tier in WIP_BUDGET_DEFAULTS,
+            reason="runtime file missing/corrupt; WIP occupancy unknown",
+            tier=tier, budget=budget, budget_source=source,
         )
+    result = evaluate_wip_budget(payload, tier, budgets=budgets, actor=actor,
+                                 unit_id=unit_id, enclosing_unit=enclosing_unit, count_self=count_self,
+                                 display=str(runtime_path), project_budget=project_budget)
+    if log_path is not None and result.event is not None:
+        loop_event_log.append_event(result.event, log_path=log_path)
+    return result
 
-    flow_units = payload.get("flow_units")
-    active_count = 0
+
+def occupied_tier(unit):
+    """Return the tier whose slot this unit currently holds."""
+    status = unit.get("runtime_status")
+    if status in ("dormant", "blocked", "withdrawn", "completed"):
+        return None
+    identity = unit["flow_unit_id"]
+    if status != "active":
+        raise ValueError(f"{identity}: invalid runtime_status")
+    state = _loop_state_of(unit)
+    version = state.get("cas_version")
+    if type(version) is not int or version < 0:
+        raise ValueError(f"{identity}: loop_state.cas_version must be a non-negative integer")
+    tier = state.get("active_loop_tier")
+    if not isinstance(tier, str) or tier not in WIP_BUDGET_DEFAULTS:
+        raise ValueError(f"{identity}: invalid loop_state.active_loop_tier")
+    return tier if version > 0 else None
+
+
+def _wip_ancestors(parents, unit_id, enclosing_unit):
+    """Follow only the chain to be excluded; an explicit null ends a stored chain."""
+    parent = enclosing_unit if enclosing_unit is not None else parents.get(unit_id)
+    path = [str(unit_id)] if unit_id is not None else []
     ancestors = set()
-    if payload.get("origin") == "native-loop":
-        enclosing = enclosing_unit or (_find_unit(payload, unit_id) or {}).get("parent_unit_id")
-        while enclosing and enclosing not in ancestors:
-            ancestors.add(enclosing)
-            enclosing = (_find_unit(payload, enclosing) or {}).get("parent_unit_id")
-    if isinstance(flow_units, list):
-        for unit in flow_units:
-            if not isinstance(unit, dict):
-                continue
-            if unit.get("runtime_status") not in _WIP_ACTIVE_STATUSES:
-                continue
-            if unit.get("flow_unit_id") in ancestors or _tier_of(unit) != tier:
-                continue
-            if count_self and unit_id is not None and unit.get("flow_unit_id") == unit_id:
-                continue  # exclude the unit being re-evaluated
-            active_count += 1
+    while parent is not None:
+        if not isinstance(parent, str) or not parent:
+            problem = "missing" if parent is _MISSING_PARENT else "invalid"
+            raise ValueError(f"{problem} parent_unit_id at {' -> '.join(path) or '(candidate)'}")
+        path.append(parent)
+        if parent == unit_id or parent in ancestors:
+            raise ValueError(f"parent cycle: {' -> '.join(path)}")
+        if parent not in parents:
+            raise ValueError(f"unknown parent: {' -> '.join(path)}")
+        ancestors.add(parent)
+        parent = parents[parent]
+    return ancestors
 
-    under_budget = active_count < budget
-    if under_budget:
-        ev = loop_event_log.build_event(
-            unit_id if unit_id else "(unspecified)", "wip_admit",
-            cas_version=None, from_version=None, actor=actor,
-            from_phase=None, to_phase=None, gate_id=None, tier=tier,
-            payload={"tier": tier, "active_count_after": active_count + 1,
-                     "budget": budget},
-            reason="WIP under budget",
-        )
-        if log_path is not None:
-            loop_event_log.append_event(ev, log_path=log_path)
-        return WIPResult(
-            admitted=True,
-            reason="tier {0!r} active={1} < budget={2}; admit".format(
-                tier, active_count, budget),
-            tier=tier, active_count=active_count, budget=budget, event=ev,
-        )
-    # Over/at budget → deny.
-    ev = loop_event_log.build_event(
-        unit_id if unit_id else "(unspecified)", "wip_deny",
-        cas_version=None, from_version=None, actor=actor,
-        from_phase=None, to_phase=None, gate_id=None, tier=tier,
-        payload={"tier": tier, "budget": budget, "active_count": active_count},
-        reason="WIP over budget",
-    )
-    if log_path is not None:
-        loop_event_log.append_event(ev, log_path=log_path)
-    return WIPResult(
-        admitted=False,
-        reason="tier {0!r} active={1} >= budget={2}; deny".format(
-            tier, active_count, budget),
-        tier=tier, active_count=active_count, budget=budget, event=ev,
-    )
+
+def wip_occupants(payload, tier, *, unit_id=None, count_self=False, enclosing_unit=None):
+    """Sorted holders in a native snapshot. Invalid occupancy facts raise ValueError."""
+    from checks.flow_unit_runtime_v2 import native_origin_issue
+    if origin := native_origin_issue(payload, "occupancy source"):
+        raise ValueError(origin)
+    units = payload.get("flow_units")
+    if not isinstance(units, list):
+        raise ValueError("flow_units must be a list")
+    parents = {}
+    occupants = set()
+    for index, unit in enumerate(units):
+        identity = unit.get("flow_unit_id") if isinstance(unit, dict) else None
+        if not isinstance(identity, str) or not identity or identity in parents:
+            raise ValueError(f"flow_units[{index}]: missing or duplicate flow_unit_id")
+        parents[identity] = unit.get("parent_unit_id", _MISSING_PARENT)
+        holder = occupied_tier(unit)
+        if holder is not None and holder == tier:
+            occupants.add(identity)
+    ancestors = _wip_ancestors(parents, unit_id, enclosing_unit)
+    if count_self:
+        ancestors.add(unit_id)
+    return sorted(occupants - ancestors)
+
+
+def _budget_limit(budgets, tier, project_budget):
+    known = isinstance(tier, str) and tier in WIP_BUDGET_DEFAULTS
+    if isinstance(budgets, dict):
+        return (budgets.get(tier, 0) if known else 0), "explicit"
+    if not known:
+        return 0, "default"
+    if project_budget is not None:
+        return project_budget.limits[tier], project_budget.source(tier)
+    return WIP_BUDGET_DEFAULTS[tier], "default"
+
+
+def evaluate_wip_budget(payload, tier, *, budgets=None, actor="admission", unit_id=None,
+                        count_self=False, enclosing_unit=None, display="flow-unit-runtime.json",
+                        project_budget=None):
+    """Decide using the caller's snapshot. The caller owns the commit and audit write."""
+    budget, source = _budget_limit(budgets, tier, project_budget)
+    try:
+        occupants = wip_occupants(payload, tier, unit_id=unit_id, count_self=count_self, enclosing_unit=enclosing_unit)
+    except ValueError as exc:
+        return WIPResult(admitted=False, reason=f"{display}: WIP occupancy unknown: {exc}",
+                         tier=tier, budget=budget, budget_source=source)
+    count = len(occupants)
+    allowed = count < budget
+    facts = {"tier": tier, "budget": budget, "occupants": occupants,
+             "effective_budget": budget, "budget_source": source}
+    if allowed:
+        facts["active_count_after"] = count + 1
+        reason = f"tier {tier!r} active={count} < budget={budget}; admit"
+    else:
+        facts["active_count"] = count
+        reason = f"tier {tier!r} active={count} >= budget={budget}; deny; occupants={occupants}; budget_source={source}"
+    ev = loop_event_log.build_event(unit_id or "(unspecified)", "wip_admit" if allowed else "wip_deny",
+                                    cas_version=None, from_version=None, actor=actor, tier=tier, payload=facts,
+                                    reason="WIP under budget" if allowed else "WIP over budget")
+    return WIPResult(admitted=allowed, reason=reason, tier=tier, active_count=count,
+                     budget=budget, occupants=occupants, event=ev, budget_source=source)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -411,6 +466,8 @@ __all__ = [
     "WIP_BUDGET_DEFAULTS",
     "WIPResult",
     "AdmissionResult",
+    "wip_occupants",
+    "evaluate_wip_budget",
     "check_wip_budget",
     "check_admission",
 ]

@@ -184,6 +184,20 @@ class ReviewSources:
         from plan_status import _status_is_completed_cell
         return _status_is_completed_cell(cell)
 
+    def reviewer_roles(self):
+        """Formal reviewer roles from the loop-engineering registry.
+
+        REL-108 S22: the read side loads this table once per scan and hands
+        it to the shared normalizer. Fail-closed to no roles when the
+        registry is unreadable.
+        """
+        from loop_engine import load_loop_registry
+        registry, issues = load_loop_registry()
+        if issues or not isinstance(registry, dict):
+            return ()
+        roles = registry.get("reviewer_gates")
+        return tuple(roles) if isinstance(roles, dict) else ()
+
 
 _sources = ReviewSources()
 
@@ -443,8 +457,26 @@ def _review_text_has_reviewer_marker(text):
     return any(marker in text for marker in REVIEWER_ROLE_MARKERS)
 
 
-def _review_entry_skip_reason(author, description, file_location, notes=""):
-    """Classify review-like evidence that must not count as independent review."""
+def _author_is_registered_reviewer(author, reviewer_roles=None):
+    """REL-108 S22: read the author cell with the write-side formal-role rule.
+
+    ``reviewer_roles`` is loaded once per scan by the caller; a direct call
+    without it loads the table itself (fail-closed to no roles).
+    """
+    from loop_engine import resolve_reviewer_role
+    if reviewer_roles is None:
+        reviewer_roles = _sources.reviewer_roles()
+    return resolve_reviewer_role(author, reviewer_roles) is not None
+
+
+def _review_entry_skip_reason(author, description, file_location, notes="", reviewer_roles=None):
+    """Classify review-like evidence that must not count as independent review.
+
+    REL-108 S22: when no marker matches, the author cell is resolved with the
+    write side's formal-role rule — role short names (``code-reviewer`` ...)
+    still count as independent review. Degraded and self-review judgments stay
+    first and keep their meaning; unknown short names stay ignored.
+    """
     combined = " ".join([author, description, file_location, notes])
     if _review_text_is_degraded(combined):
         return "degraded evidence does not count as independent review"
@@ -456,7 +488,10 @@ def _review_entry_skip_reason(author, description, file_location, notes=""):
     ):
         return "self-review evidence does not count as independent review"
 
-    if not _review_text_has_reviewer_marker(combined):
+    if (
+        not _review_text_has_reviewer_marker(combined)
+        and not _author_is_registered_reviewer(author, reviewer_roles)
+    ):
         return "review evidence lacks independent reviewer marker"
 
     return ""
@@ -488,7 +523,7 @@ def _cold_review_evidence_lines():
 
 
 def _parse_review_coverage_details(evidence_path=None, review_dir=None,
-                                   cold_rows=None):
+                                   cold_rows=None, current=None):
     """Parse independent review coverage and ignored review-like entries.
 
     FEAT-076: in LIVE mode (evidence_path not injected) the cold-layer
@@ -505,19 +540,29 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
     evidence_path = Path(evidence_path) if evidence_path is not None else EVIDENCE_PATH
     review_dir = Path(review_dir) if review_dir is not None else evidence_path.parent
 
+    from review_identity import AggregateReviews
+    if current is None:
+        current = AggregateReviews(review_dir)
     if not evidence_path.is_file():
-        return covered, ignored
+        return covered, current.issues
 
     evidence_content = evidence_path.read_text(encoding="utf-8")
     if cold_rows is None and live_mode:
         cold_rows = _cold_review_evidence_lines()
+    # REL-108 S22: the formal-role table is loaded once per scan, not per row.
+    reviewer_roles = _sources.reviewer_roles()
+
+    def credit(task, source):
+        sources = covered.setdefault(task, [])
+        if source not in sources:
+            sources.append(source)
 
     def add_coverage(source, raw_text):
         for match in re.finditer(r"([A-Z]+-\d+(?:~\d+)?)", raw_text):
             raw = match.group(1)
             for inner_id in expand_task_ids(raw):
                 if not inner_id.startswith("REVIEW-"):
-                    covered.setdefault(inner_id, []).append(source)
+                    credit(inner_id, source)
 
     def _scan_row_lines(row_lines):
         # 1. Scan evidence-log for REVIEW evidence entries.
@@ -527,6 +572,8 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
                 continue
             parts = [p.strip() for p in line.split("|")]
             if len(parts) < 8:
+                continue
+            if not current.legacy_row(line):
                 continue
             evd_id = parts[1]
             raw_ids = parts[2]
@@ -547,14 +594,15 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
             if not is_review_entry:
                 continue
 
-            skip_reason = _review_entry_skip_reason(author, description, file_location, notes)
+            skip_reason = _review_entry_skip_reason(
+                author, description, file_location, notes, reviewer_roles)
             if skip_reason:
                 ignored.append({"source": evd_id, "reason": skip_reason, "task_ids": raw_ids})
                 continue
 
             for inner_id in expand_task_ids(raw_ids) if raw_ids and re.search(r"[A-Z]+-\d+", raw_ids) else []:
                 if not inner_id.startswith("REVIEW-"):
-                    covered.setdefault(inner_id, []).append(evd_id)
+                    credit(inner_id, evd_id)
 
             if raw_ids.startswith("REVIEW-"):
                 # Extract covered task IDs from REVIEW- prefix.
@@ -567,12 +615,27 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
     if cold_rows:
         _scan_row_lines(list(cold_rows))
 
+    for record in current.current:
+        identity = record.candidate.identity
+        ref = record.candidate.payload["review_id"]
+        reason = _review_entry_skip_reason(identity.reviewer, record.row.text, identity.filename,
+                                           reviewer_roles=reviewer_roles)
+        if reason:
+            ignored.append({"source": ref, "reason": reason, "task_ids": identity.task})
+        else:
+            credit(identity.task, ref)
+
     # 2. Scan review-*.md files for task references.
     if review_dir.is_dir():
         for review_file in review_dir.glob("review-*.md"):
+            if not current.legacy_file(review_file.name):
+                continue
             try:
                 content = review_file.read_text(encoding="utf-8")
-                skip_reason = _review_entry_skip_reason("", content, review_file.name)
+                if not current.legacy_file(review_file.name, content):
+                    continue
+                skip_reason = _review_entry_skip_reason(
+                    "", content, review_file.name, reviewer_roles=reviewer_roles)
                 if skip_reason:
                     ignored.append({
                         "source": review_file.name,
@@ -584,7 +647,7 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
             except (IOError, OSError):
                 pass
 
-    return covered, ignored
+    return covered, ignored + current.issues
 
 
 def _parse_review_covered_tasks(evidence_path=None, review_dir=None):
@@ -596,96 +659,403 @@ def _parse_review_covered_tasks(evidence_path=None, review_dir=None):
     return covered
 
 
-def check_agent_team_review():
-    """SYSGAP-035: Check 19 — Agent Team review completeness.
+# Set to the approved UTC publication window when the release candidate is assembled.
+S26_RELEASE_UTC_DATE = date(2026, 12, 2)
 
-    For completed tasks involving product code changes, verify that an
-    independent code review was performed. Review evidence is identified
-    by REVIEW-prefixed task IDs in evidence-log or review-*.md files
-    in .governance/.
 
-    Product code detection: evidence file locations outside .governance/
-    (skills/, agents/, infra/, commands/, adapters/, .claude-plugin/,
-    .codex-plugin/, .agents/, project/).
+def _includes_s26(plan):
+    from governance_readers import project_config
 
-    Returns dict with total_tasks, reviewed, unreviewed, review_gap_tasks, pass.
+    version = project_config(plan).get("工作流版本", "")
+    match = re.match(r"^\s*(\d+)\.(\d+)\.(\d+)(?![.\w-])", version, re.ASCII)
+    return tuple(map(int, match.groups())) >= (0, 102, 1) if match else None
+
+
+def _local_repository_root(plan_path):
+    # A missing HEAD can make Git skip a damaged inner repository entirely.
+    for directory in plan_path.resolve().parents:
+        try:
+            (directory / ".git").lstat()
+        except FileNotFoundError:
+            continue
+        return directory
+    return None
+
+
+def _git_deadline_context():
+    state = _review_context.get("git_deadline")
+    if state is None:
+        from contextvars import ContextVar
+
+        state = _review_context.setdefault("git_deadline", ContextVar("review_git_deadline", default=None))
+    return state
+
+
+def __getattr__(name):
+    # Explicit users of the scope receive the same ContextVar as the history reader.
+    if name == "_review_git_deadline":
+        return _git_deadline_context()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+class ReviewScopeDeadline(Exception):
+    """The caller's budget expired before the adoption evidence could be read."""
+
+
+def _windows_scope_git(env, deadline):
+    """Resolve the actual builtin process for a bounded Git for Windows read."""
+    import subprocess
+    import time
+    from shutil import which
+
+    name = which("git.exe")
+    if name is None:
+        raise FileNotFoundError("git.exe")
+    selected = Path(name).resolve(strict=True)
+    root = selected.parent.parent
+    if selected.parent.name.lower() == "bin" and (root / "libexec" / "git-core").is_dir():
+        return selected
+    error = f"无法核实 {selected} 所属安装的 Git 限时读取程序"
+    if selected.parent.name.lower() not in {"cmd", "bin"} or not (root / "cmd" / "git.exe").is_file():
+        raise ValueError(error)
+
+    # The selected launcher's compiled exec-path identifies its active package
+    # prefix, including installations with an old prefix left alongside it.
+    # This query reads no repository or history. Never use GIT_EXEC_PATH as
+    # authorization to execute a different binary.
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise ReviewScopeDeadline()
+    try:
+        result = subprocess.run([selected, "--exec-path"], env=env, cwd=root, capture_output=True,
+                                check=True, timeout=min(15, remaining))
+    except subprocess.TimeoutExpired as exc:
+        if remaining <= 15:
+            raise ReviewScopeDeadline() from exc
+        raise
+    core = Path(result.stdout.decode("utf-8").rstrip("\r\n"))
+    if (not core.is_absolute() or core.name.lower() != "git-core" or core.parent.name.lower() != "libexec"
+            or core.parent.parent.parent != root or not core.is_dir() or core.resolve() != core):
+        raise ValueError(error)
+    executable = core.parent.parent / "bin" / "git.exe"
+    if not executable.is_file() or executable.resolve() != executable:
+        raise ValueError(error)
+    return executable
+
+
+def _require_local_review_objects(run):
+    """Check local reads and return Git's failed repository discovery, if any."""
+    capability = run(["--no-lazy-fetch", "--version"])
+    if capability.returncode == 0:
+        return
+    if capability.returncode != 129:  # Git's unrecognized-option usage exit
+        capability.check_returncode()
+
+    # Shared config can register a promisor even outside any repository.
+    # Discover the Git directory without reading objects. Hand its failure to
+    # the caller, which distinguishes no repository from a damaged worktree.
+    discovery = run(["rev-parse", "--git-dir"])
+    if discovery.returncode:
+        return discovery
+
+    # Older Git may silently ignore GIT_NO_LAZY_FETCH. Its own effective
+    # configuration identifies ordinary full repositories that still work.
+    # A partial-clone filter independently registers a promisor remote.
+    declarations = run(["config", "--null", "--name-only", "--get-regexp",
+                        r"^(extensions\.partialclone|remote\..+\.(partialclonefilter|promisor))$"])
+    if declarations.returncode == 1:
+        return
+    declarations.check_returncode()
+    names = declarations.stdout.split(b"\0")
+    enabled = any(name.endswith(b".partialclonefilter") for name in names)
+    if not enabled and b"extensions.partialclone" in names:
+        # Git's repository format comes from the common local config itself.
+        # A global setting or an included sample is not a repository extension.
+        extension = run(["config", "--local", "--no-includes", "--get", "extensions.partialclone"])
+        if extension.returncode not in (0, 1):
+            extension.check_returncode()
+        enabled = extension.returncode == 0
+    if not enabled and any(name.endswith(b".promisor") for name in names):
+        flags = run(["config", "--null", "--bool", "--get-regexp", r"^remote\..+\.promisor$"])
+        if flags.returncode not in (0, 1):
+            flags.check_returncode()
+        enabled = any(entry.endswith(b"\ntrue") for entry in flags.stdout.split(b"\0"))
+    if not enabled:
+        return
+    raise ValueError("此仓库已配置按需获取对象，本机 Git 未提供可核实的禁用开关；已跳过限时历史读取")
+
+
+def _scope_git(directory, args, *, data=None, repository_root=None):
+    import subprocess
+
+    # A hook can carry another repository's Git paths. Let Git resolve the
+    # explicit plan directory, and read committed, non-replaced objects.
+    env = {key: value for key, value in os.environ.items()
+           if key not in {"GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                          "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"}}
+    if repository_root is not None and repository_root != repository_root.parent:
+        ceilings = env.get("GIT_CEILING_DIRECTORIES", "")
+        env["GIT_CEILING_DIRECTORIES"] = os.pathsep.join(filter(None, (ceilings, str(repository_root.parent))))
+    env["LC_ALL"] = "C"
+    state = _review_context.get("git_deadline")
+    deadline = state.get() if state is not None else None
+    executable = None
+    if deadline is not None:
+        import time
+        if time.monotonic() >= deadline:
+            raise ReviewScopeDeadline()
+        if os.name == "nt":
+            env.pop("GIT_EXEC_PATH", None)
+            executable = _windows_scope_git(env, deadline)
+        env["GIT_NO_LAZY_FETCH"] = "1"
+        # GIT_CONFIG selects a different file only for git-config. Inspect the
+        # same repository configuration that log and cat-file will actually use.
+        env.pop("GIT_CONFIG", None)
+
+    def run(command, payload=None):
+        timeout = 15
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ReviewScopeDeadline()
+            timeout = min(timeout, remaining)
+        try:
+            result = subprocess.run(["git", *command], cwd=directory, executable=executable, env=env,
+                                    input=payload, capture_output=True, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            if deadline is not None and remaining <= 15:
+                raise ReviewScopeDeadline() from exc
+            raise
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ReviewScopeDeadline()
+        return result
+
+    if deadline is not None:
+        discovery_error = _require_local_review_objects(run)
+        if discovery_error is not None:
+            return discovery_error
+    return run(["--no-replace-objects", "--literal-pathspecs", *args], data)
+
+
+@lru_cache(maxsize=16)
+def _committed_review_adoption(plan_path, head, repository_root):
+    """Reuse only a completed read of this exact plan and immutable Git head."""
+    from io import BytesIO
+
+    def git(*args, data=None):
+        receipt = _scope_git(plan_path.parent, args, data=data, repository_root=repository_root)
+        receipt.check_returncode()
+        return receipt.stdout
+
+    history = git("log", "--first-parent", "--no-ext-diff", "--no-textconv", "--max-count=33",
+                  "--format=%H %cI", "-G工作流版本", head, "--", plan_path.name).decode().splitlines()
+    if not 2 <= len(history) <= 32:
+        return None
+    changes = [line.split() for line in reversed(history)]
+    requests = "".join(f"{commit}:./{plan_path.name}\n" for commit, _ in changes)
+    blobs = BytesIO(git("cat-file", "--batch", data=requests.encode()))
+    previous = None
+    adopted = None
+    for _, stamp in changes:
+        header = blobs.readline().split()
+        if len(header) != 3 or header[1] != b"blob":
+            return None
+        value = _includes_s26(blobs.read(int(header[2])).decode("utf-8"))
+        blobs.read(1)  # cat-file terminates each binary object with LF.
+        if value is True and previous is None:
+            return None  # Import or gap, no proved pre-upgrade version.
+        if value is True and previous is False and adopted is None:
+            adopted = date.fromisoformat(stamp[:10])  # Committer's recorded local calendar.
+        previous = value
+    return adopted if previous else None
+
+
+def _current_git_ref_is_missing(directory, repository_root):
+    # An unresolved HEAD can mean an unborn branch or a broken current ref.
+    target = _scope_git(directory, ["symbolic-ref", "--quiet", "HEAD"], repository_root=repository_root)
+    target.check_returncode()
+    name = target.stdout.rstrip(b"\r\n")
+    if not name:
+        raise ValueError("Git 未返回 HEAD 对应的引用名")
+    # Verify the exact target through Git's ref backend (loose or packed).
+    # If it became readable since the failed HEAD probe, absence is unproved.
+    ref = _scope_git(directory, ["show-ref", "--verify", "--quiet", "--", os.fsdecode(name)],
+                     repository_root=repository_root)
+    if ref.returncode == 1:
+        return True
+    ref.check_returncode()
+    return False
+
+
+def _project_review_effective_date(plan_path, plan_text=None, *, deadline=None):
+    """Return (date, read error); an incomplete Git query cannot establish absence."""
+    import subprocess
+
+    if plan_text is None:
+        plan_text = plan_path.read_text(encoding="utf-8")
+    fallback = (S26_RELEASE_UTC_DATE, None)
+    if _includes_s26(plan_text) is not True:
+        return fallback
+    repository_root = None
+    state = _git_deadline_context()
+    token = state.set(deadline)
+    try:
+        repository_root = _local_repository_root(plan_path)
+        probe = _scope_git(plan_path.parent, ["rev-parse", "--is-shallow-repository", "--verify", "--quiet", "HEAD"],
+                           repository_root=repository_root)
+        if probe.returncode:
+            if (probe.returncode == 1 and probe.stdout.strip() in (b"true", b"false")
+                    and _current_git_ref_is_missing(plan_path.parent, repository_root)):
+                return fallback
+            if probe.returncode == 128 and repository_root is None:
+                return fallback
+            probe.check_returncode()
+        shallow, head = probe.stdout.decode().splitlines()
+        if shallow == "true":
+            return fallback
+        adopted = _committed_review_adoption(plan_path.resolve(), head, repository_root)
+        return (adopted, None) if adopted is not None else fallback
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        if isinstance(exc, FileNotFoundError) and repository_root is None:
+            return fallback
+        error = str(exc)
+        if isinstance(exc, subprocess.CalledProcessError) and exc.stderr:
+            error = f"{error}：{exc.stderr.decode('utf-8', errors='replace').strip()}"
+        return None, f"无法核实本项目工作流版本采用历史：{error}"
+    finally:
+        state.reset(token)
+
+
+
+def _scope_evidence_rows(lines, split):
+    """Carry the declared table layout separately from the cell contents.
+
+    The old template had a stage before the type. Current machine append rows
+    identify their schema in their basis cell even when appended under that
+    older header. An archive's generic presentation header declares neither.
     """
-    EVIDENCE_PATH = _sources.evidence_path()
-    expand_task_ids = _sources.expand_task_ids
-    parse_completed_task_ids = _sources.completed_task_ids
-    _is_audit_or_review_type = _sources.is_audit_or_review_type
-    PRODUCT_CODE_PATTERNS = [
-        "skills/", "agents/", "infra/", "commands/",
-        "adapters/", ".claude-plugin/", ".codex-plugin/", ".agents/",
-        "project/",
-    ]
+    from contracts import OPERATION_ID_PATTERN
 
-    result = {
-        "total_tasks": 0,
-        "reviewed": 0,
-        "unreviewed": 0,
-        "review_gap_tasks": [],
-        "ignored_review_entries": [],
-        "pass": True,
+    writer_marker = rf"（机器写入：governance-store evidence-append {OPERATION_ID_PATTERN}；schema v1）$"
+    type_column = None
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("|"):
+            type_column = None
+            continue
+        if not stripped.startswith("| EVD-"):
+            if "证据类型" in stripped:
+                header = [part.strip() for part in split(stripped)]
+                if header[3:5] == ["阶段", "证据类型"]:
+                    type_column = 4
+                elif header[3:5] == ["证据类型", "证据说明"]:
+                    type_column = 3
+            continue
+        parts = [part.strip() for part in split(stripped)]
+        if len(parts) <= 6:
+            continue
+        if re.search(writer_marker, parts[5]):
+            yield parts, 3
+        else:
+            yield parts, type_column
+
+
+def _cold_scope_evidence():
+    """Read each original volume once, keeping its header available for product rows."""
+    from archive_indexing import evidence_archive_files
+
+    source = _sources.archive_reader(sample_path=_sources.plan_path(), evidence_path=_sources.evidence_path())
+    documents = []
+    unreadable = []
+    try:
+        for path in evidence_archive_files(source.archive_evidence_dir):
+            try:
+                documents.append(path.read_text(encoding="utf-8").split("\n"))
+            except (OSError, UnicodeError):
+                unreadable.append(str(path))
+    except OSError:
+        unreadable.append(str(source.archive_evidence_dir))
+    return documents, unreadable
+
+
+
+def _evidence_date_in_scope(day, effective_date):
+    """An unknown evidence date cannot establish membership in a dated window."""
+    return day is not None and effective_date is not None and day >= effective_date
+
+
+def _product_evidence_window(rows, completed, cutoff, is_audit_or_review):
+    """Count physical product rows and partition distinct completed tasks by evidence date."""
+    from checks.triage_domain import _date_from_evidence_cell
+
+    product_tasks = set()
+    eligible = set()
+    hits = undated = unattributed = unknown_layout = 0
+    for parts, type_column in rows:
+        if not any(p in parts[6] for p in PRODUCT_CODE_PATTERNS):
+            continue
+        if type_column is None:
+            # With no declared or recorded layout the two historical positions
+            # can describe the same bytes differently. Do not certify a product
+            # row when enrollment depends on choosing one of those readings.
+            if is_audit_or_review(parts[3]) != is_audit_or_review(parts[4]):
+                unknown_layout += 1
+                continue
+            type_column = 3
+        if is_audit_or_review(parts[type_column]):
+            continue
+        hits += 1
+        task = parts[2]
+        if not re.fullmatch(r"[A-Za-z][A-Za-z0-9]*-[0-9]+", task):
+            unattributed += 1
+            continue
+        if task not in completed:
+            continue
+        product_tasks.add(task)
+        day = _date_from_evidence_cell(parts[8]) if len(parts) > 8 else None
+        if day is None:
+            undated += 1
+        # When there is no adopted/signed window yet, keep pre-release review
+        # coverage intact. A real window can only be entered with a valid date.
+        if cutoff is None or _evidence_date_in_scope(day, cutoff):
+            eligible.add(task)
+    outside = product_tasks - eligible
+    return eligible, outside, {
+        "effective_date": cutoff.isoformat() if cutoff else None,
+        "product_code_completed_tasks_in_scope": len(eligible),
+        "product_code_completed_tasks_out_of_scope": len(outside),
+        "undated_product_rows": undated,
+        "unattributed_product_rows": unattributed,
+        "unknown_evidence_layout_rows": unknown_layout,
+        "product_code_evidence_hits": hits,
     }
 
-    completed = parse_completed_task_ids()
-    if not completed:
-        return result
 
-    # Read evidence-log (FEAT-076: hot + cold — a completed task's EVD rows
-    # may have migrated to the archive; product-code detection must not go
-    # blind for archived tasks).
-    if not EVIDENCE_PATH.is_file():
-        return result
-    evidence_lines = EVIDENCE_PATH.read_text(encoding="utf-8").split("\n")
-    evidence_lines.extend(_cold_review_evidence_lines())
+def check_agent_team_review():
+    """Check 19: review completed product work inside this project's evidence-date window."""
+    from itertools import chain
+    from governance_readers import split_governance_table_row
 
-    # Build map: task_id -> list of evidence metadata
-    task_file_locations = {}
-    for line in evidence_lines:
-        line = line.strip()
-        if not line.startswith("| EVD-"):
-            continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 8:
-            continue
-        raw_ids = parts[2]
-        evd_type = parts[4] if len(parts) > 4 else ""
-        file_location = parts[6] if len(parts) > 6 else ""
-        for tid in expand_task_ids(raw_ids) if raw_ids and re.search(r"[A-Z]+-\d+", raw_ids) else []:
-            task_file_locations.setdefault(tid, []).append({
-                "file_location": file_location,
-                "evd_type": evd_type,
-            })
-
-    # Build review coverage map. Degraded runtime evidence and self-review rows
-    # are retained as ignored diagnostics, but never unlock completed product work.
-    review_covered, ignored_reviews = _parse_review_coverage_details()
-    result["ignored_review_entries"] = ignored_reviews
-
-    for task_id in sorted(completed):
-        entries = task_file_locations.get(task_id, [])
-        if not entries:
-            continue
-
-        is_product_code = any(
-            any(pat in e["file_location"] for pat in PRODUCT_CODE_PATTERNS)
-            and not _is_audit_or_review_type(e["evd_type"])
-            for e in entries
-        )
-        if not is_product_code:
-            continue
-
-        result["total_tasks"] += 1
-        if task_id in review_covered:
-            result["reviewed"] += 1
-        else:
-            result["unreviewed"] += 1
-            result["review_gap_tasks"].append(task_id)
-
-    result["pass"] = result["unreviewed"] == 0
-    return result
+    path = _sources.evidence_path()
+    completed = _sources.completed_task_ids()
+    hot_text = path.read_text(encoding="utf-8") if path.is_file() else ""
+    cold_docs, unreadable = _cold_scope_evidence() if path.is_file() else ([], [str(path)])
+    documents = [hot_text.split("\n"), *cold_docs]
+    rows = chain.from_iterable(_scope_evidence_rows(lines, split_governance_table_row) for lines in documents)
+    cutoff, date_error = _project_review_effective_date(_sources.plan_path())
+    eligible, outside, stats = _product_evidence_window(
+        rows, completed, cutoff, _sources.is_audit_or_review_type)
+    # Preserve the review parser's established REVIEW then EVD ordering.
+    cold_reviews = [line for prefix in ("| REVIEW-", "| EVD-") for lines in cold_docs for line in lines
+                    if line.strip().startswith(prefix)]
+    covered, ignored = _parse_review_coverage_details(cold_rows=cold_reviews) if completed and path.is_file() else ({}, [])
+    missing = sorted(eligible.difference(covered))
+    return {
+        **stats, "scope_date_error": date_error, "unreadable_evidence_sources": unreadable,
+        "total_tasks": len(eligible), "reviewed": len(eligible) - len(missing),
+        "unreviewed": len(missing), "review_gap_tasks": missing, "ignored_review_entries": ignored,
+        "out_of_scope_unreviewed": len(outside.difference(covered)), "pass": None if date_error else not missing,
+    }
 
 
 # ── SYSGAP-042: Review Debt Check (Check 21) ─────────────────────
@@ -822,7 +1192,7 @@ def _count_degraded_reviews_for_task(task_id, evidence_content):
 
     Per behavior-protocol.md M7.4 step 4.6 degraded limit + DEC-090.
     """
-    count = 0
+    degraded_ids = set()
     # Explicit-tag patterns: marker used as a structural label, not prose.
     explicit_tag_re = re.compile(
         r"(?:degraded|coordinator-降级|sod-降级)\s*[:：\]\)]"
@@ -850,8 +1220,8 @@ def _count_degraded_reviews_for_task(task_id, evidence_content):
         elif any(marker in metadata for marker in DEGRADED_MARKERS):
             is_degraded = True
         if is_degraded:
-            count += 1
-    return count
+            degraded_ids.add(parts[1])
+    return len(degraded_ids)
 
 
 def check_review_debt():
@@ -935,7 +1305,18 @@ def check_review_debt():
             })
 
     # 3. Build review coverage map (same logic as _parse_review_covered_tasks)
-    review_covered = _parse_review_covered_tasks()
+    from review_identity import AggregateReviews
+    current_reviews = AggregateReviews(EVIDENCE_PATH.parent)
+    review_covered, _ = _parse_review_coverage_details(current=current_reviews)
+    if current_reviews.issues:
+        result["unresolved_reviews"] = current_reviews.issues
+    degraded_evidence = "\n".join(line for line in evidence_content.splitlines()
+                                  if current_reviews.legacy_row(line))
+    registered_degraded = {}
+    for record in current_reviews.current:
+        task = record.candidate.identity.task
+        if _count_degraded_reviews_for_task(task, record.row.text):
+            registered_degraded[task] = registered_degraded.get(task, 0) + 1
 
     # 4. For each product-code task: check if it has execution evidence but no review evidence
     for task_id in sorted(all_task_ids):
@@ -958,7 +1339,8 @@ def check_review_debt():
         # coverage must FAIL when the same task_id accumulated ≥ 3 degraded
         # REVIEW rows (DEC-090 three-marker set, behavior-protocol M7.4 step
         # 4.6 degraded limit). Count is derived from evidence-log only.
-        degraded_count = _count_degraded_reviews_for_task(task_id, evidence_content)
+        degraded_count = (_count_degraded_reviews_for_task(task_id, degraded_evidence)
+                          + registered_degraded.get(task_id, 0))
         if degraded_count >= DEGRADED_FUSE_THRESHOLD:
             result["degraded_fuse_tasks"].append(task_id)
 
@@ -1156,7 +1538,11 @@ def check_review_coverage():
             })
 
     # ── Build review coverage map ──
-    review_covered = _parse_review_covered_tasks()
+    from review_identity import AggregateReviews
+    current_reviews = AggregateReviews(EVIDENCE_PATH.parent)
+    review_covered, _ = _parse_review_coverage_details(current=current_reviews)
+    if current_reviews.issues:
+        result["unresolved_reviews"] = current_reviews.issues
 
     # ── Count product-code tasks and check review coverage ──
     for task_id in sorted(all_task_ids):
@@ -1820,17 +2206,44 @@ def _legacy_blocker_keys(fields):
 #     shape ``unresolved_blockers=0，P0=0/P1×1/P2×3/P3×5`` (structural token
 #     says 0, detail says P1 nonzero — FIX-254 evidence row) is NOT provably
 #     empty and must stay FAIL (「真实 nonzero 恒 FAIL」).
-_PROVABLY_ZERO_TOKEN_RE = re.compile(
+#     FIX-559 (REL-108 S5): kept as the PRE-WHITELIST judgment — only evidence
+#     dated before ``BLOCKER_WHITELIST_EFFECTIVE_DATE`` keeps it (§3.3).
+_LEGACY_PROVABLY_ZERO_TOKEN_RE = re.compile(
     r"^unresolved_blockers=0(?!\s*[0-9A-Za-z])"
     r"(?!.*P[01]\s*[=×xX]\s*[1-9])"
 )
 
+# FIX-559 (REL-108 S5): WHITELIST — a prose-attached zero is provably zero
+# only when ``unresolved_blockers=0`` is followed by nothing but separators
+# (ASCII and full-width comma, semicolon, slash, space, brackets, and the
+# closing Markdown markers backtick / ``**`` / ``__``) and ``P0``-``P3``
+# count items written exactly as ``P<n>`` + ``=``/``x``/``X`` variants +
+# ASCII digits without a leading zero. Any ``P0``/``P1`` count of 1-9
+# (spaces tolerated) and any other character (``P1: 1``, free prose,
+# ``0.5``) is NOT provably zero. P2/P3 counts are non-blocking.
+#: The day the whitelist took effect: the day AFTER the merge (set at
+#: dispatch). Evidence dated before it keeps the 0.102.0 judgment
+#: (``pre_whitelist=True``): a rule change must not turn chains that are
+#: green today red.
+BLOCKER_WHITELIST_EFFECTIVE_DATE = date(2026, 12, 1)
+_PROVABLY_ZERO_SEPARATOR = r"(?:[\s,;，；/／()（）]|`|\*\*|__)"
+_PROVABLY_ZERO_COUNT_ITEM = r"P[0-3][=×xX](?:0|[1-9][0-9]*)"
+_PROVABLY_ZERO_TOKEN_RE = re.compile(
+    r"^unresolved_blockers=0"
+    r"(?!.*P[01]\s*[=×xX]\s*[1-9])"
+    r"(?:" + _PROVABLY_ZERO_SEPARATOR + r"+" + _PROVABLY_ZERO_COUNT_ITEM + r")*"
+    r"(?:" + _PROVABLY_ZERO_SEPARATOR + r"*)$"
+)
 
-def _blocker_evidence_provably_zero(blocker_evidence):
+
+def _blocker_evidence_provably_zero(blocker_evidence, *, pre_whitelist=False):
     """FIX-291: True when an ``invalid`` blocker parse is provably zero.
 
     Every parsed canonical value must be 0 AND every invalid token must be a
-    prose-attached zero (:data:`_PROVABLY_ZERO_TOKEN_RE`). Anything else
+    prose-attached zero — the whitelist shape
+    (:data:`_PROVABLY_ZERO_TOKEN_RE`), or, with ``pre_whitelist=True``, the
+    pre-whitelist shape (:data:`_LEGACY_PROVABLY_ZERO_TOKEN_RE`) for evidence
+    dated before ``BLOCKER_WHITELIST_EFFECTIVE_DATE``. Anything else
     (nonzero value, ambiguous/non-numeric value, missing entirely) → False —
     the caller keeps the fail-closed FAIL.
     """
@@ -1844,18 +2257,57 @@ def _blocker_evidence_provably_zero(blocker_evidence):
     invalid_tokens = blocker_evidence.get("invalid_tokens") or []
     if not invalid_tokens:
         return False
+    pattern = (_LEGACY_PROVABLY_ZERO_TOKEN_RE if pre_whitelist
+               else _PROVABLY_ZERO_TOKEN_RE)
     return all(
-        bool(_PROVABLY_ZERO_TOKEN_RE.match(str(tok))) for tok in invalid_tokens
+        bool(pattern.match(str(tok))) for tok in invalid_tokens
     )
 
 
-def _parse_unresolved_blockers_fields(fields):
+def _predates_blocker_whitelist(evidence_date):
+    """FIX-559: True for evidence dated before the whitelist took effect.
+
+    Such evidence keeps the 0.102.0 judgment — the rule change must not turn
+    chains that are green today red. Undated or unparseable evidence is
+    judged by the whitelist (fail-closed). Accepts a ``date`` — the review
+    sequence's rounds already hold parsed dates — or a ``YYYY-MM-DD`` string
+    (evidence-row and report dates).
+    """
+    if isinstance(evidence_date, str):
+        evidence_date = _sources.parse_date(evidence_date)
+    try:
+        return (evidence_date is not None
+                and evidence_date < BLOCKER_WHITELIST_EFFECTIVE_DATE)
+    except TypeError:
+        return False  # Not a comparable date: judged by the whitelist.
+
+
+def _blocker_token_with_equals(token):
+    """FIX-559: whitelist mode reads ``key: 0`` / ``key：0`` as ``key=0``.
+
+    The colon and the whitespace after it are replaced with one ``=`` (no
+    space after it), so a colon declaration is judged by the canonical
+    equals spelling regardless of spacing before or after the colon
+    (A §3.2). Only called when ``pre_whitelist`` is false — dated
+    pre-whitelist evidence keeps the 0.102.0 reading, where a colon is not
+    a separator.
+    """
+    return re.sub(
+        r"^(unresolved_block(?:er)?s)[ \t]*[:：][ \t]*",
+        r"\1=", token, count=1, flags=re.IGNORECASE)
+
+
+def _parse_unresolved_blockers_fields(fields, *, pre_whitelist=False):
     """Parse structured ``unresolved_blockers=<count>`` tokens.
 
     Each item is treated as an independent table column or report line.  The
     parser deliberately does not infer blocker state from prose such as
     ``blocking finding``.  Duplicate equal values are accepted; malformed
     tokens or differing duplicate values are fail-closed.
+
+    ``pre_whitelist=True`` restores the 0.102.0 value rule exactly (no
+    whitespace-tail rule); the default applies the FIX-559 whitelist, where a
+    bare zero followed by a non-whitelist annotation becomes an invalid token.
 
     FIX-278 G2 (L-B): legacy ``unresolved_blocks=`` keys are annotated in the
     result as ``legacy_keys`` + parsed ``legacy_values`` +
@@ -1870,9 +2322,15 @@ def _parse_unresolved_blockers_fields(fields):
         field = str(raw_field or "")
         for key_match in _UNRESOLVED_BLOCKERS_KEY_RE.finditer(field):
             tail = field[key_match.end():]
-            value_match = re.match(r"\s*=\s*([^\s,;|`*]+)", tail)
+            token = field[key_match.start():].strip()
+            if not pre_whitelist:
+                token = _blocker_token_with_equals(token)
+            value_match = re.match(
+                r"\s*[=:：]\s*([^\s,;|`*]+)" if not pre_whitelist
+                else r"\s*=\s*([^\s,;|`*]+)",
+                tail)
             if not value_match:
-                invalid_tokens.append(field[key_match.start():].strip())
+                invalid_tokens.append(token)
                 continue
             raw_value = value_match.group(1)
             if not re.fullmatch(r"\d+", raw_value):
@@ -1881,7 +2339,17 @@ def _parse_unresolved_blockers_fields(fields):
                 # the first whitespace, so a spaced detail count
                 # (``=0，P0 = 2``) would otherwise escape the provably-zero
                 # proof window. Same convention as the no-value branch above.
-                invalid_tokens.append(field[key_match.start():].strip())
+                invalid_tokens.append(token)
+                continue
+            if (not pre_whitelist and int(raw_value) == 0
+                    and tail[value_match.end():].strip()
+                    and not _PROVABLY_ZERO_TOKEN_RE.match(token)):
+                # FIX-559 (REL-108 S5): a bare zero followed by a spaced
+                # annotation used to parse as the bare zero — the value
+                # capture stops at the first whitespace, so ``=0 P1×1`` read
+                # as a clean 0. Keep it valid ONLY when the whole token is
+                # provably zero under the whitelist.
+                invalid_tokens.append(token)
                 continue
             values.append(int(raw_value))
 
@@ -2178,7 +2646,10 @@ def _build_review_sequence(review_entries, legacy_files=None):
             if parsed is not None:
                 parsed_date = parsed
         source_format = str(entry.get("source_format") or "unknown")
-        task_id, round_n = _normalize_review_round(raw_id)
+        if "registered_round" in entry:
+            task_id, round_n = task_ref, entry["registered_round"]
+        else:
+            task_id, round_n = _normalize_review_round(raw_id)
         if task_id is None:
             # Unparseable id — fall back to task_ref if present, round unknown.
             if not task_ref:
@@ -2458,8 +2929,14 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
 
     for task_id, seq in sorted(sequences.items()):
         result["tasks_checked"] += 1
+        for issue in seq.get("identity_issues", ()):
+            historical = issue.get("archived_row") and task_id in closed
+            findings = result["warnings"] if historical else result["violations"]
+            findings.append({"rule": "REVIEW_IDENTITY", "task_id": task_id, "reason": issue["reason"]})
         rounds = seq["rounds"]
         max_round = seq["max_round"]
+        if not rounds and seq.get("identity_issues"):
+            continue
 
         # Backward-compat legacy files → WARN only (P1-c).
         if seq.get("has_unknown_legacy") and not rounds:
@@ -2813,7 +3290,9 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
                     and not legacy_nonzero and not legacy_unparsed
                     and (blocker_status == "missing"
                          or _blocker_evidence_provably_zero(
-                             blocker_evidence))):
+                             blocker_evidence,
+                             pre_whitelist=_predates_blocker_whitelist(
+                                 rounds[max_round].get("date"))))):
                 # FIX-357: disclose the closure source (archive vs live row).
                 cause = _terminal_exemption_cause_clause(
                     task_id, closed, completed)
@@ -3086,6 +3565,8 @@ def _collect_live_review_sequences():
     GOVERNANCE_DIR = _sources.governance_dir()
     SAMPLE_PATH = _sources.plan_path()
     EVIDENCE_PATH = _sources.evidence_path()
+    from review_identity import AggregateReviews
+    current = AggregateReviews(GOVERNANCE_DIR)
     review_entries = []
     legacy_files = []
     completed = set()
@@ -3131,6 +3612,8 @@ def _collect_live_review_sequences():
             parts = [p.strip() for p in stripped.split("|")]
             if len(parts) < 8:
                 continue
+            if not current.legacy_row(stripped):
+                continue
             evd_id = parts[1]
             raw_ids = parts[2]
             conclusion = ""
@@ -3147,6 +3630,9 @@ def _collect_live_review_sequences():
                 if m_date:
                     row_date = m_date.group(1)
                     break
+            # An EVD may reference a formal review but cannot supply another verdict for it.
+            if raw_ids in current.ids:
+                continue
             # Match REVIEW-{id}[-R{n}] shape in evd_id or raw_ids.
             candidate_ids = []
             for cand in (evd_id, raw_ids):
@@ -3167,7 +3653,9 @@ def _collect_live_review_sequences():
                     "id": cid,
                     "task_ref": task_id,
                     "conclusion": conclusion or "UNKNOWN",
-                    "blocker_evidence": _parse_unresolved_blockers_fields(parts[3:]),
+                    "blocker_evidence": _parse_unresolved_blockers_fields(
+                        parts[3:],
+                        pre_whitelist=_predates_blocker_whitelist(row_date)),
                     "date": row_date,
                     # FIX-413: row channel (hot evidence-log vs cold
                     # archived) — consumed by the V1 cold-only dateless
@@ -3191,6 +3679,8 @@ def _collect_live_review_sequences():
     if gov_dir.is_dir():
         for rf in gov_dir.glob("review-*.md"):
             name = rf.name
+            if not current.legacy_file(name):
+                continue
             m_legacy = _LEGACY_REVIEW_FILE_RE.match(name)
             if m_legacy:
                 legacy_files.append({"file": name, "task_ref": m_legacy.group(1)})
@@ -3209,6 +3699,8 @@ def _collect_live_review_sequences():
             fc = ""  # FIX-392: stays bound when the read fails (attribution below)
             try:
                 fc = rf.read_text(encoding="utf-8")
+                if not current.legacy_file(name, fc):
+                    continue
                 conclusion = _extract_review_conclusion_from_text(fc)
                 blocker_evidence = _parse_unresolved_blockers_fields(fc.splitlines())
                 # FIX-291 / FIX-281①: file-format (provenance) classification
@@ -3248,7 +3740,20 @@ def _collect_live_review_sequences():
                 "chain_round": chain_round,
             })
 
+    for record in current.current:
+        identity = record.candidate.identity
+        chain, chain_round = _review_chain_attribution(identity.task, record.file.text)
+        review_entries.append({
+            "id": record.candidate.payload["review_id"], "task_ref": identity.task,
+            "registered_round": identity.round, "conclusion": record.file.verdict,
+            "blocker_evidence": _parse_unresolved_blockers_fields(record.file.text.splitlines()),
+            "source_format": "machine", "date": record.file.date, "channel": "file",
+            "chain": chain, "chain_round": chain_round,
+        })
     sequences = _build_review_sequence(review_entries, legacy_files=legacy_files)
+    for issue in current.issues:
+        seq = sequences.setdefault(issue["task_ids"], {"rounds": {}, "max_round": -1})
+        seq.setdefault("identity_issues", []).append(issue)
     return sequences, completed
 
 
@@ -3538,6 +4043,11 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
         except Exception:
             return None
 
+    from review_identity import AggregateReviews, is_review_backup
+    current = AggregateReviews(GOVERNANCE_DIR) if review_rows is None and review_files is None else None
+    formal_files = {}
+    formal_rows = {}
+
     # ── Collect rows (fixture or live) ──────────────────────────────────
     rows = review_rows
     if rows is None:
@@ -3555,10 +4065,37 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
         files = {}
         if GOVERNANCE_DIR.is_dir():
             for rf in sorted(GOVERNANCE_DIR.glob("review-*.md")):
+                if is_review_backup(rf.name) or (current and not current.legacy_file(rf.name)):
+                    continue
                 try:
                     files[rf.name] = rf.read_text(encoding="utf-8")
                 except (IOError, OSError):
                     continue
+
+    files = {name: text for name, text in files.items() if not is_review_backup(name)}
+    if current is not None:
+        rows = [line for line in rows if current.legacy_row(line)]
+        files = {name: text for name, text in files.items() if current.legacy_file(name, text)}
+        for record in current.current:
+            identity = record.candidate.identity
+            name = identity.filename
+            files[name] = record.file.text
+            formal_files[name] = (identity.task, identity.round, None)
+            if record.row.path == ".governance/evidence-log.md":
+                rows.append(record.row.text)
+                formal_rows[record.row.text] = identity
+        archived_closed = set()
+        if any(issue.get("archived_row") for issue in current.issues):
+            done, active = _live_task_completion_sets()
+            if active is not None:
+                archived_closed = done | (_archived_completed_task_ids() - active)
+        for issue in current.issues:
+            # V7/V8 have always judged hot rows and current files. Disclose a
+            # sole surviving archived row of a demonstrably closed task, without
+            # promoting its unverified historic verdict into either live index.
+            historical = issue.get("archived_row") and issue["task_ids"] in archived_closed
+            findings = warnings if historical else violations
+            findings.append({"rule": "REVIEW_IDENTITY", "task_id": issue["task_ids"], "reason": issue["reason"]})
 
     def _file_date(text):
         m = REVIEW_FILE_DATE_RE.search(text or "")
@@ -3630,7 +4167,7 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
         )
 
     for _name in files:
-        _parsed = _match_review_file_name(_name)
+        _parsed = formal_files.get(_name) or _match_review_file_name(_name)
         if _parsed:
             _text = files[_name] or ""
             _index_record(
@@ -3662,6 +4199,9 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
             _conclusion = _normalize_review_conclusion(_part)
             if _conclusion:
                 break
+        if _stripped in formal_rows:
+            # Its own verified file already indexed this same record.
+            continue
         for _cid in _REVIEW_ROW_ID_FINDITER_RE.findall(_id_cell):
             _m = re.match(r"^REVIEW-([A-Z]+-\d+)(?:-R(\d+))?$", _cid)
             if _m:
@@ -3679,7 +4219,7 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
         if _LEGACY_REVIEW_FILE_RE.match(name):
             stats["files_legacy_skipped"] += 1
             continue
-        m = _match_review_file_name(name)
+        m = formal_files.get(name) or _match_review_file_name(name)
         if m is None:
             # ROLE-token or other handwritten naming — covered by the row-level
             # V7 scan when an evidence row exists; counted, not judged.
@@ -3752,7 +4292,8 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
         # cross-reference, not a review record. Classified + counted, never
         # judged (the router's "new machine row → +1 WARN" growth mechanism).
         id_cell = parts[1].strip("*` ") if len(parts) > 1 else ""
-        ids = _REVIEW_ROW_ID_FINDITER_RE.findall(id_cell)
+        identity = formal_rows.get(stripped)
+        ids = [id_cell] if identity else _REVIEW_ROW_ID_FINDITER_RE.findall(id_cell)
         if not ids:
             if _REVIEW_ROW_ID_FINDITER_RE.search(stripped):
                 stats["rows_non_review"] += 1
@@ -3804,10 +4345,13 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
             if conclusion:
                 break
         for cid in ids:
-            m_id = re.match(r"^REVIEW-([A-Z]+-\d+)(?:-R(\d+))?$", cid)
-            if not m_id:
-                continue
-            task_id, round_n = m_id.group(1), int(m_id.group(2) or 0)
+            if identity:
+                task_id, round_n = identity.task, identity.round
+            else:
+                m_id = re.match(r"^REVIEW-([A-Z]+-\d+)(?:-R(\d+))?$", cid)
+                if not m_id:
+                    continue
+                task_id, round_n = m_id.group(1), int(m_id.group(2) or 0)
             if not is_machine:
                 # FEAT-089: DEC exemption list (exact keys: rule/task/date/
                 # face) absorbs the DEC-321 first cohort (REVIEW-FIX-256/
@@ -3837,8 +4381,12 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
                 # namespaced record file (review_record FIX-314 writes the
                 # slug UPPERCASE in the id, lowercase in the filename);
                 # slug=None rows keep the legacy canonical candidates.
-                fname, ftext = _lookup_review_file(
-                    task_id, round_n, slug=slug_by_cid.get(cid))
+                if identity:
+                    fname = identity.filename
+                    ftext = files[fname]
+                else:
+                    fname, ftext = _lookup_review_file(
+                        task_id, round_n, slug=slug_by_cid.get(cid))
                 if ftext is None or not REVIEW_NEXT_ROUND_FIELD_RE.search(ftext):
                     violations.append({
                         "rule": "V8",
@@ -3910,6 +4458,11 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
         )
     elif warnings:
         result["verdict"] = "WARN"
+        historical = sum(w["rule"] == "REVIEW_IDENTITY" for w in warnings)
+        if historical:
+            result["reason"] = (f"{historical} historical review identity notice(s), "
+                                f"{len(warnings) - historical} undated review record(s)")
+            return result
         result["reason"] = (
             "{0} undated REVIEW record(s) — V6d tightening (DEC-146 ②: "
             "undated → WARN, never all_issues); all dated records carry "
@@ -3935,15 +4488,43 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
     return result
 
 
+def _receipt_wiring_calls(body):
+    """Recognize the native return/assignment call sites in executable statement blocks."""
+    for stmt in body:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, (ast.Return, ast.Assign, ast.AnnAssign, ast.Expr)) and isinstance(stmt.value, ast.Call):
+            yield stmt.value
+        if isinstance(stmt, (ast.If, ast.While)) and isinstance(stmt.test, ast.Constant):
+            taken = stmt.body if stmt.test.value else stmt.orelse
+            yield from _receipt_wiring_calls(taken)
+            if isinstance(stmt, ast.If) and any(isinstance(s, (ast.Return, ast.Raise, ast.Break, ast.Continue))
+                                                for s in taken):
+                break
+        else:
+            for block in ("body", "orelse", "finalbody"):
+                yield from _receipt_wiring_calls(getattr(stmt, block, ()))
+            for handler in getattr(stmt, "handlers", ()):
+                yield from _receipt_wiring_calls(handler.body)
+        if isinstance(stmt, (ast.Return, ast.Raise, ast.Break, ast.Continue)):
+            break
+
+
 def check_loop_wiring_call_sites(roots=None):
     """Require one scoped verdict writer and its review, command and delivery consumers."""
+    required_registration = None
     if roots is None:
-        roots = [_sources.product_root() / "skills/software-project-governance/infra"]
+        infra = _sources.product_root() / "skills/software-project-governance/infra"
+        roots = [infra]
+        required_registration = infra / "review_record.py"
     files = set()
     for entry in roots:
         path = Path(entry)
         files.update([path] if path.is_file() else path.rglob("*.py"))
-    sites, consumers, issues = [], [], []
+    sites, receipt_calls, issues = [], [], []
+    if required_registration is not None and required_registration not in files:
+        issues.append(f"missing formal review registration at {required_registration}")
+    review_delegates, locked_registrations, direct_registrations = set(), set(), set()
     for path in sorted(files):
         if "tests" in path.parts or "__pycache__" in path.parts:
             continue
@@ -3952,8 +4533,11 @@ def check_loop_wiring_call_sites(roots=None):
         except (OSError, UnicodeError, SyntaxError) as exc:
             issues.append(f"{path.name}: {exc}")
             continue
-        calls = {"loop_gate_processor": {"process_gate_result"}, "loop_workflow": {"_apply_receipt"}}
-        aliases = {"_apply_receipt": "_apply_receipt"} if path.name == "loop_workflow.py" else {}
+        calls = {"loop_gate_processor": {"process_gate_result"},
+                 "loop_workflow": {"_apply_receipt", "_gate_review_locked"}}
+        if path.name == "review_record.py":
+            calls["loop_workflow"].add("gate_review")
+        aliases = {name: name for name in calls["loop_workflow"]} if path.name == "loop_workflow.py" else {}
         for node in ast.walk(tree):
             if isinstance(node, ast.ImportFrom) and node.module in calls:
                 for name in node.names:
@@ -3967,6 +4551,11 @@ def check_loop_wiring_call_sites(roots=None):
             continue
         owners = {node: fn.name for fn in ast.walk(tree) if isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef))
                   for node in ast.walk(fn) if isinstance(node, ast.Call)}
+        native = {"gate_review", "_gate_review_locked", "verify_command", "accept_delivery", "_apply_receipt"}
+        if path.name == "review_record.py":
+            native = {"write_review_record"}
+        live = {call for fn in tree.body if isinstance(fn, ast.FunctionDef) and fn.name in native
+                for call in _receipt_wiring_calls(fn.body)}
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call) or not isinstance(node.func, (ast.Name, ast.Attribute)):
                 continue
@@ -3974,11 +4563,29 @@ def check_loop_wiring_call_sites(roots=None):
             if not kind:
                 continue
             site = {"file": path.name, "path": str(path), "line": node.lineno, "function": owners.get(node)}
-            if kind == "_apply_receipt":
-                consumers.append(site)
+            owner = (site["file"], site["function"])
+            if kind == "gate_review":
+                if owner == ("review_record.py", "write_review_record") and node in live:
+                    direct_registrations.add(path)
+            elif kind == "_gate_review_locked":
+                if owner == ("loop_workflow.py", "gate_review"):
+                    if node in live:
+                        review_delegates.add(path)
+                elif owner == ("review_record.py", "write_review_record"):
+                    if node in live:
+                        locked_registrations.add(path)
+                else:
+                    issues.append(f"unexpected locked review caller at {path.name}:{node.lineno}")
+            elif kind == "_apply_receipt":
+                if site["file"] != "loop_workflow.py" or site["function"] not in {
+                    "gate_review", "_gate_review_locked", "verify_command", "accept_delivery"
+                }:
+                    issues.append(f"unexpected receipt consumer at {path.name}:{node.lineno}")
+                elif node in live:
+                    receipt_calls.append(site)
             else:
                 sites.append(site)
-                if (site["file"], site["function"]) != ("loop_workflow.py", "_apply_receipt") or not any(
+                if owner != ("loop_workflow.py", "_apply_receipt") or node not in live or not any(
                     kw.arg == "verified_native_review" and isinstance(kw.value, ast.Constant)
                     and kw.value.value is True for kw in node.keywords
                 ):
@@ -3986,8 +4593,25 @@ def check_loop_wiring_call_sites(roots=None):
     if len(sites) != 1:
         issues.append(f"expected one native verdict writer, found {len(sites)}")
     allowed = {"gate_review", "verify_command", "accept_delivery"}
-    actual = {site["function"] for site in consumers if site["file"] == "loop_workflow.py"}
-    if actual != allowed or any(site["file"] != "loop_workflow.py" for site in consumers):
+    consumers = []
+    locked_writers = {Path(site["path"]) for site in receipt_calls if site["function"] == "_gate_review_locked"}
+    for site in receipt_calls:
+        path = Path(site["path"])
+        if site["function"] == "_gate_review_locked":
+            if path not in review_delegates:
+                continue
+            site = dict(site, function="gate_review", via="_gate_review_locked")
+        consumers.append(site)
+    if len(sites) == 1:
+        workflow = Path(sites[0]["path"])
+        registration = required_registration or workflow.with_name("review_record.py")
+        if registration in files:
+            locked = workflow in locked_writers and registration in locked_registrations
+            direct = workflow not in review_delegates and registration in direct_registrations
+            if registration.parent != workflow.parent or not (locked or direct):
+                issues.append("formal review registration must reach the review receipt consumer")
+    if ({site["function"] for site in consumers} != allowed or
+            any(site["path"] != writer["path"] for site in consumers for writer in sites)):
         issues.append("review, command and delivery must each consume their own receipt through the native writer")
     return {"verdict": "FAIL" if issues else "PASS", "count": len(sites), "call_sites": sites,
             "consumers": consumers, "issues": issues,

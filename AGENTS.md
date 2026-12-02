@@ -2,7 +2,7 @@
 
 ## Governance Bootstrap（强制 — 每次会话第一动作 · 次要平台入口薄指针）
 
-> @bootstrap-version: 0.102.0
+> @bootstrap-version: 0.102.1
 
 主入口 `CLAUDE.md` 承接完整规则，或加载 `skills/software-project-governance/SKILL.md`。
 
@@ -12,17 +12,17 @@
 
 ### SELF-CHECK
 
-核对本轮对象、证据和可执行动作。待用户的关键决策使用 AskUserQuestion。`GOVERNANCE_LEGACY_BEHAVIOR=1` 仅调整性能。always-on 显示本次目标、工作单元、循环层、轮次及尚需的验收或裁决；on-demand 按用户请求展开；silent-track 仅在阻塞、权限边界或风险到期时打断。
+核对本轮对象、证据和可执行动作。待用户的关键决策使用 AskUserQuestion。只问要什么、哪些结果不可反悔、愿不愿担风险、给不给授权四类，每问带推荐与得失（要您提供事实的开放题除外），提问单先过 question-batch check。既有事务全部收尾或被阻断时按行为协议 M5.8 做下一步导航。`GOVERNANCE_LEGACY_BEHAVIOR=1` 仅调整性能。always-on 显示本次目标、工作单元、循环层、轮次及尚需的验收或裁决；on-demand 按用户请求展开；silent-track 仅在阻塞、权限边界或风险到期时打断。
 
 ### 治理状态快速入口
 
 `.governance/plan-tracker.md` 记录任务来源，`.governance/evidence-log.md` 及归档记录提供回执，当前单元用 `loop status --json` 复读。PowerShell 使用 `Get-Content -Encoding UTF8`。
 
-## 项目质量原则（P-v1 — DEC-150）
+## 项目质量原则（P-v2 — DEC-150 / DEC-411）
 
 > 全文与执行锚点映射：`.governance/project-principles.md`（P-vN 版本化，只升不降；演进经 decision-log 入账）。本段为会话投影——每次会话注入，作为所有实现/设计/审查活动的质量基线。
 
-**原则（P1-P7）**：
+**原则（P1-P8）**：
 1. 分析和推演基于事实，不允许假设和编造
 2. 实现进行全面的分析，避免修改遗漏
 3. 实现考虑对原有功能的影响，避免引入新问题
@@ -30,6 +30,7 @@
 5. 实现考虑泛化性，严禁单点修改
 6. 以高质量交付为准则，严禁为了完成任务而忽略质量
 7. 修复保证安全性，避免引入导致损坏用户数据的情况
+8. 遇到难题需要调研业界相关实践并结合当前问题的具体场景进行分析，不能闭门造车
 
 **编程要求（D1-D4）**：
 1. 设计考虑可扩展性和可维护性，基于未来进行设计

@@ -156,6 +156,9 @@ EXCLUSION_REASON_CODES = {
     "PLUGIN_TREE_SCAN": (
         "插件包树扫描或插件 infra AST 扫描作为事实源（ArchGuard 四门 + loop wiring call sites）"
     ),
+    "HOST_QUESTION_FULL_ONLY": (
+        "宿主待裁决事项与决定台账的完整核验只接正式 full 检查"
+    ),
 }
 
 # ── 常量表：守卫/回退原因代码（非排除政策；§2.4 四态契约 not-run/undetermined）──
@@ -623,6 +626,12 @@ SEGMENTS = (
         "host:governance:.governance/risk-log.md",
         "host:governance:.governance/session-snapshot.md",
     ), _RETAIN),
+    SegmentSpec("43", "question_channel", (
+        "host:governance:.governance/pending-questions.json",
+        "host:governance:.governance/decision-log.md",
+        "host:governance:.governance/plan-tracker.md",
+        "host:repo:**",
+    ), _excluded("HOST_QUESTION_FULL_ONLY")),
 )
 
 # ── C3 逐段裁决（FX-195 §136 C3 行 + 代码核验；默认保留 quick 面）──────────
@@ -1017,7 +1026,7 @@ def plugin_face_not_product_gated(engine_path=None):
 
 
 def dual_root_disclosures(engine_path=None):
-    """排除集内事实源根非纯插件面（= 混合双根）的段 → 显式披露，禁静默。
+    """排除集内同时接入插件与宿主事实的段须显式披露。
 
     观察到的双根排除段 = 24（插件版本资产 + 宿主 plan-tracker 版本投影）与
     31（product_root + host_root，installed_host scan mode）。两者均为 FIX-270 与
@@ -1027,5 +1036,5 @@ def dual_root_disclosures(engine_path=None):
     return tuple(
         spec.check_id
         for spec in sorted(SEGMENTS, key=lambda s: _id_sort_key(s.check_id))
-        if spec.excluded_from_quick and spec.fact_source_root != FACT_SOURCE_PLUGIN
+        if spec.excluded_from_quick and spec.fact_source_root == FACT_SOURCE_MIXED
     )

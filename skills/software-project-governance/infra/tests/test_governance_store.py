@@ -33,6 +33,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import subprocess
 import sys
 import threading
@@ -111,6 +112,19 @@ def _write_bytes(path: Path, text: str) -> None:
     """Write explicit UTF-8 LF bytes (text mode would translate \\n → CRLF
     on Windows and break byte-prefix assertions)."""
     path.write_bytes(text.encode("utf-8"))
+
+
+def _seed_decision_log_with_forward_ref(gov):
+    """Reshape the fixture's decision log to one DEC-1 record whose body
+    mentions DEC-2 (the 2026-11-28 wedge shape: a forward reference inside
+    another record's prose)."""
+    target = gov / "decision-log.md"
+    row = gs._build_decision_row(
+        dec_id="DEC-1", date_str="2026-11-28", decider="Coordinator",
+        content="暂行采纳另记 DEC-2，待下一次追加落行。", basis="种子",
+        op_id="op-seed-forward-ref")
+    header = target.read_text(encoding="utf-8").split("| DEC-201")[0]
+    _write_bytes(target, header + row + "\n")
 
 
 def _make_governance_dir(tmp, *, evidence=True, decision=True, locks=True,
@@ -194,6 +208,19 @@ class StoreTestCase(unittest.TestCase):
 
 
 class EvidenceAppendTests(StoreTestCase):
+
+    def test_evidence_help_describes_the_declared_user_impact_vocabulary(self):
+        parser = argparse.ArgumentParser()
+        gs.add_evidence_append_arguments(parser)
+        help_text = " ".join(re.sub(r"-\n[ \t]+", "-", parser.format_help()).split())
+        fields = "、".join(label for label, _ in gs.USER_IMPACT_SUBFIELD_RES)
+        self.assertIn(fields, help_text)
+        vocabulary = help_text.split("获得= accepts ", 1)[1].split(".", 1)[0].split("、")
+        self.assertEqual(vocabulary, list(gs.VALID_OBTAIN_VALUES))
+        self.assertIn("--review-record REVIEW-FIX-301-R0 --review-record REVIEW-FIX-301-R1", help_text)
+        self.assertIn('--basis', help_text)
+        self.assertIn('"commands"', help_text)
+
     def test_append_writes_next_id_10_col_row_with_marker(self):
         result = _call_evidence(self.gov, operation_id=gs.new_operation_id())
         self.assertFalse(result.get("error"), result)
@@ -396,6 +423,49 @@ class EvidenceAppendTests(StoreTestCase):
         self.assertRefused(payload, "cross_record_violation")
         self.assertEqual((gov2 / "evidence-log.md").read_bytes(), before)
 
+    def test_forward_ref_in_other_row_body_does_not_block_next_id(self):
+        # FIX-576: a mention of the next id inside another record's body is
+        # prose, not a record — the hot collision check is row-anchored.
+        gov = _make_governance_dir(self.tmp / "fwd-evd", archive=False)
+        target = gov / "evidence-log.md"
+        seed, _ = gs._build_evidence_row(
+            evd_id="EVD-1", task_id="FEAT-046", evd_type="产品代码",
+            description=DESCRIPTION, basis=BASIS + " 另记 EVD-2，待落行。",
+            artifacts="test_governance_store.py", actor="tester",
+            date_str="2026-11-28", gate="G11", conclusion="✅ 完成",
+            refs=[], op_id="op-seed-evd-forward-ref")
+        header = target.read_text(encoding="utf-8").split("| EVD-902")[0]
+        _write_bytes(target, header + seed + "\n")
+        result = _call_evidence(gov, operation_id=gs.new_operation_id())
+        self.assertFalse(result.get("error"), result)
+        self.assertEqual(result["row_id"], "EVD-2")
+        rows = [line for line in
+                target.read_text(encoding="utf-8").split("\n")
+                if line.strip().startswith("| EVD-")]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(rows[-1].strip().startswith("| EVD-2 "))
+
+    def test_dry_run_forward_ref_in_other_row_body_yields_next_id(self):
+        # FIX-576 CR0-01(b): the EVD dry-run path shares _next_row_id with
+        # the real write — the forward reference must yield EVD-2 and write
+        # nothing.
+        gov = _make_governance_dir(self.tmp / "fwd-evd-dry", archive=False)
+        target = gov / "evidence-log.md"
+        seed, _ = gs._build_evidence_row(
+            evd_id="EVD-1", task_id="FEAT-046", evd_type="产品代码",
+            description=DESCRIPTION, basis=BASIS + " 另记 EVD-2，待落行。",
+            artifacts="test_governance_store.py", actor="tester",
+            date_str="2026-11-28", gate="G11", conclusion="✅ 完成",
+            refs=[], op_id="op-seed-evd-forward-ref")
+        header = target.read_text(encoding="utf-8").split("| EVD-902")[0]
+        _write_bytes(target, header + seed + "\n")
+        before = target.read_bytes()
+        payload = _call_evidence(gov, dry_run=True,
+                                 operation_id=gs.new_operation_id())
+        self.assertTrue(payload["dry_run"], payload)
+        self.assertEqual(payload["next_id"], "EVD-2")
+        self.assertEqual(target.read_bytes(), before)
+
     def test_legacy_x415_rows_untouched_after_append(self):
         gov2 = _make_governance_dir(self.tmp / "clean", archive=False)
         result = _call_evidence(gov2, operation_id=gs.new_operation_id())
@@ -536,6 +606,24 @@ class ReviewedEvidenceTests(StoreTestCase):
                     result = _call_evidence(self.gov, {"basis": basis}, dry_run=dry_run)
                     self.assertRefused(result, "schema_violation")
                     self.assertEqual(self.snapshot(), before)
+
+
+    def test_review_input_remedy_keeps_ids_and_commands_separate(self):
+        before = self.snapshot()
+        cases = (
+            (["REVIEW-FEAT-046-R0"], "A real command was run."),
+            (["REVIEW-FEAT-046-R0"], self.basis({})),
+            ([json.dumps({"commands": self.commands})], self.basis({"commands": self.commands})),
+        )
+        for ids, basis in cases:
+            with self.subTest(ids=ids, basis=basis):
+                outcome = _call_evidence(self.gov, {"basis": basis}, review_records=ids, dry_run=True)
+                self.assertRefused(outcome, "schema_violation")
+                self.assertIn("--basis or --description", outcome["detail"])
+                self.assertIn('"commands"', outcome["detail"])
+                if ids[0].startswith("{"):
+                    self.assertIn("--review-record REVIEW-FIX-301-R0", outcome["detail"])
+                self.assertEqual(self.snapshot(), before)
 
     def test_research_receipt_keeps_its_own_evidence_shape(self):
         basis = self.basis({"experiments": ["open-source project comparison"]})
@@ -826,6 +914,68 @@ class DecisionAppendTests(StoreTestCase):
             payload = exc.payload
         self.assertRefused(payload, "cross_record_violation")
 
+    def test_forward_ref_in_other_row_body_does_not_block_next_id(self):
+        # FIX-576: DEC-1's body mentions DEC-2; the next append mints DEC-2
+        # instead of being refused as a collision.
+        gov = _make_governance_dir(self.tmp / "fwd-dec", archive=False)
+        _seed_decision_log_with_forward_ref(gov)
+        result = self.call_decision(governance_dir=gov,
+                                    operation_id=gs.new_operation_id())
+        self.assertFalse(result.get("error"), result)
+        self.assertEqual(result["row_id"], "DEC-2")
+        rows = [line for line in
+                (gov / "decision-log.md").read_text(encoding="utf-8")
+                .split("\n") if line.strip().startswith("| DEC-")]
+        self.assertEqual(len(rows), 2)
+        self.assertTrue(rows[-1].strip().startswith("| DEC-2 "))
+
+    def test_dry_run_forward_ref_yields_next_id_and_writes_nothing(self):
+        # dry-run shares _next_row_id with the real write — the same
+        # forward-reference scenario must yield DEC-2 and write nothing.
+        gov = _make_governance_dir(self.tmp / "fwd-dec-dry", archive=False)
+        _seed_decision_log_with_forward_ref(gov)
+        before = (gov / "decision-log.md").read_bytes()
+        payload = self.call_decision(governance_dir=gov, dry_run=True,
+                                     operation_id=gs.new_operation_id())
+        self.assertTrue(payload["dry_run"], payload)
+        self.assertEqual(payload["next_id"], "DEC-2")
+        self.assertEqual((gov / "decision-log.md").read_bytes(), before)
+
+    def test_row_anchored_candidate_row_still_refused(self):
+        # Guard face: max+1 cannot reach an existing row id by construction,
+        # so the mock makes the candidate land on the DEC-2 record row that
+        # is already present — the independent row-anchored check (not the
+        # numbering arithmetic) must refuse instead of duplicating the key.
+        gov = _make_governance_dir(self.tmp / "guard-dec", archive=False)
+        text = ("| DEC-1 | 2026-11-28 | Coordinator | 种子 | 依据 |\n"
+                "| DEC-2 | 2026-11-28 | Coordinator | 已存在的记录行 | 依据 |\n")
+        with mock.patch.object(gs, "_hot_id_numbers", return_value=[1]):
+            with self.assertRaises(gs.StoreError) as caught:
+                gs._next_row_id(gov, text, gs.DEC_ROW_PREFIX)
+        self.assertEqual(caught.exception.payload["code"],
+                         "cross_record_violation")
+
+    def test_candidate_mentioned_in_body_without_row_is_not_a_collision(self):
+        # CR0-01(a): same mock, candidate DEC-2 appears only inside DEC-1's
+        # body — no row starts with DEC-2, so the id is returned.
+        gov = _make_governance_dir(self.tmp / "guard-body", archive=False)
+        text = ("| DEC-1 | 2026-11-28 | Coordinator | 另记 DEC-2 尚未落行"
+                " | 依据 |\n")
+        with mock.patch.object(gs, "_hot_id_numbers", return_value=[1]):
+            self.assertEqual(
+                gs._next_row_id(gov, text, gs.DEC_ROW_PREFIX), "DEC-2")
+
+    def test_candidate_word_boundary_skips_longer_row_ids(self):
+        # CR0-01(a): DEC-20 and DEC-2x rows do not end the DEC-2 token —
+        # dropping the trailing \b would make this refuse.
+        gov = _make_governance_dir(self.tmp / "guard-boundary", archive=False)
+        text = ("| DEC-1 | 2026-11-28 | Coordinator | 种子 | 依据 |\n"
+                "| DEC-20 | 2026-11-28 | Coordinator | 另一条记录 | 依据 |\n"
+                "| DEC-2x | 2026-11-28 | Coordinator | 非数字后缀 | 依据 |\n")
+        with mock.patch.object(gs, "_hot_id_numbers", return_value=[1]):
+            self.assertEqual(
+                gs._next_row_id(gov, text, gs.DEC_ROW_PREFIX), "DEC-2")
+
     def test_raw_pipe_refused(self):
         payload = self.call_decision(content="含 | 管道",
                                      operation_id=gs.new_operation_id())
@@ -840,6 +990,11 @@ class LocksExtendTests(StoreTestCase):
             operation_id=None)
         params.update(overrides)
         return gs.locks_extend(**params)
+
+    def test_fresh_apply_reports_replayed_false(self):
+        result = self.call_extend(extend_by=60)
+        self.assertIs(result["replayed"], False)
+        self.assertEqual(result["replay_source"], "apply")
 
     def test_extend_absolute_updates_entry_keep_identity(self):
         result = self.call_extend(ttl_seconds=7200,
@@ -1151,6 +1306,138 @@ class LocksAmendTests(StoreTestCase):
         params.update(overrides)
         return gs.locks_amend(**params)
 
+    def _amend_cli(self, *options):
+        output = io.StringIO()
+        with mock.patch.object(gs.sys, "stdout", output):
+            code = gs.main(["--project-root", str(self.tmp), "locks-amend",
+                            "--task", "FIX-100", "--reason", "r", *options])
+        return code, json.loads(output.getvalue())
+
+    def _make_paths(self, *names):
+        (self.tmp / "docs").mkdir(exist_ok=True)
+        for name in names:
+            (self.tmp / name).touch()
+
+    def test_fresh_apply_reports_replayed_false(self):
+        result = self.call_amend(add_file="docs/b.md", expected_new=True)
+        self.assertIs(result["replayed"], False)
+        self.assertEqual(result["replay_source"], "apply")
+
+    def test_cli_two_add_files_both_written(self):
+        self._make_paths("docs/b.md", "docs/c.md")
+        code, result = self._amend_cli("--add-file", "docs/c.md", "--add-file", "docs/b.md")
+        self.assertEqual(code, 0, result)
+        state = json.loads((self.gov / gs.LOCKS_FILE_NAME).read_bytes())
+        for files in (state["active_tasks"]["FIX-100"]["target_files"],
+                      state["active_tasks"]["FIX-100"]["files"], list(state["file_locks"])):
+            self.assertEqual(files, ["docs/a.md", "docs/b.md", "docs/c.md"])
+
+    def test_library_add_files_and_dedupe(self):
+        op = gs.new_operation_id()
+        result = self.call_amend(add_file="docs/b.md", add_files=["docs/c.md", "docs/b.md"],
+                                 expected_new=True, operation_id=op)
+        self.assertEqual(result["held_files"], ["docs/a.md", "docs/b.md", "docs/c.md"])
+        code, again = self._amend_cli("--add-file", "docs/b.md", "--add-file", "docs/c.md",
+                                      "--add-file", "docs/b.md", "--expected-new")
+        self.assertEqual(code, 0, again)
+        prior = (self.gov / gs.LOCKS_FILE_NAME).read_bytes()
+        replay = self.call_amend(add_files=["docs/b.md", "docs/c.md"], expected_new=True, operation_id=op)
+        self.assertEqual(replay["replay_source"], "ledger")
+        self.assertIs(replay["replayed"], True)
+        self.assertEqual(prior, (self.gov / gs.LOCKS_FILE_NAME).read_bytes())
+        self.assertEqual(json.loads(prior)["active_tasks"]["FIX-100"]["files"].count("docs/b.md"), 1)
+
+    def _refuse_conflicted_pair(self, first, second):
+        p = self.gov / gs.LOCKS_FILE_NAME
+        locks = json.loads(p.read_bytes())
+        locks["file_locks"]["docs/conflict.md"] = dict(locks["file_locks"]["docs/a.md"], locked_by="FIX-200")
+        p.write_text(json.dumps(locks), encoding="utf-8")
+        before = p.read_bytes()
+        code, result = self._amend_cli("--add-file", first, "--add-file", second, "--expected-new")
+        self.assertEqual(code, 2, result)
+        self.assertRefused(result, "cross_record_violation")
+        self.assertIn("FIX-200", result["detail"])
+        self.assertEqual(before, p.read_bytes())
+        self.assertFalse((self.gov / gs.LEDGER_FILE_NAME).exists())
+
+    def test_second_file_invalid_writes_neither(self):
+        self._refuse_conflicted_pair("docs/b.md", "docs/conflict.md")
+
+    def test_first_file_invalid_writes_neither(self):
+        self._refuse_conflicted_pair("docs/conflict.md", "docs/b.md")
+
+    def test_missing_second_file_refused_before_lock(self):
+        self._make_paths("docs/b.md")
+        p = self.gov / gs.LOCKS_FILE_NAME
+        before = p.read_bytes()
+        code, result = self._amend_cli("--add-file", "docs/b.md", "--add-file", "docs/gone.md")
+        self.assertEqual(code, 2)
+        self.assertRefused(result, "cross_record_violation")
+        self.assertIn("docs/gone.md", result["detail"])
+        self.assertEqual(before, p.read_bytes())
+        self.assertFalse((self.gov / gs.LEDGER_FILE_NAME).exists())
+        self.assertFalse((self.gov / gs.LOCK_DIR_NAME).exists())
+
+    def test_all_missing_paths_and_forbidden_input_remain_atomic(self):
+        code, result = self._amend_cli("--add-file", "docs/b.md", "--add-file", "docs/c.md")
+        self.assertEqual(code, 2)
+        for name in ("docs/b.md", "docs/c.md"):
+            self.assertIn(name, result["detail"])
+        before = (self.gov / gs.LOCKS_FILE_NAME).read_bytes()
+        for names in [("\x85docs/b.md", "docs/c.md"), ("docs/b.md", "docs/c.md\u2028")]:
+            code, result = self._amend_cli("--add-file", names[0], "--add-file", names[1], "--expected-new")
+            self.assertEqual(code, 2)
+            self.assertEqual(result["code"], "control_character")
+            self.assertEqual(result["disposition"], "validation")
+        self.assertEqual(before, (self.gov / gs.LOCKS_FILE_NAME).read_bytes())
+        self.assertFalse((self.gov / gs.LEDGER_FILE_NAME).exists())
+        self.assertFalse((self.gov / gs.LOCK_DIR_NAME).exists())
+
+    def test_success_output_echoes_held_files(self):
+        tuned = self.call_amend(ttl_seconds=60)
+        self.assertIn("全部锁", tuned["ttl_scope"])
+        self.assertEqual(tuned["retuned_count"], 1)
+        self.assertEqual(tuned["held_files"], ["docs/a.md"])
+        added = self.call_amend(add_files=["docs/b.md", "docs/c.md"], expected_new=True)
+        self.assertEqual(added["held_files"], ["docs/a.md", "docs/b.md", "docs/c.md"])
+        self.assertEqual(added["held_count"], 3)
+        self.assertNotIn("ttl_scope", added)
+        self.assertNotIn("retuned_count", added)
+
+    def test_reapply_and_resume_legs_replayed_values(self):
+        for point, source, replayed in [("_apply_locks", "apply", False),
+                                        ("_complete_pending", "resume", True)]:
+            with self.subTest(point=point):
+                gov = _make_governance_dir(self.tmp / source)
+                args = dict(task_id="FIX-100", add_files=["docs/c.md", "docs/b.md"],
+                            expected_new=True, reason="r", operation_id=gs.new_operation_id(),
+                            governance_dir=gov)
+                with mock.patch.object(gs, point, side_effect=RuntimeError("interrupted")):
+                    with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                        gs.locks_amend(**args, now=datetime(2026, 11, 29))
+                pending = gs._load_ledger(gov)["operations"][args["operation_id"]]["pending_effects"]
+                result = gs.locks_amend(**dict(args, add_files=["docs/b.md", "docs/c.md"]),
+                                        now=datetime(2026, 11, 30))
+                self.assertTrue(gs._state_matches(gs.locks_load(gov)[1], pending))
+                self.assertIs(result["replayed"], replayed)
+                self.assertEqual(result["replay_source"], source)
+                self.assertEqual(result["held_files"], ["docs/a.md", "docs/b.md", "docs/c.md"])
+
+    def test_pre_upgrade_pending_fingerprint_is_conflict(self):
+        op = gs.new_operation_id()
+        old = gs._fingerprint(dict(command="locks-amend", task="FIX-100", add_file="docs/b.md",
+                                   expected_new=True, ttl_seconds=None, extend_by=None, reason="外扩"))
+        entry = gs._ledger_entry(op, "locks-amend", "FIX-100", old, status="pending",
+                                 revision=None, now=datetime(2026, 9, 19),
+                                 baseline_effects={"file_locks": {"docs/b.md": {}}},
+                                 pending_effects={"file_locks": {"docs/b.md": {"locked_by": "FIX-100"}}})
+        gs._ledger_transaction(self.gov, lambda ledger: ledger["operations"].update({op: entry}))
+        files = [self.gov / name for name in (gs.LOCKS_FILE_NAME, gs.LEDGER_FILE_NAME)]
+        before = [p.read_bytes() for p in files]
+        result = self.call_amend(add_file="docs/b.md", expected_new=True, operation_id=op)
+        self.assertRefused(result, "operation_id_conflict")
+        self.assertEqual(before, [p.read_bytes() for p in files])
+
     def test_same_op_different_payload_conflicts_structured(self):
         # P0-1 amend-side red phase: structured operation_id_conflict with
         # observed_revision (frozen face-5 invariant), world unchanged.
@@ -1301,6 +1588,111 @@ class LocksReleaseTests(StoreTestCase):
                       operation_id=None)
         params.update(overrides)
         return gs.locks_release(**params)
+
+    def test_release_receipt_survives_an_interrupted_ledger_replace(self):
+        ledger = self.gov / gs.LEDGER_FILE_NAME
+        locks = self.gov / gs.LOCKS_FILE_NAME
+        expected = ["docs/a.md", "docs/b.md"]
+        for after_replace in (False, True):
+            with self.subTest(after_replace=after_replace):
+                seeded = self.seed_release_fixture()
+                op = gs.new_operation_id()
+                replace = os.replace
+
+                def interrupt_receipt(src, dst):
+                    if Path(dst) == ledger:
+                        row = json.loads(Path(src).read_bytes())["operations"][op]
+                        if row["status"] == "ok" and row.get("released_files") == expected:
+                            if after_replace:
+                                replace(src, dst)
+                            raise OSError("interrupted release receipt")
+                    return replace(src, dst)
+
+                with mock.patch.object(os, "replace", side_effect=interrupt_receipt):
+                    with self.assertRaises(OSError):
+                        self.call_release(operation_id=op)
+
+                released_world = locks.read_bytes()
+                world = json.loads(released_world)
+                self.assertEqual(world["file_locks"], {"docs/c.md": seeded["file_locks"]["docs/c.md"]})
+                self.assertEqual(world["active_tasks"], {"FIX-200": seeded["active_tasks"]["FIX-200"]})
+                row = json.loads(ledger.read_bytes())["operations"][op]
+                if after_replace:
+                    self.assertEqual(row["status"], "ok")
+                    self.assertEqual(row["released_files"], expected)
+                else:
+                    self.assertEqual(row["status"], "pending")
+                    self.assertEqual(sorted(row["pending_effects"]["file_locks"]), expected)
+
+                command = [sys.executable, "-I", "-B", str(_INFRA_DIR / "verify_workflow.py"),
+                           "--project-root", str(self.tmp), "locks-release",
+                           "--task", "FIX-100", "--operation-id", op]
+                for source in ("ledger" if after_replace else "resume", "ledger"):
+                    before_retry = ledger.read_bytes()
+                    proc = subprocess.run(command, cwd=self.tmp, capture_output=True, check=True)
+                    receipt = json.loads(proc.stdout)
+                    self.assertEqual(receipt["replay_source"], source)
+                    self.assertEqual(receipt["released_files"], expected)
+                    self.assertEqual(receipt["released_count"], 2)
+                    self.assertEqual(locks.read_bytes(), released_world)
+                    if source == "ledger":
+                        self.assertEqual(ledger.read_bytes(), before_retry)
+                self.assertEqual(json.loads(ledger.read_bytes())["operations"][op]["released_files"], expected)
+
+    def test_active_only_release_records_an_empty_file_list(self):
+        seeded = self.seed_release_fixture()
+        seeded["file_locks"] = {"docs/c.md": seeded["file_locks"]["docs/c.md"]}
+        seeded["active_tasks"]["FIX-100"].update(files=[], target_files=[])
+        locks = self.gov / gs.LOCKS_FILE_NAME
+        locks.write_text(json.dumps(seeded), encoding="utf-8")
+        op = gs.new_operation_id()
+        receipt = self.call_release(operation_id=op)
+        self.assertEqual((receipt["released_files"], receipt["released_count"]), ([], 0))
+        ledger = self.gov / gs.LEDGER_FILE_NAME
+        original = ledger.read_bytes()
+        self.assertEqual(json.loads(original)["operations"][op]["released_files"], [])
+        world = json.loads(locks.read_bytes())
+        self.assertEqual(world["file_locks"], seeded["file_locks"])
+        self.assertEqual(world["active_tasks"], {"FIX-200": seeded["active_tasks"]["FIX-200"]})
+        replay = self.call_release(operation_id=op)
+        self.assertEqual((replay["replay_source"], replay["released_files"], replay["released_count"]),
+                         ("ledger", [], 0))
+        self.assertEqual(ledger.read_bytes(), original)
+
+    def test_fresh_apply_reports_replayed_false(self):
+        self.seed_release_fixture()
+        result = self.call_release()
+        self.assertIs(result["replayed"], False)
+        self.assertEqual(result["replay_source"], "apply")
+
+    def test_success_output_echoes_released_files(self):
+        for point, source in [(None, "apply"), ("_apply_locks", "apply"), ("_complete_pending", "resume")]:
+            with self.subTest(point=point):
+                self.seed_release_fixture()
+                op = gs.new_operation_id()
+                if point:
+                    with mock.patch.object(gs, point, side_effect=RuntimeError("interrupted")):
+                        with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                            self.call_release(operation_id=op)
+                first = self.call_release(operation_id=op)
+                replay = self.call_release(operation_id=op)
+                self.assertEqual(first["replay_source"], source)
+                self.assertEqual(replay["replay_source"], "ledger")
+                for item in (first, replay):
+                    self.assertEqual(item["released_files"], ["docs/a.md", "docs/b.md"])
+                    self.assertEqual(item["released_count"], 2)
+
+    def test_legacy_release_without_audit_list_replays_empty_list(self):
+        self.seed_release_fixture()
+        op = gs.new_operation_id()
+        self.call_release(operation_id=op)
+        gs._ledger_transaction(self.gov, lambda rows: rows["operations"][op].pop("released_files"))
+        before = (self.gov / gs.LEDGER_FILE_NAME).read_bytes()
+        replay = self.call_release(operation_id=op)
+        self.assertIs(replay["replayed"], True)
+        self.assertEqual(replay["released_files"], [])
+        self.assertEqual(replay["released_count"], 0)
+        self.assertEqual((self.gov / gs.LEDGER_FILE_NAME).read_bytes(), before)
 
     def test_release_removes_active_entry_and_all_owned_file_locks(self):
         self.seed_release_fixture()
@@ -1556,6 +1948,32 @@ class CliSubprocessTests(unittest.TestCase):
             [sys.executable, str(_INFRA_DIR / "governance_store.py"),
              "--project-root", str(self.tmp), *args],
             capture_output=True, timeout=60)
+
+    def test_missing_locks_target_does_not_create_any_project_paths(self):
+        variants = (
+            ("locks-release",),
+            ("locks-extend", "--files", "src/x.py", "--extend-by", "60", "--reason", "test"),
+            ("locks-amend", "--add-file", "src/new.py", "--expected-new", "--reason", "test"),
+            ("locks-amend", "--ttl-seconds", "120", "--reason", "test"),
+        )
+        for i, args in enumerate(variants):
+            for initialized in (False, True):
+                with self.subTest(command=args, governance_dir=initialized):
+                    root = self.tmp / f"missing-{i}-{initialized}"
+                    root.mkdir()
+                    if initialized:
+                        (root / ".governance").mkdir()
+                    before = set(root.rglob("*"))
+                    result = subprocess.run(
+                        [sys.executable, str(_INFRA_DIR / "verify_workflow.py"), "--project-root", str(root),
+                         *args, "--task", "FIX-100"], cwd=self.tmp, capture_output=True, timeout=30)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertFalse(result.stderr)
+                    payload = json.loads(result.stdout)
+                    self.assertEqual(payload["code"], "manual_intervention")
+                    self.assertIn("cannot read", payload["detail"])
+                    self.assertEqual(payload["details"], {"root": str(root), "root_source": "project_root"})
+                    self.assertEqual(set(root.rglob("*")), before)
 
     def test_evidence_append_happy_path_exit0(self):
         proc = self._run(
@@ -1897,6 +2315,33 @@ class WriterCliHandlerTests(StoreTestCase):
     proving the engine Namespace flows straight into the executor (FEAT-047
     P2-1 caliber, no argv round-trip).
     """
+
+    def test_cmd_locks_amend_string_namespace_writes_one_file(self):
+        output = io.StringIO()
+        with mock.patch.object(gs.sys, "stdout", output):
+            code = gs.cmd_locks_amend(argparse.Namespace(
+                task="FIX-100", add_file="docs/b.md", expected_new=True, ttl_seconds=None,
+                extend_by=None, reason="r", operation_id="", timeout=10.0, project_root=str(self.tmp)))
+        self.assertEqual(code, 0, output.getvalue())
+        data = json.loads((self.gov / gs.LOCKS_FILE_NAME).read_bytes())
+        self.assertEqual(set(data["file_locks"]), {"docs/a.md", "docs/b.md"})
+
+    def test_help_texts_state_accepted_forms(self):
+        import workflow_cli_operations as operations
+        parser = argparse.ArgumentParser()
+        subs = parser.add_subparsers()
+        operations.register_ledger_writers(subs)
+        operations.register_write_guard(subs)
+        independent = gs.build_parser()
+        for name, phrase in [("--add-file", "重复"), ("--ttl-seconds", "全部锁"), ("--extend-by", "全部锁")]:
+            self.assertIn(phrase, subs.choices["locks-amend"]._option_string_actions[name].help)
+        self.assertIn("同一个 --files", subs.choices["agent-locks-acquire"]._option_string_actions["--files"].help)
+        from contextlib import redirect_stdout
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit):
+            independent.parse_args(["locks-amend", "--help"])
+        self.assertEqual(subs.choices["locks-amend"].format_help().split("options:", 1)[1],
+                         output.getvalue().split("options:", 1)[1])
 
     def test_cmd_locks_extend_namespace_exit0(self):
         out = io.StringIO()

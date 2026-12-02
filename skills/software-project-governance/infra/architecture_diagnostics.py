@@ -10,6 +10,8 @@ import os
 import re
 import sys
 
+from cli_diagnostics import refused
+
 
 ARCHGUARD_SCHEMA_REL = "skills/software-project-governance/core/architecture-health.json"
 
@@ -43,7 +45,7 @@ def check_architecture_health(root=None, schema=None, *, package_root=None, arch
     if schema is None:
         schema, err = archguard_load_schema(root)
         if schema is None:
-            return {"error": err, "findings": [], "summary": {"errors": 0, "warnings": 0}}
+            return refused(err, findings=[], summary={"errors": 0, "warnings": 0})
     return scan_architecture(root, schema)
 
 
@@ -96,8 +98,8 @@ def check_duplicate_code(root=None, schema=None, *, package_root=None, archguard
     if schema is None:
         schema, err = archguard_load_schema(root)
         if schema is None:
-            return {"error": err, "findings": [], "pairs_checked": 0,
-                    "summary": {"errors": 0, "warnings": 0}}
+            return refused(err, findings=[], pairs_checked=0,
+                           summary={"errors": 0, "warnings": 0})
     dc = schema.get("duplicate_code", {})
     warn_pct = dc.get("warn_pct", 60)
     error_pct = dc.get("error_pct", 80)
@@ -163,9 +165,8 @@ def check_technical_debt(
     if schema is None:
         schema, err = archguard_load_schema(root)
         if schema is None:
-            return {"error": err, "findings": [],
-                    "summary": {"errors": 0, "warnings": 0,
-                                "open_items": 0, "deferred_items": 0}}
+            return refused(err, findings=[], summary={"errors": 0, "warnings": 0,
+                                "open_items": 0, "deferred_items": 0})
     td = schema.get("technical_debt", {})
     findings = []
 
@@ -285,9 +286,7 @@ def check_complexity(root=None, schema=None, *, package_root=None, archguard_loa
     if schema is None:
         schema, err = archguard_load_schema(root)
         if schema is None:
-            return {"error": err, "findings": [],
-                    "summary": {"errors": 0, "warnings": 0},
-                    "enabled": False}
+            return refused(err, findings=[], summary={"errors": 0, "warnings": 0}, enabled=False)
     cx = schema.get("complexity", {})
     enabled = bool(cx.get("enabled", False))
     if not enabled:
@@ -351,9 +350,7 @@ def check_governance_data_size(root=None, schema=None, *, host_project_root=None
     if schema is None:
         schema, err = archguard_load_schema(schema_root)
         if schema is None:
-            return {"error": err, "findings": [],
-                    "summary": {"errors": 0, "warnings": 0},
-                    "enabled": False}
+            return refused(err, findings=[], summary={"errors": 0, "warnings": 0}, enabled=False)
     gds = schema.get("governance_data_size", {})
     enabled = bool(gds.get("enabled", True))
     if not enabled:

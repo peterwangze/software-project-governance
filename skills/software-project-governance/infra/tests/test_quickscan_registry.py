@@ -707,14 +707,26 @@ class Acceptance5C3AdjudicationTests(unittest.TestCase):
 
 
 class QuickFacePolicyTests(unittest.TestCase):
-    """模式政策面：排除集 = FIX-270 机判 product-gate 集（§3.1 C1）。"""
+    """FIX-270 product gates and the approved host full-only question check."""
 
-    def test_excluded_set_equals_the_engine_product_gate_declaration(self):
-        self.assertEqual(set(qr.excluded_ids()), set(qr.discover_product_gate_ids()))
+    def test_excluded_set_adds_only_the_question_check_to_the_engine_product_gates(self):
+        product_gates = set(qr.discover_product_gate_ids())
+        self.assertNotIn("43", product_gates)
+        self.assertEqual(set(qr.excluded_ids()), product_gates | {"43"})
 
-    def test_excluded_set_equals_the_evaluation_c1_list(self):
-        self.assertEqual(set(qr.excluded_ids()), set(EVAL_C1_EXCLUDED))
-        self.assertEqual(len(qr.excluded_ids()), len(EVAL_C1_EXCLUDED))
+    def test_historical_evaluation_exclusions_are_preserved(self):
+        self.assertEqual(set(qr.excluded_ids()) - {"43"}, set(EVAL_C1_EXCLUDED))
+        self.assertEqual(len(qr.excluded_ids()), len(EVAL_C1_EXCLUDED) + 1)
+
+    def test_question_check_is_only_excluded_for_its_host_full_only_reason(self):
+        host_full_only = {qid for qid in qr.excluded_ids()
+                          if qr.exclusion_reason_code(qid) == "HOST_QUESTION_FULL_ONLY"}
+        self.assertEqual(host_full_only, {"43"})
+        spec = qr.segment("43")
+        self.assertEqual(spec.fact_source_root, qr.FACT_SOURCE_HOST)
+        self.assertIn(qr.MODE_FULL, spec.modes)
+        self.assertNotIn(qr.MODE_QUICK, spec.modes)
+        self.assertNotIn("43", qr.dual_root_disclosures())
 
     def test_engine_product_gate_parse_matches_the_live_constant(self):
         import verify_workflow as vw  # heavy import confined to this assertion
@@ -771,6 +783,7 @@ class QuickFacePolicyTests(unittest.TestCase):
                 "PLUGIN_GIT_FACT_SOURCE",
                 "PLUGIN_PACKAGE_ASSET",
                 "PLUGIN_TREE_SCAN",
+                "HOST_QUESTION_FULL_ONLY",
             },
         )
         for code, text in qr.EXCLUSION_REASON_CODES.items():
@@ -1137,7 +1150,7 @@ class FailClosedBranchTests(unittest.TestCase):
     def test_live_product_gate_declaration_holds_unique_ids(self):
         ids = qr.discover_product_gate_ids()
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(len(ids), len(qr.excluded_ids()))
+        self.assertEqual(len(ids), len(EVAL_C1_EXCLUDED))
 
     def test_snapshot_loader_fails_closed_on_count_mismatch(self):
         with _sandbox_tmp() as tmp:

@@ -88,6 +88,7 @@ from __future__ import annotations
 
 import json
 import re
+import stat
 import sys
 import unicodedata
 from dataclasses import dataclass, field, replace
@@ -106,6 +107,12 @@ __version__ = "0.71.0"
 # the ``依赖`` column is a cross-entity reference (RISK / DEC / REVIEW / EVD /
 # TIER / CONSTRAINT / TOOL / ADR) — descriptive context that never blocks.
 #
+# REL-108 §K2 (0.102.1): this table is now a CONVENTION list, not the identity
+# oracle. ``is_task_reference`` decides "is this a task" — a live task-table
+# row (or a proven archived completion) wins over the prefix; a builtin prefix
+# with no row anywhere stays fail-closed (FIX-171 default kept); a
+# self-invented prefix with no row is a cross-entity reference.
+#
 # Kept as a local copy (rather than importing archive.py) so this module stays
 # pure-stdlib with no peer coupling, and so the allow-list is self-documenting
 # for the priority-analysis use case. Conservative: when uncertain, INCLUDE a
@@ -120,24 +127,59 @@ _TASK_FAMILY_PREFIXES = frozenset({
     "INIT", "PLAN", "FEAT", "DOC",
 })
 
-# Cross-entity prefixes — NEVER task IDs, never block. Documented for clarity;
-# the task-family allow-list above is authoritative.
+# Cross-entity prefixes — descriptive context that never blocks UNLESS the
+# same ID has a live task-table row (REL-108 §K2 rule one: the row wins; this
+# table is consulted only when no row proves the ID is a task). Documented for
+# clarity; the task-family allow-list above is the second branch's convention.
 _CROSS_ENTITY_PREFIXES = frozenset({
     "RISK", "DEC", "REVIEW", "EVD", "TIER", "CONSTRAINT", "TOOL", "ADR",
 })
 
-# A task-family or cross-entity ID token: PREFIX-NNN (e.g. FIX-226, RISK-039).
-# The negative lookbehind ``(?<![-A-Z])`` is load-bearing: without it the regex
-# would extract ``FIX-155`` from inside ``REVIEW-FIX-155`` (the ``-`` before
-# ``FIX`` is a non-word boundary, so plain ``\b`` would still match). A
-# REVIEW-prefixed ref is a single cross-entity record (the review of FIX-155),
-# NOT the FIX-155 task itself, and must not be re-counted as a task dependency.
-# Forbidding a preceding ``-`` or uppercase letter correctly treats
-# ``REVIEW-FIX-155`` as a single token whose prefix is ``REVIEW`` (cross-entity)
-# while still matching a standalone ``FIX-155``.
-_ID_TOKEN_RE = re.compile(r"(?<![-A-Z])([A-Z]+)-(\d+)\b")
+# Match the outer identifier first. A compound evidence receipt owns the
+# nested task and suffix (e.g. REVIEW-FIX-562-CODE-R1-E-11).
+_ID_TOKEN_RE = re.compile(
+    r"(?<![-A-Z])(?P<prefix>[A-Z]+)-"
+    r"(?:(?P<compound>(?:[A-Z][A-Z0-9]*-)+)\d+(?:-[A-Z][A-Z0-9]*(?:-\d+)?)*|\d+)\b"
+)
+# Ledger prose can contain mixed-case package names and dotted versions.
+_ASCII_WORD_CHAR = re.compile(r"\w", re.ASCII)
+_DECIMAL_CONTINUATION = re.compile(r"\.\d")
 # A bare ID cell value (after stripping markdown), e.g. "FIX-226".
 _ID_CELL_RE = re.compile(r"^[A-Z]+-\d+$")
+
+
+def iter_reference_tokens(text, *, simple_only=False, registered_prefixes=()):
+    """Yield original matches in order; legacy dependency readers use simple IDs."""
+    for match in _ID_TOKEN_RE.finditer(text):
+        if simple_only:
+            if match["compound"] is not None:
+                continue
+        else:
+            start, end = match.span()
+            if start and _ASCII_WORD_CHAR.match(text, start - 1):
+                continue
+            # A known ID family can cite a clause (REQ-145.7 refers to REQ-145).
+            if text[end - 1].isdecimal() and _DECIMAL_CONTINUATION.match(text, end):
+                prefix = match["prefix"]
+                if (prefix not in _TASK_FAMILY_PREFIXES and prefix not in _CROSS_ENTITY_PREFIXES
+                        and prefix not in registered_prefixes):
+                    continue
+        yield match
+
+
+def classify_ledger_reference(token, task_ids, requirement_ids, non_task_prefixes):
+    """Partition ledger references without changing what counts as a dependency."""
+    if token[0] in task_ids:
+        return "task"
+    if token[0] in requirement_ids:
+        return "requirement"
+    prefix = token["prefix"]
+    if prefix in _CROSS_ENTITY_PREFIXES or prefix in non_task_prefixes:
+        return "other"
+    if prefix in _TASK_FAMILY_PREFIXES:
+        return "orphan_task"
+    return "unregistered"
+
 
 # ─────────────────────────────────────────────────────────────────────────────
 # demand_source (provenance) vocabulary — FEAT-077 / ADR-021 §2.2.2 (M1-L2 B2)
@@ -179,12 +221,14 @@ _DEMAND_RANK = {
 
 
 def _is_task_family_id(task_id: str) -> bool:
-    """Return True if ``task_id``'s prefix is a task-family prefix.
+    """Return True if ``task_id``'s prefix is in the task-family convention.
 
-    A task-family ID is one that can appear as a Task ID in plan-tracker and
-    therefore can resolve to a status. Cross-entity refs (RISK-/DEC-/REVIEW-/
-    EVD-/TIER-/CONSTRAINT-/TOOL-/ADR-) are descriptive context, never tasks,
-    and must NOT block.
+    This is the CONVENTION branch only (REL-108 §K2 rule one): it answers
+    "would a builtin prefix make this a task even with no row?". Task
+    identity itself is decided by :func:`is_task_reference`, where a live
+    row (or an archived completion) wins over the prefix in either
+    direction: a self-invented prefix with a row IS a task, and a
+    cross-entity-shaped id with a row is one too.
 
     Args:
         task_id: an ID string of the form ``PREFIX-NNN``. The caller
@@ -197,12 +241,45 @@ def _is_task_family_id(task_id: str) -> bool:
     return prefix in _TASK_FAMILY_PREFIXES
 
 
+def is_task_reference(value: str, known_task_ids=frozenset()) -> bool:
+    """Return True when ``value`` is a task per REL-108 §K2 rule one.
+
+    The authoritative answer is no longer the prefix convention alone; it is
+    the three-way rule (design K2, "是不是任务"):
+
+      1. a live task-table row (or a proven archived completion) → a task,
+         whatever the prefix — so a self-invented prefix that does have a row
+         is a task and blocks its dependents;
+      2. a builtin task-family prefix with no row anywhere → a task anyway
+         (fail-closed: FIX-171's conservative default is untouched — an
+         unresolvable builtin id blocks);
+      3. everything else (self-invented prefix with no row, or a cross-entity
+         prefix such as REVIEW/DEC) → NOT a task — descriptive context.
+
+    Args:
+        value: an ID string of the form ``PREFIX-NNN``.
+        known_task_ids: IDs proven to be tasks by the caller — normally the
+            live task-table rows plus the archive-completed IDs. Pure data in,
+            no I/O here (this module stays I/O-free on the compute path).
+
+    Returns:
+        True when ``value`` is a task; False when it is a cross-entity or
+        unregistered reference.
+    """
+    if value in known_task_ids:
+        return True
+    prefix = value.split("-", 1)[0]
+    if prefix in _CROSS_ENTITY_PREFIXES:
+        return False
+    return prefix in _TASK_FAMILY_PREFIXES
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Status parsing
 # ─────────────────────────────────────────────────────────────────────────────
 #
-# The plan-tracker ``状态`` cell is the LAST data column of the 7-col priority
-# table. Real cells observed in the live data:
+# The plan-tracker ``状态`` cell is the status column of a task table. Real
+# cells observed in the live data:
 #   "✅ 完成 (2026-06-30)"
 #   "✅ 已交付"
 #   "✅ 已发布 (2026-07-25)——origin/master=..."
@@ -213,12 +290,20 @@ def _is_task_family_id(task_id: str) -> bool:
 #   "🔴 ..." (blocked)
 #   "⏸ SPLIT_TO FIX-199/FIX-200 (2026-07-13)"
 #
-# Rule (per FIX-226 spec): ✅ = completed; ANY other status = active (i.e. the
-# task is not done, so it counts as a blocker for dependents and as a
-# candidate for unblocked/recommended). We match on the leading ✅ emoji
-# specifically, NOT a substring scan of the whole cell — because the cell may
-# contain ✅ inside a parenthetical (e.g. "FIX-155✅" appears in the DEPENDENCY
-# column, not status; but defensive). The status cell is leading-emoji driven.
+# REL-108 S23 v2 — the one reader (six ordered rules, first hit wins):
+#   ① ops anchor + the word chain's first hit is ``committed`` → committed
+#   ② the cell's LEADING token (after stripping) decides the row's CURRENT
+#      state: a marker (✅⛔🔄⏳📋🚧🔴🛑⏸) or a chain word-form (BLOCKED,
+#      进行中, 已提交, committed, approved, 已审查, review, 待审查, 审查中,
+#      triaged). A ✅ later in the narrative marks a milestone and never
+#      overrides the leading token (「🔄 M-0 ✅ …」 is dev; 「审查中（✅ …）」
+#      is review);
+#   ③ a cell containing ✅ → completed (reached only when the leading token
+#      is neither a status marker nor a status word-form — 「🔧 ✅ 完成（…）」
+#      stays completed);
+#   ④ any of the six active markers elsewhere → its mapped state;
+#   ⑤ any other word-chain hit → that state;
+#   ⑥ nothing → None (no marker; the caller fails closed).
 _COMPLETED_EMOJI = "✅"
 # Active (non-completed) markers — informational only; the rule is "not ✅ →
 # active". Listed here so the docstring / format output can label sub-states.
@@ -232,26 +317,30 @@ _ACTIVE_STATUS_HINTS = {
 }
 
 
-# FIX-393 — writer-terminal recognition (0.89.0).
+# FIX-393 — writer-terminal recognition (0.89.0). REL-108 S23 — ONE reader.
+#
+# The writer's own copy of the chain (``task_row_update._STATE_MARKER_CHAIN``)
+# is deleted; on S23's synchronization face the chain stays here, in
+# task_priority, as :func:`read_task_state`'s data, and the byte-mirror sync
+# guard retired with the copy. ``archive_parsing.py:326`` still carries an
+# INDEPENDENT copy (that module deliberately imports no peer); a byte
+# comparison guard pins the two, and converging them is a separate ticket.
+# The governed writer's ``detect_row_state`` and every completion predicate
+# below read a status cell through :func:`read_task_state`; the public name
+# ``_WRITER_STATE_MARKER_CHAIN`` stays on THIS object (the workflow public
+# export face).
 #
 # task_row_update.py (0.86.0 M0 batch-1) is the ONLY sanctioned write path
 # for plan-tracker task rows, and contracts.TASK_TRANSITIONS makes
 # ``committed`` the ONLY terminal state (empty legal-transition tuple).
-# A row flipped by the writer carries its status token from the writer's
-# ordered, mutually-exclusive marker chain AND the ops receipt anchor
-# 〔op-<32hex>〕 (task_row_update DoD 9 machine provenance). That
-# combination — NOT the display prefix text — is the authoritative terminal
-# signal: the live 0.88.0 delivered batch (「committed 已 lock 待派发
+# A row flipped by the writer carries its status token from this chain AND the
+# ops receipt anchor 〔op-<32hex>〕 (task_row_update DoD 9 machine provenance).
+# That combination — NOT the display prefix text — is the authoritative
+# terminal signal: the live 0.88.0 delivered batch (「committed 已 lock 待派发
 # …〔op-…〕」 / 「committed 已发布 …〔op-…〕」) carries no ✅ and no
 # completion word, so the pre-FIX-393 ✅-only rule re-recommended delivered
 # tickets (FEAT-060/REL-086/REL-087) and mis-blocked their dependents
 # (FEAT-061/064/063/385).
-#
-# Local mirror discipline (same pattern as _TASK_FAMILY_PREFIXES being a
-# local copy of the archive.py allow-list): this module stays pure-stdlib
-# with no peer coupling, so the writer's chain is mirrored verbatim below;
-# a sync guard pins the mirror to ``task_row_update._STATE_MARKER_CHAIN``
-# byte-for-byte (tests/test_fix393_writer_terminal_states.py).
 _WRITER_STATE_MARKER_CHAIN = (
     ("completed", re.compile(r"✅\s*完成")),
     ("blocked", re.compile(r"⛔|BLOCKED")),
@@ -266,14 +355,31 @@ _WRITER_STATE_MARKER_CHAIN = (
 # narrative brackets AFTER the anchor (FEAT-061's trailing 〔R0 …〕 group).
 _WRITER_OP_ANCHOR_RE = re.compile(r"〔op-[0-9a-f]{32}〕")
 
+# REL-108 S23 v2, fence three: ONE marker table; the six active markers are
+# derived from it (same items, same order as before). The leading token's
+# mapping (rule ②) uses the full table; rule ④ uses the derived six.
+_STATUS_MARKER_STATES = (
+    ("✅", "completed"),
+    ("⛔", "blocked"),
+    ("🔄", "dev"),
+    ("⏳", "triaged"),
+    ("📋", "triaged"),
+    ("🚧", "dev"),
+    ("🔴", "blocked"),
+    ("🛑", "blocked"),
+    ("⏸", "blocked"),
+)
+_ACTIVE_MARKER_STATES = tuple(
+    (marker, state) for marker, state in _STATUS_MARKER_STATES
+    if marker in ("⏳", "📋", "🚧", "🔴", "🛑", "⏸"))
+
 
 def _writer_chain_state(status_cell: str):
-    """First hit of the writer's ordered marker chain over a status cell.
+    """First hit of the ordered marker chain over a status cell.
 
-    Mirrors ``task_row_update.detect_row_state``'s chain discipline (first
-    hit wins; the fixed order disambiguates compound cells — e.g. the live
-    「committed 审查中 …」 is ``committed``, not ``review``). Returns the
-    state name, or None when nothing matches (unknown → never guessed).
+    First hit wins; the fixed order disambiguates compound cells (e.g. the
+    live 「committed 审查中 …」 is ``committed``, not ``review``). Returns
+    the state name, or None when nothing matches (unknown → never guessed).
     """
     for state, pattern in _WRITER_STATE_MARKER_CHAIN:
         if pattern.search(status_cell):
@@ -281,16 +387,81 @@ def _writer_chain_state(status_cell: str):
     return None
 
 
+def read_task_state_with_span(status_cell: str):
+    """The ONE status reader, returning ``(state, span)``.
+
+    ``state`` is one of the seven states or None; ``span`` is the
+    ``(start, end)`` character range in ``status_cell`` of the token that
+    DECIDED the reading (left-closed, right-open), or None when state is
+    None. The writer splices exactly that span, so reading and splicing
+    share one definition (REL-108 S23 v2 / DR23-05).
+
+    Rules, first hit wins:
+      ① ops anchor + the word chain's first hit is ``committed`` →
+         committed; span = the committed chain match.
+      ② the LEADING token (after stripping) is a status marker (✅⛔🔄⏳📋🚧🔴
+         🛑⏸) or a status word-form (BLOCKED, 进行中, 已提交, committed,
+         approved, 已审查, review, 待审查, 审查中, triaged) → its state;
+         span = that character / the leading chain match. The leading token
+         is the row's CURRENT state; a later ✅ is a milestone.
+      ③ a cell containing ✅ → completed; span = the ✅ character.
+      ④ one of the six active markers elsewhere → its mapped state; span =
+         that character (table order wins when several are present).
+      ⑤ any other word-chain hit → that state; span = the chain match.
+      ⑥ nothing → (None, None).
+    """
+    s = str(status_cell or "")
+    stripped = s.strip()
+    if not stripped:
+        return None, None
+    lead = len(s) - len(s.lstrip())
+    first_chain = None
+    for state, pattern in _WRITER_STATE_MARKER_CHAIN:
+        match = pattern.search(s)
+        if match is not None:
+            first_chain = (state, match)
+            break
+    # ①
+    if (_WRITER_OP_ANCHOR_RE.search(s) and first_chain is not None
+            and first_chain[0] == "committed"):
+        return "committed", first_chain[1].span()
+    # ②
+    for marker, mapped in _STATUS_MARKER_STATES:
+        if stripped[0] == marker:
+            return mapped, (lead, lead + 1)
+    for state, pattern in _WRITER_STATE_MARKER_CHAIN:
+        match = pattern.match(stripped)
+        if match is not None:
+            return state, (lead + match.start(), lead + match.end())
+    # ③
+    index = s.find("✅")
+    if index >= 0:
+        return "completed", (index, index + 1)
+    # ④
+    for marker, state in _ACTIVE_MARKER_STATES:
+        index = s.find(marker)
+        if index >= 0:
+            return state, (index, index + len(marker))
+    # ⑤
+    if first_chain is not None:
+        return first_chain[0], first_chain[1].span()
+    # ⑥
+    return None, None
+
+
+def read_task_state(status_cell: str):
+    """The ONE state reader: ``read_task_state_with_span(status_cell)[0]``."""
+    return read_task_state_with_span(status_cell)[0]
+
+
 def _status_is_writer_committed(status_cell: str) -> bool:
     """True when the cell is a writer-committed TERMINAL row (FIX-393).
 
-    Terminal ⟺ the writer chain first-hit is ``committed`` (the
-    contracts.TASK_TRANSITIONS terminal state) AND the ops receipt anchor
-    〔op-<32hex>〕 is present. The anchor is the writer's machine
-    provenance mark: a cell that merely displays the word 「committed」
-    without it was not written by the governed writer (the B-1 hand-edit
-    class) and is never guessed terminal — display-prefix text is not an
-    authoritative status source.
+    Terminal ⟺ REL-108 S23 rule ①: the ops receipt anchor 〔op-<32hex>〕 is
+    present AND the word chain's first hit is ``committed``. The anchor is
+    the writer's machine provenance mark: a cell that merely displays the
+    word 「committed」 without it was not written by the governed writer (the
+    B-1 hand-edit class) and is never guessed terminal.
     """
     s = str(status_cell or "")
     if not _WRITER_OP_ANCHOR_RE.search(s):
@@ -301,18 +472,61 @@ def _status_is_writer_committed(status_cell: str) -> bool:
 def _status_is_completed(status_cell: str) -> bool:
     """Return True if the status cell indicates the task is completed.
 
-    Completed = the cell contains the ✅ emoji (every hand-written-era
-    variant: ✅ 完成 / ✅ 已交付 / ✅ 已发布 / ✅ 代码完成 / ✅ ACCEPTED /
-    etc.) OR the cell is a writer-committed terminal row
-    (:func:`_status_is_writer_committed` — FIX-393: the governed writer's
-    committed token + ops receipt anchor, e.g. the live 0.88.0
-    「committed 已 lock 待派发 …〔op-…〕」 batch, which carries no ✅).
-    Any other cell is treated as active (pending / blocked / in-progress /
-    paused / stopped / a display-prefix committed WITHOUT the anchor), which
-    means the task still blocks its dependents.
+    Completed ⟺ REL-108 S23 v2: the reading is ``completed`` (rule ②'s
+    leading ✅ or rule ③'s contained ✅), or rule ①. Completion is NOT
+    decided by the state NAME: an unanchored handwritten ``committed``
+    reads ``committed`` but is not complete (FIX-393), and a leading
+    non-✅ marker/word keeps the row in flight even when the narrative
+    carries a ✅ (FIX-226's milestone reading).
     """
-    return (_COMPLETED_EMOJI in status_cell
+    return (read_task_state(status_cell) == "completed"
             or _status_is_writer_committed(status_cell))
+
+
+def task_row_is_completed(status_cell: str) -> bool:
+    """The ONE task-row completion predicate (REL-108 S25 / AD-2).
+
+    Three-way OR, first hit wins:
+
+      ① S23 rule ① — the ops receipt anchor 〔op-<32hex>〕 is present and the
+         marker chain's first hit is ``committed`` (:func:`_status_is_writer_committed`);
+      ② the reading is ``completed`` — S23 rules ②/③: the leading token is a
+         ✅ marker, or the cell contains a ✅ with no overriding leading
+         marker/word-form (:func:`_status_is_completed`);
+      ③ the raw status cell is exactly 「已完成」 — the legacy word the hot
+         table (:mod:`governance_archive_data`) and Check 20 compared
+         literally before this slice.
+
+    Completion is NOT decided by the state NAME: an unanchored handwritten
+    ``committed`` reads ``committed`` but is not complete (FIX-393), and a
+    leading non-✅ marker keeps the row in flight even when the narrative
+    carries a ✅ (FIX-226's milestone reading).
+
+    The hot-table completion judgement, ``completed_task_ids`` branch (a),
+    the dependency analysis row short-circuit, Check 20 and Check 6 all call
+    THIS function — no second handwritten row predicate (S25 acceptance).
+    The second completion family (``plan_status._status_is_completed_cell`` /
+    ``status_is_terminal_cell``) stays where FIX-479 put it; the two families
+    differ only on the classes named in design §4.
+    """
+    return (_status_is_completed(status_cell)
+            or str(status_cell or "").strip() == "已完成")
+
+
+def status_is_unanchored_committed(status_cell: str) -> bool:
+    """True when the cell reads as a writer ``committed`` row WITHOUT its anchor.
+
+    REL-108 §K2 rule two / S8d: the hand-edited class — the word 「committed」
+    (or 已提交) with no 〔op-<32hex>〕 machine anchor. Per FIX-393 it is NOT
+    terminal, so the task stays in flight until its units all complete or a
+    ``task-row-update --anchor`` backfills the anchor. Exposed here (next to
+    the completion predicate) so the triage face explains "why in flight"
+    with the same chain that decides completion — never a second reading.
+    """
+    s = str(status_cell or "")
+    if _WRITER_OP_ANCHOR_RE.search(s):
+        return False
+    return _writer_chain_state(s) == "committed"
 
 
 # Third-class status filter (FIX-237.2 / ADR-017 §4.4 P1-3).
@@ -429,20 +643,20 @@ def _status_is_candidate_eligible(status_cell: str) -> bool:
 # ─────────────────────────────────────────────────────────────────────────────
 # Priority parsing
 # ─────────────────────────────────────────────────────────────────────────────
-# The priority cell is ``**P0**`` / ``**P1**`` / ``**P2**`` (markdown bold) or
-# bare ``P0``/``P1``/``P2``, or ``—`` (no priority, used in the archived-version
-# pointer table). Lower rank number = higher priority (P0 < P1 < P2).
-_PRIORITY_RE = re.compile(r"\bP([012])\b", re.IGNORECASE)
+# The priority cell is ``**P0**`` / ``**P1**`` / ``**P2**`` / ``**P3**`` (markdown bold) or
+# bare ``P0``/``P1``/``P2``/``P3``, or ``—`` (no priority, used in the archived-version
+# pointer table). Lower rank number = higher priority (P0 < P1 < P2 < P3).
+_PRIORITY_RE = re.compile(r"\bP([0-3])\b", re.IGNORECASE)
 _NO_PRIORITY_SENTINEL = "P9"  # sorts last (lowest priority)
 
 
 def _parse_priority(cell: str) -> str:
-    """Extract a priority label (``P0`` / ``P1`` / ``P2``) from a cell.
+    """Extract a priority label (``P0`` / ``P1`` / ``P2`` / ``P3``) from a cell.
 
     Returns the canonical uppercase label, or :data:`_NO_PRIORITY_SENTINEL`
     (``P9``) when the cell has no priority (``—`` or empty). ``P9`` is a sentinel
     that sorts after every real priority so unprioritized tasks never preempt
-    real P0/P1/P2 work in :func:`_priority_sort_key`.
+    real P0/P1/P2/P3 work in :func:`_priority_sort_key`.
     """
     m = _PRIORITY_RE.search(cell)
     if m:
@@ -490,13 +704,42 @@ def _version_tuple(version_str: str) -> tuple:
 _SEPARATOR_RE = re.compile(r"^\|[\s\-:|\t]+\|$")
 
 
+def split_row_raw(line: str):
+    """Split one table row into ``(prefix, raw_cells, suffix, trailing_pipe)``.
+
+    The parse-source row convention with BYTES preserved, and the SAME
+    convention on both sides and on rejoin (CR1-01):
+
+      - ``prefix`` is everything before the first pipe (indentation only in
+        a real table line);
+      - the last pipe is a CELL BOUNDARY when non-whitespace follows it —
+        ``| a | b`` has two cells (``b`` is the last cell, the row simply
+        has no trailing pipe); when only whitespace follows, that whitespace
+        is ``suffix`` and ``trailing_pipe`` is True (a trailing ``\\r`` stays
+        there — the line ending travels with the line);
+      - cells between pipes are returned UNTRIMMED so a writer can splice
+        one cell and keep every other byte.
+    :func:`_split_row` is the trimmed cells-only view of this function.
+    """
+    if "|" not in line:
+        return line, [], "", False
+    start = line.find("|")
+    end = line.rfind("|")
+    prefix = line[:start]
+    if start == end:
+        return prefix, [line[start + 1:]], "", False
+    cells = line[start + 1:end].split("|")
+    tail = line[end + 1:]
+    if tail.strip():
+        # No trailing pipe: the content after the last `|` is the last cell.
+        cells.append(tail)
+        return prefix, cells, "", False
+    return prefix, cells, tail, True
+
+
 def _split_row(line: str) -> list:
     """Split a markdown table row into trimmed data cells (no leading/trailing empty)."""
-    parts = [p.strip() for p in line.split("|")]
-    # parts[0] and parts[-1] are empty (the text outside the leading/trailing |).
-    if len(parts) >= 2 and parts[0] == "" and parts[-1] == "":
-        return parts[1:-1]
-    return parts
+    return [p.strip() for p in split_row_raw(line)[1]]
 
 
 def _strip_markdown(s: str) -> str:
@@ -539,7 +782,7 @@ def _is_headerless_task_row(cells: list) -> bool:
     return has_id and has_status
 
 
-def _parse_dependency_cell(cell: str) -> tuple:
+def _parse_dependency_cell(cell: str, known_task_ids=frozenset()) -> tuple:
     """Parse a ``依赖`` cell into ``(task_family_ids, cross_entity_ids)``.
 
     The cell may contain:
@@ -556,17 +799,19 @@ def _parse_dependency_cell(cell: str) -> tuple:
 
     Returns two de-duplicated tuples preserving first-seen order:
       - task_family_ids: PREFIX-NNN whose prefix is in _TASK_FAMILY_PREFIXES
-      - cross_entity_ids: PREFIX-NNN whose prefix is NOT task-family
+        (or whose ID is in ``known_task_ids`` — REL-108 §K2 rule one: a row
+        beats the prefix convention)
+      - cross_entity_ids: PREFIX-NNN that is NOT a task
     """
     task_family = []
     cross_entity = []
     seen = set()
-    for m in _ID_TOKEN_RE.finditer(cell):
-        tid = f"{m.group(1)}-{m.group(2)}"
+    for token in iter_reference_tokens(cell, simple_only=True):
+        tid = token[0]
         if tid in seen:
             continue
         seen.add(tid)
-        if _is_task_family_id(tid):
+        if is_task_reference(tid, known_task_ids):
             task_family.append(tid)
         else:
             cross_entity.append(tid)
@@ -579,7 +824,7 @@ class TaskDep:
 
     Attributes:
         task_id: the task ID (e.g. ``FIX-226``).
-        priority: ``P0`` / ``P1`` / ``P2`` / ``P9`` (P9 = no priority / unprioritized,
+        priority: ``P0`` / ``P1`` / ``P2`` / ``P3`` / ``P9`` (P9 = no priority / unprioritized,
             used by the archived-version pointer table; sorts last).
         status: the RAW status cell text (e.g. ``"✅ 完成 (2026-06-30)"`` or
             ``"⏳ 待执行"``). Use :func:`is_completed` to interpret.
@@ -605,6 +850,7 @@ class TaskDep:
     cross_entity_refs: tuple = ()
     target_version: str = ""
     demand_source: str = DEMAND_SOURCE_LEGACY
+    dependency_cell: str | None = field(default=None, compare=False, repr=False)
 
     def is_completed(self) -> bool:
         """True if this task's status indicates completion (contains ✅)."""
@@ -613,13 +859,12 @@ class TaskDep:
 
 @dataclass(frozen=True)
 class BlockedTask:
-    """A task that is blocked by at least one incomplete task-family dependency.
+    """A task blocked by an incomplete task or a required flow unit.
 
     Attributes:
         task: the blocked :class:`TaskDep`.
-        blocking_dependencies: the task-family dependency IDs that are NOT
-            completed (these are the specific unresolved blockers, e.g.
-            ``["FIX-212", "FIX-202"]``). A dependency that is missing from the
+        blocking_dependencies: IDs of incomplete tasks or required flow
+            units. A task dependency that is missing from the
             table entirely (unknown ID) is also listed here — an unknown
             task-family ID cannot be proven complete, so it blocks
             fail-closed (matches the FIX-171 conservative default).
@@ -685,7 +930,7 @@ class PriorityReport:
         unblocked: tasks that are NOT completed AND whose ALL task-family
             dependencies are completed (or have none). These are ready to work.
         recommended_next: the highest-priority ``unblocked`` tasks, sorted by
-            priority (P0 > P1 > P2) then target_version (ascending). Typically
+            priority (P0 > P1 > P2 > P3) then target_version (ascending). Typically
             the single best next step is ``recommended_next[0]``.
         total: total number of tasks parsed.
         dependency_graph: ``{task_id: (task_family_dependency_ids, ...)}`` for
@@ -748,6 +993,10 @@ class PriorityReport:
     # FIX-463: decisions whose declared premise collapsed (see class
     # docstring); injected as data by the CLI orchestration, default empty.
     collapsed_premises: tuple = ()  # tuple[dict]
+    no_dependency_source: int | None = None
+    dependency_warnings: tuple = ()
+    # Non-shadowed unit aliases used by the graph and prospective intake edges.
+    dependency_aliases: dict = field(default_factory=dict)
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -861,7 +1110,7 @@ def parse_archive_index_completed_ids(archive_index_text) -> frozenset:
     return frozenset(completed)
 
 
-def read_archive_index_completed_ids(governance_dir) -> frozenset:
+def read_archive_index_completed_ids(governance_dir, *, archive_read_errors=None) -> frozenset:
     """FIX-341 I/O helper — read ``<governance_dir>/archive/index.md`` and
     return its archived-completed ID set.
 
@@ -871,13 +1120,46 @@ def read_archive_index_completed_ids(governance_dir) -> frozenset:
     set: every dependency then falls back to the fail-closed hot-table
     behavior (never raises).
     """
-    try:
-        path = Path(governance_dir) / "archive" / "index.md"
-        if not path.is_file():
+    path = Path(governance_dir) / "archive" / "index.md"
+    if archive_read_errors is None:
+        try:
+            if not path.is_file():
+                return frozenset()
+            return parse_archive_index_completed_ids(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
             return frozenset()
-        return parse_archive_index_completed_ids(
-            path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+
+    import stat
+    from governance_archive_data import ARCHIVE_INDEX_READER, archive_markdown_files, record_archive_read_error
+
+    reader = ARCHIVE_INDEX_READER
+    try:
+        mode = path.stat().st_mode
+    except FileNotFoundError as exc:
+        # A fresh project, or one with empty archive directories, has no claim to read.
+        for name in ("tasks", "evidence"):
+            directory = path.parent / name
+            try:
+                if archive_markdown_files(directory):
+                    record_archive_read_error(archive_read_errors, governance_dir, reader, path, exc)
+                    break
+            except FileNotFoundError:
+                continue
+            except OSError as scan_error:
+                record_archive_read_error(archive_read_errors, governance_dir, reader, directory, scan_error)
+        return frozenset()
+    except OSError as exc:
+        record_archive_read_error(archive_read_errors, governance_dir, reader, path, exc)
+        return frozenset()
+
+    try:
+        if stat.S_ISDIR(mode):
+            raise IsADirectoryError(f"expected archive index file: {path}")
+        if not stat.S_ISREG(mode):
+            raise OSError(f"expected regular archive index file: {path}")
+        return parse_archive_index_completed_ids(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        record_archive_read_error(archive_read_errors, governance_dir, reader, path, exc)
         return frozenset()
 
 
@@ -895,34 +1177,32 @@ def _archive_index_mtime(governance_dir):
         return None
 
 
-def _triage_records_mtime(governance_dir):
-    """Max st_mtime over ``change-triage/`` and ALL its entries, or None.
+def _triage_records_fingerprint(governance_dir):
+    """Capture triage directory and entry metadata in a JSON-stable shape.
 
-    FEAT-077 cache-guard input: the report is a function of the triage
-    records AND the demand-revision event streams (authority merge,
-    ADR-021 §2.2.1/§2.2.2), so a cache written before a change must not be
-    reused (stale provenance). A directory mtime alone would miss
-    APPENDS to an existing ``.demand-revisions.jsonl`` (append-only — the
-    dir entry set is unchanged, only the file content grows), hence the
-    max-sweep over the directory plus every entry. Records are immutable
-    (FIX-247); appends bump the stream file's mtime — the sweep catches
-    additions, removals and appends alike.
+    FEAT-077 consumes both immutable records and append-only revision streams.
+    An append can change size within the same timestamp tick. Entry names also
+    distinguish replacements whose size and time happen to match.
+    A missing directory has a stable stamp; unreadable metadata prevents reuse.
     """
+    path = Path(governance_dir) / "change-triage"
+    entries = []
     try:
-        path = Path(governance_dir) / "change-triage"
-        if not path.is_dir():
-            return None
-        latest = path.stat().st_mtime
-        for child in path.iterdir():
-            try:
-                mtime = child.stat().st_mtime
-            except OSError:
-                continue
-            if mtime > latest:
-                latest = mtime
-        return latest
+        directory = path.stat()
+    except FileNotFoundError:
+        return {"directory_mtime_ns": None, "entry_count": 0, "entries": entries}
     except OSError:
         return None
+    if not stat.S_ISDIR(directory.st_mode):
+        return None
+    try:
+        for child in sorted(path.iterdir(), key=lambda entry: entry.name):
+            metadata = child.stat()
+            entries.append([child.name, metadata.st_mtime_ns, metadata.st_size])
+    except OSError:
+        return None
+    return {"directory_mtime_ns": directory.st_mtime_ns,
+            "entry_count": len(entries), "entries": entries}
 
 
 def _premise_events_mtime(governance_dir):
@@ -940,14 +1220,209 @@ def _premise_events_mtime(governance_dir):
         return None
 
 
-def _resolve_row_demand_sources(tasks: list, governance_dir) -> tuple:
+def load_registered_dependency_sources(governance_dir):
+    """Read the intake and runtime inputs independently; retain usable records."""
+    from change_triage import prepare_intake_report_record
+
+    root = Path(governance_dir)
+    directory = root / "change-triage"
+    records, warnings, file_warnings = [], [], []
+    try:
+        paths = sorted(path for path in directory.iterdir() if path.suffix == ".json")
+    except OSError as exc:
+        paths = []
+        warnings.append(f"[WARN] change-triage 依赖来源不可读：{exc}")
+    for path in paths:
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(record, dict) or not isinstance(record.get("task_id"), str):
+                raise ValueError("缺少任务标识")
+        except (OSError, ValueError, RecursionError) as exc:
+            warnings.append(f"[WARN] {path.name} 受理记录不可读：{exc}")
+            continue
+        records.append(prepare_intake_report_record(record, file_warnings, filename=path.name))
+    # Match native intake: file diagnostics follow read errors on this collection.
+    warnings.extend(file_warnings)
+
+    path = root / "flow-unit-runtime.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict) or not isinstance(payload.get("flow_units"), list):
+            raise ValueError("flow_units 必须是数组")
+        units = payload["flow_units"]
+    except (OSError, ValueError, RecursionError) as exc:
+        warnings.append(f"[WARN] {path.name} 依赖来源不可读：{exc}")
+        units = []
+    return records, units, warnings
+
+
+def _registered_dependency_values(payload, key, source, warnings):
+    if key not in payload:
+        return
+    values = payload[key]
+    if not isinstance(values, list):
+        warnings.append(f"[WARN] {source} 的 {key} 不是依赖列表")
+        return
+    valid = [v.strip() for v in values if isinstance(v, str) and v.strip()]
+    if len(valid) != len(values):
+        warnings.append(f"[WARN] {source} 的 {key} 有无法识别的依赖项")
+        if not valid:
+            return
+    return valid
+
+
+def _declared_report_dependencies(task, task_ids, owners):
+    """Preserve whole unit names alongside the existing task and evidence syntax."""
+    declared = task.dependencies
+    cross_refs = task.cross_entity_refs
+    # A named unit may contain a task-shaped substring; resolve the whole
+    # token before the ordinary task/cross-entity text parser sees it.
+    if task.dependency_cell:
+        # An entire list entry can name an as-yet unknown unit. Preserve
+        # prose, historical cross-entity references and empty markers.
+        entries = re.split(r"[,，、;；]+", task.dependency_cell)
+        named_units = set()
+        for entry in entries:
+            name = _strip_markdown(entry)
+            if (re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}", name)
+                    and name.lower() not in {"none", "null"}
+                    and not _ID_CELL_RE.fullmatch(name)
+                    and name.split("-", 1)[0] not in _CROSS_ENTITY_PREFIXES):
+                named_units.add(name)
+        cell_parts = re.split(r"([\s,，、;；]+)", task.dependency_cell)
+        aliases = []
+        for index, part in enumerate(cell_parts):
+            name = _strip_markdown(part)
+            # A trailing status hint is descriptive, including on a registered unit.
+            marked = name.removesuffix("\ufe0f")
+            if marked[-1:] in _STATUS_CELL_MARKERS and marked[:-1] in owners:
+                name = marked[:-1]
+            if name not in task_ids and (name in owners or name in named_units):
+                aliases.append(name)
+                cell_parts[index] = ""
+        if aliases:
+            deps, cross_refs = _parse_dependency_cell("".join(cell_parts), task_ids)
+            declared = (*deps, *aliases)
+    return declared, cross_refs
+
+
+def compute_registered_task_report(tasks, records, flow_units, *, archive_completed_ids=(),
+                                   source_warnings=(), collapsed_premises=()):
+    """Analyze declared columns, intake records and units using only supplied data."""
+    warnings = list(source_warnings)
+    task_ids = {task.task_id for task in tasks}
+    archived = frozenset(archive_completed_ids or ())
+    owners = {}
+    unit_statuses = {}
+    unit_edges = {}
+    internal_by_unit = {}
+    internal_by_owner = {}
+
+    # Validate intake references in their established order before reading unit edges.
+    readable_records = []
+    for record in records:
+        owner = record.get("task_id") if isinstance(record, dict) else None
+        if isinstance(owner, str) and owner in task_ids:
+            values = _registered_dependency_values(record, "depends_on", f"受理记录 {owner}", warnings)
+            if values is not None:
+                readable_records.append((owner, record, values))
+
+    readable_units = []
+    for unit in flow_units:
+        if not isinstance(unit, dict) or not isinstance(unit.get("flow_unit_id"), str):
+            warnings.append("[WARN] flow-unit-runtime.json 存在无法识别的单元")
+            continue
+        unit_id = unit["flow_unit_id"]
+        owner = unit.get("task_id")
+        owner = owner if isinstance(owner, str) and owner else None
+        if unit_id in owners:
+            warnings.append(f"[WARN] flow-unit-runtime.json 的单元编号重复：{unit_id}")
+            owners[unit_id] = None
+        else:
+            owners[unit_id] = owner
+            unit_statuses[unit_id] = unit.get("runtime_status")
+        if owner in task_ids:
+            readable_units.append((unit_id, owner, unit))
+    aliases = {unit_id: owner for unit_id, owner in owners.items() if owner and unit_id not in task_ids}
+
+    def mapped(ref):
+        return aliases.get(ref, ref)
+
+    for unit_id, owner, unit in readable_units:
+        values = _registered_dependency_values(unit, "dependencies", f"单元 {unit_id}", warnings)
+        if values is None:
+            continue
+        edges = unit_edges.setdefault(owner, [])
+        for ref in values:
+            target = mapped(ref)
+            if ref == unit_id:
+                # A real unit self-edge wins even if a different hot task shares its ID.
+                edges.append(owner)
+            elif target != owner or owners.get(ref) != owner:
+                edges.append(target)
+            elif (owners.get(unit_id) == owner and ref not in task_ids
+                  and unit_statuses.get(ref) in ("active", "dormant", "blocked", "withdrawn", "completed")):
+                # A unique sibling edge can prove an exact intake/plan reference.
+                internal_by_unit.setdefault(unit_id, set()).add(ref)
+                internal_by_owner.setdefault(owner, set()).add(ref)
+
+    record_edges = {}
+    record_unit_refs = {}
+    for owner, record, values in readable_records:
+        edges = record_edges.setdefault(owner, [])
+        declaration = record.get("loop_intake")
+        source = declaration.get("unit_id") if isinstance(declaration, dict) else None
+        confirmed = ()
+        if isinstance(source, str) and owners.get(source) == owner:
+            declared_refs = declaration.get("dependencies")
+            if isinstance(declared_refs, list):
+                confirmed = {ref for ref in declared_refs
+                             if isinstance(ref, str) and ref in internal_by_unit.get(source, ())}
+        for ref in values:
+            if ref in confirmed:
+                record_unit_refs.setdefault(owner, []).append(ref)
+            else:
+                edges.append(ref)
+
+    resolved = []
+    unit_waits = {}
+    missing = 0
+    for task in tasks:
+        owner = task.task_id
+        declared, cross_refs = _declared_report_dependencies(task, task_ids, owners)
+        intake = tuple(dict.fromkeys(map(mapped, record_edges.get(owner, ()))))
+        units = tuple(dict.fromkeys(unit_edges.get(owner, ())))
+        if owner in record_edges and owner in unit_edges and set(intake) != set(units):
+            warnings.append(f"[WARN] {owner} 受理前置 {sorted(intake)} 与单元前置 {sorted(units)} 不一致")
+        if task.dependency_cell is None and owner not in record_edges and owner not in unit_edges:
+            missing += 1
+        internal = internal_by_owner.get(owner, ())
+        declared_units = (ref for ref in declared if ref in internal)
+        waiting = tuple(dict.fromkeys(
+            ref for ref in (*declared_units, *record_unit_refs.get(owner, ()))
+            if unit_statuses[ref] != "completed"))
+        if waiting:
+            unit_waits[owner] = waiting
+        declared_tasks = (mapped(ref) for ref in declared if ref not in internal)
+        edges = tuple(dict.fromkeys((*declared_tasks, *intake, *units)))
+        for ref in edges:
+            if ref not in task_ids and ref not in archived:
+                warnings.append(f"[WARN] {owner} 的未知前置 {ref}，按未完成处理")
+        resolved.append(replace(task, dependencies=edges, cross_entity_refs=cross_refs))
+    report = compute_unblocked_tasks(resolved, archive_completed_ids=archived,
+                                     collapsed_premises=collapsed_premises, unit_waits=unit_waits)
+    return replace(report, no_dependency_source=missing, dependency_warnings=tuple(warnings),
+                   dependency_aliases=aliases)
+
+
+def _resolve_row_demand_sources(tasks: list, governance_dir, records) -> tuple:
     """Merge revision-event + triage-record authority into parsed rows.
 
     FEAT-077 / ADR-021 §2.2.2 (3)（R0 修订）: the authority merge (最新修订
     事件 > triage JSON > 行内〔标注〕 > legacy) is a PURE function
     (:func:`resolve_demand_source`); the LOADING is the documented I/O
-    exception owned by this CLI orchestration layer — it lazily calls
-    ``change_triage.load_triage_records`` + ``load_demand_revisions``
+    exception owned by this CLI orchestration layer — it shares the already-read
+    intake records and calls ``change_triage.load_demand_revisions``
     (function-local imports: the compute path stays pure-stdlib with no
     peer coupling; ``change_triage`` imports THIS module, so module-level
     imports would be circular). Degradation: unreadable inputs fail-open
@@ -960,11 +1435,9 @@ def _resolve_row_demand_sources(tasks: list, governance_dir) -> tuple:
     WARN 提示同步行内，不 FAIL——事件流才是权威，ADR §2.2.1 R0 修订).
     """
     try:
-        from change_triage import load_demand_revisions, load_triage_records
-        records = load_triage_records(governance_dir)
+        from change_triage import load_demand_revisions
         events = load_demand_revisions(governance_dir)
-    except Exception:
-        records = []
+    except (OSError, ValueError):
         events = []
 
     tasks_with_valid_events = set()
@@ -992,27 +1465,31 @@ def _resolve_row_demand_sources(tasks: list, governance_dir) -> tuple:
     return resolved, lag_warnings
 
 
+def read_project_priority_report(tracker_text, governance_dir, *, collapsed_premises=()):
+    """Build the registered project report and marker-lag warnings from already-read Markdown."""
+    records, units, source_warnings = load_registered_dependency_sources(governance_dir)
+    resolved, lag_warnings = _resolve_row_demand_sources(
+        _parse_task_dependencies_text(tracker_text), governance_dir, records)
+    report = compute_registered_task_report(
+        resolved, records, units, source_warnings=source_warnings,
+        archive_completed_ids=read_archive_index_completed_ids(governance_dir),
+        collapsed_premises=collapsed_premises)
+    return report, lag_warnings
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Public API: parse
 # ─────────────────────────────────────────────────────────────────────────────
 
 
-def parse_task_dependencies(plan_tracker_text_or_path) -> list:
-    """Parse plan-tracker markdown text into a list of :class:`TaskDep`.
+def _iter_task_table_rows(plan_tracker_text_or_path, *, on_header=None):
+    """Yield task table rows from the public parser's text or path input."""
+    yield from _iter_task_table_rows_text(
+        _coerce_text(plan_tracker_text_or_path), on_header=on_header)
 
-    Accepts either the raw markdown **text** (str/bytes) or a path-like. When
-    given a path, the text is read as UTF-8 (this is the ONLY file I/O in the
-    module and it exists purely as a convenience for the common case; the CLI
-    entry in verify_workflow.py passes text directly so the compute path stays
-    I/O-free and trivially testable).
 
-    **str path/text disambiguation (FIX-252 O1):** a ``str`` is ambiguous — it
-    may be document text OR a str-form path. If the str *looks like a path*
-    (names an existing file, has a drive prefix, or ends in ``.md``/``.txt``
-    with a path separator — see :func:`_looks_like_str_path`) it is read from
-    disk; a path-like str naming a non-existent file raises
-    :class:`ValueError` (never a silent ``total 0``). Ordinary markdown text
-    stays on the text channel.
+def _iter_task_table_rows_text(text: str, *, on_header=None):
+    """Yield (line_index, cells, col_index, header_width) from Markdown text.
 
     Scans every priority task table in the document — both the header-driven
     ``| 优先级 | ID | ... |`` tables (``### 优先级一览`` and ``### 已归档版本
@@ -1039,24 +1516,27 @@ def parse_task_dependencies(plan_tracker_text_or_path) -> list:
         leading-``**P0**`` rows at live lines 174-176).
       - Headerless window table (FIX-251): a ``|`` row that DIRECTLY follows
         a heading and carries both a bare task ID cell and a status cell
-        enters a headerless task table whose column layout is inferred from
-        the canonical 7-col shape. Prose between the heading and the table
+        enters a headerless task table. Only identity, priority and status
+        can be recognized without a header; dependencies and version are absent. Prose between the heading and the table
         disarms this, so non-task tables (``需求跟踪矩阵`` etc.) are never
         misread.
       - Separator rows and non-table lines are skipped.
 
     Args:
-        plan_tracker_text_or_path: markdown text (str/bytes) or a path to the
-            plan-tracker.md file. A path may be a Path-like object or a
-            str-form path (auto-detected by :func:`_looks_like_str_path`).
+        text: already-read Markdown from the plan tracker.
+        on_header: optional observer called with the raw header cells of each
+            recognized header-driven table (REL-108 S25: the cell entry point
+            reports the headers it saw so an empty table can disclose them).
+            Headerless tables (FIX-251) fire no callback.
 
     Returns:
-        List of :class:`TaskDep` in document order (de-duplicated by task_id).
+        Generator of the accepted data rows, in document order (duplicates
+        included — :func:`parse_task_dependencies` de-duplicates by task id;
+        the writer's ambiguity check needs every candidate row). This is the
+        ONE table-recognition state machine: the parser and the writer's row
+        location both consume it (REL-108 §K2 / S23).
     """
-    text = _coerce_text(plan_tracker_text_or_path)
     lines = text.split("\n")
-    tasks: list = []
-    seen_ids: set = set()
 
     # State machine: we are "in a priority table" between a recognized header
     # row and the next heading / blank-non-table boundary.
@@ -1070,7 +1550,7 @@ def parse_task_dependencies(plan_tracker_text_or_path) -> list:
     # are never mis-detected.
     after_heading = False
 
-    for line in lines:
+    for line_index, line in enumerate(lines):
         stripped = line.strip()
 
         # Any heading ends a table and arms the headerless recognition for
@@ -1121,6 +1601,8 @@ def parse_task_dependencies(plan_tracker_text_or_path) -> list:
             col_index = _build_column_index(cells)
             header_width = len(cells)
             after_heading = False
+            if on_header is not None:
+                on_header(cells)
             continue
 
         # Header detection, shape 2 (FIX-480 upgrade path): the 0.54-era
@@ -1138,6 +1620,8 @@ def parse_task_dependencies(plan_tracker_text_or_path) -> list:
             col_index = _build_column_index(cells)
             header_width = len(cells)
             after_heading = False
+            if on_header is not None:
+                on_header(cells)
             continue
 
         # Headerless task table (FIX-251): a row that DIRECTLY follows a
@@ -1146,9 +1630,7 @@ def parse_task_dependencies(plan_tracker_text_or_path) -> list:
         # table WITHOUT a header row; without this branch its rows never enter
         # ``in_table`` and the window's task IDs stay invisible to dependency
         # analysis (change-triage reported them as unknown-dep, fail-closed).
-        # The column layout is inferred from the canonical 优先级|ID|依赖|目标版本|
-        # 状态 shape — the row parser is ID-anchored, so no header index map is
-        # needed.
+        # No dependency or version column is declared in a headerless window.
         if (not in_table and after_heading
                 and _is_headerless_task_row(cells)):
             in_table = True
@@ -1159,15 +1641,415 @@ def parse_task_dependencies(plan_tracker_text_or_path) -> list:
         if not in_table:
             continue
 
-        task = _parse_task_row(cells, col_index, header_width)
+        yield line_index, cells, col_index, header_width
+
+
+def parse_task_dependencies(plan_tracker_text_or_path) -> list:
+    """Parse plan-tracker markdown text into a list of :class:`TaskDep`.
+
+    Runs the ONE table-recognition state machine
+    (:func:`_iter_task_table_rows`) and builds one :class:`TaskDep` per
+    accepted data row, de-duplicated by task id (first occurrence wins).
+
+    Args:
+        plan_tracker_text_or_path: markdown text (str/bytes) or a path to the
+            plan-tracker.md file. A path may be a Path-like object or a
+            str-form path (auto-detected by :func:`_looks_like_str_path`).
+
+    Returns:
+        List of :class:`TaskDep` in document order (de-duplicated by task_id).
+    """
+    return _parse_task_dependencies_text(_coerce_text(plan_tracker_text_or_path))
+
+
+def _parse_task_dependencies_text(text: str) -> list:
+    """Parse known Markdown without trying to resolve it as a filesystem path."""
+    rows = list(_iter_task_table_rows_text(text))
+    tasks: list = []
+    seen_ids: set = set()
+    # REL-108 §K2 rule one: dependency identity needs the WHOLE row set (a
+    # self-invented prefix is a task when it has a row), so the accepted
+    # rows are re-read after the scan. Kept as raw cells — the second pass
+    # reuses the same parser, no second semantic source.
+    parsed_rows: list = []
+    for _line_index, cells, col_index, header_width in rows:
+        task = _parse_task_row(cells, col_index, header_width,
+                               known_task_ids=frozenset())
         if task is None:
             continue
         if task.task_id in seen_ids:
             continue
         seen_ids.add(task.task_id)
         tasks.append(task)
+        parsed_rows.append((cells, col_index, header_width))
+
+    # Second pass (REL-108 §K2 rule one): re-derive the dependency split with
+    # the full row set as the "known task ids" input, so UX-001 -> DATA-002
+    # blocks when both are live rows. Skipped when no row carried anything
+    # the prefix convention could not already classify — the common path
+    # stays single-pass.
+    if tasks and any(t.cross_entity_refs for t in tasks):
+        known_ids = frozenset(t.task_id for t in tasks)
+        tasks = []
+        seen_ids = set()
+        for row_cells, row_columns, row_width in parsed_rows:
+            task = _parse_task_row(
+                row_cells, row_columns, row_width, known_ids)
+            if task is None or task.task_id in seen_ids:
+                continue
+            seen_ids.add(task.task_id)
+            tasks.append(task)
 
     return tasks
+
+
+def _row_status_index(cells: list, col_index: dict, header_width: int = 0):
+    """Status-cell index of one row — the single parse-source location.
+
+    REL-108 S23 v2 fence four:
+
+      - a table WITH a header: when the row width equals the header width,
+        the status cell is the header-DECLARED 状态 column, even when that
+        cell is empty (empty reads None; the writer writes that cell back,
+        never a neighbour);
+      - otherwise (no header, or a width mismatch caused by an unescaped
+        pipe in a middle cell / a duplicated leading priority cell): the
+        last NON-empty cell (the historic compact convention, invariant to
+        prose pipes and trailing empty cells);
+      - no data cell at all → None.
+    """
+    if (header_width and "status" in col_index
+            and len(cells) == header_width):
+        index = col_index["status"]
+        return index if index < len(cells) else None
+    for index in range(len(cells) - 1, -1, -1):
+        if cells[index].strip():
+            return index
+    return None
+
+
+def _row_status_columns(cells: list, col_index: dict, header_width: int):
+    """``(status_index, declared)`` — declared=True only for the header case.
+
+    ``declared`` distinguishes fence four's authoritative column (row width
+    equals header width) from the last-non-empty fallback; the writer refuses
+    a fallback that leaves empty cells behind when it is not the declared
+    column (an over-split row whose true status cell is unknowable).
+    """
+    declared_index = col_index.get("status")
+    if (header_width and declared_index is not None
+            and len(cells) == header_width):
+        return ((declared_index if declared_index < len(cells) else None),
+                True)
+    return _row_status_index(cells, col_index, header_width), False
+
+
+def task_row_layout(text: str) -> dict:
+    """``{0-based line index: layout}`` for every task-table data row.
+
+    The ONE parse-source location surface (REL-108 S23 v2 fence four): the
+    writer's ``locate``/rejoin and the parsers consume the same table
+    recognition state machine and the same split (``text.split("\\n")`` +
+    :func:`_split_row`), so line numbers, column numbers and cells are
+    identical on both sides. ``layout`` carries:
+
+      - ``status``: status-cell index in :func:`_split_row` cells (None when
+        the row has no data cell);
+      - ``declared``: True when the status index is the header-declared 状态
+        column (row width equals header width); False for the last-non-empty
+        fallback (headerless tables, over-split / duplicated-priority rows);
+      - ``declared_status``: the header-declared 状态 column (None when the
+        table declares none) — the writer's cross-check for a fallback;
+      - ``id_first``: True only for a recognized ID-first (0.54-era) task
+        table (the header declares ID/任务ID at column 0);
+      - ``id_column``: the header-declared ID column, or None (headerless).
+    """
+    layout = {}
+    for line_index, cells, col_index, header_width in \
+            _iter_task_table_rows(text):
+        status_index, declared = _row_status_columns(
+            cells, col_index, header_width)
+        layout[line_index] = {
+            "status": status_index,
+            "declared": declared,
+            "declared_status": col_index.get("status"),
+            "id_first": col_index.get("id") == 0,
+            "id_column": col_index.get("id"),
+        }
+    return layout
+
+
+def task_row_status_columns(text: str) -> dict:
+    """``{0-based line index: status cell index}`` for every task-table row.
+
+    Thin index-only view of :func:`task_row_layout` (kept for callers that
+    only need the column); the writer uses the full layout so it can honour
+    the declared/fallback distinction.
+    """
+    return {line_index: layout["status"]
+            for line_index, layout in task_row_layout(text).items()}
+
+
+# ─────────────────────────────────────────────────────────────────────────────
+# REL-108 S25 — the ONE cell entry point (by header name, never by position)
+# ─────────────────────────────────────────────────────────────────────────────
+#
+# Four readers (Check 5's DRI face, Check 9, Check 20, and Check 6's status
+# map) used to read the active table by old column counts — task id at the
+# first split segment, "at least 11 or 15 segments" gates — and on the current
+# seven-column template they read no row while still printing PASS (E50).
+# They all read through :func:`read_task_rows` now: purity, one table range
+# (the same state machine as :func:`parse_task_dependencies`), one row split
+# (:func:`_split_row`). The table's own header names decide the columns; a
+# table that declares none is read by content for the two values the
+# recognition can prove (task id and priority).
+
+_PRIORITY_VALUE_RE = re.compile(r"^P[0-3]$")
+# REL-108 S25 R1 (CR0-09): the ID column's value must be task-id shaped — a
+# prefix that starts with a letter and may carry digits (R5-001), a dash and
+# a numeric tail. Placeholders (待定, —) and an annotated whole string
+# (FIX-589（步一）) are NOT task ids: they are unread, never stripped or
+# guessed. This shape is a SUPERSET of the single source's ``_ID_CELL_RE``
+# (``^[A-Z]+-\d+$``), which cannot read a digit-bearing prefix — the
+# difference is pinned by a test and recorded for EV10; the single source is
+# deliberately NOT changed here.
+_TASK_ID_SHAPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*-[0-9]+$")
+# The one small alias table (R1). It lives here ONLY — a reader asks for the
+# canonical name and never restates a header label.
+_HEADER_ALIASES = {
+    "ID": ("ID", "任务ID"),
+    "负责人": ("负责人", "Owner (DRI)"),   # the 0.54.1 template's own label
+}
+_CANONICAL_HEADER = {
+    alias: canonical
+    for canonical, aliases in _HEADER_ALIASES.items()
+    for alias in aliases
+}
+
+
+def _strip_paired_markdown(cell: str) -> str:
+    """Strip surrounding whitespace and PAIRED markdown markers.
+
+    R1's header-cell rule: compare the header text (and serve the priority
+    cell) after stripping leading/trailing whitespace and paired ``**`` /
+    ``__`` / ``*`` / ``_`` / backtick markers. Full-width/half-width is NOT
+    normalized and case is NOT folded.
+    """
+    text = str(cell or "").strip()
+    changed = True
+    while changed:
+        changed = False
+        for marker in ("**", "__", "`", "*", "_"):
+            if (len(text) >= 2 * len(marker)
+                    and text.startswith(marker) and text.endswith(marker)):
+                text = text[len(marker):-len(marker)].strip()
+                changed = True
+                break
+    return text
+
+
+class _NoColumn:
+    """Sentinel: the table declares no such column (distinct from empty)."""
+
+    __slots__ = ()
+
+    def __repr__(self):
+        return "NO_COLUMN"
+
+
+NO_COLUMN = _NoColumn()
+
+
+@dataclass(frozen=True)
+class TaskRowCells:
+    """One task-table data row with its cells read by header name (S25).
+
+    ``cells`` maps each header cell text (markdown stripped) to the row's
+    trimmed cell text. A name the table does not declare is ABSENT from the
+    mapping and :meth:`cell` answers :data:`NO_COLUMN`, so a reader can tell
+    "no such column" (disclose 不适用) from "column present, cell empty".
+
+    Headerless rows (FIX-251 window table) carry only what content
+    recognition proves: 优先级 (the first cell whose value is P0–P3) and 状态
+    (the shared status-cell location — :func:`_row_status_index`'s
+    last-non-empty convention, never a second split).
+    """
+
+    task_id: str
+    cells: dict
+    line_index: int = 0
+    headerless: bool = False
+
+    def cell(self, name: str):
+        return self.cells.get(name, NO_COLUMN)
+
+    def has(self, name: str) -> bool:
+        return name in self.cells
+
+
+@dataclass(frozen=True)
+class TaskTableScan:
+    """The entry point's answer.
+
+    Attributes:
+        rows: accepted rows in document order, de-duplicated by task id
+            (first occurrence wins — same as :func:`parse_task_dependencies`).
+        headers: the header cell tuples of every recognized header-driven
+            table, in document order (de-duplicated). Empty when no header
+            was recognized; an empty table still reports its header so a
+            reader can disclose what it saw.
+        unread_rows: accepted table rows whose task id could not be
+            determined (not read; the count is disclosed).
+    """
+
+    rows: tuple = ()
+    headers: tuple = ()
+    unread_rows: int = 0
+
+    @property
+    def table_rows_read(self) -> int:
+        return len(self.rows)
+
+    def notes(self, skipped: int = 0) -> list:
+        """Disclosure clauses: unread task rows, plus a caller-counted skip."""
+        clauses = []
+        if self.unread_rows:
+            clauses.append("未读 {0} 行".format(self.unread_rows))
+        if skipped:
+            clauses.append("跳过 {0} 行".format(skipped))
+        return clauses
+
+    def header_text(self) -> str:
+        """The headers seen, rendered for a disclosure line."""
+        if not self.headers:
+            return "没有认得的任务表表头"
+        return "; ".join("| " + " | ".join(cells) + " |"
+                         for cells in self.headers)
+
+
+def _named_header_columns(header_cells: list) -> dict:
+    """``{canonical header name: 0-based cell index}`` for every column.
+
+    The generic by-name view of a header row (the dependency parser uses
+    this same map for its supported semantic keys). Cells are compared after :func:`_strip_paired_markdown`; the alias
+    table (R1) maps ``Owner (DRI)`` to 负责人 and ``任务ID`` to ID. First
+    occurrence wins, mirroring the semantic map.
+    """
+    columns = {}
+    for index, cell in enumerate(header_cells):
+        name = _strip_paired_markdown(cell)
+        name = _CANONICAL_HEADER.get(name, name)
+        if name and name not in columns:
+            columns[name] = index
+    return columns
+
+
+def _header_row_cells(line_index, cells, header_cells):
+    """One header-driven row: the ID column's value is the task id.
+
+    The declared ID column is authoritative — a task id whose prefix carries
+    a digit (``R5-001``) is readable here even though the in-repo bare-ID
+    regex misses it, and another task-id-shaped cell in the row (a dependency
+    cell that is exactly one id, an old-row ``EVD-xxx`` cell) is never taken
+    as the task id. The value must be task-id shaped (CR0-09): a placeholder
+    or an annotated whole string is unread (the caller counts it). The
+    priority cell is served normalized (CR0-04); every other cell is raw.
+    """
+    columns = _named_header_columns(header_cells)
+    id_index = columns.get("ID")
+    if id_index is None:
+        return None
+    task_id = (_strip_paired_markdown(cells[id_index])
+               if id_index < len(cells) else "")
+    if not _TASK_ID_SHAPE_RE.match(task_id):
+        return None
+    named = {}
+    for name, index in columns.items():
+        if name == "ID":
+            continue
+        value = cells[index] if index < len(cells) else ""
+        named[name] = (_strip_paired_markdown(value) if name == "优先级"
+                       else value)
+    return TaskRowCells(task_id=task_id, cells=named, line_index=line_index)
+
+
+def _headerless_row_cells(line_index, cells):
+    """One headerless row: id and priority by content (FIX-251 window table).
+
+    Task id: the first cell that is exactly task-id-shaped (the same
+    ``^[A-Z]+-\\d+$`` regex the single source's fallback detection uses).
+    Priority: the first cell whose value is P0–P3, served normalized
+    (``**P0**`` → ``P0``). Status: the shared status cell
+    (:func:`_row_status_index`, no header).
+    """
+    task_id = ""
+    for cell in cells:
+        candidate = _strip_markdown(cell)
+        if _ID_CELL_RE.match(candidate):
+            task_id = candidate
+            break
+    if not task_id:
+        return None
+    named = {}
+    for cell in cells:
+        value = _strip_paired_markdown(cell)
+        if _PRIORITY_VALUE_RE.match(value):
+            named["优先级"] = value
+            break
+    status_index = _row_status_index(cells, {}, 0)
+    if status_index is not None:
+        named["状态"] = cells[status_index]
+    return TaskRowCells(task_id=task_id, cells=named, line_index=line_index,
+                        headerless=True)
+
+
+def read_task_rows(plan_tracker_text_or_path) -> TaskTableScan:
+    """Read every task-table row, its cells addressed by the table header.
+
+    REL-108 S25's ONE cell entry point. Pure: the input is the plan-tracker
+    text (a path-like is also accepted, matching the module's other parse
+    entry points). The table range and the row split are the single parse
+    source's (:func:`_iter_task_table_rows` / :func:`_split_row`) — there is
+    no second recognition and no second split.
+
+    Row shapes are NOT enumerated by column count: the header's own names
+    locate the columns, so the archived four header forms and the current
+    seven-column template all resolve (the ten-column/ID-second and the
+    seven-column-with-闭环路径 forms included). Each row is keyed by ITS OWN
+    table's header (CR0-02: the deduplicated ``headers`` list is disclosure
+    only — a document that repeats a header must not key a table by the most
+    recently APPENDED one). A row whose task id cannot be determined is not
+    read and is counted in ``unread_rows``; duplicate task ids keep the
+    first occurrence.
+    """
+    headers = []
+    current_header = [()]
+
+    def _observe(header_cells):
+        current_header[0] = header_cells
+        names = tuple(_strip_paired_markdown(cell) for cell in header_cells)
+        if names not in headers:
+            headers.append(names)
+
+    rows = []
+    seen_ids = set()
+    unread_rows = 0
+    for line_index, cells, _col_index, header_width in \
+            _iter_task_table_rows(plan_tracker_text_or_path,
+                                  on_header=_observe):
+        if header_width:
+            row = _header_row_cells(line_index, cells, current_header[0])
+        else:
+            row = _headerless_row_cells(line_index, cells)
+        if row is None:
+            unread_rows += 1
+            continue
+        if row.task_id in seen_ids:
+            continue
+        seen_ids.add(row.task_id)
+        rows.append(row)
+    return TaskTableScan(rows=tuple(rows), headers=tuple(headers),
+                         unread_rows=unread_rows)
 
 
 _STR_PATH_SUFFIXES = (".md", ".txt")
@@ -1203,11 +2085,8 @@ def _looks_like_str_path(value: str) -> bool:
         separator (``\\`` or ``/``) — covers absolute, relative and nested
         str-form paths.
 
-    Plain document text is NOT mis-detected: everyday markdown prose frequently
-    contains ``/`` (URLs, dates, inline code) but does not *end* in ``.md``/``.txt``
-    nor carry a drive prefix, and it almost never names a real file. The rare
-    text-string that happens to end in ``.md`` is accepted as a path
-    (documented ambiguity — prefer path interpretation).
+    An ATX Markdown heading is text unless the whole string names an
+    existing path. Other strings keep the existing path guesses.
     """
     try:
         if Path(value).exists():
@@ -1215,6 +2094,8 @@ def _looks_like_str_path(value: str) -> bool:
     except (OSError, ValueError, OverflowError):
         # Over-long / invalid path string (e.g. a huge prose blob) — not a path.
         pass
+    if re.match(r"^ {0,3}#{1,6}[ \t]", value):
+        return False
     if re.match(r"^[A-Za-z]:[\\/]", value):
         return True
     lowered = value.lower()
@@ -1279,21 +2160,9 @@ def _build_column_index(header_cells: list) -> dict:
     闭环路径, 负责人, 审查人, ...) are irrelevant to dependency analysis and
     ignored.
     """
-    idx = {}
-    for i, cell in enumerate(header_cells):
-        # Strip markdown emphasis just in case.
-        clean = _strip_markdown(cell)
-        if clean in ("ID", "任务ID") and "id" not in idx:
-            idx["id"] = i
-        elif clean == "优先级" and "priority" not in idx:
-            idx["priority"] = i
-        elif clean == "依赖" and "deps" not in idx:
-            idx["deps"] = i
-        elif clean == "目标版本" and "version" not in idx:
-            idx["version"] = i
-        elif clean == "状态" and "status" not in idx:
-            idx["status"] = i
-    return idx
+    columns = _named_header_columns(header_cells)
+    keys = {"优先级": "priority", "ID": "id", "依赖": "deps", "目标版本": "version", "状态": "status"}
+    return {keys[name]: index for name, index in columns.items() if name in keys}
 
 
 def _scan_demand_source(cells: list) -> str:
@@ -1309,7 +2178,9 @@ def _scan_demand_source(cells: list) -> str:
     return DEMAND_SOURCE_LEGACY
 
 
-def _parse_id_first_task_row(cells: list, col_index: dict):
+def _parse_id_first_task_row(cells: list, col_index: dict,
+                             header_width: int = 0,
+                             known_task_ids=frozenset()):
     """Parse one ID-first (0.54-era) task-table row via header semantics.
 
     FIX-480 upgrade-path shape: the header leads with ``ID`` (the v0.54.1
@@ -1364,8 +2235,11 @@ def _parse_id_first_task_row(cells: list, col_index: dict):
                 priority = _parse_priority(c)
                 break
 
-    status = _strip_markdown(_cell_at("status"))
-    task_family, cross_entity = _parse_dependency_cell(_cell_at("deps"))
+    status_index = _row_status_index(cells, col_index, header_width)
+    status = (_strip_markdown(cells[status_index])
+              if status_index is not None else "")
+    task_family, cross_entity = _parse_dependency_cell(
+        _cell_at("deps"), known_task_ids)
     target_version = _strip_markdown(_cell_at("version"))
 
     return TaskDep(
@@ -1376,38 +2250,21 @@ def _parse_id_first_task_row(cells: list, col_index: dict):
         cross_entity_refs=cross_entity,
         target_version=target_version,
         demand_source=_scan_demand_source(cells),
+        dependency_cell=_cell_at("deps") if "deps" in col_index else None,
     )
 
 
-def _parse_task_row(cells: list, col_index: dict, header_width: int = 0):
+def _parse_task_row(cells: list, col_index: dict, header_width: int = 0,
+                    known_task_ids=frozenset()):
     """Parse one priority-table data row into a TaskDep, or None if not a task.
 
     Returns None for rows that do not yield a valid task ID (e.g. stray
     non-table lines that slipped through, or rows where no cell is a bare ID).
 
-    **Robustness strategy — ID-anchored parsing.** The live plan-tracker has
-    two kinds of malformed rows that break naive header-index parsing:
-
-      1. Rows whose 闭环路径 (closure-path) cell contains unescaped ``|``
-         (e.g. ``| RISK-`` 行 inside FIX-176's prose). These over-split: a
-         7-column row yields 8+ cells, so a fixed ``cells[6]`` status index
-         lands inside the prose.
-      2. Rows with a duplicated leading priority cell (``| **P0** | **P0** |
-         FIX-222 | ... |`` — live lines 174-176). These shift every header
-         index by +1 and add a trailing empty cell.
-
-    Both are handled by anchoring on the **ID cell** (the first cell matching
-    ``^[A-Z]+-\\d+$``) and reading the other fields by RELATIVE offset from
-    that anchor — which is invariant to a duplicated leading cell — and by
-    reading the status from the LAST non-empty cell — which is invariant to
-    prose pipes in the middle. Specifically, with the ID at index ``k``:
-
-      - priority: cell at ``k-1`` (the cell immediately before the ID; this is
-        the ``**P0**`` cell in both the normal and duplicated-priority layouts)
-      - dependencies: cell at ``k+2`` (skip the 事项 description at ``k+1``)
-      - target version: cell at ``k+3``
-      - status: the last NON-empty cell (a trailing ``| |`` yields an empty
-        tail cell on the duplicated-priority rows; skipping empties fixes that)
+    Locate the task ID and priority, including duplicated leading priority cells.
+    Read dependencies and target version from declared header columns only.
+    Without a header those fields stay empty. Status uses the shared accessor
+    that tolerates extra pipes in closure prose and malformed row widths.
     """
     # Locate the ID cell index (first bare-ID cell). This anchor is invariant
     # to a duplicated leading priority cell.
@@ -1427,7 +2284,8 @@ def _parse_task_row(cells: list, col_index: dict, header_width: int = 0):
     # column 0 WITH a semantic 状态 column) parses strictly by header
     # semantics — the compact relative offsets below do not apply to it.
     if col_index.get("id") == 0 and "status" in col_index:
-        return _parse_id_first_task_row(cells, col_index)
+        return _parse_id_first_task_row(cells, col_index, header_width,
+                                        known_task_ids)
 
     n = len(cells)
 
@@ -1446,28 +2304,25 @@ def _parse_task_row(cells: list, col_index: dict, header_width: int = 0):
                 priority = _parse_priority(c)
                 break
 
-    # Dependencies: ID+2 (skip the 事项 description at ID+1). The dependency
-    # cell is pipe-free in practice (it uses commas), so a single cell holds
-    # the whole dependency list.
-    deps_cell = ""
-    if id_idx + 2 < n:
-        deps_cell = cells[id_idx + 2]
-    task_family, cross_entity = _parse_dependency_cell(deps_cell)
+    # Read only named columns. A duplicated leading priority shifts every
+    # column together; an extra pipe later in a prose cell does not.
+    def declared_cell(name):
+        if name not in col_index:
+            return None
+        index = col_index[name] + id_idx - col_index["id"]
+        return cells[index] if 0 <= index < n else ""
 
-    # Target version: ID+3.
-    target_version = ""
-    if id_idx + 3 < n:
-        target_version = _strip_markdown(cells[id_idx + 3])
+    dependency_cell = declared_cell("deps")
+    task_family, cross_entity = _parse_dependency_cell(dependency_cell or "", known_task_ids)
+    target_version = _strip_markdown(declared_cell("version") or "")
 
-    # Status: last NON-empty cell. A trailing ``| |`` on the duplicated-
-    # priority rows yields an empty tail; skipping empties recovers the real
-    # status. Prose pipes in 闭环路径 only inflate the MIDDLE cells, so the
-    # true status remains the last non-empty cell regardless.
-    status = ""
-    for c in reversed(cells):
-        if c.strip():
-            status = c
-            break
+    # Status: the single parse source's status column — the header-declared
+    # 状态 column when the row width equals the header width (empty counts),
+    # else the last NON-empty cell (headerless / over-split / duplicated-
+    # priority rows; a trailing ``| |`` yields an empty tail, and prose pipes
+    # in 闭环路径 only inflate MIDDLE cells).
+    status_index = _row_status_index(cells, col_index, header_width)
+    status = cells[status_index] if status_index is not None else ""
 
     # FEAT-077 / ADR-021 §2.2.2 (2) — 行内〔需求源〕标注（FIX-480: shared
     # helper, one marker vocabulary for both header shapes）.
@@ -1481,6 +2336,7 @@ def _parse_task_row(cells: list, col_index: dict, header_width: int = 0):
         cross_entity_refs=cross_entity,
         target_version=target_version,
         demand_source=demand_source,
+        dependency_cell=dependency_cell,
     )
 
 
@@ -1561,8 +2417,8 @@ def _priority_sort_key(task: TaskDep) -> tuple:
     FEAT-077 / ADR-021 §2.2.2 (4), 裁决点 D1 (DEC-289 采纳): demand_source
     is the FIRST tie-break WITHIN a priority level (same-P: user-named >
     active-defect > machine-signal; legacy/conflict rank with user-named),
-    and never crosses priority levels — P0/P1/P2/P9 sort lexicographically
-    first because they are zero-padded single digits ("P0" < "P1" < "P2" <
+    and never crosses priority levels — P0/P1/P2/P3/P9 sort lexicographically
+    first because they are zero-padded single digits ("P0" < "P1" < "P2" < "P3" <
     "P9"). Direct ``_DEMAND_RANK`` indexing is deliberate (ADR code
     verbatim): the enum is closed and both producers (:func:`_parse_task_row`
     row markers, :func:`resolve_demand_source` authority merge) emit only
@@ -1673,6 +2529,7 @@ def demand_source_distribution(report) -> dict:
 _ROOT_KIND_STATUS = "non_executable_status"
 _ROOT_KIND_UNKNOWN = "unknown_dependency"
 _ROOT_KIND_CYCLE = "cycle"
+_ROOT_KIND_FLOW_UNIT = "flow_unit_pending"
 
 # Degenerate-chain guard: a blocker walk deeper than this is treated as a
 # cycle-style unresolvable chain (defensive — real governance chains are
@@ -1694,7 +2551,7 @@ _MAX_ROOT_WALK_VISITS = 10_000
 
 
 def _walk_blocker_roots(origin_id: str, blocked_map: dict, task_index: dict,
-                        roots: dict) -> bool:
+                        roots: dict, unit_waits=None) -> bool:
     """Attribute one blocked task to the ROOT blockers of its chain (FIX-254).
 
     Starting from ``origin_id``'s blocking dependencies, walk each in-table
@@ -1703,6 +2560,7 @@ def _walk_blocker_roots(origin_id: str, blocked_map: dict, task_index: dict,
 
       - ``unknown_dependency`` — a task-family ID with no row in the table
         (fail-closed: it cannot be proven complete);
+      - ``flow_unit_pending`` — a known flow unit that still needs to complete;
       - ``non_executable_status`` — an in-table, not-completed,
         dependency-satisfied row (its terminal status marker is what stops
         the chain — e.g. a ⛔/⏸ row like the live FIX-155 停滞链);
@@ -1738,8 +2596,9 @@ def _walk_blocker_roots(origin_id: str, blocked_map: dict, task_index: dict,
 
     visits = 0
     budget_exhausted = False
+    unit_waits = unit_waits or {}
 
-    def _visit(dep: str, path: set, depth: int) -> None:
+    def _visit(owner: str, dep: str, path: set, depth: int) -> None:
         nonlocal visits, budget_exhausted
         visits += 1
         if dep in path or depth > _MAX_ROOT_WALK_DEPTH:
@@ -1753,6 +2612,9 @@ def _walk_blocker_roots(origin_id: str, blocked_map: dict, task_index: dict,
             budget_exhausted = True
             roots.setdefault((dep, _ROOT_KIND_CYCLE), set()).add(origin_id)
             return
+        if dep in unit_waits.get(owner, ()):
+            roots.setdefault((dep, _ROOT_KIND_FLOW_UNIT), set()).add(origin_id)
+            return
         blocker = task_index.get(dep)
         if blocker is None:
             roots.setdefault((dep, _ROOT_KIND_UNKNOWN), set()).add(origin_id)
@@ -1765,7 +2627,7 @@ def _walk_blocker_roots(origin_id: str, blocked_map: dict, task_index: dict,
             # In-table, itself blocked → extend the chain through its blockers.
             extended = path | {dep}
             for d in blocked_map[dep]:
-                _visit(d, extended, depth + 1)
+                _visit(dep, d, extended, depth + 1)
             return
         # In-table, not completed, not blocked → dependency-satisfied stop.
         # (On the empty-unblocked path such a row is non-executable by
@@ -1773,7 +2635,7 @@ def _walk_blocker_roots(origin_id: str, blocked_map: dict, task_index: dict,
         roots.setdefault((dep, _ROOT_KIND_STATUS), set()).add(origin_id)
 
     for d in blocked_map.get(origin_id, ()):
-        _visit(d, {origin_id}, 0)
+        _visit(origin_id, d, {origin_id}, 0)
     return budget_exhausted
 
 
@@ -1786,6 +2648,9 @@ def _unblock_reason(root_id: str, kind: str, root_task) -> str:
             f"the plan-tracker (fail-closed — it cannot be proven complete); "
             f"verify or record its completion to reopen the chain"
         )
+    if kind == _ROOT_KIND_FLOW_UNIT:
+        return (f"flow unit `{root_id}` is registered and awaits completion; "
+                f"check its status with `loop status --unit {root_id}`")
     if kind == _ROOT_KIND_CYCLE:
         return (
             f"dependency cycle: `{root_id}` sits on a blocker cycle; resolve "
@@ -1935,7 +2800,7 @@ def _build_empty_reason(blocked: list, non_executable: list,
 
 
 def _build_empty_recommendation_fallback(blocked: list, non_executable: list,
-                                         completed: list, total: int) -> tuple:
+                                         completed: list, total: int, *, unit_waits=None) -> tuple:
     """Build the REQ-110 / FIX-254 fallback for an empty ``recommended_next``.
 
     Orchestrator (F-9, FIX-258): builds the indexes, walks every blocked
@@ -1970,7 +2835,7 @@ def _build_empty_recommendation_fallback(blocked: list, non_executable: list,
     truncated = False
     for bt in blocked:
         truncated = (_walk_blocker_roots(bt.task.task_id, blocked_map,
-                                         task_index, roots) or truncated)
+                                         task_index, roots, unit_waits) or truncated)
 
     recommendation = _pick_unblock_recommendation(
         roots, task_index, {bt.task.task_id: bt for bt in blocked}, truncated)
@@ -1980,7 +2845,7 @@ def _build_empty_recommendation_fallback(blocked: list, non_executable: list,
 
 
 def compute_unblocked_tasks(tasks: list, archive_completed_ids=None,
-                            collapsed_premises=()) -> PriorityReport:
+                            collapsed_premises=(), *, unit_waits=None) -> PriorityReport:
     """Compute the dependency-based priority report from parsed tasks.
 
     Args:
@@ -1995,6 +2860,9 @@ def compute_unblocked_tasks(tasks: list, archive_completed_ids=None,
             contains its ID); an ID in neither layer still blocks (FIX-171
             conservative default kept). Omitting the parameter (or passing
             an empty set) reproduces the pre-FIX-341 behavior exactly.
+
+        unit_waits: optional incomplete registered flow units by task.
+            They affect readiness independently of the task graph and the archive.
 
     Algorithm:
       1. Build a status lookup: ``{task_id: is_completed}``.
@@ -2040,7 +2908,7 @@ def compute_unblocked_tasks(tasks: list, archive_completed_ids=None,
     Returns:
         A :class:`PriorityReport`.
     """
-    status_map: dict = {t.task_id: t.is_completed() for t in tasks}
+    status_map: dict = {t.task_id: task_row_is_completed(t.status) for t in tasks}
     graph: dict = {t.task_id: tuple(t.dependencies) for t in tasks}
     cycles = _detect_cycles(graph)
     # FIX-341: second resolution layer for hot-miss dependency IDs. An empty
@@ -2051,9 +2919,10 @@ def compute_unblocked_tasks(tasks: list, archive_completed_ids=None,
     blocked: list = []
     unblocked: list = []
     non_executable: list = []
+    unit_waits = unit_waits or {}
 
     for t in tasks:
-        if t.is_completed():
+        if task_row_is_completed(t.status):
             completed.append(t)
             continue
         # Not completed: check task-family dependencies.
@@ -2073,6 +2942,7 @@ def compute_unblocked_tasks(tasks: list, archive_completed_ids=None,
             # everywhere (missing from table and archive index). Either way
             # it blocks fail-closed.
             blocking.append(dep)
+        blocking.extend(ref for ref in unit_waits.get(t.task_id, ()) if ref not in blocking)
         if blocking:
             blocked.append(BlockedTask(task=t, blocking_dependencies=tuple(blocking)))
             continue
@@ -2100,7 +2970,7 @@ def compute_unblocked_tasks(tasks: list, archive_completed_ids=None,
             blocked=blocked,
             non_executable=non_executable,
             completed=completed,
-            total=len(tasks),
+            total=len(tasks), unit_waits=unit_waits,
         )
 
     return PriorityReport(
@@ -2201,6 +3071,10 @@ def format_report(report: PriorityReport) -> str:
         dist_line += (f" conflict:{len(report.demand_source_conflicts)}"
                       "（行内标注与 triage 记录矛盾——见下方披露横幅）")
     lines.append(dist_line)
+    if report.no_dependency_source is not None:
+        lines.append("依赖只含已登记的前置，出处叙述里的提及不算。"
+                     f"按已读取资料，没有结构化来源的任务行：{report.no_dependency_source}。")
+        lines.extend(report.dependency_warnings)
     lines.append("")
 
     # FIX-463: collapsed decision premises — a decision whose declared
@@ -2406,6 +3280,8 @@ _BARE_DATE_CELL_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
 # The last-run cache sidecar filename (inside .governance/).
 TPA_STATE_FILENAME = "tpa-last-run.json"
+# Invalidate reports computed before registered flow-unit waits had their own semantics.
+_TPA_REPORT_SCHEMA_VERSION = 1
 
 
 def should_reuse_cached_analysis(state, today, plan_tracker_mtime):
@@ -2535,11 +3411,15 @@ def write_recommendation_snapshot(task_id, report, evidence_path):
     ``evidence_path`` is REQUIRED here (the engine alias supplies the
     rebinding-aware EVIDENCE_PATH default).
 
-    Returns ``{"row_id", "written": True}`` or ``{"error": ...}`` when the
+    Returns ``{"row_id", "written": True}`` or the refusal envelope when the
     task id is malformed (nothing is written in that case).
     """
+    # Function-local peer import: this writer is one of the documented
+    # orchestration-layer I/O exceptions, so the module-level purity
+    # contract (stdlib only) stays intact.
+    from cli_diagnostics import refused
     if not _ID_CELL_RE.match(str(task_id or "")):
-        return {"error": "task id must match PREFIX-NNN (e.g. FIX-262)"}
+        return refused("task id must match PREFIX-NNN (e.g. FIX-262)")
     path = Path(evidence_path)
     row = recommendation_snapshot_row_text(
         task_id, report, date.today().isoformat())
@@ -2547,7 +3427,7 @@ def write_recommendation_snapshot(task_id, report, evidence_path):
         with path.open("a", encoding="utf-8") as fh:
             fh.write("\n" + row)
     except OSError as exc:
-        return {"error": "cannot append recommendation snapshot row: {0}".format(exc)}
+        return refused("cannot append recommendation snapshot row: {0}".format(exc))
     return {"row_id": "RECO-{0}".format(task_id), "written": True}
 
 
@@ -2647,7 +3527,14 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
     needs_live_report = (bool(evidence_task) and not duplicate_reco) or strict
     state = None if (force or needs_live_report) else read_last_run_state(
         governance_dir)
-    reuse = should_reuse_cached_analysis(state, today, tracker_mtime)
+    triage_fingerprint = _triage_records_fingerprint(governance_dir)
+    try:
+        runtime_mtime = (Path(governance_dir) / "flow-unit-runtime.json").stat().st_mtime_ns
+    except OSError:
+        runtime_mtime = None
+    reuse = (should_reuse_cached_analysis(state, today, tracker_mtime)
+             and state.get("report_schema_version") == _TPA_REPORT_SCHEMA_VERSION
+             and "runtime_mtime_ns" in state and state["runtime_mtime_ns"] == runtime_mtime)
     # FIX-341 cache guard: the report is a pure function of the plan-tracker
     # text AND the archive index, so a cached analysis written before an
     # index change must not be reused. Old caches (no recorded index mtime)
@@ -2657,14 +3544,10 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
         reuse = (state.get("archive_index_mtime")
                  == _archive_index_mtime(governance_dir))
     if reuse:
-        # FEAT-077: the report is also a function of the triage records
-        # (demand_source authority merge) — a cache written before a triage
-        # record appeared must not be reused (stale provenance). Old caches
-        # without the key fail this check whenever a change-triage dir
-        # exists — one extra full run, never a stale report (FIX-341
-        # upgrade pattern).
-        reuse = (state.get("triage_records_mtime")
-                 == _triage_records_mtime(governance_dir))
+        # Preserve the on-disk key. Legacy scalar values cannot match a
+        # directory fingerprint, and an unreadable input is never reusable.
+        reuse = (triage_fingerprint is not None
+                 and state.get("triage_records_mtime") == triage_fingerprint)
     if reuse:
         # FIX-463: the report is also a function of the premise events —
         # a cache written before a count/review event landed must not be
@@ -2684,9 +3567,6 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
             print(warning)
     else:
         try:
-            resolved_tasks, revision_lag_warnings = (
-                _resolve_row_demand_sources(
-                    parse_task_dependencies(tracker_text), governance_dir))
             # FIX-463: collapsed-premise verdict, injected as DATA (the
             # purity contract holds — files are read here, the analysis
             # functions stay pure). Lazy import: premise_tracker is not on
@@ -2710,11 +3590,8 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
                         for dec_id in _status["collapsed"]
                         if (detail := _status["detail"].get(dec_id))
                         is not None)
-            report = compute_unblocked_tasks(
-                resolved_tasks,
-                archive_completed_ids=read_archive_index_completed_ids(
-                    governance_dir),
-                collapsed_premises=collapsed_premises)
+            report, revision_lag_warnings = read_project_priority_report(
+                tracker_text, governance_dir, collapsed_premises=collapsed_premises)
             report_text = format_report(report)
         except Exception as exc:  # parse failure surface — entry stays thin
             print(f"task-priority-analysis: parse error: {exc}", file=sys.stderr)
@@ -2724,8 +3601,10 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
             print(warning)
         write_last_run_state(governance_dir, {
             "date": today, "plan_tracker_mtime": tracker_mtime,
+            "report_schema_version": _TPA_REPORT_SCHEMA_VERSION,
             "archive_index_mtime": _archive_index_mtime(governance_dir),
-            "triage_records_mtime": _triage_records_mtime(governance_dir),
+            "triage_records_mtime": triage_fingerprint,
+            "runtime_mtime_ns": runtime_mtime,
             "premise_events_mtime": _premise_events_mtime(governance_dir),
             "revision_lag_warnings": revision_lag_warnings,
             "report_text": report_text})
@@ -2766,6 +3645,9 @@ __all__ = [
     "DEMAND_SOURCE_CONFLICT",
     "parse_task_dependencies",
     "compute_unblocked_tasks",
+    "compute_registered_task_report",
+    "load_registered_dependency_sources",
+    "read_project_priority_report",
     "format_report",
     "resolve_demand_source",
     "demand_source_distribution",

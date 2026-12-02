@@ -16,6 +16,8 @@ def register_governance_checks(subparsers):
     # check-sequential-ids (SYSGAP-009)
     si_p = subparsers.add_parser("check-sequential-ids",
                                  help="Verify ID continuity and cross-reference integrity in governance records")
+    si_p.add_argument("--print-baseline", action="store_true",
+                      help="Print a proposed project baseline as JSON without writing it")
     si_p.add_argument("--fail-on-issues", action="store_true",
                       help="Exit with non-zero code if issues found")
 

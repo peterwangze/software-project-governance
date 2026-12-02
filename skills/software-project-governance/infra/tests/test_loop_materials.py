@@ -147,6 +147,193 @@ class MaterialLookupTests(unittest.TestCase):
         self.assertEqual(delta, {"role": "delta_base", "kind": "git_range", "target": "HEAD~1..HEAD",
                                  "availability": "not_checked"})
 
+    def test_force_observations_keep_the_current_generation_and_scoped_history(self):
+        ref = "REVIEW-FIX-001-R0"
+        directory = self.gov / "materials/receipt"
+        directory.mkdir(parents=True)
+        transactions = []
+        for index, verdict in enumerate(("APPROVED", "NEEDS_CHANGE", "APPROVED")):
+            report = directory / f"review-{index}.md"
+            report.write_text(f"**审查结论**: **{verdict}**\n", encoding="utf-8")
+            result = self.cli("review-record", "--task", "FIX-001", "--round", "0",
+                              "--result", verdict, "--report", report.relative_to(self.root).as_posix(),
+                              "--reviewer", "Code Reviewer", "--record-only",
+                              *(("--force",) if index else ()))
+            transactions.append(result["ledger"]["transaction_id"])
+            exact = self.read("--ref", ref)
+            self.assertEqual(exact["state"], "found", exact)
+            current = exact["items"][0]
+            self.assertIn(verdict, current["summary"])
+            self.assertEqual(current["status"], "observation")
+            self.assertIn(report.relative_to(self.root).as_posix(),
+                          [item["target"] for item in current["locations"]])
+            self.assertEqual([item["ref"] for item in self.read("--query", ref)["items"]], [ref])
+            self.assertEqual(self.read("--check")["state"], "ok")
+        self.assertEqual(self.read("--query", "review-0.md")["items"], [])
+
+        start(self.root, unit_id="other", task="FIX-001", tier="inner",
+              goal="Separate work", acceptance="Other result can be inspected")
+        unbound = self.root / "independent-final.md"
+        unbound.write_bytes(report.read_bytes())
+        new = self.cli("review-record", "--task", "FIX-001", "--round", "0", "--result", "APPROVED",
+                       "--report", unbound.name, "--reviewer", "Code Reviewer", "--record-only", "--force")
+        self.assertNotIn("error", new)
+        for unit in ("receipt", "other"):
+            self.assertEqual(self.read("--query", ref, unit=unit)["items"], [])
+        self.assertFalse(self.read("--ref", ref, unit="other")["items"])
+        history = self.read("--ref", ref)
+        self.assertEqual(history["items"][0]["status"], "historical")
+        locations = []
+        while True:
+            locations.extend(history["items"][0]["locations"])
+            if "next_offset" not in history:
+                break
+            history = self.read("--ref", ref, "--offset", str(history["next_offset"]))
+        self.assertEqual({item.get("transaction_id") for item in locations if item.get("transaction_id")},
+                         set(transactions))
+        self.assertEqual(self.read("--check")["state"], "ok")
+
+    def test_check_observes_the_formal_row_of_its_consumed_gate(self):
+        (self.root / "original.md").write_text("**审查结论**: **APPROVED**", encoding="utf-8")
+        signed = write_review_record(task_id="FIX-001", round_n=0, result="APPROVED",
+                                     reviewer="Code Reviewer", report_path="original.md", root=self.root,
+                                     unit_id="receipt", require_loop=True)
+        self.assertNotIn("error", signed)
+        original = self.log.read_bytes()
+        self.assertEqual(original.count(b"| G6 |"), 1)
+        self.assertEqual(self.read("--check")["state"], "ok")
+        self.log.write_bytes(original.replace(b"| G6 |", b"| G11 |"))
+        failed = self.cli("loop", "materials", "--unit", "receipt", "--check", ok=False)
+        self.assertEqual(failed["state"], "invalid")
+        line = next(i for i, row in enumerate(original.splitlines(), 1) if b"| G6 |" in row)
+        self.assertIn(f".governance/evidence-log.md:{line}", str(failed))
+        for value in ("G6", "G11", signed["ledger"]["transaction_id"]):
+            self.assertIn(value, str(failed))
+        self.log.write_bytes(original)
+        self.assertEqual(self.read("--check")["state"], "ok")
+
+    def test_missing_or_empty_review_chain_is_not_clean_and_restores_from_original(self):
+        ref = "REVIEW-FIX-001-R0"
+        (self.root / "review.md").write_text("**APPROVED**", encoding="utf-8")
+        signed = write_review_record(task_id="FIX-001", round_n=0, result="APPROVED", reviewer="Reviewer",
+                                     report_path="review.md", root=self.root, record_only=True, unit_id="receipt")
+        self.assertNotIn("error", signed, signed)
+        events = self.gov / "authority-ledger" / "events.jsonl"
+        original = events.read_bytes()
+        self.assertEqual(self.read("--ref", ref)["state"], "found")
+        for shape in ("missing", "empty", "directory"):
+            with self.subTest(shape=shape):
+                events.unlink()
+                if shape == "empty":
+                    events.touch()
+                elif shape == "directory":
+                    events.mkdir()
+                for args in (("--ref", ref), ("--query", ref), ("--check",)):
+                    result = self.cli("loop", "materials", "--unit", "receipt", *args, ok=False)
+                    self.assertEqual(result["state"], "invalid")
+                    self.assertIn(".governance/authority-ledger/events.jsonl", str(result))
+                if shape == "directory":
+                    events.rmdir()
+                events.write_bytes(original)
+                self.assertEqual(self.read("--ref", ref)["state"], "found")
+                self.assertEqual(self.read("--check")["state"], "ok")
+
+    def test_lost_review_events_with_only_unit_receipt_do_not_assign_it_to_sibling(self):
+        start(self.root, unit_id="other", task="FIX-001", tier="inner", goal="Compare reports",
+              acceptance="Report can be inspected.")
+        (self.root / "review.md").write_text("**APPROVED**", encoding="utf-8")
+        signed = write_review_record(task_id="FIX-001", round_n=0, result="APPROVED", reviewer="Reviewer",
+                                     report_path="review.md", root=self.root, record_only=True, unit_id="receipt")
+        self.assertNotIn("error", signed, signed)
+        events = self.gov / "authority-ledger" / "events.jsonl"
+        events.unlink()
+        events.with_name("snapshot.json").unlink()
+        failed = self.cli("loop", "materials", "--unit", "receipt", "--query", "review", ok=False)
+        self.assertIn(".governance/authority-ledger/events.jsonl", failed["cause"])
+        self.assertIn("review-FIX-001-R0.md", failed["cause"])
+        self.assertEqual(self.read("--ref", "REVIEW-FIX-001-R0", unit="other")["state"], "empty")
+
+    def test_valid_event_prefix_discloses_only_the_missing_units_review(self):
+        start(self.root, unit_id="first", task="FIX-002", tier="inner", goal="Inspect an earlier change",
+              acceptance="Its review is available.")
+        start(self.root, unit_id="sibling", task="FIX-001", tier="inner", goal="Inspect a separate change",
+              acceptance="Its own review is available.")
+        (self.root / "review.md").write_text("**APPROVED**", encoding="utf-8")
+
+        def sign(task, unit):
+            result = write_review_record(task_id=task, round_n=0, result="APPROVED", reviewer="Reviewer",
+                                         report_path="review.md", root=self.root, record_only=True, unit_id=unit)
+            self.assertNotIn("error", result, result)
+            return result["review_id"]
+
+        first = sign("FIX-002", "first")
+        events = self.gov / "authority-ledger" / "events.jsonl"
+        snapshot = events.with_name("snapshot.json")
+        prefix, previous_snapshot = events.read_bytes(), snapshot.read_bytes()
+        later = sign("FIX-001", "receipt")
+        complete, current_snapshot = events.read_bytes(), snapshot.read_bytes()
+        self.assertTrue(complete.startswith(prefix))
+        self.assertNotEqual(complete, prefix)
+        snapshot.write_bytes(previous_snapshot)
+        self.assertEqual(self.read("--ref", later)["state"], "found")
+
+        events.write_bytes(prefix)
+        snapshot.write_bytes(current_snapshot)
+        for present in (True, False):
+            with self.subTest(snapshot_present=present):
+                if not present:
+                    snapshot.unlink()
+                for args in (("--ref", later), ("--query", later), ("--check",)):
+                    result = self.cli("loop", "materials", "--unit", "receipt", *args, ok=False)
+                    self.assertEqual(result["state"], "invalid")
+                    self.assertIn("events.jsonl", str(result))
+                    self.assertIn("review-FIX-001-R0.md", str(result))
+                self.assertEqual(self.read("--ref", first, unit="first")["state"], "found")
+                self.assertEqual(self.read("--ref", later, unit="sibling")["state"], "empty")
+
+        events.write_bytes(complete)
+        snapshot.write_bytes(current_snapshot)
+        self.assertEqual(self.read("--ref", later)["state"], "found")
+        self.assertEqual(self.read("--check")["state"], "ok")
+
+    def test_unreadable_receipt_proven_to_belong_only_to_another_unit(self):
+        from unittest.mock import patch
+        import review_identity
+
+        start(self.root, unit_id="sibling", task="FIX-001", tier="inner", goal="Review sibling changes",
+              acceptance="Its evidence belongs to the sibling.")
+        (self.root / "review.md").write_text("**APPROVED**", encoding="utf-8")
+        common = dict(root=self.root, task_id="FIX-001", round_n=0, result="APPROVED",
+                      report_path="review.md", record_only=True)
+        own = write_review_record(**common, reviewer="Code Reviewer", unit_id="receipt")
+        peer = write_review_record(**common, reviewer="Design Reviewer", unit_id="sibling")
+        peer_file = Path(peer["review_file"])
+        read = review_identity._read_machine_file
+
+        def limited(root, path):
+            if path == peer_file:
+                raise PermissionError(f"fixture denies reading {path}")
+            return read(root, path)
+
+        with patch.object(review_identity, "_read_machine_file", side_effect=limited):
+            self.assertEqual(lookup(self.root, "receipt", query=own["review_id"])["state"], "found")
+            self.assertEqual(lookup(self.root, "receipt", check=True)["state"], "ok")
+            self.assertEqual(lookup(self.root, "receipt", ref=peer["review_id"])["state"], "empty")
+            invalid = lookup(self.root, "sibling", check=True)
+            self.assertEqual(invalid["state"], "invalid")
+            self.assertIn(peer_file.name, str(invalid))
+
+        # A later observation without an explicit unit leaves ownership uncertain.
+        # The sibling's earlier signed event alone cannot rule this ID out.
+        updated = write_review_record(**common, reviewer="Design Reviewer", force=True)
+        self.assertEqual(updated["review_id"], peer["review_id"])
+        with patch.object(review_identity, "_read_machine_file", side_effect=limited):
+            result = lookup(self.root, "receipt", ref=peer["review_id"])
+            self.assertEqual(result["state"], "invalid")
+            self.assertIn(peer_file.name, str(result))
+            history = lookup(self.root, "sibling", ref=peer["review_id"])
+            self.assertEqual(history["items"][0]["status"], "unverifiable")
+
     def test_scoped_revision_and_replaced_decision(self):
         (self.root / "measure.json").write_text("{}", encoding="utf-8")
         (self.root / "candidate.txt").write_text("sample", encoding="utf-8")

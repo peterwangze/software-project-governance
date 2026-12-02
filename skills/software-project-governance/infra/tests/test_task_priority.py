@@ -591,46 +591,43 @@ class TestHeaderlessRecentWindowTable(unittest.TestCase):
 
     def test_window_fields_are_correct(self):
         tasks = {t.task_id: t for t in parse_task_dependencies(_SAMPLE_RECENT_WINDOW_TABLE)}
+        # The window identifies tasks and their statuses but declares no dependency or version column.
         t244 = tasks["FIX-244"]
         self.assertEqual(t244.priority, "P2")
-        self.assertEqual(t244.dependencies, ("FIX-242", "FIX-243"))
-        self.assertEqual(t244.target_version, "未规划版本")
+        self.assertEqual(t244.dependencies, ())
+        self.assertEqual(t244.target_version, "")
         self.assertTrue(t244.is_completed())
 
         t245 = tasks["FIX-245"]
         self.assertEqual(t245.priority, "P2")
-        self.assertEqual(t245.dependencies, ("FIX-187", "FIX-244"))
+        self.assertEqual(t245.dependencies, ())
         self.assertTrue(t245.is_completed())
 
         t246 = tasks["FIX-246"]
         self.assertEqual(t246.priority, "P2")
-        self.assertEqual(t246.dependencies, ("FIX-242", "FIX-244", "FIX-245"))
+        self.assertEqual(t246.dependencies, ())
         self.assertTrue(t246.is_completed())
 
         rel = tasks["REL-067"]
         self.assertEqual(rel.priority, "P1")
-        # ✅ glued to the dependency IDs is a dep-state hint — stripped, IDs kept.
-        self.assertEqual(rel.dependencies,
-                         ("FIX-242", "FIX-243", "FIX-244", "FIX-245", "FIX-246"))
-        self.assertEqual(rel.target_version, "0.74.0")
+        self.assertEqual(rel.dependencies, ())
+        self.assertEqual(rel.target_version, "")
         self.assertTrue(rel.is_completed())
 
         t247 = tasks["FIX-247"]
         self.assertEqual(t247.priority, "P2")
-        self.assertEqual(t247.dependencies, ("FIX-237", "FIX-238"))
+        self.assertEqual(t247.dependencies, ())
         self.assertTrue(t247.is_completed())
 
         t248 = tasks["FIX-248"]
         self.assertEqual(t248.priority, "P2")
-        self.assertEqual(t248.dependencies, ("FIX-247",))
+        self.assertEqual(t248.dependencies, ())
         self.assertTrue(t248.is_completed())
 
         t249 = tasks["FIX-249"]
         self.assertEqual(t249.priority, "P2")
-        # REVIEW-FIX-247-CODE-R0 is a single cross-entity record — its inner
-        # FIX-247 is NOT extracted (negative lookbehind blocks [-A-Z] before the
-        # ID), so it contributes NO task dep and NO extractable ref token.
-        self.assertEqual(t249.dependencies, ("FIX-247",))
+        # With no declared dependency column, references in other cells stay descriptive.
+        self.assertEqual(t249.dependencies, ())
         self.assertEqual(t249.cross_entity_refs, ())
         self.assertTrue(t249.is_completed())
 
@@ -1068,7 +1065,8 @@ class TestTerminalWordStatusFilter(unittest.TestCase):
     The emoji marker set (⛔/⏸/🔴/🚧/🛑/📋) does not cover terminal statuses
     that occur in live plan-tracker data: 🔄-led rows whose wording records a
     completion (the live REL-073 row — previously listed as Top pick) and
-    bare text terminal prefixes (已终止/已撤回/已取消/已失效/已完成). Rule: a
+    bare text terminal prefixes (已终止/已撤回/已取消/已失效). S25 classifies
+    the exact legacy cell 已完成 as completed, satisfying its dependents. A
     not-completed status cell is terminal when it starts with a text terminal
     prefix OR contains the completion word 「完成」 — except ⏳-led cells
     (explicit pending marker wins). 「🔄 进行中」 carries no completion word
@@ -1095,7 +1093,8 @@ class TestTerminalWordStatusFilter(unittest.TestCase):
 
     def test_terminal_wording_rows_land_in_non_executable_bucket(self):
         self.assertEqual(
-            self.excluded_ids, {"FIX-881", "FIX-882", "FIX-883", "FIX-884"})
+            self.excluded_ids, {"FIX-881", "FIX-882", "FIX-883"})
+        self.assertEqual([task.task_id for task in self.report.completed], ["FIX-884"])
 
     def test_active_in_progress_control_stays_eligible(self):
         # 🔄 is NOT wholesale terminal: a genuine in-progress row stays a
@@ -1107,18 +1106,15 @@ class TestTerminalWordStatusFilter(unittest.TestCase):
         self.assertEqual(self.unblocked_ids, {"FIX-885", "FIX-886"})
         self.assertEqual(self.recommended_ids, ["FIX-885", "FIX-886"])
 
-    def test_completed_still_requires_emoji_not_wording(self):
-        # 「已完成」 without ✅ is terminal-non-executable, NOT completed —
-        # blocking semantics are unchanged (completed still requires ✅).
-        t = TaskDep("FIX-884", "P1", "已完成", (), (), "0.1.0")
-        done = TaskDep("FIX-885", "P0", "✅ 代码完成", (), (), "0.1.0")
-        report = compute_unblocked_tasks([t, done])
-        self.assertEqual(
-            [x.task_id for x in report.non_executable], ["FIX-884"])
-        self.assertEqual([x.task_id for x in report.completed], ["FIX-885"])
-        # ✅-led wording (「✅ 代码完成」) is completed per the FIX-226 rule
-        # (contains ✅) — judged terminal via the completed bucket (stricter
-        # than non-executable: it unblocks dependents), codified here.
+    def test_exact_legacy_and_marked_completion_satisfy_dependents(self):
+        legacy = TaskDep("FIX-884", "P1", "已完成", (), (), "0.1.0")
+        marked = TaskDep("FIX-885", "P0", "✅ 代码完成", (), (), "0.1.0")
+        successor = TaskDep("FIX-886", "P2", "⏳", ("FIX-884", "FIX-885"), (), "0.1.0")
+        report = compute_unblocked_tasks([legacy, marked, successor])
+        self.assertEqual([task.task_id for task in report.completed], ["FIX-884", "FIX-885"])
+        self.assertEqual(report.non_executable, [])
+        self.assertEqual([task.task_id for task in report.unblocked], ["FIX-886"])
+        self.assertEqual([task.task_id for task in report.recommended_next], ["FIX-886"])
 
     def test_all_terminal_rows_yield_structured_reason_not_top_pick(self):
         # Router acceptance anchor: an all-terminal board has NO Top pick and
@@ -2666,39 +2662,139 @@ class TestDemandSourceRevisionCliTests(unittest.TestCase):
             self.assertNotIn("同步行内", out)
 
     def test_jsonl_append_invalidates_cached_analysis(self):
-        """修订事件追加（文件 append——目录 mtime 不变）必须击穿缓存：缓存
-        失效键取 change-triage 目录+全部条目 mtime 的最大值."""
-        import contextlib
-        import io
+        """An append to an existing revision stream invalidates the cached source."""
+        import os
         import tempfile
-        from task_priority import run_cli_analysis
+        import change_triage as ct
+
         with tempfile.TemporaryDirectory(prefix="spg-tpa-revm-") as tmp:
             gov = self._fixture(tmp, revise=False)
-            (gov / "evidence-log.md").write_text(
-                "# Evidence Log\n", encoding="utf-8")
-            out = self._run_cli(tmp, force=True)  # 建缓存（无事件）
-            self.assertIn("machine-signal:2", out)
-            self.assertNotIn("同步行内", out)
-            buf = io.StringIO()
-            with contextlib.redirect_stdout(buf):
-                run_cli_analysis(gov / "plan-tracker.md", gov,
-                                 gov / "evidence-log.md")
-            self.assertIn("复用上次分析", buf.getvalue())
-            # 追加修订事件（append-only——目录 mtime 不变，文件 mtime 变化）.
-            import change_triage as ct
+            (gov / "evidence-log.md").write_text("# Evidence Log\n", encoding="utf-8")
+            directory = gov / "change-triage"
+            stream = directory / "FIX-981.demand-revisions.jsonl"
+            stream.touch()
+            initial_size = stream.stat().st_size
+            initial_time = 1_700_000_000_000_000_000
+            appended_time = initial_time + 4_000_000_000
+
+            def modification_times():
+                return {path: path.stat().st_mtime_ns for path in (directory, *directory.iterdir())}
+
+            for path in (directory, *directory.iterdir()):
+                os.utime(path, ns=(initial_time, initial_time))
+            prior_times = modification_times()
+            self.assertEqual(set(prior_times.values()), {initial_time})
+
+            report = self._run_cli(tmp, force=True)
+            self.assertIn("machine-signal:2", report)
+            self.assertNotIn("同步行内", report)
+            self.assertIn("复用上次分析", self._run_cli(tmp, force=False))
+
             summary = ct.append_demand_revision(
                 task_id="FIX-981", to="user-named",
                 demand_basis="用户原话：缓存失效演示",
                 basis_kind="user-quote", revised_by="Coordinator",
                 governance_dir=gov)
-            assert not summary.get("error"), summary
-            buf2 = io.StringIO()
-            with contextlib.redirect_stdout(buf2):
-                run_cli_analysis(gov / "plan-tracker.md", gov,
-                                 gov / "evidence-log.md")
-            self.assertNotIn("复用上次分析", buf2.getvalue(),
-                             "jsonl append must invalidate the cache")
-            self.assertIn("src=user-named", buf2.getvalue())
+            self.assertNotIn("error", summary, summary)
+            self.assertGreater(stream.stat().st_size, initial_size)
+            os.utime(stream, ns=(appended_time, appended_time))
+            # Keep directory timestamp resolution out of this file-append test.
+            os.utime(directory, ns=(initial_time, initial_time))
+            self.assertEqual(modification_times(), {**prior_times, stream: appended_time})
+
+            report = self._run_cli(tmp, force=False)
+            self.assertNotIn("复用上次分析", report, "jsonl append must invalidate the cache")
+            self.assertIn("src=user-named", report)
+
+
+    def test_same_tick_append_recomputes_from_native_revision_stream(self):
+        import os
+        import tempfile
+        import change_triage as ct
+
+        tick = 1_700_000_000_000_000_000
+        with tempfile.TemporaryDirectory(prefix="spg-tpa-same-tick-") as tmp:
+            gov = self._fixture(tmp)
+            directory = gov / "change-triage"
+            stream = directory / "FIX-981.demand-revisions.jsonl"
+            for path in [directory, *directory.iterdir()]:
+                os.utime(path, ns=(tick, tick))
+            initial = stream.stat()
+            self.assertIn("src=user-named", self._run_cli(tmp))
+            self.assertIn("复用上次分析", self._run_cli(tmp, force=False))
+
+            summary = ct.append_demand_revision(
+                task_id="FIX-981", to="active-defect",
+                demand_basis="已复核隔离现场的现行缺陷",
+                basis_kind="session-record", revised_by="Coordinator",
+                governance_dir=gov)
+            self.assertNotIn("error", summary, summary)
+            os.utime(stream, ns=(tick, tick))
+            os.utime(directory, ns=(tick, tick))
+            updated = stream.stat()
+            self.assertEqual(initial.st_mtime_ns, updated.st_mtime_ns)
+            self.assertGreater(updated.st_size, initial.st_size)
+            report = self._run_cli(tmp, force=False)
+            self.assertNotIn("复用上次分析", report)
+            self.assertIn("src=active-defect", report)
+            self.assertEqual(report, self._run_cli(tmp))
+            self.assertIn("复用上次分析", self._run_cli(tmp, force=False))
+
+    def test_same_tick_entry_add_rename_and_remove_recompute(self):
+        import os
+        import tempfile
+
+        tick = 1_700_000_000_000_000_000
+        with tempfile.TemporaryDirectory(prefix="spg-tpa-entries-") as tmp:
+            gov = self._fixture(tmp, revise=False)
+            directory = gov / "change-triage"
+            for path in [directory, *directory.iterdir()]:
+                os.utime(path, ns=(tick, tick))
+            self._run_cli(tmp)
+            self.assertIn("复用上次分析", self._run_cli(tmp, force=False))
+            source = directory / "invalid-old.json"
+            source.write_text("{}", encoding="utf-8")
+            os.utime(source, ns=(tick, tick))
+            os.utime(directory, ns=(tick, tick))
+            report = self._run_cli(tmp, force=False)
+            self.assertNotIn("复用上次分析", report)
+            self.assertIn("[WARN] invalid-old.json", report)
+
+            previous = source.stat()
+            renamed = source.rename(directory / "invalid-new.json")
+            os.utime(directory, ns=(tick, tick))
+            current = renamed.stat()
+            self.assertEqual((previous.st_mtime_ns, previous.st_size),
+                             (current.st_mtime_ns, current.st_size))
+            report = self._run_cli(tmp, force=False)
+            self.assertNotIn("复用上次分析", report)
+            self.assertNotIn("[WARN] invalid-old.json", report)
+            self.assertIn("[WARN] invalid-new.json", report)
+
+            renamed.unlink()
+            os.utime(directory, ns=(tick, tick))
+            report = self._run_cli(tmp, force=False)
+            self.assertNotIn("复用上次分析", report)
+            self.assertNotIn("[WARN] invalid-new.json", report)
+
+    def test_legacy_cache_shape_recomputes_then_reuses_even_without_records(self):
+        import tempfile
+        from task_priority import read_last_run_state, write_last_run_state
+
+        with tempfile.TemporaryDirectory(prefix="spg-tpa-cache-upgrade-") as tmp:
+            gov = self._fixture(tmp, revise=False)
+            directory = gov / "change-triage"
+            (directory / "FIX-981.json").unlink()
+            directory.rmdir()
+            expected = self._run_cli(tmp)
+            for legacy in (None, 1_700_000_000.0):
+                with self.subTest(legacy=legacy):
+                    old = read_last_run_state(gov)
+                    old["triage_records_mtime"] = legacy
+                    old["report_text"] = "discarded legacy analysis"
+                    write_last_run_state(gov, old)
+                    self.assertEqual(self._run_cli(tmp, force=False), expected)
+                    self.assertIn("复用上次分析", self._run_cli(tmp, force=False))
 
 
 class CollapsedPremiseReportTests(unittest.TestCase):

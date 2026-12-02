@@ -209,6 +209,7 @@
 
 ### TOOL-016：Projection sync guard
 
+- 夹具中每个技能和角色文件由哪项检查看护，见[夹具文件清单](../../../project/e2e-test-project/README.md#fixture-plugin-files)。
 - **文件**：`infra/verify_workflow.py`
 - **子命令**：`check-projection-sync [--fail-on-issues]`
 - **输入**：source `skills/**`、`commands/**`、`agents/**`；target fixture `project/e2e-test-project`；`.claude-plugin/plugin.json`、`.codex-plugin/plugin.json`、core manifest 和 target plan-tracker 版本声明
@@ -490,6 +491,7 @@
 
 ### TOOL-048：Artifact Projection Generator
 
+- 运行写入命令前，可从[夹具文件清单](../../../project/e2e-test-project/README.md#fixture-plugin-files)核对哪些文件会被刷新。
 - **事实源**：`skills/software-project-governance/SKILL.md` frontmatter version
 - **检查**：`release-projection`，默认只读
 - **写入**：`release-projection --write`，预生成并全量校验后原子替换；失败按 rollback journal 恢复
@@ -528,12 +530,28 @@
 
 ### TOOL-054：工作单元启动、恢复和门禁
 
-- `governance-bootstrap [--budget-ms N] [--format json|text] [--profile lite|standard|strict]` 在项目根只读运行。`governance-bootstrap/2` 返回 `resolve`、当前 `loops`、任务、风险、近期决策、建议和延期项。未初始化、数据损坏和已有阻塞分别呈现。详情用 `loop status [--unit <id>] [--json]` 核对。
+- `governance-bootstrap [--budget-ms N] [--format json|text] [--profile lite|standard|strict]` 在项目根只读运行。`governance-bootstrap/3` 返回 `resolve`、当前 `loops`、任务、风险、近期决策、建议和延期项。未初始化、数据损坏和已有阻塞分别呈现。详情用 `loop status [--unit <id>] [--json]` 核对。
 - `loop start --unit <id> --intent "<用户原话>" --goal "<目标>" --acceptance "<复验操作>" --tier <setup|inner|middle|outer>` 建立工作单元。已受理的工作沿用立项依据，DSH 已绑定的目标沿原生契约继续。首次立项显式指定 `--tier setup --gate G1`，子项用 `--parent`，发布用 `--release-version`。
 - `loop learn --unit <id> --id <记录ID> --kind decision --observation "<实测结果>" --action "<选定的做法>" --validation "<如何复验>" --evidence <项目相对路径>` 保留本轮取舍，再按原验收操作检验成品。交付反馈可用同一命令加 `--kind opportunity` 记录建议和成功条件。选定后用 `loop start --unit <新单元> --tier <层级> --after <已完成单元> --from-learning <机会ID>` 开始后继工作。
 - 可重放的局部修复可在 `loop start` 同时提供 `--check-command`（参数数组）和 `--expect-output`。`loop verify --unit <id>` 从项目根执行操作，要求退出码为零、完整 UTF-8 标准输出与预期相符。LF 与 CRLF 等价，末尾可有一个换行；其余空格和额外内容参与比较。复杂检查可用项目断言命令验证结果，将日志发往标准错误，仅将预期结果写到标准输出。
-- 操作者用 `loop step --unit <id> --phase act|observe|reflect` 记录当前尝试。独立审查者用 `review-record` 登记工件和裁决；`loop gate --unit <id> --gate <Gx> --review <review-id>` 消费对应回执，得到允许的动作或返工原因。参见 [运行协议](../core/lifecycle.md)。
+- 操作者用 `loop step --unit <id> --phase act|observe|reflect` 记录当前尝试。独立审查者用 `review-record` 登记工件和裁决。待用户决定时，`review-record --result BLOCKED --awaiting-user` 保留本次匹配的未清复审义务。使用 `loop gate --unit <id> --gate <Gx> --review <review-id>` 消费对应回执，得到允许的动作或返工原因。参见 [运行协议](../core/lifecycle.md)。
 - 超过 bootstrap 的时间预算会保留 `deferred` 项。`resolve.resolved_root_ok` 为假时先处理根路径诊断。
+
+#### question-batch 提问单
+
+`governance-bootstrap --format json` 汇总待裁决事项。`check-governance --scope full` 中的 Check 43 检查冻结题面、复核、等待时限、暂行假设和决定回指。
+
+以项目为根运行 `verify_workflow.py --project-root <项目> question-batch <动作>`。输出为 JSON；成功退出 0，拒绝退出 2。提问单草稿是 UTF-8 JSON，用 `--sheet <文件>` 指定，省略或传 `-` 时读标准输入。相对文件路径从项目根解析。
+
+| 动作 | 操作与回读 |
+|---|---|
+| `check`、`new` | 检查草稿，或登记并冻结题面。专名可用重复的 `--allow-term` 明确放行。登记返回事项编号及带专名说明的复核用题面。 |
+| `ask --id Q-0001` | 核对冻结题面与逐问复核，返回主持人可发出的题面及归属。重复 `--id` 合并一次提问。用户明确要求重问时加 `--user-requested`。 |
+| `record review --id Q-0001 --review 复核.md --conclusion 1=通过` | 每个需复核的问题提供一份结论。临时事项须逐问通过。固定形状和静止点确认沿各自的免复核条件。 |
+| `revise --id Q-0001 --sheet 修改.json` | 重新冻结题面，重开复核轮。新增专名随本次改写冻结。 |
+| `record answered --id Q-0001 --raw-reply-file 原文.txt --answers 逐问.json` | 保存宿主原文与逐问结果。逐问文件以问号为键，值为选项、自填内容或 null。一次问出多个事项用 `record batch --records 事项结果.json --raw-reply-file 原文.txt`，每项含 id、result 及对应答案。 |
+| `record provisional --id Q-0001` | 需同时给出 `--assumption`、`--basis`、`--reversibility`、`--validation`、`--rollback` 五个字段，可选带一个关联决定或证据编号。其他处置见 `record --help`。 |
+| `list --json` | 按首次登记时间列出事项、阻断标记及超出等待时间仍无结果的标记。用 `--state` 筛选。 |
 
 ### TOOL-055：注入面体积预算门禁（FEAT-039 / AUDIT-154 切片 A-8）
 

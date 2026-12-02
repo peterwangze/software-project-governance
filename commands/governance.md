@@ -34,8 +34,8 @@
 
 ### 交互规则
 
-- **AskUserQuestion 是唯一合法用户提问方式**——MUST NOT 内联文字提问；关键决策永远停下来（范围/架构/发布/风险接受/外部依赖/模式/切换目标、退出未收敛单元），非关键决策自动执行。
-- **M7.4 任务完成协议**：完成 → evidence → check-governance → audit → 再开新任务；**M7.5 先入账再动手**：任何新任务 MUST 先出现在 plan-tracker 中。
+- **AskUserQuestion 是唯一合法用户提问方式**——MUST NOT 内联文字提问；关键决策永远停下来（范围/用户可见行为/发布/风险接受/带成本、许可证或长期运维负担的外部依赖/数据格式或对外接口的不兼容变更/模式/切换目标、退出未收敛单元），非关键决策自动执行。
+- **M7.4 任务完成协议**：完成 → evidence → check-governance → audit → 交付物审查（触发时，在 commit 之前）→ commit → 再开新任务；**M7.5 先入账再动手**：任何新任务 MUST 先出现在 plan-tracker 中。
 - **治理文件读取编码（FIX-278 G4/F）**：pwsh 读 `.governance` 治理文件 MUST 显式 UTF-8（`-Encoding UTF8` / `ReadAllText(..., [Text.Encoding]::UTF8)`）——裸 `Get-Content` 产生 mojibake（AUDIT-147 D6）。
 - **完整交互规则**（M7.4/M7.5 全文、健康摘要 `--summary-only` 输出契约 FIX-278 G1 + `--scope quick|full` 执行面契约 FEAT-084、编码规约全文）见 `commands/governance/overview.md`。
 
@@ -55,7 +55,7 @@
 
 **第一动作（fail-closed）**：复用同次启动、同项目的聚合结果。否则保持用户项目根为工作目录，按本次加载来源选择一条命令。先把占位符替换为绝对路径，核实技能的 `SKILL.md` 声明 `name: software-project-governance` 且脚本存在。
 
-- **有技能目录时优先使用**：从本次宿主技能清单取本插件主技能 `software-project-governance`（ZCode 全名 `software-project-governance:software-project-governance`）。其 `SKILL.md` 文件所在目录或该技能的资源根就是 `<plugin_home>`。执行 `python "<plugin_home>/infra/verify_workflow.py" governance-bootstrap --format json`。
+- **有技能目录时优先使用**：从本次宿主技能清单取本插件主技能 `software-project-governance`（ZCode 全名 `software-project-governance:software-project-governance`）。`<plugin_home>` 是该 `SKILL.md` 所在绝对目录；仅给插件包根时取其 `skills/software-project-governance` 子目录。执行 `python "<plugin_home>/infra/verify_workflow.py" governance-bootstrap --format json`。
 - **只有插件包位置时**：`<plugin_root>` 取宿主提供的本插件安装目录，或本次已加载的源文件 `commands/governance.md` 的上两级目录。Claude 可用命令正文中已展开的 `${CLAUDE_PLUGIN_ROOT}`。执行 `python "<plugin_root>/skills/software-project-governance/infra/verify_workflow.py" governance-bootstrap --format json`。包内 `commands/…` 文档也从此次安装读取。
 
 未提供绝对位置时，查询宿主列出的当前插件资源；显式安装配置及平台示例见 `commands/governance/bootstrap.md`。来源无法确定、匹配有歧义或缺文件时停止并列出所查位置，不遍历缓存版本或相邻项目。成功后沿用 `resolve.plugin_home`。仅旧 CLI 明确报告未知子命令时改用同一技能目录下的 `resolve_entry.py --json`；其余非零退出、无效 JSON 或 `resolve.resolved_root_ok != true` → MUST STOP 并展示诊断。
@@ -93,13 +93,15 @@
 
 恢复或查看本身只读；健康检查延期标为待检查。各宿主共用 `core/lifecycle.md` 的运行命令。
 
-对照单元的 `intent` 和 `acceptance` 选择能验证用户结果的下一步。试用改变方案时记录 `loop learn --kind decision` 并复验原条件。交付后向用户说明实测结果，也可从 `opportunity` 给出有反馈依据的下一项试验及通过条件。跨会话按单元 ID 查阅完整记录。[运行示例](../skills/software-project-governance/core/lifecycle.md)
+对照单元的 `intent` 和 `acceptance` 选择能验证用户结果的下一步。试用改变方案时记录 `loop learn --kind decision` 并复验原条件。交付后向用户说明实测结果，也可从 `opportunity` 给出有反馈依据的下一项试验及通过条件。既有事务全部收尾或被阻断的静止点做下一步导航：推进与演进两类候选，加本 session 继续或先收工换 session 的建议。导航快照用 `next-nav --record` 写；命令不可用时手工追加一条证据行，描述以「下一步导航快照（手工）」开头。跨会话按单元 ID 查阅完整记录。[运行示例](../skills/software-project-governance/core/lifecycle.md)
 
 ## 现有命令路由（按需 Read）
 
 旧 5 个命令（`/governance-init` `/governance-status` `/governance-gate` `/governance-verify` `/governance-update`）保留为快捷方式，各自的等价场景映射见 `commands/governance/overview.md`。
 
 ---
+
+提问前用 `question-batch check` 检查草稿，`new` 登记并冻结，`ask --id <事项编号>` 核对后出题；收到宿主结果后用 `record` 原样登记。需改写时用 `revise`，待处理事项用 `list --json` 查看。向用户使用可读题面，内部编号放在引用中。参数与逐问复核示例见主技能 `infra/TOOLS.md` 的 question-batch 小节。
 
 ## 错误码（按需 Read）
 

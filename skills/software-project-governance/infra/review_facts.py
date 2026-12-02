@@ -1,7 +1,6 @@
 """Read formal review records against a single immutable staged or committed Git tree."""
 
 import hashlib
-import json
 import os
 from pathlib import Path
 import re
@@ -12,13 +11,7 @@ import tempfile
 from authority_ledger import _read_events_raw, ledger_paths
 from checks.review_domain import _normalize_review_conclusion
 from delivery_acceptance import _project_path, _regular_stat
-
-
-def _original(root, path):
-    relative = (root / str(path).replace("\\", "/")).relative_to(root).as_posix()
-    safe = _project_path(root, relative)
-    _regular_stat(safe)
-    return relative, safe.read_bytes()
+from review_identity import ReviewIdentities, read_original
 
 
 def _git(root, *args, env=None):
@@ -82,57 +75,47 @@ def _delivery_diff(root, base, commit):
                               **({"initial": True} if initial else {})}
 
 
-def _record(root, task, review_id, event, changed=()):
-    from review_record import _MODE_FIELD_RE, _conflicting_blocker_fields, _report_verdict_tokens
+def _record(root, review_id, resolved, changed=()):
+    from review_record import _conflicting_blocker_fields, _report_verdict_tokens
+    from checks.review_domain import _predates_blocker_whitelist
 
-    match = re.fullmatch(r"REVIEW-([A-Za-z0-9][A-Za-z0-9_.-]*)-R(0|[1-9][0-9]*)(?:-([A-Z0-9]+(?:-[A-Z0-9]+)*))?", review_id)
-    if not match or match[1] != task or not event:
-        raise ValueError(f"{review_id}: no formal record for task {task}")
-    name = f"review-{task}-R{match[2]}" + ("-" + match[3].lower() if match[3] else "") + ".md"
-    record = root / ".governance" / name
-    record_rel, data = _original(root, record)
-    text = data.decode("utf-8-sig")
-
-    def field(key):
-        values = re.findall(r"^- " + key + r": ([^\r\n]+)", text, re.MULTILINE)
-        if len(values) != 1:
-            raise ValueError(f"{review_id}: missing or ambiguous {key}")
-        return values[0]
-
-    verdicts = re.findall(r"^\*\*审查结论\*\*: \*\*([A-Z_]+)\*\*\s*$", text, re.MULTILINE)
-    verdict = _normalize_review_conclusion(verdicts[0]) if len(verdicts) == 1 else ""
-    reviewer, report, digest = field("reviewer"), field("report"), field("report_sha256")
+    identity = resolved.candidate.identity
+    event = resolved.candidate.payload
+    record = resolved.file
+    text = record.text
+    record_rel = record.path.relative_to(root).as_posix()
+    verdict, reviewer = record.verdict, identity.reviewer
     if not reviewer.strip() or reviewer.strip().lower() == "unknown":
         raise ValueError(f"{review_id}: reviewer identity is unavailable")
-    declared = (field("task"), field("round"), reviewer, report, digest, field("snapshot_commit"), verdict)
-    recorded = (event["task_id"], "R" + str(event["round"]), event["reviewer"], event["report_path"],
-                event["report_sha256"], event["commit"], _normalize_review_conclusion(event["verdict"]))
-    if not verdict or declared != recorded or declared[:2] != (task, "R" + match[2]):
-        raise ValueError(f"{review_id}: record conflicts with its ledger event")
-    report_rel, report_bytes = _original(root, report)
+    digest = event["report_sha256"]
+    pre_whitelist = _predates_blocker_whitelist(record.date)
+    report_rel, report_bytes = read_original(root, event["report_path"])
     if hashlib.sha256(report_bytes).hexdigest() != digest:
         raise ValueError(f"{review_id}: report SHA-256 mismatch")
     report_text = report_bytes.decode("utf-8", errors="replace")
     tokens = _report_verdict_tokens(report_text)
+    blocker_conflict = []
+    if verdict == "APPROVED_WITH_NOTES":
+        blocker_conflict = _conflicting_blocker_fields(
+            report_text, pre_whitelist=pre_whitelist)
+        if blocker_conflict and pre_whitelist:
+            # FIX-559 (R9, CR1-01): a record registered between the merge
+            # and the effective date is dated pre-whitelist but was judged
+            # by the whitelist at registration. The old reading conflicts;
+            # the whitelist reading decides (this only ever loosens).
+            blocker_conflict = _conflicting_blocker_fields(report_text)
     if ((tokens and verdict not in {"BLOCKED", "ABORTED", "UNKNOWN"} and verdict not in tokens)
-            or (verdict == "APPROVED_WITH_NOTES" and _conflicting_blocker_fields(report_text))):
+            or blocker_conflict):
         raise ValueError(f"{review_id}: report contradicts its recorded verdict")
     pairs = re.findall(r"^- snapshot_bind: (.+)=([^=\s]+)\s*$", text, re.MULTILINE)
     pins = dict(pairs)
     if len(pins) != len(pairs):
         raise ValueError(f"{review_id}: duplicate file binding")
     bindings = event.get("bindings")
-    if bindings is not None and pins != {item["path"]: item["hash"] for item in bindings}:
-        raise ValueError(f"{review_id}: record file bindings differ from the ledger")
     modes = {item["path"]: item.get("mode") for item in bindings or []}
-    signed_modes = {path: mode for path, mode in modes.items() if mode}
-    if bindings is not None and dict(_MODE_FIELD_RE.findall(text)) != signed_modes:
-        raise ValueError(f"{review_id}: record file modes differ from the ledger")
-    if event.get("observed_loop") is not None and json.loads(field("observed_loop")) != event["observed_loop"]:
-        raise ValueError(f"{review_id}: observed unit scope differs from the ledger")
     tree = event.get("tree")
     if tree is not None:
-        if (not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tree) or field("snapshot_tree") != tree
+        if (not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", tree) or record.field("snapshot_tree") != tree
                 or tree not in report_text or _git(root, "cat-file", "-t", tree).strip() != "tree"):
             raise ValueError(f"{review_id}: invalid or unavailable reviewed tree")
         entries = _git(root, "ls-tree", "-r", "-z", "--full-tree", tree).split("\0")
@@ -147,8 +130,8 @@ def _record(root, task, review_id, event, changed=()):
                 raise ValueError(f"{review_id}: file pin disagrees with reviewed tree at {path}")
             pins[path], modes[path] = blob, mode
     origin = {"id": review_id, "path": record_rel,
-              "sha256": hashlib.sha256(data).hexdigest(), "report": report_rel, "report_sha256": digest,
-              "conclusion": verdict, "reviewer": reviewer, "round": int(match[2]),
+              "sha256": hashlib.sha256(record.data).hexdigest(), "report": report_rel, "report_sha256": digest,
+              "conclusion": verdict, "reviewer": reviewer, "round": identity.round,
               "binding_source": "ledger" if bindings is not None else "historical record"}
     if tree:
         origin["tree"] = tree
@@ -168,21 +151,21 @@ def derive_review_facts(root, task, review_ids, *, base=None, commit=None, path_
         events, integrity = _read_events_raw(safe_events)
         if not integrity["ok"]:
             raise ValueError("review ledger integrity check failed")
-        reviews = {e["payload"]["review_id"]: e["payload"] for e in events
-                   if e["kind"] == "review_recorded" and e.get("actor") == "review_record"
-                   and e["payload"]["task_id"] == task}
+        identities = ReviewIdentities(root, events)
         changed, summary, git = _delivery_diff(root, base, commit)
         if path_filter is not None:
             changed = {p: entry for p, entry in changed.items() if path_filter(p)}
             if not changed:
                 raise ValueError("no staged changes in the requested review scope")
-        rounds = sorted((_record(root, task, ref, reviews.get(ref), changed) for ref in refs),
+        selected = {ref: identities.resolve(ref, task=task) for ref in refs}
+        rounds = sorted((_record(root, ref, resolved, changed) for ref, resolved in selected.items()),
                         key=lambda item: (item[0]["round"], item[0]["id"]))
         target = commit or "HEAD"
-        revisions = {git["base"], *(reviews[ref]["commit"] for ref in refs)}
+        reviewed = [r.candidate.payload for r in selected.values()]
+        revisions = {git["base"], *(event["commit"] for event in reviewed)}
         if git.get("initial"):
-            if (any(reviews[ref]["commit"] != "git:unborn" for ref in refs) or
-                    not any(reviews[ref].get("tree") == git["tree"] for ref in refs)):
+            if (any(event["commit"] != "git:unborn" for event in reviewed) or
+                    not any(event.get("tree") == git["tree"] for event in reviewed)):
                 raise ValueError("the first product commit requires review of its exact complete Git tree")
             revisions.clear()
         for revision in revisions:
@@ -210,10 +193,15 @@ def derive_review_facts(root, task, review_ids, *, base=None, commit=None, path_
             outcomes.add(record["conclusion"])
     final_round = rounds[-1][0]["round"]
     outcomes.update(record["conclusion"] for record, _, _ in rounds if record["round"] == final_round)
-    for ref, event in reviews.items():
-        if ref in refs or _normalize_review_conclusion(event["verdict"]) == "APPROVED":
+    earliest = min(latest_by_path.values())
+    for ref, candidates in identities.for_task(task).items():
+        if (ref in selected or all(c.identity.round < earliest
+                                   or _normalize_review_conclusion(c.payload["verdict"]) == "APPROVED"
+                                   for c in candidates)):
             continue
-        if event["round"] < min(latest_by_path.values()):
+        resolved = identities.resolve(ref, task=task)
+        event = resolved.candidate.payload
+        if event["round"] < earliest or resolved.file.verdict == "APPROVED":
             continue
         # Earlier ledger versions did not carry bindings. Only a later round
         # covering every affected path can discharge an omitted disposition.
@@ -221,7 +209,7 @@ def derive_review_facts(root, task, review_ids, *, base=None, commit=None, path_
         guarded = {item["path"] for item in bindings or []}
         if not guarded and bindings is None:
             try:
-                _, pins, _ = _record(root, task, ref, event)
+                _, pins, _ = _record(root, ref, resolved)
                 guarded = set(pins)
             except (OSError, KeyError, UnicodeError) as exc:
                 raise ValueError(f"cannot verify omitted disposition {ref}: {exc}") from exc

@@ -660,7 +660,7 @@ def _parse_review_covered_tasks(evidence_path=None, review_dir=None):
 
 
 # Set to the approved UTC publication window when the release candidate is assembled.
-S26_RELEASE_UTC_DATE = None
+S26_RELEASE_UTC_DATE = date(2026, 12, 2)
 
 
 def _includes_s26(plan):

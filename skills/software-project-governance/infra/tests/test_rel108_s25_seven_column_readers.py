@@ -32,6 +32,7 @@ for _directory in (str(INFRA), str(TESTS)):
         sys.path.insert(0, _directory)
 
 import archive_parsing  # noqa: E402
+from checks import review_domain  # noqa: E402
 import gate_consistency  # noqa: E402
 import governance_archive_data  # noqa: E402
 import health_governance_sections  # noqa: E402
@@ -354,12 +355,15 @@ class CompletionPredicateTests(unittest.TestCase):
 class Check20ActivationTests(unittest.TestCase):
     """(2)(5)(6) — Check 20 reads the active table through the entry point."""
 
+    _CUTOFF = review_domain.S26_RELEASE_UTC_DATE
+    _PRODUCT_EVIDENCE_DAY = _CUTOFF.isoformat() if _CUTOFF else "2026-05-02"
     _EVIDENCE = "\n".join([
         _evidence_row("EVD-9001", "FIX-9001", evd_type="影响分析",
                       description="Analyst: 跨层影响分析",
                       file_location="skills/a.py", author="Analyst"),
         _evidence_row("EVD-9002", "FIX-9001", evd_type="实现",
-                      description="实现", file_location="commands/b.md"),
+                      description="实现", file_location="commands/b.md",
+                      date_str=_PRODUCT_EVIDENCE_DAY),
     ])
 
     def test_p0_anchored_completed_task_is_counted(self):
@@ -405,7 +409,8 @@ class Check20ActivationTests(unittest.TestCase):
                           description="Analyst: 跨层影响分析",
                           file_location="skills/a.py", author="Analyst"),
             _evidence_row("EVD-9012", "FIX-9201", evd_type="实现",
-                          description="实现", file_location="commands/b.md"),
+                          description="实现", file_location="commands/b.md",
+                          date_str=self._PRODUCT_EVIDENCE_DAY),
         ])
         result = _run_bound("check_agent_activation", twenty_sample(row),
                             evidence)

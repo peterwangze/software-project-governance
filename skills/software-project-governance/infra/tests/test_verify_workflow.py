@@ -9435,6 +9435,13 @@ class ParseImpactEntriesColumnLayoutTests(unittest.TestCase):
             self.assertTrue(ui["pass"])
 
 
+def _in_scope_product_evidence_date(fixture_day_without_cutoff="2026-05-02"):
+    """Keep unrelated role fixtures in scope when the S26 cutoff is set."""
+    from checks.review_domain import S26_RELEASE_UTC_DATE
+
+    return S26_RELEASE_UTC_DATE.isoformat() if S26_RELEASE_UTC_DATE else fixture_day_without_cutoff
+
+
 class AgentActivationColumnLayoutTests(unittest.TestCase):
     """FIX-372 P1-1: check_agent_activation must read the LIVE evidence-log
     column layout — parts[3]=type, parts[4]=description, parts[5]=fact basis,
@@ -9450,10 +9457,10 @@ class AgentActivationColumnLayoutTests(unittest.TestCase):
 
     @staticmethod
     def _live_row(evd_id, task_id, evd_type, description, fact,
-                  file_location, entry_method):
+                  file_location, entry_method, *, date_str="2026-09-20"):
         return (
             f"| {evd_id} | {task_id} | {evd_type} | {description} | {fact} | "
-            f"{file_location} | {entry_method} | 2026-09-20 | G11 | ✅ 完成 |"
+            f"{file_location} | {entry_method} | {date_str} | G11 | ✅ 完成 |"
         )
 
     def _activation_for(self, tmpdir, evidence_rows):
@@ -9491,6 +9498,7 @@ class AgentActivationColumnLayoutTests(unittest.TestCase):
                 self._live_row(
                     "EVD-802", "TASK-001", "实现", "Implementation", "",
                     "commands/governance-status.md", "Developer 机写",
+                    date_str=_in_scope_product_evidence_date("2026-09-20"),
                 ),
             ]
             r = self._activation_for(td, rows)
@@ -9516,6 +9524,7 @@ class AgentActivationColumnLayoutTests(unittest.TestCase):
                 self._live_row(
                     "EVD-802", "TASK-001", "实现", "Implementation", "",
                     "agents/developer.md", "Developer 机写",
+                    date_str=_in_scope_product_evidence_date("2026-09-20"),
                 ),
             ]
             r = self._activation_for(td, rows)
@@ -9541,6 +9550,7 @@ class AgentActivationColumnLayoutTests(unittest.TestCase):
                 self._live_row(
                     "EVD-802", "TASK-001", "实现", "Implementation", "",
                     "agents/developer.md", "Developer 机写",
+                    date_str=_in_scope_product_evidence_date("2026-09-20"),
                 ),
             ]
             r = self._activation_for(td, rows)
@@ -15264,6 +15274,7 @@ class AgentTeamReviewTests(unittest.TestCase):
                 _evidence_row_generic(
                     "EVD-001", "TASK-001",
                     evd_type="实现",
+                    date_str=_in_scope_product_evidence_date(),
                     file_location="skills/software-project-governance/SKILL.md",
                     author="Developer",
                 ),
@@ -15301,6 +15312,7 @@ class AgentTeamReviewTests(unittest.TestCase):
                 _evidence_row_generic(
                     "EVD-001", "TASK-001",
                     evd_type="实现",
+                    date_str=_in_scope_product_evidence_date(),
                     file_location="skills/software-project-governance/SKILL.md",
                     author="Developer",
                 ),
@@ -15360,6 +15372,7 @@ class AgentTeamReviewTests(unittest.TestCase):
                 _evidence_row_generic(
                     "EVD-073", "FIX-073",
                     evd_type="实现",
+                    date_str=_in_scope_product_evidence_date(),
                     file_location="skills/software-project-governance/infra/verify_workflow.py",
                 ),
                 "| REVIEW-FIX-073 | FIX-073 | 维护 | 代码审查 | Code Reviewer APPROVED for FIX-073 | transcript | Code Reviewer | 2026-05-20 | G11 | APPROVED |",
@@ -15387,6 +15400,7 @@ class AgentTeamReviewTests(unittest.TestCase):
                 _evidence_row_generic(
                     "EVD-085", "FIX-085",
                     evd_type="实现",
+                    date_str=_in_scope_product_evidence_date(),
                     file_location="skills/software-project-governance/infra/verify_workflow.py",
                 ),
                 "| REVIEW-FIX-085 | FIX-085 | 维护 | 代码审查 | "
@@ -15422,6 +15436,7 @@ class AgentTeamReviewTests(unittest.TestCase):
                 _evidence_row_generic(
                     "EVD-086", "FIX-086",
                     evd_type="实现",
+                    date_str=_in_scope_product_evidence_date(),
                     file_location="skills/software-project-governance/infra/verify_workflow.py",
                 ),
                 "| REVIEW-FIX-086 | FIX-086 | 维护 | 代码审查 | "
@@ -15532,6 +15547,7 @@ class AgentActivationTests(unittest.TestCase):
                 _evidence_row_live(
                     "EVD-002", "TASK-001",
                     evd_type="实现",
+                    date_str=_in_scope_product_evidence_date(),
                     description="Implementation",
                     file_location="commands/governance-status.md",
                     author="Developer",
@@ -15573,6 +15589,7 @@ class AgentActivationTests(unittest.TestCase):
                 _evidence_row_live(
                     "EVD-002", "TASK-001",
                     evd_type="实现",
+                    date_str=_in_scope_product_evidence_date(),
                     description="Implementation",
                     file_location="agents/developer.md",
                     author="Developer",

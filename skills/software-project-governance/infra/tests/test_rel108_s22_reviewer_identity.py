@@ -208,9 +208,11 @@ class CheckAgentTeamReviewTests(unittest.TestCase):
                 "| **P1** | FIX-952 | item | — | 9.8.7 | tests | ✅ 已完成 |",
             ]), encoding="utf-8")
             evidence = gov / "evidence-log.md"
+            cutoff = rd.S26_RELEASE_UTC_DATE
+            evidence_day = cutoff.isoformat() if cutoff else "2026-06-01"
             evidence.write_text("\n".join([
-                "| EVD-951 | FIX-951 | 开发 | 实现 | product work | skills/foo.py | Developer | 2026-06-01 | G4 | PASS |",
-                "| EVD-952 | FIX-952 | 开发 | 实现 | product work | skills/bar.py | Developer | 2026-06-01 | G4 | PASS |",
+                f"| EVD-951 | FIX-951 | 开发 | 实现 | product work | skills/foo.py | Developer | {evidence_day} | G4 | PASS |",
+                f"| EVD-952 | FIX-952 | 开发 | 实现 | product work | skills/bar.py | Developer | {evidence_day} | G4 | PASS |",
                 _review_row("REVIEW-FIX-951-R0", "FIX-951", "code-reviewer"),
                 _review_row("REVIEW-FIX-952-R0", "FIX-952", "devops"),
             ]) + "\n", encoding="utf-8")

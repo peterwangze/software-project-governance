@@ -10,44 +10,44 @@
 
 | 命令族 | 输出信封的出口（`infra/` 内） | `error` 的类型 | 退出码（改前改后相同） |
 |---|---|---|---|
-| `loop` | 边界捕获 `(OSError, ValueError)`：`loop_commands.py:76-83`；`loop materials` 的 `state=invalid` 结果：`loop_materials.py:393-404` | 字符串 | 捕获退 2；`state=="invalid"` 与 verify/accept 的 iterate/escalate 退 2；其余 0（`loop_commands.py:84-86`） |
-| `change-triage` | 重放路径的捕获 `change_triage.py:1938-1940`；`summary.error` 分支 `:1964-1966`；写后守卫 `:1975-1990`；写后 `start()` 失败 `:1991-1996` | 字符串 | 四处都退 2 |
-| `agent-locks-acquire` | `acquire_dispatch_locks` 的失败返回 `change_triage.py:1171-1289`，出口 `agent_locks_acquire_cli` `:1335-1337` | 字符串 | `error` 为真退 2 |
-| `demand-source-revise` | `append_demand_revision` 的失败返回 `change_triage.py:951-1035`，出口 `cmd_demand_source_revise` `:2025-2027` | 字符串 | `error` 为真退 2 |
-| `review-record` | 打印内部返回载荷的出口 `review_record.py:1282-1286` | 字符串 | `error` 为真退 2 |
-| `task-row-update` | `--inspect` 的失败报告：`task_row_update.py:2355-2384`，出口 `:2965-2969`；手搭的三处 `mode: result` 拒绝，信封由 `_result_refusal` 构造（`:2842-2858`）：`--refs` 解析失败 `:2956-2963`，`--operation-id` 写法不合法两处（`:2994`、`:3061`） | 字符串 | `--inspect` 找到退 0，否则退 3；手搭的三处都退 3 |
-| `governance_store` 写入器族：`evidence-append`、`decision-append`、`locks-amend`、`locks-extend`、`locks-release`（`registry.py:306`、`:383`、`:408-410`） | `_emit`：`governance_store.py:2604-2624` | 布尔 | `error` 为真：`disposition=="retryable"` 退 3，其余退 2；否则 0 |
-| `decision_migration` | `_emit`：`decision_migration.py:983-1005` | 布尔 | 0；拒绝 2；可重试 3（按原载荷算，`:987-990`） |
-| `execution-isolation`（`isolation-write`、`isolation-snapshot`、`isolation-lease-reclaim`、`isolation-status`） | `_emit`：`execution_isolation.py:1649-1676` | 布尔 | `error` 为真或 `judge` 判负（`allowed` 为假）退 2；否则 0 |
+| `loop` | 边界捕获 `(OSError, ValueError)`：`loop_commands.py:76-83`；`loop materials` 的 `state=invalid` 结果：`loop_materials.py:632-645` | 字符串 | 捕获退 2；`state=="invalid"` 与 verify/accept 的 iterate/escalate 退 2；其余 0（`loop_commands.py:89-91`） |
+| `change-triage` | 重放路径的捕获 `change_triage.py:2778-2782`；`summary.error` 分支 `:2754-2755`；写后守卫 `:2757-2766`；写后 `commit()` 失败 `:2767-2770` | 字符串 | 四处都退 2 |
+| `agent-locks-acquire` | `acquire_dispatch_locks` 的失败返回 `change_triage.py:1531-1670`，出口 `agent_locks_acquire_cli` `:1725-1727` | 字符串 | `error` 为真退 2 |
+| `demand-source-revise` | `append_demand_revision` 的失败返回 `change_triage.py:1304-1395`，出口 `cmd_demand_source_revise` `:2814-2816` | 字符串 | `error` 为真退 2 |
+| `review-record` | 打印内部返回载荷的出口 `review_record.py:2065-2069` | 字符串 | `error` 为真退 2 |
+| `task-row-update` | `--inspect` 的失败报告：`task_row_update.py:2452-2481`，出口 `:3108-3112`；手搭的三处 `mode: result` 拒绝，信封由 `_result_refusal` 构造（`:2950-2966`）：`--refs` 解析失败 `:3095-3102`，`--operation-id` 写法不合法两处（`:3137`、`:3204`） | 字符串 | `--inspect` 找到退 0，否则退 3；手搭的三处都退 3 |
+| `governance_store` 写入器族：`evidence-append`、`decision-append`、`locks-amend`、`locks-extend`、`locks-release`（`registry.py:307`、`:384`、`:409-411`） | `_emit`：`governance_store.py:3108-3128` | 布尔 | `error` 为真：`disposition=="retryable"` 退 3，其余退 2；否则 0 |
+| `decision_migration` | `_emit`：`decision_migration.py:990-1012` | 布尔 | 0；拒绝 2；可重试 3（按原载荷算，`:994-997`） |
+| `execution-isolation`（`isolation-write`、`isolation-snapshot`、`isolation-lease-reclaim`、`isolation-status`） | `_emit`：`execution_isolation.py:1716-1743` | 布尔 | `error` 为真或 `judge` 判负（`allowed` 为假）退 2；否则 0 |
 | `goal-bridge` | `_emit`：`goal_bridge.py:1293-1313` | 布尔 | `error` 为真或裁决面（accept-delivery 的 `decision!="exit"` `:1373`、check-completion 的 `pass` 为假 `:1376`、judge 的 `any_danger` `:1395`）退 2；否则 0 |
-| `closure-chain`（`run`、`status`、`finalize`、`cancel`、`reopen`、`takeover`） | `_emit_envelope` `closure_chain.py:3529-3564`，六个 `cmd_*` 各调一次（`:3606`、`:3619`、`:3646`、`:3679`、`:3701`、`:3722`） | 布尔 | `error` 为真：retryable 退 3，其余退 2；`run` 停在 blocked/awaiting-world-check 退 2；`cancel` 收敛腿未完退 3；其余 0 |
+| `closure-chain`（`run`、`status`、`finalize`、`cancel`、`reopen`、`takeover`） | `_emit_envelope` `closure_chain.py:3535-3570`，六个 `cmd_*` 各调一次（`:3612`、`:3625`、`:3652`、`:3685`、`:3707`、`:3728`） | 布尔 | `error` 为真：retryable 退 3，其余退 2；`run` 停在 blocked/awaiting-world-check 退 2；`cancel` 收敛腿未完退 3；其余 0 |
 | `gate-check` | 必填参数守卫 `governance_fact_cli.py:74-82`、功能拒绝 `:83-89`；文本写到 stderr | 无（文本） | 退 2 |
 | `verify_workflow` 组合根 | 根解析拒绝 `workflow_cli.py:392-397`；`Refusal` 边界 `:360-383`；文本写到 stderr | 无（文本） | 根解析拒绝退 2；`Refusal` 按命令族取 `exit_code_for` |
 
 组合根边界的族阶梯（`skills/software-project-governance/infra/cli_diagnostics.py:184-208`，调用点是 `skills/software-project-governance/infra/workflow_cli.py:381`）：`ok` 退 0；`task-row-update` 族按 `TASK_ROW_UPDATE_EXIT_CODES`（`:82-92`）取 0、3、4、5、6，表外的码按处置落档 validation 3、conflict 4、retryable 5、manual 6（`:72-77`）；写入器族命令键（上表五个命令，加 `agent-locks-acquire` 与 `check-locks`，`:107-113`）retryable 退 3、其余退 2；`enforcement-check` 按 `ENFORCEMENT_EXIT_CODES`（`:95-100`）取 0、2、3、4；其余命令键一律退 2。`check-locks` 是打印文本的检查子命令，没有拒绝出口（`skills/software-project-governance/infra/collaboration_checks.py:321-342`）。本切片没有 `Refusal` 抛出点，这条边界目前不可达。
 
-`decision_migration` 的可重试路径：`freeze` 取 `decision-log.md` 的目标锁（`skills/software-project-governance/infra/decision_migration.py:308`）被占且超时时抛出 `lock_contention`，`_run` 补 `disposition: retryable`（`:1008-1016`），`_emit` 退 3。
+`decision_migration` 的可重试路径：`freeze` 取 `decision-log.md` 的目标锁（`skills/software-project-governance/infra/decision_migration.py:315`）被占且超时时抛出 `lock_contention`，`_run` 补 `disposition: retryable`（`:1015-1023`），`_emit` 退 3。
 
-`governance_store` 的 `_emit` 先并入信封成员、后读退出码（`skills/software-project-governance/infra/governance_store.py:2612-2623`）；`skills/software-project-governance/infra/decision_migration.py:987-990` 与 `skills/software-project-governance/infra/closure_chain.py:3594-3606` 先按原载荷算退出码、再并入。并入只补载荷里没有的键，不改写已有的键。`governance_store` 的 `_emit` 只有五个调用点（`skills/software-project-governance/infra/governance_store.py:2788`、`:2801`、`:2812`、`:2833`、`:2849`），每个都是 `_run` 包着一个写入器的结果；五个写入器都带 `@_returns_payload`（同文件 `:1218`、`:1453`、`:2216`、`:2284`、`:2425`），装饰器把 `StoreError` 转成载荷时必设 `disposition` 键（`:379-397`；码未登记时值为 `null`，键仍在）。`_run`（`:2563-2584`）的 ContractViolation 分支返回带 `disposition` 的字典（`:2582`）；它直接返回 `exc.payload` 的分支只在被调函数没有装饰器时才走得到，五个写入器都有装饰器。在这五个出口上，`_TargetLock` 的竞争载荷（`:554-559`）只有 `code` 与 `detail`，它经 `_refuse` 抛出时都在写入器内部，装饰器先给它补上 `error` 与 `disposition`（`retryable`）。正常返回的拒绝载荷构造点 `_error_result`（`:349-361`）与 `_replay_payload`（`:664-680`）都带 `disposition` 键。所以经这五个 CLI 出口到 `_emit` 的拒绝载荷都带 `disposition` 键，并入不改写它，「先并入、后读退出码」给出的退出码与改前逐值相同；「带 `error`、码为 retryable、却缺 `disposition` 键」的载荷在这五个出口上不可达。
+`governance_store` 的 `_emit` 先并入信封成员、后读退出码（`skills/software-project-governance/infra/governance_store.py:3116-3127`）；`skills/software-project-governance/infra/decision_migration.py:994-997` 与 `skills/software-project-governance/infra/closure_chain.py:3600-3612` 先按原载荷算退出码、再并入。并入只补载荷里没有的键，不改写已有的键。`governance_store` 的 `_emit` 只有五个调用点（`skills/software-project-governance/infra/governance_store.py:3299`、`:3315`、`:3326`、`:3347`、`:3363`），每个都是 `_run` 包着一个写入器的结果；五个写入器都带 `@_returns_payload`（同文件 `:1732`、`:1983`、`:2752`、`:2824`、`:2966`），装饰器把 `StoreError` 转成载荷时必设 `disposition` 键（`:407-425`；码未登记时值为 `null`，键仍在）。`_run`（`:3067-3088`）的 ContractViolation 分支返回带 `disposition` 的字典（`:3086`）；它直接返回 `exc.payload` 的分支只在被调函数没有装饰器时才走得到，五个写入器都有装饰器。在这五个出口上，`_TargetLock` 的竞争载荷（`:671-676`）只有 `code` 与 `detail`，它经 `_refuse` 抛出时都在写入器内部，装饰器先给它补上 `error` 与 `disposition`（`retryable`）。正常返回的拒绝载荷构造点 `_error_result`（`:377-389`）与 `_replay_payload`（`:784-800`）都带 `disposition` 键。所以经这五个 CLI 出口到 `_emit` 的拒绝载荷都带 `disposition` 键，并入不改写它，「先并入、后读退出码」给出的退出码与改前逐值相同；「带 `error`、码为 retryable、却缺 `disposition` 键」的载荷在这五个出口上不可达。
 
 ### 行为
 
-**三处不属于只增的变化。** ① `change-triage` 写后守卫的拒绝由 stderr 的多行文本变为 stdout 的一个 JSON 信封（`skills/software-project-governance/infra/change_triage.py:1975-1990`）。② gate-check 与根解析的文本拒绝，首行在 `error:` 后多了码（`command_refused —`），并多一行「处理」（`skills/software-project-governance/infra/cli_diagnostics.py:542-552`）。③ `cmd_loop` 把 stdout 设为 UTF-8、不可编码的字符替换（`skills/software-project-governance/infra/loop_commands.py:70-73`）；信封的 `remedy` 是中文，不这样设置时非 UTF-8 管道上的 `json.dump` 写中文会以 `UnicodeEncodeError` 失败。
+**三处不属于只增的变化。** ① `change-triage` 写后守卫的拒绝由 stderr 的多行文本变为 stdout 的一个 JSON 信封（`skills/software-project-governance/infra/change_triage.py:2757-2766`）。② gate-check 与根解析的文本拒绝，首行在 `error:` 后多了码（`command_refused —`），并多一行「处理」（`skills/software-project-governance/infra/cli_diagnostics.py:542-552`）。③ `cmd_loop` 把 stdout 设为 UTF-8、不可编码的字符替换（`skills/software-project-governance/infra/loop_commands.py:70-73`）；信封的 `remedy` 是中文，不这样设置时非 UTF-8 管道上的 `json.dump` 写中文会以 `UnicodeEncodeError` 失败。
 
 - **标准信封**（`refused`，`skills/software-project-governance/infra/cli_diagnostics.py:390-411`；本节其余只写行号的引用都指这个文件）：`error` 保持原字符串，新增 `code`、`disposition`、`cause`、`remedy`、`details` 五个键。未指明码时 `code` 为 `command_refused`、`disposition` 为 `validation`（`:315`）；边界捕获处的 `cause` 取原消息（`:483-485`）。
 - **写入器族信封变体**（`envelope_fields`、`variant_envelope`，`:366-387`、`:419-448`）：拒绝行保留布尔 `error`（`true`）与 `detail`，新增 `cause`（取 `detail`）、`remedy`、`details`（空对象），`code`、`disposition` 缺失时一并补。读者按 `code` 与 `disposition` 分流，或用 `isinstance(error, str)`：字符串是标准信封，人读串在 `error`；布尔是变体，人读串在 `detail`。
-- **裁决行**（退出非 0 而载荷没有 `error` 键）：新增五个键，不补 `error`。`isolation-write --action judge` 判负的码取 `refusals[0].reason`、说明取 `refusals[0].detail`（`skills/software-project-governance/infra/execution_isolation.py:1755-1759`）；goal-bridge 三处（`skills/software-project-governance/infra/goal_bridge.py:1373`、`:1376`、`:1395`）与 closure-chain 两处（`skills/software-project-governance/infra/closure_chain.py:3597-3602`、`:3670-3675`）同样适用。码取载荷顶层已有的码，没有则取首条拒绝理由里的码，都没有时为 `command_refused`（`:433-438`）。
+- **裁决行**（退出非 0 而载荷没有 `error` 键）：新增五个键，不补 `error`。`isolation-write --action judge` 判负的码取 `refusals[0].reason`、说明取 `refusals[0].detail`（`skills/software-project-governance/infra/execution_isolation.py:1824-1828`）；goal-bridge 三处（`skills/software-project-governance/infra/goal_bridge.py:1373`、`:1376`、`:1395`）与 closure-chain 两处（`skills/software-project-governance/infra/closure_chain.py:3603-3608`、`:3676-3681`）同样适用。码取载荷顶层已有的码，没有则取首条拒绝理由里的码，都没有时为 `command_refused`（`:433-438`）。
 - **文本出口**（`render_text`，`:536-563`）：首行 `<程序>: error: <code>`，带 `cause_key` 时在码后附 ` [<cause_key>]`，其后接 ` — <error>`；另有一行 `  处理: <remedy>`。`cause` 与 `error` 不同时另有 `  原因:` 行，`details` 另有键时另有 `  细节:` 行。文本出口是 gate-check 两处（程序名 `gate-check`）与组合根两处（程序名 `verify_workflow`）。
 - **来源栈**：设 `GOVERNANCE_CLI_TRACEBACK=1`（`:463-464`）时，经 `refused_exc` 的出口把来源栈写进 `details.traceback`（JSON）或以两格缩进附在文本末尾（`:486-501`、`:558-562`）；异常未经抛出时栈由 `traceback.extract_stack()` 合成（`:488-494`），合成失败时退化为不带栈、不报错（`:498-499`）。写入器族的出口不经 `refused_exc`，`details` 不带栈。
 - **逃出既有出口的异常**：组合根边界原样抛出（`skills/software-project-governance/infra/workflow_cli.py:376-379`），仍是 traceback、退 1；`cmd_loop` 只捕 `OSError` 与 `ValueError`（`skills/software-project-governance/infra/loop_commands.py:78`）。
-- **未登记的码**：`envelope_fields` 抛 `ValueError`（`:374-377`），写入器族出口吞掉异常、原样打印、退出码照旧（`skills/software-project-governance/infra/governance_store.py:2612-2620`、`skills/software-project-governance/infra/decision_migration.py:991-1003`、`skills/software-project-governance/infra/execution_isolation.py:1665-1674`、`skills/software-project-governance/infra/goal_bridge.py:1302-1311`、`skills/software-project-governance/infra/closure_chain.py:3544-3564`）。
+- **未登记的码**：`envelope_fields` 抛 `ValueError`（`:374-377`），写入器族出口吞掉异常、原样打印、退出码照旧（`skills/software-project-governance/infra/governance_store.py:3116-3124`、`skills/software-project-governance/infra/decision_migration.py:998-1010`、`skills/software-project-governance/infra/execution_isolation.py:1732-1741`、`skills/software-project-governance/infra/goal_bridge.py:1302-1311`、`skills/software-project-governance/infra/closure_chain.py:3550-3570`）。
 
 逐处「改前 → 改后」（退出码均不变）：
 
 | 出口 | 改前 | 改后 |
 |---|---|---|
-| `task-row-update --inspect` 失败报告 | 只有 `error`、`found`、`mode`、`observed_revision` 等原有键 | 另有五个键；`details.cause_key` 在缺文件时为 `target_not_found`、不可读时为 `target_unreadable`、行定位失败时不设（`task_row_update.py:2366-2384`）；退 3 |
-| `task-row-update` 手搭的三处 `mode: result` 拒绝：`--refs` 解析失败，`--operation-id` 写法不合法两处（`--refresh-suffix`、`--dry-run`） | 只有 `mode`、`result`（`result` 里 `operation_id`、`code`、`detail`） | 顶层另有 `error`（字符串，与 `detail` 同文）加 `code`、`disposition`、`cause`、`remedy`、`details` 五个信封成员，连同原有的 `mode`、`result` 共八个顶层键；`result` 里的三个键逐值不变（`task_row_update.py:2842-2858`）；退 3 |
+| `task-row-update --inspect` 失败报告 | 只有 `error`、`found`、`mode`、`observed_revision` 等原有键 | 另有五个键；`details.cause_key` 在缺文件时为 `target_not_found`、不可读时为 `target_unreadable`、行定位失败时不设（`task_row_update.py:2463-2481`）；退 3 |
+| `task-row-update` 手搭的三处 `mode: result` 拒绝：`--refs` 解析失败，`--operation-id` 写法不合法两处（`--refresh-suffix`、`--dry-run`） | 只有 `mode`、`result`（`result` 里 `operation_id`、`code`、`detail`） | 顶层另有 `error`（字符串，与 `detail` 同文）加 `code`、`disposition`、`cause`、`remedy`、`details` 五个信封成员，连同原有的 `mode`、`result` 共八个顶层键；`result` 里的三个键逐值不变（`task_row_update.py:2950-2966`）；退 3 |
 | `decision-migration` 拒绝 JSON | `error`、`code`、`disposition`、`detail` | 另有 `cause`（与 `detail` 同文）、`remedy`、`details` |
 | `isolation-write` 拒绝 | `error`、`code`、`disposition` | 另有 `cause`、`remedy`、`details` |
 | `isolation-write --action judge` 判负 | `allowed` 为假，其余没有信封键 | 另有五个键，仍无 `error` |
@@ -57,9 +57,9 @@
 | `closure-chain` 的 `finalize`、`cancel`、`reopen`，编号格式合法但不存在 | `error`、`code`（`cross_record_violation`）、`disposition`（`validation`）、`detail`、`closure_id` | 另有 `cause`（与 `detail` 同文）、`remedy`（同上一行）、`details`；退 2 |
 | `verify_workflow` 根解析拒绝 | stderr 一行报错、退出 2 | stderr 两行：首行在 `error:` 后多出 `command_refused —`，另加「处理」行；退出码不变 |
 | `gate-check` 功能拒绝 | stderr 1 行 | stderr 2 行：首行在 `error:` 后多出 `command_refused —`，另加「处理」行 |
-| `change-triage` 写后守卫 | stderr 多行文本 | stdout 一个 JSON 信封：问题清单在 `error`、`cause` 与 `details.guard_issues`，补救在 `remedy`（`change_triage.py:1975-1990`） |
+| `change-triage` 写后守卫 | stderr 多行文本 | stdout 一个 JSON 信封：问题清单在 `error`、`cause` 与 `details.guard_issues`，补救在 `remedy`（`change_triage.py:2757-2766`） |
 
-`closure-chain` 的 `remedy` 由出口助手 `_emit_envelope` 选（`closure_chain.py:3529-3564`，选句在 `:3557-3559`），选句不读 `detail`。拒绝（`error` 为真）按处置选：处置是 validation 的用 `CLOSURE_VALIDATION_REMEDY`「按 `cause` 修正输入后重试」（`cli_diagnostics.py:141`），不指向 `status --closure-id`；其余处置（例如 retryable 的锁竞争）用「按 `cause` 处理后重试；逐 closure 的当前状态用 `status --closure-id <ID>` 查看」。裁决行（非零退出、没有 `error` 键：`run` 停住退 2、`cancel` 收敛腿未完退 3）一律用后一句；拒绝的处置缺失时取前一句。按文字选的话，一句文案一改就静默退回「拿不存在的编号去查」。`status` 对格式合法但不存在的编号不是拒绝：退 0，输出 `closure_id`、`found`（`false`）、`journal`，不带信封；`takeover` 对格式合法但不存在的持票编号同样退 0、不带信封（输出里 `generation` 为 1，`holder_closure_id` 为该编号）。
+`closure-chain` 的 `remedy` 由出口助手 `_emit_envelope` 选（`closure_chain.py:3535-3570`，选句在 `:3563-3565`），选句不读 `detail`。拒绝（`error` 为真）按处置选：处置是 validation 的用 `CLOSURE_VALIDATION_REMEDY`「按 `cause` 修正输入后重试」（`cli_diagnostics.py:141`），不指向 `status --closure-id`；其余处置（例如 retryable 的锁竞争）用「按 `cause` 处理后重试；逐 closure 的当前状态用 `status --closure-id <ID>` 查看」。裁决行（非零退出、没有 `error` 键：`run` 停住退 2、`cancel` 收敛腿未完退 3）一律用后一句；拒绝的处置缺失时取前一句。按文字选的话，一句文案一改就静默退回「拿不存在的编号去查」。`status` 对格式合法但不存在的编号不是拒绝：退 0，输出 `closure_id`、`found`（`false`）、`journal`，不带信封；`takeover` 对格式合法但不存在的持票编号同样退 0、不带信封（输出里 `generation` 为 1，`holder_closure_id` 为该编号）。
 
 迁移动作：
 
@@ -93,10 +93,10 @@
 
 - `governance-write-guard` 管理模式（`--activate-block`、`--break-grant` 等）的拒绝仍是一行 stderr 文本、退出 2，不带 `code/disposition/remedy`；步一不改，步二 S1b 开工时接入信封。
 - `decision_migration freeze` 在缺 `decision-log.md` 时退 1、带 traceback；这是既有异常路径，不经 `_emit`。
-- `task-row-update` 由写入器 API 返回的结果面不带信封：`mode` 为 `result`，拒绝在 `result` 里，带 `code` 与 `detail`（例如 `skills/software-project-governance/infra/task_row_update.py:3079-3104`）；本切片没有给它们增信封成员。
-- `task-row-update` 的试跑（带 `--dry-run`，`skills/software-project-governance/infra/task_row_update.py:2522-2605`）输出里 `mode` 为 `dry-run`，可以带 `refusal`（`code` 与 `detail`）与为假的 `would_execute`。这是预览结论，不是裁决面：命令在报告「照这个入参执行会被拒」，自己没有拒绝；这种载荷没有 `error` 键，不带信封成员。退出码按预览结论算（`:3075-3077`）：`would_execute` 为真退 0，否则按 `refusal` 的 `code` 取该族的结果码表。
-- `agent-locks-acquire` 的写后自检失败是 stderr 的文本数行、退出 2，不带信封（`skills/software-project-governance/infra/change_triage.py:1340-1350`）。
-- 写入器族带 `--text` 的命令遇到拒绝时输出的仍是 JSON（`skills/software-project-governance/infra/execution_isolation.py:1808-1813`、`skills/software-project-governance/infra/goal_bridge.py:1428-1431`）；`render_text` 的首行消息取自 `error`（`skills/software-project-governance/infra/cli_diagnostics.py:545`），变体的文本渲染不在本切片。
+- `task-row-update` 由写入器 API 返回的结果面不带信封：`mode` 为 `result`，拒绝在 `result` 里，带 `code` 与 `detail`（例如 `skills/software-project-governance/infra/task_row_update.py:3222-3247`）；本切片没有给它们增信封成员。
+- `task-row-update` 的试跑（带 `--dry-run`，`skills/software-project-governance/infra/task_row_update.py:2627-2708`）输出里 `mode` 为 `dry-run`，可以带 `refusal`（`code` 与 `detail`）与为假的 `would_execute`。这是预览结论，不是裁决面：命令在报告「照这个入参执行会被拒」，自己没有拒绝；这种载荷没有 `error` 键，不带信封成员。退出码按预览结论算（`:3218-3220`）：`would_execute` 为真退 0，否则按 `refusal` 的 `code` 取该族的结果码表。
+- `agent-locks-acquire` 的写后自检失败是 stderr 的文本数行、退出 2，不带信封（`skills/software-project-governance/infra/change_triage.py:1730-1740`）。
+- 写入器族带 `--text` 的命令遇到拒绝时输出的仍是 JSON（`skills/software-project-governance/infra/execution_isolation.py:1877-1882`、`skills/software-project-governance/infra/goal_bridge.py:1428-1431`）；`render_text` 的首行消息取自 `error`（`skills/software-project-governance/infra/cli_diagnostics.py:545`），变体的文本渲染不在本切片。
 - argparse 自己的用法报错不走信封：例如 gate-check 缺位置参数 `gate_id` 时，stderr 是 usage 加一行 `verify_workflow gate-check: error: the following arguments are required: gate_id`，退出 2。
 
 ## S23 任务行状态格单一读取器与 `--anchor` 回填（FIX-472）
@@ -109,15 +109,15 @@
 
 | 面 | 代码位置（`infra/` 内） | 说明 |
 |---|---|---|
-| 单一读取器 | `task_priority.py:356`（`read_task_state_with_span`），包装 `:418`（`read_task_state`） | 依次为 ① 带操作锚且词形链首轮命中 `committed`；② 格首标记或格首词形；③ 格内含 ✅；④ 六个活跃标记；⑤ 其余词形链命中；⑥ 无标记。返回的决定区间供写入器拼接 |
-| 标记表与派生 | `task_priority.py:327`（`_STATUS_MARKER_STATES`） | `_ACTIVE_MARKER_STATES` 由它派生；`_NON_CANDIDATE_MARKERS` 逐项不变（🔴 一类里没有 🔄） |
-| 状态列定位 | `task_priority.py:1402`（`_row_status_index`）、`:1427`（`_row_status_columns`）、`:1443`（`task_row_layout`）、`:643`（`split_row_raw`） | 带表头的表里行宽等于表头宽时取声明的状态列（空格也认）；行宽不等或没有表头时取最后一个非空格；无尾管道的行以末个竖线之后的内容为末格，末个竖线之后只有空白时才把尾部空白当后缀（切分与重拼同一约定）；行号、列号与切分出自解析源的同一次 |
-| 写入器定位与拼接 | `task_row_update.py:575`（`detect_row_state`）、`:703`（`_locate_row_with_column`）、`:858`（`build_candidate_row`） | 首列 ID 的行形只在已识别的首列 ID 任务表里定位；不在任何已识别表里的裸夹具行只认恰好 7 个原始格；没有声明列的行，写入只在定位格是末格时落笔，否则拒绝定位；拼接取读取器返回的决定区间，目标状态的规范形已在格内时只补锚 |
-| `--anchor` | `task_row_update.py:1799`（`execute_anchor`）、`:1323`（`_classify_anchor_cell`）、`:1712`（`_require_anchor_machine_facts`）、`:1198`/`:1217`（`_project_owner`/`_runtime_lock`）、`:1243`（`_locked_replay`）、`:1363`（`_commit_row_and_receipt`） | 两类格：无标记（声明状态）与无锚 `committed`（只补锚）。声明 completed/committed 的机器事实：有单元走 `require_task_exit`，无单元走 `change_triage._archive_completed_ids`，都在运行时文件写锁内做 |
-| 回执 | `task_row_update.py:1679`、`:1781`、`:2288` | 翻转、补锚、后缀对齐三类回执都新增 `status_cell_before`（改写前状态格核心文字，逐字节；键只增） |
-| CLI 入口 | `task_row_update.py:2809`（`--anchor`）、`:2817`（`--state`）、`:2867`（`_run_anchor_mode`） | `--anchor --state <state> --basis <依据>`；`--anchor` 与 `--inspect`/`--refresh-suffix`/`--dry-run` 不组合 |
+| 单一读取器 | `task_priority.py:390`（`read_task_state_with_span`），包装 `:452`（`read_task_state`） | 依次为 ① 带操作锚且词形链首轮命中 `committed`；② 格首标记或格首词形；③ 格内含 ✅；④ 六个活跃标记；⑤ 其余词形链命中；⑥ 无标记。返回的决定区间供写入器拼接 |
+| 标记表与派生 | `task_priority.py:361`（`_STATUS_MARKER_STATES`） | `_ACTIVE_MARKER_STATES` 由它派生；`_NON_CANDIDATE_MARKERS` 逐项不变（🔴 一类里没有 🔄） |
+| 状态列定位 | `task_priority.py:1706`（`_row_status_index`）、`:1731`（`_row_status_columns`）、`:1747`（`task_row_layout`）、`:707`（`split_row_raw`） | 带表头的表里行宽等于表头宽时取声明的状态列（空格也认）；行宽不等或没有表头时取最后一个非空格；无尾管道的行以末个竖线之后的内容为末格，末个竖线之后只有空白时才把尾部空白当后缀（切分与重拼同一约定）；行号、列号与切分出自解析源的同一次 |
+| 写入器定位与拼接 | `task_row_update.py:618`（`detect_row_state`）、`:746`（`_locate_row_with_column`）、`:905`（`build_candidate_row`） | 首列 ID 的行形只在已识别的首列 ID 任务表里定位；不在任何已识别表里的裸夹具行只认恰好 7 个原始格；没有声明列的行，写入只在定位格是末格时落笔，否则拒绝定位；拼接取读取器返回的决定区间，目标状态的规范形已在格内时只补锚 |
+| `--anchor` | `task_row_update.py:1866`（`execute_anchor`）、`:1377`（`_classify_anchor_cell`）、`:1775`（`_require_anchor_machine_facts`）、`:1245`/`:1264`（`_project_owner`/`_runtime_lock`）、`:1290`（`_locked_replay`）、`:1426`（`_commit_row_and_receipt`） | 两类格：无标记（声明状态）与无锚 `committed`（只补锚）。声明 completed/committed 的机器事实：有单元走 `require_task_exit`，无单元走 `change_triage._archive_completed_ids`，都在运行时文件写锁内做 |
+| 回执 | `task_row_update.py:1743`、`:1849`、`:2368` | 翻转、补锚、后缀对齐三类回执都新增 `status_cell_before`（改写前状态格核心文字，逐字节；键只增） |
+| CLI 入口 | `task_row_update.py:2908`（`--anchor`）、`:2919`（`--state`）、`:2969`（`_run_anchor_mode`） | `--anchor --state <state> --basis <依据>`；`--anchor` 与 `--inspect`/`--refresh-suffix`/`--dry-run` 不组合 |
 
-链仍有两份副本：`task_priority.py:310` 与 `archive_parsing.py:326`（后者按设计不导入同伴），由逐字节比对守卫钉住；收敛另立任务。
+链仍有两份副本：`task_priority.py:344` 与 `archive_parsing.py:326`（后者按设计不导入同伴），由逐字节比对守卫钉住；收敛另立任务。
 
 ### 行为
 
@@ -179,7 +179,7 @@ python -I -c "import sys; sys.path.insert(0, 'skills/software-project-governance
 
 ### 范围
 
-`review-record` 登记处三判的拒绝出口；Check 30 的采集器、V5 第三段与文件渠道（`review_domain.py`）；提交门重读 `review_facts._record`；机器回执与证据行的写入点（不变）。三判在 `review_record._registration_blocker_conflicts`（`review_record.py:419`），登记处调用点 `review_record.py:1450`；拒绝载荷为 `code=conflict_report_vs_record`、`disposition=conflict`，`review-record` 打印 JSON 后以退出码 2 结束（`review_record.py:1688`）。
+`review-record` 登记处三判的拒绝出口；Check 30 的采集器、V5 第三段与文件渠道（`review_domain.py`）；提交门重读 `review_facts._record`；机器回执与证据行的写入点（不变）。三判在 `review_record._registration_blocker_conflicts`（`review_record.py:559`），登记处调用点 `review_record.py:1786`；拒绝载荷为 `code=conflict_report_vs_record`、`disposition=conflict`，`review-record` 打印 JSON 后以退出码 2 结束（`review_record.py:2069`）。
 
 ### 行为
 
@@ -224,7 +224,7 @@ python "<插件安装根>/skills/software-project-governance/infra/verify_workfl
 python "<插件安装根>/skills/software-project-governance/infra/verify_workflow.py" --project-root . locks-amend --task FIX-100 --reason retune --operation-id op-11111111111111111111111111111111 --add-file docs/c.md --add-file docs/b.md
 ```
 
-两次均退出 0。首个结果的 `held_files` 含上述三个路径，`held_count` 为 3，`replayed` 为 false、`replay_source` 为 apply；第二个结果的 `replayed` 为 true、`replay_source` 为 ledger，锁表字节相同。实现见 `infra/governance_store.py:749` 的回执构造、`infra/governance_store.py:2593` 的补锁入口和 `infra/workflow_cli_operations.py:364` 的获取锁帮助。
+两次均退出 0。首个结果的 `held_files` 含上述三个路径，`held_count` 为 3，`replayed` 为 false、`replay_source` 为 apply；第二个结果的 `replayed` 为 true、`replay_source` 为 ledger，锁表字节相同。实现见 `infra/governance_store.py:784` 的回执构造、`infra/governance_store.py:2825` 的补锁入口和 `infra/workflow_cli_operations.py:496` 的获取锁帮助。
 
 该 ledger 重放示例使用升级后新登记的 operation-id。升级前已成功的同号补锁也会报 operation_id_conflict，实际锁表及旧回执保持原样，已完成的动作无需重提。
 
@@ -407,20 +407,20 @@ loop budget --reset inner --actor Coordinator --reason "专项审查完成，恢
 
 ### 范围
 
-`change-triage --depends-on` 接受逗号分隔的编号。0.102.0 的依赖声明应使用具体单元号。0.102.1 新受理时先匹配完整单元号，匹配成功就只绑定该单元。没有同名单元时，完整任务号可绑定当时归属该任务的所有现有单元。换用任务号前要确认这些成员都应成为前置。详见[声明分类](../../skills/software-project-governance/infra/change_triage.py#L243)与[绑定与重放](../../skills/software-project-governance/infra/loop_workflow.py#L438)。
+`change-triage --depends-on` 接受逗号分隔的编号。0.102.0 的依赖声明应使用具体单元号。0.102.1 新受理时先匹配完整单元号，匹配成功就只绑定该单元。没有同名单元时，完整任务号可绑定当时归属该任务的所有现有单元。换用任务号前要确认这些成员都应成为前置。详见[声明分类](../../skills/software-project-governance/infra/change_triage.py#L243)与[绑定与重放](../../skills/software-project-governance/infra/loop_workflow.py#L451)。
 
 ### 行为
 
-任务号展开的成员保存在原生受理的 `record_path` 文件和单元的 `dependency_bindings` 中。运行态的 `dependencies` 是实际等待的单元号；展开时 `declared_dependencies` 保留原声明。成员全部满足时才解除等待。存有原绑定的请求按原声明重放，即使后来增加成员，或出现和任务号相同的单元，也继续使用原成员。旧受理记录若没有绑定字段，则沿用原有具体单元号。同样条件下的重放保持旧记录字节，不为它补写绑定字段。新一笔受理会按当时的精确单元和成员匹配。详见[原生受理与重放](../../skills/software-project-governance/infra/change_triage.py#L2541)。
+任务号展开的成员保存在原生受理的 `record_path` 文件和单元的 `dependency_bindings` 中。运行态的 `dependencies` 是实际等待的单元号；展开时 `declared_dependencies` 保留原声明。成员全部满足时才解除等待。存有原绑定的请求按原声明重放，即使后来增加成员，或出现和任务号相同的单元，也继续使用原成员。旧受理记录若没有绑定字段，则沿用原有具体单元号。同样条件下的重放保持旧记录字节，不为它补写绑定字段。新一笔受理会按当时的精确单元和成员匹配。详见[原生受理与重放](../../skills/software-project-governance/infra/change_triage.py#L2594)。
 
-以下拒绝在登记受理记录前发生，退出 2。stdout JSON 的 `code` 为 `command_refused`，`disposition` 为 `validation`，`details.cause_key` 为 `dependency_without_unit`，`details.dependency` 给出所提交编号。详见[拒绝分支](../../skills/software-project-governance/infra/change_triage.py#L2445)。
+以下拒绝在登记受理记录前发生，退出 2。stdout JSON 的 `code` 为 `command_refused`，`disposition` 为 `validation`，`details.cause_key` 为 `dependency_without_unit`，`details.dependency` 给出所提交编号。详见[拒绝分支](../../skills/software-project-governance/infra/change_triage.py#L2498)。
 
 | `details.dependency_kind` | 例子与处置 |
 | --- | --- |
 | `task_without_unit` | 任务 `DATA-010` 已登记但还没有流程单元。对尚需完成的前置，先用 `loop start` 建立单元，再重新受理。若已完成且无需等待，可从参数中去除。 |
 | `unknown_id` | `FIX-999` 在任务表、归档和运行单元中都找不到。核对后换成可定位的编号；若确无此依赖，去掉该号。 |
 
-用 `loop start` 补建单元时，没有 `--after` 仍须给出 `--goal`。只有受理记录里已有验收时，才能单独省去 `--acceptance`。两项都省略会退出 2，报 `a goal and verifiable acceptance condition are required`。详见[开工入口](../../skills/software-project-governance/infra/loop_workflow.py#L508)。
+用 `loop start` 补建单元时，没有 `--after` 仍须给出 `--goal`。只有受理记录里已有验收时，才能单独省去 `--acceptance`。两项都省略会退出 2，报 `a goal and verifiable acceptance condition are required`。详见[开工入口](../../skills/software-project-governance/infra/loop_workflow.py#L542)。
 
 ### 操作者复验
 
@@ -436,7 +436,7 @@ python "$vw" --project-root "$root" change-triage --task NEW-001 --title '登记
 
 ### 边界
 
-成功回包的 `task_row_missing` 指明任务表是否尚无本行，为 `true` 时同层 `task_row_remedy` 给出补行位置，重放时也会复读。首次受理的 `analysis.dependency` 可用 `unregistered_prefix_deps`、`cross_entity_refs` 和有值时的 `dependency_entry_hints` 提示分类。精确匹配的原生编号按实际绑定；没有任务或原生单元事实的未登记前缀、风险、决定、审查引用等仍可作为提示。热任务表中已登记的自创前缀编号可以成为任务依赖，也可能同时列入 `unregistered_prefix_deps`。仅能从归档证实已完成的自创前缀编号也可被识别为任务引用。受理时仍须按现有流程单元核对并绑定。完整原分析从 `record_path` 读取。证据引用的可解析性可用 `evidence-append --refs … --dry-run` 查看，`resolvable` 表示能定位项目所给引用。详见[分类](../../skills/software-project-governance/infra/change_triage.py#L243)和[任务表提示](../../skills/software-project-governance/infra/change_triage.py#L1787)。
+成功回包的 `task_row_missing` 指明任务表是否尚无本行，为 `true` 时同层 `task_row_remedy` 给出补行位置，重放时也会复读。首次受理的 `analysis.dependency` 可用 `unregistered_prefix_deps`、`cross_entity_refs` 和有值时的 `dependency_entry_hints` 提示分类。精确匹配的原生编号按实际绑定；没有任务或原生单元事实的未登记前缀、风险、决定、审查引用等仍可作为提示。热任务表中已登记的自创前缀编号可以成为任务依赖，也可能同时列入 `unregistered_prefix_deps`。仅能从归档证实已完成的自创前缀编号也可被识别为任务引用。受理时仍须按现有流程单元核对并绑定。完整原分析从 `record_path` 读取。证据引用的可解析性可用 `evidence-append --refs … --dry-run` 查看，`resolvable` 表示能定位项目所给引用。详见[分类](../../skills/software-project-governance/infra/change_triage.py#L243)和[任务表提示](../../skills/software-project-governance/infra/change_triage.py#L1824)。
 
 ## 项目目录上的清理预演与删除保护（FIX-585／FIX-587）
 
@@ -470,13 +470,13 @@ python "$cleanup" --target "$plugin_root" --dry-run
 
 ### 范围
 
-`check-sequential-ids` 与 `check-governance` 的第 13 段使用同一个项目基线比较。 `.governance/sequential-id-baseline.json` 保存已核定的孤儿任务引用、未登记前缀引用计数、非任务前缀及 DEC、EVD、RISK 编号缺口。已登记的任务或需求，以及可识别的其他编号族，按各自分类处理。升级前单独检查的孤儿提示不能按基线划分存量和增量。详见[来源分类](../../skills/software-project-governance/infra/ledger_identifiers.py#L95)、[同源计算](../../skills/software-project-governance/infra/ledger_identifiers.py#L276)和[聚合第 13 段](../../skills/software-project-governance/infra/health_governance_sections.py#L299)。
+`check-sequential-ids` 与 `check-governance` 的第 13 段使用同一个项目基线比较。 `.governance/sequential-id-baseline.json` 保存已核定的孤儿任务引用、未登记前缀引用计数、非任务前缀及 DEC、EVD、RISK 编号缺口。已登记的任务或需求，以及可识别的其他编号族，按各自分类处理。升级前单独检查的孤儿提示不能按基线划分存量和增量。详见[来源分类](../../skills/software-project-governance/infra/ledger_identifiers.py#L97)、[同源计算](../../skills/software-project-governance/infra/ledger_identifiers.py#L278)和[聚合第 13 段](../../skills/software-project-governance/infra/health_governance_sections.py#L299)。
 
 ### 行为
 
-引用按记号和当前不同的台账来源行计数。高于已核定计数的净超额会分为增量孤儿任务、增量未登记前缀报告；缩减的存量会列作可修剪。同计数替换仍按计数处理。对展开的每个记号列出当前全部来源行；每类最多列前十个记号，另报其余数量。基线的 `source_witnesses` 包含对应记号完整而可用的旧来源时，可进一步显示见证对照新增行。没有可用见证时报告当前行和净超额，不猜具体哪行后来加入。编号缺口也分别报告增量、存量和可修剪。基线缺失或无法使用时，诊断会说明情况，当前未解引用和缺口按无基线比较。详见[计数比较](../../skills/software-project-governance/infra/ledger_identifiers.py#L229)及[增量与来源输出](../../skills/software-project-governance/infra/ledger_identifiers.py#L404)。
+引用按记号和当前不同的台账来源行计数。高于已核定计数的净超额会分为增量孤儿任务、增量未登记前缀报告；缩减的存量会列作可修剪。同计数替换仍按计数处理。对展开的每个记号列出当前全部来源行；每类最多列前十个记号，另报其余数量。基线的 `source_witnesses` 包含对应记号完整而可用的旧来源时，可进一步显示见证对照新增行。没有可用见证时报告当前行和净超额，不猜具体哪行后来加入。编号缺口也分别报告增量、存量和可修剪。基线缺失或无法使用时，诊断会说明情况，当前未解引用和缺口按无基线比较。详见[计数比较](../../skills/software-project-governance/infra/ledger_identifiers.py#L231)及[增量与来源输出](../../skills/software-project-governance/infra/ledger_identifiers.py#L406)。
 
-仅有认可存量时，该项不会单独让独立检查失败。新增未解引用会以 `[WARN]` 显示，并使独立命令退出 1。新编号缺口、热表已完成无证据和读坏任务表也可能使独立命令失败。聚合面增量引用告警本身不增加问题计数；`--fail-on-issues` 仍看聚合总数。快速面可把第 13 段列为失败，且它的摘要最多只报告三条明细；`--summary-only --level standard` 最多五条，不保证增量行有显示名额。需要定位时看完整第 13 段或单独命令。详见[两面退出条件](../../skills/software-project-governance/infra/ledger_identifiers.py#L448)和[摘要与退出](../../skills/software-project-governance/infra/governance_check_cli.py#L9)。
+仅有认可存量时，该项不会单独让独立检查失败。新增未解引用会以 `[WARN]` 显示，并使独立命令退出 1。新编号缺口、热表已完成无证据和读坏任务表也可能使独立命令失败。聚合面增量引用告警本身不增加问题计数；`--fail-on-issues` 仍看聚合总数。快速面可把第 13 段列为失败，且它的摘要最多只报告三条明细；`--summary-only --level standard` 最多五条，不保证增量行有显示名额。需要定位时看完整第 13 段或单独命令。详见[两面退出条件](../../skills/software-project-governance/infra/ledger_identifiers.py#L450)和[摘要与退出](../../skills/software-project-governance/infra/governance_check_cli.py#L9)。
 
 ### 操作者复验
 
@@ -488,8 +488,8 @@ python "$vw" --project-root "$root" check-sequential-ids
 python "$vw" --project-root "$root" check-governance --scope quick
 ```
 
-例如批准基线记录 `FIX-999` 出现在 `EVD-001`、`RISK-001` 共两处；新加 `EVD-002` 同时引用 `FIX-999` 与 `ZNEW-919` 后，独立检查报告前者净超一处、见证新增 `EVD-002`，后者新增一个未登记前缀，退出 1。如果本项目的既有复核只签了计数，仍可查看全部当前引用行。详见[提案生成](../../skills/software-project-governance/infra/ledger_identifiers.py#L257)和[CLI 出口](../../skills/software-project-governance/infra/governance_fact_cli.py#L175)。
+例如批准基线记录 `FIX-999` 出现在 `EVD-001`、`RISK-001` 共两处；新加 `EVD-002` 同时引用 `FIX-999` 与 `ZNEW-919` 后，独立检查报告前者净超一处、见证新增 `EVD-002`，后者新增一个未登记前缀，退出 1。如果本项目的既有复核只签了计数，仍可查看全部当前引用行。详见[提案生成](../../skills/software-project-governance/infra/ledger_identifiers.py#L259)和[CLI 出口](../../skills/software-project-governance/infra/governance_fact_cli.py#L175)。
 
 ### 边界
 
-提案是当前观察，不能作为审批或将新增告警自动转存量的依据。任务表无法读取时提案命令会给出诊断并退出 1。有效旧基线没有行见证仍可按计数使用；坏见证先核对原始行及热、冷来源。证据、决定、风险与已登记需求只按其语义归类，勿为了消除提示随意换号或人为提高计数。详见[基线验证](../../skills/software-project-governance/infra/ledger_identifiers.py#L130)。
+提案是当前观察，不能作为审批或将新增告警自动转存量的依据。任务表无法读取时提案命令会给出诊断并退出 1。有效旧基线没有行见证仍可按计数使用；坏见证先核对原始行及热、冷来源。证据、决定、风险与已登记需求只按其语义归类，勿为了消除提示随意换号或人为提高计数。详见[基线验证](../../skills/software-project-governance/infra/ledger_identifiers.py#L132)。

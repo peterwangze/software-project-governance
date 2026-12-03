@@ -978,17 +978,53 @@ _REAL_ENV_FILE_RE = re.compile(
 # Windows env-var names are case-insensitive, so lowercase variants
 # (``%userprofile%`` / ``$home``) must not slip through.
 #
-# **Context-blindness limitation (FIX-273 P2-2)**: this wording detector is
-# substring-based and does NOT parse negation or quotation context — the
-# banned substrings trigger conservatively in ANY context (e.g. 「不要修改
-# %USERPROFILE%」 or quoting R5 rule text still scores as a real-env touch).
-# That is an ADVISORY over-trigger (never a silent miss), the behavior is
-# intentionally unchanged; a negation-window / quote-aware pass is a future
-# iteration.
+# Keep the FIX-273 P2-2 conservative substring check for operation wording
+# and paths. FIX-641 filters documentary heading citations before this pass.
 _REAL_ENV_TEXT_RE = re.compile(
     r"(真实安装|真实环境|真机|用户\s*HOME|HOME\s*下|用户真实环境|"
     r"\$DSH_HOME|\$HOME|%USERPROFILE%|%APPDATA%|~/[^\s，。；)）])",
     re.IGNORECASE)
+
+# Recognize the short headings used by the dispatch and protection guides,
+# only as a complete paired label. Other quoted text can describe an action
+# (e.g. 「在真实环境运行安装器」) and remains visible to the detector.
+_REAL_ENV_HEADING_LABEL = (
+    r"[ \t]*(?:#{1,6}[ \t]+)?(?:用户)?真实环境(?:任务|操作防护|命令上报)[ \t]*"
+)
+_REAL_ENV_QUOTED_HEADING = re.compile("|".join(
+    re.escape(left) + _REAL_ENV_HEADING_LABEL + re.escape(right)
+    for left, right in (("「", "」"), ("『", "』"), ("“", "”"), ("‘", "’"),
+                        ('"', '"'), ("'", "'"), ("`", "`"))
+))
+_HEADING_REFERENCE_BEFORE = re.compile(r"(?:引用|提及|核对|校对)[ \t]*$")
+_HEADING_SECTION_END = re.compile(
+    r"[ \t]*(?:(?:一节|小节|章节|段落)(?:的标题)?"
+    r"|标题)[ \t]*。?[ \t]*\Z"
+)
+_HEADING_DOCUMENTARY_AFTER = re.compile(
+    r"[ \t]*标题[ \t]*(?:检查|核对|校对)(?:文档|模板)[ \t]*。?[ \t]*\Z"
+    r"|[ \t]*之[前后](?:有|新增|插入|补写)[ \t]*`#{1,6}[ \t]+[^`\r\n]+`"
+    r"[ \t]*(?:一节|小节|章节|段落)"
+)
+_HEADING_OPERATION_BEFORE = re.compile(r"(?:执行|运行|开展|进行|启动|完成|安装|写入)[ \t]*$")
+
+
+def _without_heading_citations(text):
+    def replace(match):
+        label = match[0]
+        before, after = text[:match.start()], text[match.end():]
+        if _HEADING_OPERATION_BEFORE.search(before):
+            return label
+        ends_here = not after.strip(" \t。")
+        standalone_heading = ends_here and not before.strip()
+        document_reference = (_HEADING_REFERENCE_BEFORE.search(before)
+                              and (ends_here or _HEADING_SECTION_END.match(after)))
+        if standalone_heading or document_reference or _HEADING_DOCUMENTARY_AFTER.match(after):
+            return " "
+        return label
+
+    return _REAL_ENV_QUOTED_HEADING.sub(replace, text)
+
 
 # Outside-repo effect wording — the R2 enumeration: installer execution /
 # real profile write / network publishing. The R5-standard wording
@@ -1027,16 +1063,11 @@ def analyze_side_effects(files, reason="", acceptance="", declared=""):
         outside-repo side effect even when properly isolated (R5 standard
         wording「隔离环境安装冒烟…临时目录…」stays NON-real-env).
 
-    **Wording-detection limitation (FIX-273 P2-2)** — the wording signal is
-    context-blind by design: it does NOT parse negation or quotation, so a
-    banned-word substring triggers in ANY context (e.g. 「禁止修改
-    %USERPROFILE%」, or quoting R5 rule text, still classifies as a
-    real-env touch). This is an ADVISORY over-trigger (never a silent
-    miss), it adds R1 condition noise but never blocks; the behavior is
-    intentionally unchanged and a negation-window / quote-aware pass is a
-    future iteration. **File-side detection** (absolute/UNC/``~``/escape
-    shapes) is NOT affected by this limitation — it is shape-based, not
-    wording-based.
+    Documentary references to paired heading labels are ignored by the R5
+    wording scan. Operation wording and paths, including quoted and negated
+    examples such as 「禁止修改 %USERPROFILE%」, remain conservative. File
+    targets are classified independently by shape. An explicit declaration
+    satisfies the declaration duty and preserves any detected R1 condition.
 
     Args:
         files: product files the task will modify.
@@ -1078,11 +1109,16 @@ def analyze_side_effects(files, reason="", acceptance="", declared=""):
                 blast_radius.append(
                     "仓库外文件目标（绝对路径/父目录逃逸）：{0}".format(f))
 
-    blob = "{0} {1}".format(str(reason or ""), str(acceptance or ""))
-    matched_real = sorted({m.group(0) for m in
-                           _REAL_ENV_TEXT_RE.finditer(blob)})
+    reason_text, acceptance_text = str(reason or ""), str(acceptance or "")
+    blob = "{0} {1}".format(reason_text, acceptance_text)
     matched_outside = sorted({m.group(0) for m in
                               _OUTSIDE_REPO_TEXT_RE.finditer(blob)})
+    # An operation described alongside the title keeps the R5 wording
+    # visible. A declaration affects warnings below, independent of R1.
+    real_env_text = blob if matched_outside else " ".join(
+        _without_heading_citations(text) for text in (reason_text, acceptance_text))
+    matched_real = sorted({m.group(0) for m in
+                           _REAL_ENV_TEXT_RE.finditer(real_env_text)})
 
     if matched_real:
         real_env = True

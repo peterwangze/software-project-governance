@@ -239,6 +239,17 @@ def parse_tier_definitions():
     return read(paths.SAMPLE_PATH)
 
 
+def _read_task_status_rows():
+    from task_priority import read_task_rows
+
+    return read_task_rows(paths.SAMPLE_PATH.read_text(encoding="utf-8"))
+
+
+def _status_map_from_scan(scan):
+    return {row.task_id: row.cell("状态")
+            for row in scan.rows if row.has("状态")}
+
+
 def parse_task_status_map():
     """Return dict mapping task_id -> status from ALL tracking tables in plan-tracker.
 
@@ -249,26 +260,23 @@ def parse_task_status_map():
     the status cell's own text; the map is exported unchanged through
     ``workflow_public_api``.
     """
-    from task_priority import read_task_rows as read
-
-    content = paths.SAMPLE_PATH.read_text(encoding="utf-8")
-    scan = read(content)
-    return {row.task_id: row.cell("状态")
-            for row in scan.rows if row.has("状态")}
+    return _status_map_from_scan(_read_task_status_rows())
 
 
-def _task_status_map_unread_rows():
-    """Unread rows of the same scan ``parse_task_status_map`` consumes (S25)."""
-    from task_priority import read_task_rows as read
-
-    return read(paths.SAMPLE_PATH.read_text(encoding="utf-8")).unread_rows
+_DEFAULT_TASK_STATUS_READER = parse_task_status_map
 
 
 def check_tier_audit_completeness():
+    from functools import partial
     from gate_consistency import check_tier_audit_completeness as read
-    return read(parse_tier_definitions, parse_task_status_map, parse_evidence_task_ids,
+
+    scan = _read_task_status_rows()
+    read_status = parse_task_status_map
+    if read_status is _DEFAULT_TASK_STATUS_READER:
+        read_status = partial(_status_map_from_scan, scan)
+    return read(parse_tier_definitions, read_status, parse_evidence_task_ids,
                 is_completed=_task_row_is_completed(),
-                unread_rows=_task_status_map_unread_rows())
+                unread_rows=scan.unread_rows)
 
 
 def check_version_consistency():

@@ -3575,8 +3575,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     CLOSURE_SCHEMA_WINDOW.require_supported("closure_chain", 
                                             args.schema_version)
     if args.spec:
-        spec_data = json.loads(
-            Path(args.spec).read_text(encoding="utf-8"))
+        try:
+            spec_data = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            from cli_diagnostics import CLOSURE_VALIDATION_REMEDY
+
+            payload = {"error": True, "code": "manual_intervention",
+                       "detail": f"cannot read --spec {args.spec} as UTF-8 JSON: {exc}",
+                       "remedy": CLOSURE_VALIDATION_REMEDY}
+            _emit_envelope(payload, 2)
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 2
     else:
         spec_data = _builtin_spec(args.chain)
     spec = parse_chain_spec(spec_data)

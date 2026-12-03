@@ -91,6 +91,7 @@ from governance_store import (
     StoreError,
     _TargetLock,
     _atomic_write_bytes,
+    _decode_utf8,
     _hot_id_numbers,
     _line_ending_of,
     _render_row,
@@ -216,6 +217,19 @@ def _fail(payload):
     raise StoreError(payload)
 
 
+def _read_input_bytes(path: Path, *, allow_missing=False) -> bytes | None:
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        if (allow_missing and isinstance(exc, FileNotFoundError)
+                and not path.is_symlink()):
+            return None
+        _fail({
+            "code": "manual_intervention",
+            "detail": f"cannot read {path}: {exc}",
+        })
+
+
 def _now_iso() -> str:
     return datetime.now().replace(microsecond=0).isoformat()
 
@@ -323,10 +337,10 @@ def load_authority(governance_dir, *, expected_epoch=None) -> dict:
     never silently migrated (C1-ARCH-01).
     """
     path = _authority_path(governance_dir)
-    if not path.is_file():
+    raw = _read_input_bytes(path, allow_missing=True)
+    if raw is None:
         authority = initial_authority()
     else:
-        raw = path.read_bytes()
         try:
             doc = json.loads(raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
@@ -686,7 +700,7 @@ def load_json_store(path: Path, *, expected_digest=None) -> dict:
     records without verbatim cells.  ``expected_digest`` pins the bytes.
     """
     path = Path(path)
-    raw = path.read_bytes()
+    raw = _read_input_bytes(path)
     if expected_digest is not None \
             and _sha256_hex(raw) != expected_digest:
         _fail({
@@ -1004,15 +1018,15 @@ def project_store_to_markdown(governance_dir, *, reason, timeout_seconds=10.0,
     json_target = governance_dir / JSON_STORE_FILE
     md_target = governance_dir / MD_FILE_NAME
     if json_lock_held:
-        store_raw = json_target.read_bytes()
+        store_raw = _read_input_bytes(json_target)
     else:
         with _TargetLock(json_target, timeout_seconds):
-            store_raw = json_target.read_bytes()
+            store_raw = _read_input_bytes(json_target)
     input_digest = _sha256_hex(store_raw)
     store = load_json_store(json_target)
     rendered = render_markdown(store)
     with _TargetLock(md_target, timeout_seconds):
-        current_store_raw = json_target.read_bytes()
+        current_store_raw = _read_input_bytes(json_target)
         if _sha256_hex(current_store_raw) != input_digest:
             # Crash/concurrency case ⑤ (旧投影任务晚于新投影任务完成):
             # the captured snapshot is no longer the world — refusing to
@@ -1026,7 +1040,7 @@ def project_store_to_markdown(governance_dir, *, reason, timeout_seconds=10.0,
                           f"the md projection with a stale render; the "
                           f"repair path re-projects from the current store",
             })
-        current_md = md_target.read_bytes()
+        current_md = _read_input_bytes(md_target)
         md_ending = _line_ending_of(current_md)
         body = rendered.replace("\n", md_ending) if md_ending != "\n" \
             else rendered
@@ -1080,7 +1094,7 @@ def projection_freshness(governance_dir, *, timeout_seconds=10.0) -> dict:
                 "store file"}
     try:
         with _TargetLock(json_target, timeout_seconds):
-            store_raw = json_target.read_bytes()
+            store_raw = _read_input_bytes(json_target)
             store = load_json_store(json_target)
             rendered = render_markdown(store)
     except StoreError as exc:
@@ -1088,8 +1102,8 @@ def projection_freshness(governance_dir, *, timeout_seconds=10.0) -> dict:
     if not md_target.is_file():
         return {"status": "missing", "detail": "json authority without a "
                 "md projection"}
-    md_raw = md_target.read_bytes()
-    md_text = md_raw.decode("utf-8")
+    md_raw = _read_input_bytes(md_target)
+    md_text = _decode_utf8(md_target, md_raw)
     expected = render_markdown(store)
     # Compare content modulo line endings (the projection owns ending
     # policy; the gate judges CONTENT freshness).

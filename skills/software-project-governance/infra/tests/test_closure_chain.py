@@ -4140,6 +4140,33 @@ class RunLockOwnershipTests(_WorkspaceFixture):
                     pass
 
 
+class ClosureSpecInputTests(_WorkspaceFixture):
+
+    def test_run_unreadable_spec_reports_manual_intervention(self):
+        spec = self.root / "chain-spec.json"
+        for problem in ("missing", "directory", "invalid UTF-8", "invalid JSON"):
+            with self.subTest(problem=problem):
+                if problem == "directory":
+                    spec.mkdir()
+                elif problem == "invalid UTF-8":
+                    spec.rmdir()
+                    spec.write_bytes(b"\xff")
+                elif problem == "invalid JSON":
+                    spec.write_bytes(b"{")
+                before = _snapshot_tree(self.gov)
+                code, payload = _run_cli(
+                    self.root, "run", "--task", TASK, "--spec", str(spec))
+                self.assertEqual(code, 2, payload)
+                self.assertIs(payload["error"], True)
+                self.assertEqual(payload["code"], "manual_intervention")
+                self.assertEqual(payload["disposition"], "manual")
+                self.assertEqual(payload["cause"], payload["detail"])
+                self.assertIn(spec.name, payload["cause"])
+                self.assertEqual(payload["remedy"], "按 `cause` 修正输入后重试")
+                self.assertEqual(payload["details"], {})
+                self.assertEqual(_snapshot_tree(self.gov), before)
+
+
 class UnknownClosureIdRefusalTests(_WorkspaceFixture):
     """S1a CR1-02 / R4 T6: unknown-ID refusals of every closure subcommand.
 

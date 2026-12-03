@@ -26059,6 +26059,92 @@ else:
 
 
 class HostContractBindingTests(unittest.TestCase):
+    def test_composed_main_requires_a_dispatch_preserving_decorator(self):
+        from cli_registration import inspect_cli_registration
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            shutil.copytree(_INFRA_DIR, root, dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns("tests", "__pycache__", "*.pyc"))
+            entry = root / "verify_workflow.py"
+            owner = root / "workflow_cli.py"
+            original = owner.read_text(encoding="utf-8")
+            decorator = "@_refusal_boundary\ndef main"
+            self.assertIn(decorator, original)
+            self.assertIn("return fn(argv)", original)
+            replaced = "_refusal_boundary = lambda fn: lambda argv=None: 0\n"
+            generator = original.replace(
+                "except Exception as exc:\n            from cli_diagnostics import Refusal",
+                "except Exception as exc:\n            yield 0\n            from cli_diagnostics import Refusal")
+            conditional = original.replace(
+                decorator, "if __name__ != '__main__':\n    " + replaced + "\n" + decorator)
+            handler_start = original.index(
+                "        except Exception as exc:\n            from cli_diagnostics import Refusal")
+            handler_end = original.index("\n    return guarded", handler_start)
+            shadowing = (original[:handler_start] + "        except Exception as fn:\n            return 0\n"
+                         + original[handler_end:])
+            self.assertNotEqual(generator, original)
+            self.assertNotEqual(conditional, original)
+            for label, source, dispatch in (
+                    ("shipped boundary", original, True),
+                    ("unwrapped", original.replace(decorator, "def main"), True),
+                    ("unknown decorator", original.replace(
+                        decorator, "def discard(fn):\n    return lambda argv=None: 0\n\n@discard\ndef main"), False),
+                    ("changed wrapper", original.replace("return fn(argv)", "return 0"), False),
+                    ("generator exception path", generator, False),
+                    ("conditional rebind", conditional, False),
+                    ("exception shadows forwarded function", shadowing, False),
+                    ("same name replaced", original.replace(decorator, replaced + decorator), False),
+                    ("wraps replaced", original.replace(
+                        decorator, "functools.wraps = lambda fn: lambda guarded: lambda: 0\n"
+                        + decorator), False),
+                    ("dispatch removed", original.replace(
+                        'return registry.load_handler(args.command or "verify", parsed_args=True)(args)',
+                        "return 0"), False)):
+                with self.subTest(state=label):
+                    owner.write_text(source, encoding="utf-8")
+                    facts = inspect_cli_registration(entry, "status", "cmd_status")
+                    self.assertTrue(facts["main"])
+                    self.assertTrue(facts["argparse"])
+                    if label in ("shipped boundary", "generator exception path", "conditional rebind",
+                                 "exception shadows forwarded function"):
+                        help_result = subprocess.run(
+                            [sys.executable, str(entry), "status", "--help"],
+                            capture_output=True, encoding="utf-8", cwd=root, timeout=15)
+                        self.assertEqual(help_result.returncode,
+                                         1 if label == "generator exception path" else 0)
+                        self.assertEqual("usage:" in help_result.stdout, dispatch)
+                    self.assertIs(facts["dispatch"], dispatch, facts)
+
+    def test_legacy_main_keeps_unwrapped_dispatch_and_refuses_unknown_decorator(self):
+        from cli_registration import inspect_cli_registration
+
+        source = """import argparse
+
+def cmd_status(args):
+    return 0
+
+def main():
+    parser = argparse.ArgumentParser()
+    subparsers = parser.add_subparsers(dest="command")
+    subparsers.add_parser("status")
+    args = parser.parse_args()
+    commands = {"status": cmd_status}
+    return commands[args.command](args)
+"""
+        with tempfile.TemporaryDirectory() as td:
+            entry = Path(td) / "verify_workflow.py"
+            for label, text, dispatch in (
+                    ("unwrapped", source, True),
+                    ("unknown decorator", source.replace(
+                        "def main()", "def discard(fn):\n    return lambda: 0\n\n"
+                        "@discard\ndef main()"), False)):
+                with self.subTest(state=label):
+                    entry.write_text(text, encoding="utf-8")
+                    facts = inspect_cli_registration(entry, "status", "cmd_status")
+                    self.assertEqual(facts, {"main": True, "handler": True,
+                                             "argparse": True, "dispatch": dispatch})
+
     def test_dsh_registration_requires_the_final_owner_to_accept_the_dispatched_namespace(self):
         import ast
         from cli_registration import inspect_cli_registration

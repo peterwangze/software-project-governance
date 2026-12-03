@@ -475,6 +475,7 @@ CI 使用 Python 3.11。维护者运行全量单测时，先执行 CI 中的 `In
 - [当前代码与文档导航](https://github.com/peterwangze/software-project-governance/blob/master/project/references/architecture.md#当前目录导航)
 - [版本变更记录](https://github.com/peterwangze/software-project-governance/blob/master/project/CHANGELOG.md)
 - [从项目治理记录提炼的演进方向](docs/governance/evolution.md)
+- [0.102.1 之后的版本规划与演进路线图](docs/release/roadmap-post-0.102.1.md)
 - [协议层定义](skills/software-project-governance/core/protocol/plugin-contract.md)
 - [生命周期规则](skills/software-project-governance/core/lifecycle.md)
 - [Gate 门禁规则](skills/software-project-governance/core/stage-gates.md)

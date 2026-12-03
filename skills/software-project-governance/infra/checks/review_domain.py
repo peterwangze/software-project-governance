@@ -33,6 +33,8 @@ from contextlib import contextmanager
 from functools import lru_cache
 from datetime import date, timedelta
 
+from review_record import _BLOCKER_MARK_PATTERN
+
 # Each check owns one parser for its current evidence text. Readers already
 # holding it can finish after scope exit. Copied contexts see the detached slot.
 _review_context = {}
@@ -2251,7 +2253,7 @@ _LEGACY_PROVABLY_ZERO_TOKEN_RE = re.compile(
 #: (``pre_whitelist=True``): a rule change must not turn chains that are
 #: green today red.
 BLOCKER_WHITELIST_EFFECTIVE_DATE = date(2026, 12, 1)
-_PROVABLY_ZERO_SEPARATOR = r"(?:[\s,;，；/／()（）]|`|\*\*|__)"
+_PROVABLY_ZERO_SEPARATOR = r"(?:[\s,;，；/／()（）]|" + _BLOCKER_MARK_PATTERN + r")"
 _PROVABLY_ZERO_COUNT_ITEM = r"P[0-3][=×xX](?:0|[1-9][0-9]*)"
 _PROVABLY_ZERO_TOKEN_RE = re.compile(
     r"^unresolved_blockers=0"

@@ -406,9 +406,8 @@ def _conflicting_blocker_fields(text, *, pre_whitelist=False):
     rest of the line is narrative, not a value tail. ``pre_whitelist=True``
     keeps the pre-whitelist whole-line reading.
     R8 (CR0-01): in the whitelist branch a bare-key mention line is blanked
-    whatever else the report declares — the same line set registration
-    uses (``_registration_blocker_conflicts`` blanks unconditionally too),
-    so registration and the pre-commit re-read share one field extraction.
+    whatever else the report declares. Registration and the pre-commit
+    re-read share this field extraction.
     A report whose only key is a bare mention has no declaration: the
     registration-side "missing" judgment refuses it, not this function.
     ``pre_whitelist=True`` does not blank (pre-R8 reading).
@@ -462,15 +461,17 @@ def _conflicting_blocker_fields(text, *, pre_whitelist=False):
 _BLOCKER_KEY_SPAN_RE = re.compile(
     r"(?<![A-Za-z0-9_])unresolved_block(?:er)?s(?![A-Za-z0-9_])",
     re.IGNORECASE)
-_BLOCKER_NONZERO_SPAN_RE = re.compile(
-    r"(?<![A-Za-z0-9_])unresolved_block(?:er)?s[\s`*_]*[=:：|][\s`*_]*(\d+)",
-    re.IGNORECASE)
 _BLOCKER_MARK_RUNS = ("**", "__", "`")
-# CR0-06: one source for the paired-mark literals used on the write side.
 _BLOCKER_MARK_PATTERN = "|".join(re.escape(mark) for mark in _BLOCKER_MARK_RUNS)
+_BLOCKER_MARK_CHARACTERS = "".join(dict.fromkeys("".join(_BLOCKER_MARK_RUNS)))
+_BLOCKER_SPAN_PADDING = r"[\s" + re.escape(_BLOCKER_MARK_CHARACTERS) + r"]*"
+_BLOCKER_NONZERO_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])unresolved_block(?:er)?s"
+    + _BLOCKER_SPAN_PADDING + r"[=:：|]" + _BLOCKER_SPAN_PADDING + r"(\d+)",
+    re.IGNORECASE)
 _BLOCKER_PAIRED_MARK_RE = re.compile(
     r"(" + _BLOCKER_MARK_PATTERN + r")([^\n]+?)\1")
-_BLOCKER_MARK_STRIP = " \t" + "".join(_BLOCKER_MARK_RUNS)
+_BLOCKER_MARK_STRIP = " \t" + _BLOCKER_MARK_CHARACTERS
 _BLOCKER_DECLARATION_REMEDIES = {
     "missing": (
         "this verdict needs one declared zero on a line of its own — "
@@ -588,17 +589,14 @@ def _registration_blocker_conflicts(text):
     from checks.review_domain import (
         _blocker_evidence_provably_zero, _parse_unresolved_blockers_fields)
 
-    prose = _REPORT_EXAMPLES_RE.sub("\n", text.lstrip("\ufeff"))
-    cleaned = "\n".join(
-        "" if _blocker_mention_only_line(line) else line
-        for line in prose.splitlines())
-    fields = _conflicting_blocker_fields(cleaned)
+    lines = _REPORT_EXAMPLES_RE.sub("\n", text.lstrip("\ufeff")).splitlines()
+    fields = _conflicting_blocker_fields("\n".join(lines))
     if fields:
         return {"kind": "fields", "fields": fields}
     declared = []
     nonzero = []
     trailing = []
-    for line in cleaned.splitlines():
+    for line in lines:
         for match in _BLOCKER_KEY_SPAN_RE.finditer(line):
             start, end = match.start(), match.end()
             span = _BLOCKER_NONZERO_SPAN_RE.match(line, start)
@@ -626,6 +624,36 @@ def _registration_blocker_conflicts(text):
     if not declared:
         return {"kind": "declaration", "reason": "missing", "lines": []}
     return None
+
+
+def _registration_blocker_refusal(report_path, result, conflict):
+    """Assemble the registration refusal for the diagnosed blocker declaration."""
+    if conflict.get("kind") == "fields":
+        fields = conflict["fields"]
+        return refused(
+            "CONFLICT: report {0} declares {1}; {2} requires zero "
+            "unresolved blockers".format(report_path, fields, result),
+            code="conflict_report_vs_record",
+            conflict={"report_fields": fields, "claimed": result})
+
+    lines = conflict.get("lines") or []
+    reason = conflict.get("reason")
+    if reason == "missing":
+        detail = "no unresolved_blockers declaration"
+    elif reason == "nonzero":
+        detail = "a nonzero unresolved_blockers count"
+    else:
+        detail = "an unresolved_blockers declaration outside the whitelist"
+    offending = (" Offending line(s): {0}.".format("；".join(lines)) if lines else "")
+    return refused(
+        "CONFLICT: report {0} has {1}; {2} requires one declared "
+        "unresolved_blockers=0 token (whitelist spelling: "
+        "unresolved_blockers=0, optionally followed by separators and "
+        "P0–P3 count items with P0/P1 counts 0).{3}".format(
+            report_path, detail, result, offending),
+        code="conflict_report_vs_record",
+        remedy=_BLOCKER_DECLARATION_REMEDIES[reason],
+        conflict={"report_lines": lines, "reason": reason, "claimed": result})
 
 
 def _git_output(repo_root, *argv, input_bytes=None):
@@ -1812,34 +1840,7 @@ def write_review_record(
     if result_norm == "APPROVED_WITH_NOTES":
         blocker_conflict = _registration_blocker_conflicts(report_text)
         if blocker_conflict:
-            if blocker_conflict.get("kind") == "fields":
-                fields = blocker_conflict["fields"]
-                return refused(
-                    "CONFLICT: report {0} declares {1}; {2} requires zero "
-                    "unresolved blockers".format(report_path, fields, result_norm),
-                    code="conflict_report_vs_record",
-                    conflict={"report_fields": fields, "claimed": result_norm})
-            lines = blocker_conflict.get("lines") or []
-            reason = blocker_conflict.get("reason")
-            if reason == "missing":
-                detail = "no unresolved_blockers declaration"
-            elif reason == "nonzero":
-                detail = "a nonzero unresolved_blockers count"
-            else:
-                detail = ("an unresolved_blockers declaration outside the "
-                          "whitelist")
-            offending = (" Offending line(s): {0}.".format("；".join(lines))
-                         if lines else "")
-            return refused(
-                "CONFLICT: report {0} has {1}; {2} requires one declared "
-                "unresolved_blockers=0 token (whitelist spelling: "
-                "unresolved_blockers=0, optionally followed by separators and "
-                "P0–P3 count items with P0/P1 counts 0).{3}".format(
-                    report_path, detail, result_norm, offending),
-                code="conflict_report_vs_record",
-                remedy=_BLOCKER_DECLARATION_REMEDIES[reason],
-                conflict={"report_lines": lines, "reason": reason,
-                          "claimed": result_norm})
+            return _registration_blocker_refusal(report_path, result_norm, blocker_conflict)
     try:
         writer, batch, obligations, row = _prepare_review_ledger(
             evidence_dir, task_id=task_id, round_n=round_n,

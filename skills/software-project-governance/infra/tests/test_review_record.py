@@ -743,6 +743,14 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
         self.assertIn("unresolved_blockers=0", ev)
         self.assertEqual(summary["review_id"], "REVIEW-FIX-236-R0")
 
+    def test_blocker_registration_filters_bare_mentions_once(self):
+        lines = ["__unresolved_blockers__", "`unresolved_blockers=0`"]
+        with mock.patch.object(
+                review_record, "_blocker_mention_only_line",
+                wraps=review_record._blocker_mention_only_line) as is_mention:
+            self.assertIsNone(review_record._registration_blocker_conflicts("\n".join(lines)))
+        self.assertEqual(is_mention.call_args_list, [mock.call(line) for line in lines])
+
     def test_notes_accept_zero_and_ignore_markdown_examples(self):
         report = self.root / "report.md"
         report.write_text(

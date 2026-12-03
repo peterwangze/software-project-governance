@@ -236,13 +236,19 @@ def _resolve_report_face(report_path, root=None):
 _REPORT_DECLARATION_LABEL = r"(?:结论|审查结论|裁决|审查裁决)"
 _REPORT_DECLARATION_COLON = r"[ \t]*[：:]"
 _REPORT_DECLARATION_VALUE = r"(APPROVED_WITH_NOTES|APPROVED|NEEDS_CHANGE|BLOCKED)"
+_REPORT_DECLARATION_CONTENT = (
+    rf"[ \t]*(?P<bold_value>\*\*)?{_REPORT_DECLARATION_VALUE}(?(bold_value)\*\*)"
+)
 _REPORT_DECLARATION_RE = re.compile(
     rf"(?:{_REPORT_DECLARATION_LABEL}{_REPORT_DECLARATION_COLON}"
     rf"|\*\*{_REPORT_DECLARATION_LABEL}[ \t]*\*\*{_REPORT_DECLARATION_COLON}"
     rf"|\*\*{_REPORT_DECLARATION_LABEL}{_REPORT_DECLARATION_COLON}[ \t]*\*\*)"
-    rf"[ \t]*(?P<bold_value>\*\*)?{_REPORT_DECLARATION_VALUE}(?(bold_value)\*\*)")
+    rf"{_REPORT_DECLARATION_CONTENT}")
 _REPORT_BOLD_DECLARATION_RE = re.compile(
     rf"\*\*{_REPORT_DECLARATION_LABEL}{_REPORT_DECLARATION_COLON}[ \t]*{_REPORT_DECLARATION_VALUE}\*\*")
+_REPORT_ENGLISH_CONCLUSION_RE = re.compile(rf"Conclusion{_REPORT_DECLARATION_COLON}(.*)")
+_REPORT_DECLARATION_CONTENT_RE = re.compile(_REPORT_DECLARATION_CONTENT)
+_INVALID_ENGLISH_CONCLUSION = "invalid Conclusion declaration"
 _REPORT_LIST_CONTENT_RE = re.compile(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?P<gap> +|$)")
 _REPORT_FENCE_RE = re.compile(r" {0,3}([`]{3,}|~{3,})(.*)$")
 _REPORT_THEMATIC_BREAK_RE = re.compile(r" {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})")
@@ -250,7 +256,7 @@ _REPORT_PARAGRAPH_INTERRUPT_RE = re.compile(r" {0,3}(?:#{1,6}(?: |$)|>|<!--)")
 _REPORT_SETEXT_RE = re.compile(r" {0,3}(?:=+|-+) *")
 _REPORT_QUOTE_PREFIX_RE = re.compile(r"(?: {0,3}> ?)+")
 _SCOPED_VERDICT_REMEDY = (
-    "State the current verdict on its own line using 结论、审查结论、裁决 or 审查裁决, "
+    "State the current verdict on its own line using Conclusion, 结论、审查结论、裁决 or 审查裁决, "
     "for example 审查结论：APPROVED. Correct conflicting declarations in this round's report "
     "and reference earlier reports by path.")
 
@@ -348,14 +354,22 @@ def _report_declaration_lines(text):
         yield physical.strip(" \t")
 
 
-def _registration_verdict_tokens(text):
-    tokens = set()
+def _report_declarations(text):
+    established, english = set(), set()
     for line in _report_declaration_lines(text):
         if match := _VERDICT_BOLD_RE.fullmatch(line) or _REPORT_BOLD_DECLARATION_RE.fullmatch(line):
-            tokens.add(match[1])
+            established.add(match[1])
         elif match := _REPORT_DECLARATION_RE.fullmatch(line):
-            tokens.add(match[2])
-    return tokens
+            established.add(match[2])
+        elif match := _REPORT_ENGLISH_CONCLUSION_RE.fullmatch(line):
+            value = _REPORT_DECLARATION_CONTENT_RE.fullmatch(match[1])
+            english.add(value[2] if value else _INVALID_ENGLISH_CONCLUSION)
+    return established, english
+
+
+def _registration_verdict_tokens(text):
+    established, english = _report_declarations(text)
+    return established | english
 
 
 def _legacy_report_verdict_tokens(text):
@@ -368,9 +382,14 @@ def _report_verdict_tokens(text):
     """Compatibility view for textual conflicts in an already authenticated receipt."""
     legacy = _legacy_report_verdict_tokens(text)
     if legacy:
-        declared = _registration_verdict_tokens(text)
-        if len(declared) == 1:
-            legacy.update(declared)
+        established, english = _report_declarations(text)
+        if len(established) == 1:
+            legacy.update(established)
+        elif not established and len(english) == 1 and _INVALID_ENGLISH_CONCLUSION not in english:
+            # A fresh English conclusion can coexist with bold examples seen
+            # by the old scanner. The new label cannot displace a verdict
+            # that was already visible under the established grammar.
+            legacy.update(english)
     return legacy
 
 
@@ -387,9 +406,8 @@ def _conflicting_blocker_fields(text, *, pre_whitelist=False):
     rest of the line is narrative, not a value tail. ``pre_whitelist=True``
     keeps the pre-whitelist whole-line reading.
     R8 (CR0-01): in the whitelist branch a bare-key mention line is blanked
-    whatever else the report declares — the same line set registration
-    uses (``_registration_blocker_conflicts`` blanks unconditionally too),
-    so registration and the pre-commit re-read share one field extraction.
+    whatever else the report declares. Registration and the pre-commit
+    re-read share this field extraction.
     A report whose only key is a bare mention has no declaration: the
     registration-side "missing" judgment refuses it, not this function.
     ``pre_whitelist=True`` does not blank (pre-R8 reading).
@@ -443,15 +461,17 @@ def _conflicting_blocker_fields(text, *, pre_whitelist=False):
 _BLOCKER_KEY_SPAN_RE = re.compile(
     r"(?<![A-Za-z0-9_])unresolved_block(?:er)?s(?![A-Za-z0-9_])",
     re.IGNORECASE)
-_BLOCKER_NONZERO_SPAN_RE = re.compile(
-    r"(?<![A-Za-z0-9_])unresolved_block(?:er)?s[\s`*_]*[=:：|][\s`*_]*(\d+)",
-    re.IGNORECASE)
 _BLOCKER_MARK_RUNS = ("**", "__", "`")
-# CR0-06: one source for the paired-mark literals used on the write side.
 _BLOCKER_MARK_PATTERN = "|".join(re.escape(mark) for mark in _BLOCKER_MARK_RUNS)
+_BLOCKER_MARK_CHARACTERS = "".join(dict.fromkeys("".join(_BLOCKER_MARK_RUNS)))
+_BLOCKER_SPAN_PADDING = r"[\s" + re.escape(_BLOCKER_MARK_CHARACTERS) + r"]*"
+_BLOCKER_NONZERO_SPAN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])unresolved_block(?:er)?s"
+    + _BLOCKER_SPAN_PADDING + r"[=:：|]" + _BLOCKER_SPAN_PADDING + r"(\d+)",
+    re.IGNORECASE)
 _BLOCKER_PAIRED_MARK_RE = re.compile(
     r"(" + _BLOCKER_MARK_PATTERN + r")([^\n]+?)\1")
-_BLOCKER_MARK_STRIP = " \t" + "".join(_BLOCKER_MARK_RUNS)
+_BLOCKER_MARK_STRIP = " \t" + _BLOCKER_MARK_CHARACTERS
 _BLOCKER_DECLARATION_REMEDIES = {
     "missing": (
         "this verdict needs one declared zero on a line of its own — "
@@ -569,17 +589,14 @@ def _registration_blocker_conflicts(text):
     from checks.review_domain import (
         _blocker_evidence_provably_zero, _parse_unresolved_blockers_fields)
 
-    prose = _REPORT_EXAMPLES_RE.sub("\n", text.lstrip("\ufeff"))
-    cleaned = "\n".join(
-        "" if _blocker_mention_only_line(line) else line
-        for line in prose.splitlines())
-    fields = _conflicting_blocker_fields(cleaned)
+    lines = _REPORT_EXAMPLES_RE.sub("\n", text.lstrip("\ufeff")).splitlines()
+    fields = _conflicting_blocker_fields("\n".join(lines))
     if fields:
         return {"kind": "fields", "fields": fields}
     declared = []
     nonzero = []
     trailing = []
-    for line in cleaned.splitlines():
+    for line in lines:
         for match in _BLOCKER_KEY_SPAN_RE.finditer(line):
             start, end = match.start(), match.end()
             span = _BLOCKER_NONZERO_SPAN_RE.match(line, start)
@@ -609,6 +626,36 @@ def _registration_blocker_conflicts(text):
     return None
 
 
+def _registration_blocker_refusal(report_path, result, conflict):
+    """Assemble the registration refusal for the diagnosed blocker declaration."""
+    if conflict.get("kind") == "fields":
+        fields = conflict["fields"]
+        return refused(
+            "CONFLICT: report {0} declares {1}; {2} requires zero "
+            "unresolved blockers".format(report_path, fields, result),
+            code="conflict_report_vs_record",
+            conflict={"report_fields": fields, "claimed": result})
+
+    lines = conflict.get("lines") or []
+    reason = conflict.get("reason")
+    if reason == "missing":
+        detail = "no unresolved_blockers declaration"
+    elif reason == "nonzero":
+        detail = "a nonzero unresolved_blockers count"
+    else:
+        detail = "an unresolved_blockers declaration outside the whitelist"
+    offending = (" Offending line(s): {0}.".format("；".join(lines)) if lines else "")
+    return refused(
+        "CONFLICT: report {0} has {1}; {2} requires one declared "
+        "unresolved_blockers=0 token (whitelist spelling: "
+        "unresolved_blockers=0, optionally followed by separators and "
+        "P0–P3 count items with P0/P1 counts 0).{3}".format(
+            report_path, detail, result, offending),
+        code="conflict_report_vs_record",
+        remedy=_BLOCKER_DECLARATION_REMEDIES[reason],
+        conflict={"report_lines": lines, "reason": reason, "claimed": result})
+
+
 def _git_output(repo_root, *argv, input_bytes=None):
     """One argv-list git invocation → stripped stdout, or None (git
     unavailable / non-repo / failure — disclosed, never faked). Zero
@@ -617,7 +664,7 @@ def _git_output(repo_root, *argv, input_bytes=None):
     try:
         proc = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(repo_root), *argv],
-            capture_output=True, timeout=30, input=input_bytes)
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, input=input_bytes)
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
@@ -629,6 +676,7 @@ def _git_output(repo_root, *argv, input_bytes=None):
 def _file_binding(root, spec):
     """Pin working bytes using Git clean filters and Git's recorded file types."""
     from delivery_acceptance import _plain_stat
+    from governance_readers import read_health_snapshot
     root = Path(root).resolve()
     path = root / spec
     try:
@@ -667,9 +715,10 @@ def _file_binding(root, spec):
     if not blob or not re.fullmatch(_GIT_OID, blob):
         return {"path": spec, "hash": "unavailable"}
     if path.is_file():
-        if mode == "120000" and entry[1] == blob and _git_output(root, "config", "--bool", "core.symlinks") == "false":
+        if mode == "120000" and entry[1] == blob and read_health_snapshot(
+                _git_output, root, "config", "--bool", "core.symlinks") == "false":
             return {"path": spec, "hash": blob, "mode": mode}
-        if _git_output(root, "config", "--bool", "core.filemode") == "true":
+        if read_health_snapshot(_git_output, root, "config", "--bool", "core.filemode") == "true":
             mode = "100755" if path.stat().st_mode & 0o100 else "100644"
         elif mode not in ("100644", "100755"):
             mode = "100644"
@@ -870,6 +919,9 @@ class PublishedReviewObjects:
                 self._types[oid] = expected
 
     def verify(self, review_file, root):
+        return self.verify_record(review_file, root, current_worktree=False)
+
+    def verify_record(self, review_file, root, *, current_worktree, record_text=None):
         # Only directly confirmed, matching OIDs take the fast path. Missing
         # objects, tags, abbreviated names and failed/malformed Git responses
         # retain the individual reader's HEAD and type-discrimination checks.
@@ -877,7 +929,8 @@ class PublishedReviewObjects:
             confirmed = self._types if Path(root).resolve() == self.root else {}
         except (OSError, RuntimeError):
             confirmed = {}
-        return _verify_review_trust(review_file, root, current_worktree=False, confirmed=confirmed)
+        return _verify_review_trust(review_file, root, current_worktree=current_worktree,
+                                    confirmed=confirmed, record_text=record_text)
 
 
 def verify_review_trust(review_file, repo_root=None, *, current_worktree=True):
@@ -901,18 +954,20 @@ def verify_review_trust(review_file, repo_root=None, *, current_worktree=True):
     return _verify_review_trust(review_file, repo_root, current_worktree=current_worktree, confirmed={})
 
 
-def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed):
+def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed, record_text=None):
     face = {
         "review_file": str(review_file),
         "verdict": "UNKNOWN",
         "checks": [],
         "reason": "",
     }
-    try:
-        text = Path(review_file).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        face["reason"] = "record unreadable: {0}".format(exc)
-        return face
+    text = record_text
+    if text is None:
+        try:
+            text = Path(review_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            face["reason"] = "record unreadable: {0}".format(exc)
+            return face
     sha_match = _REPORT_SHA_FIELD_RE.search(text)
     if sha_match is None:
         face["verdict"] = "UNPINNED"
@@ -1785,34 +1840,7 @@ def write_review_record(
     if result_norm == "APPROVED_WITH_NOTES":
         blocker_conflict = _registration_blocker_conflicts(report_text)
         if blocker_conflict:
-            if blocker_conflict.get("kind") == "fields":
-                fields = blocker_conflict["fields"]
-                return refused(
-                    "CONFLICT: report {0} declares {1}; {2} requires zero "
-                    "unresolved blockers".format(report_path, fields, result_norm),
-                    code="conflict_report_vs_record",
-                    conflict={"report_fields": fields, "claimed": result_norm})
-            lines = blocker_conflict.get("lines") or []
-            reason = blocker_conflict.get("reason")
-            if reason == "missing":
-                detail = "no unresolved_blockers declaration"
-            elif reason == "nonzero":
-                detail = "a nonzero unresolved_blockers count"
-            else:
-                detail = ("an unresolved_blockers declaration outside the "
-                          "whitelist")
-            offending = (" Offending line(s): {0}.".format("；".join(lines))
-                         if lines else "")
-            return refused(
-                "CONFLICT: report {0} has {1}; {2} requires one declared "
-                "unresolved_blockers=0 token (whitelist spelling: "
-                "unresolved_blockers=0, optionally followed by separators and "
-                "P0–P3 count items with P0/P1 counts 0).{3}".format(
-                    report_path, detail, result_norm, offending),
-                code="conflict_report_vs_record",
-                remedy=_BLOCKER_DECLARATION_REMEDIES[reason],
-                conflict={"report_lines": lines, "reason": reason,
-                          "claimed": result_norm})
+            return _registration_blocker_refusal(report_path, result_norm, blocker_conflict)
     try:
         writer, batch, obligations, row = _prepare_review_ledger(
             evidence_dir, task_id=task_id, round_n=round_n,

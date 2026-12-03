@@ -1036,8 +1036,7 @@ class EmitEnvelopeTests(unittest.TestCase):
 
     def test_manual_intervention_envelope(self):
         """activate with the frozen owner token but no verify-verdict.json
-        (the reviewer's missing-authorization JSON path — not the
-        decision-log.md traceback path)."""
+        (the missing-authorization JSON path)."""
         import tempfile
         with tempfile.TemporaryDirectory(prefix="feat061-manual-") as tmp:
             world = MigrationWorld(Path(tmp))
@@ -1048,6 +1047,116 @@ class EmitEnvelopeTests(unittest.TestCase):
                 "--migration-id", world.migration_id,
                 "--owner-token", frozen["owner_token"]])
         self._assert_family_envelope(payload, "manual_intervention", code)
+
+    def test_required_migration_inputs_use_manual_envelope(self):
+        import tempfile
+
+        for command, file_name in (
+                ("freeze", "decision-log.md"),
+                ("freeze", "input-manifest.json"),
+                ("shadow", "decision-log.md")):
+            for problem in ("missing", "directory", "invalid UTF-8"):
+                with (self.subTest(command=command, file=file_name,
+                                   problem=problem),
+                      tempfile.TemporaryDirectory() as tmp):
+                    world = MigrationWorld(Path(tmp))
+                    world.sample()
+                    if command == "shadow":
+                        world.freeze()
+                    target = world.gov / file_name
+                    if file_name == "input-manifest.json":
+                        target = (drepo.migration_root(world.gov)
+                                  / world.migration_id / file_name)
+                    if problem == "invalid UTF-8":
+                        target.write_bytes(b"\xff")
+                    else:
+                        target.unlink()
+                        if problem == "directory":
+                            target.mkdir()
+                    before = {p: p.read_bytes() for p in world.gov.rglob("*")
+                              if p.is_file()}
+                    proc = subprocess.run(
+                        [sys.executable, str(_INFRA_DIR / "decision_migration.py"),
+                         "--gov-dir", str(world.gov), command,
+                         "--migration-id", world.migration_id],
+                        capture_output=True, encoding="utf-8", cwd=tmp,
+                        timeout=15)
+                    self.assertEqual(proc.stderr, "")
+                    payload = json.loads(proc.stdout)
+                    self._assert_family_envelope(payload, "manual_intervention",
+                                                 proc.returncode)
+                    self.assertIn(file_name, payload["cause"])
+                    self.assertEqual(
+                        {p: p.read_bytes() for p in world.gov.rglob("*")
+                         if p.is_file()}, before)
+
+    def test_invalid_authority_path_cannot_be_treated_as_absent(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            world = MigrationWorld(Path(tmp))
+            marker = world.gov / drepo.AUTHORITY_STATE_FILE
+            marker.parent.mkdir(parents=True, exist_ok=True)
+            marker.mkdir()
+
+            code, payload = self._main(["--gov-dir", str(world.gov), "status"])
+
+            self._assert_family_envelope(payload, "manual_intervention", code)
+            self.assertIn(marker.name, payload["cause"])
+            self.assertTrue(marker.is_dir())
+
+    def test_freeze_refuses_present_unreadable_optional_ledgers(self):
+        import tempfile
+
+        for file_name in ("governance-store-ops.json", ".write-guard-violations.json"):
+            for problem in ("directory", "dangling link", "invalid UTF-8", "non-object JSON"):
+                with (self.subTest(file=file_name, problem=problem),
+                      tempfile.TemporaryDirectory() as tmp):
+                    world = MigrationWorld(Path(tmp))
+                    world.sample()
+                    target = world.gov / file_name
+                    if problem == "directory":
+                        target.mkdir()
+                    elif problem == "dangling link":
+                        try:
+                            target.symlink_to(world.gov / "missing-ledger")
+                        except OSError as exc:
+                            self.skipTest(f"symbolic links unavailable: {exc}")
+                    else:
+                        target.write_bytes(b"\xff" if problem == "invalid UTF-8" else b"[]")
+                    before = set(world.gov.rglob("*"))
+                    original = {path: path.read_bytes() for path in before if path.is_file()}
+                    proc = subprocess.run(
+                        [sys.executable, str(_INFRA_DIR / "decision_migration.py"),
+                         "--gov-dir", str(world.gov), "freeze",
+                         "--migration-id", world.migration_id],
+                        capture_output=True, encoding="utf-8", cwd=tmp,
+                        timeout=15)
+                    self.assertEqual(proc.stderr, "")
+                    payload = json.loads(proc.stdout)
+                    self._assert_family_envelope(payload, "manual_intervention",
+                                                 proc.returncode)
+                    self.assertIn(file_name, payload["cause"])
+                    self.assertEqual(set(world.gov.rglob("*")), before)
+                    self.assertEqual({path: path.read_bytes() for path in before
+                                      if path.is_file()}, original)
+
+    def test_freeze_accepts_genuinely_absent_optional_ledgers(self):
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            world = MigrationWorld(Path(tmp))
+            world.sample()
+            for file_name in ("governance-store-ops.json", ".write-guard-violations.json"):
+                with self.assertRaises(FileNotFoundError):
+                    (world.gov / file_name).lstat()
+
+            code, payload = self._main(["--gov-dir", str(world.gov), "freeze",
+                                       "--migration-id", world.migration_id])
+
+            self.assertEqual(code, 0, payload)
+            self.assertEqual(payload["state"], drepo.STATE_CUTOVER_FROZEN)
+            self.assertEqual(world.authority()["state"], drepo.STATE_CUTOVER_FROZEN)
 
     def test_operation_id_conflict_envelope(self):
         """activate with a foreign owner token on a frozen world."""

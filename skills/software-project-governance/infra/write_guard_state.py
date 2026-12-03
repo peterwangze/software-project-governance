@@ -874,6 +874,25 @@ def load_family_postures(governance_dir):
     return dict(postures_cfg), None
 
 
+def _task_status_activation_refusal(governance_dir):
+    from write_guard_records import TaskStatusInventoryError, task_status_activation_census
+
+    try:
+        census = task_status_activation_census(governance_dir)
+    except TaskStatusInventoryError as exc:
+        return _management_refusal(
+            "task_status_inventory_unreadable",
+            f"任务状态族存量普查无法读取现有工件：{exc}。恢复可读后重试。")
+    if not any(count for count, _ in census.values()):
+        return None
+    summary = "; ".join(f"{name}={count} [{', '.join(samples) or '—'}]"
+                        for name, (count, samples) in census.items())
+    return _management_refusal(
+        "task_status_inventory_invalid",
+        f"任务状态族 BLOCK 激活前普查未通过：{summary}。"
+        "先核对任务表、收据台账及有效备份，按原写入器恢复或重放后重试。")
+
+
 def activate_family_postures(governance_dir, *, families, posture, reason,
                              authorized_by, now=None):
     """Write/merge the family posture config (guard-owned artifact).
@@ -882,7 +901,9 @@ def activate_family_postures(governance_dir, *, families, posture, reason,
     reason/authorized_by (deactivation — the B-12 rollback — is itself a
     governed, non-silent act), unknown family, illegal posture value, and
     an unreadable EXISTING config (never blindly overwrite what cannot be
-    parsed). The config keeps an append-only ``history`` of posture
+    parsed). Activating task_status BLOCK also requires a clean read-only
+    inventory, even when the request includes other families.
+    The config keeps an append-only ``history`` of posture
     changes (at/by/reason/set) so every flag flip is auditable.
     """
     families = [str(f).strip() for f in (families or []) if str(f).strip()]
@@ -915,6 +936,10 @@ def activate_family_postures(governance_dir, *, families, posture, reason,
             "authorized-by is required — the posture flip records WHO "
             "authorized it (FEAT-064 限定留痕)")
     governance_dir = Path(governance_dir)
+    if posture == POSTURE_BLOCK and FAMILY_TASK_STATUS in families:
+        refusal = _task_status_activation_refusal(governance_dir)
+        if refusal is not None:
+            return None, refusal
     existing_postures, existing_issue = load_family_postures(governance_dir)
     if existing_issue is not None:
         return None, _management_refusal(

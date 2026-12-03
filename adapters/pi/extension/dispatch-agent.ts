@@ -33,6 +33,11 @@ import { listRoleDefinitions, pluginRoot, readTextFile, resolveRepoPath } from "
 
 // ── Tool schema (design §1b.2 — dispatch-template placeholders as params) ──
 
+const workOrderFields =
+	"{work_order_version} is the work order version, starting at 1. " +
+	"{supersedes} is the version this order replaces, or none for the first order. " +
+	"Place {pending} before each unconfirmed item to defer that item.";
+
 const GovDispatchParams = Type.Object({
 	work_unit_id: Type.Optional(Type.String({ description: "Current unit from the execution packet; supply it when several active units match." })),
 	role_definition_path: Type.String({
@@ -49,7 +54,8 @@ const GovDispatchParams = Type.Object({
 		description:
 			"Fully-filled dispatch prompt following " +
 			"references/agent-dispatch-template.md (task id, description, file list, " +
-			"acceptance criteria, hard gates, destructive redlines)",
+			"acceptance criteria, hard gates, destructive redlines). " +
+			workOrderFields,
 	}),
 	working_dir: Type.Optional(
 		Type.String({
@@ -130,7 +136,9 @@ export function governanceDispatchAgentTool(pluginRootOverride?: string): ToolDe
 			"Dispatch a governance role agent (Developer/Reviewer/Analyst/...) as a " +
 			"nested pi process with an isolated context window. Provide the role definition " +
 			"path, optional task SKILL path, and the fully-filled dispatch prompt per " +
-			"references/agent-dispatch-template.md. Returns the agent's final structured " +
+			"references/agent-dispatch-template.md. " +
+			workOrderFields +
+			" Returns the agent's final structured " +
 			"report text. Read-only roles should pass allowed_tools=['read','grep','find','ls']. " +
 			"The governance bridge tools (ask_user_question, dispatch_agent) are always " +
 			"excluded from the nested agent to prevent recursive dispatch.",

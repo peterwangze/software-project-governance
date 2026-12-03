@@ -131,6 +131,68 @@ def _activation_reason(result, read_note):
                 read_note))
 
 
+def _count_analyst_involvement(rows, eligible, outside, expand_task_ids):
+    """Count analyst involvement among the selected cross-layer tasks."""
+    architecture_layers = {
+        "skills/": "skills",
+        "commands/": "commands",
+        "agents/": "agents",
+        "infra/": "infra",
+        "adapters/": "adapters",
+        "project/": "project",
+        ".claude-plugin/": "claude-plugin",
+        ".codex-plugin/": "codex-plugin",
+        ".agents/": "agents-plugin",
+    }
+
+    # The date window uses a whole task cell. Within the window, the
+    # analysis and role evidence also recognizes grouped task IDs.
+    task_entries = {}
+    for parts, type_column in rows:
+        if len(parts) < 9:
+            continue
+        raw_ids = parts[2]
+        kind = type_column or 3
+        for task_id in expand_task_ids(raw_ids) if re.search(r"[A-Z]+-\d+", raw_ids) else ():
+            task_entries.setdefault(task_id, []).append((parts[6], parts[7], parts[kind + 1], parts[kind]))
+
+    cross_layer = activated = outside_bypassed = 0
+    bypassed = []
+    for task_id in sorted(eligible | outside):
+        entries = task_entries.get(task_id, [])
+        locations = " ".join(location for location, _, _, _ in entries)
+        layers = {layer for prefix, layer in architecture_layers.items() if prefix in locations}
+        if len(layers) < 2:
+            continue
+
+        has_impact_analysis = False
+        has_analyst_involvement = False
+        for _, actor, description, evidence_type in entries:
+            if evidence_type == "影响分析" or "影响分析" in description:
+                has_impact_analysis = True
+                if "Analyst" in actor or "Architect" in actor:
+                    has_analyst_involvement = True
+                if "Analyst:" in description or "Architect:" in description:
+                    has_analyst_involvement = True
+
+        if task_id in outside:
+            outside_bypassed += int(has_impact_analysis and not has_analyst_involvement)
+            continue
+        cross_layer += 1
+        # Involvement and bypass counts require recorded impact analysis.
+        if has_impact_analysis and not has_analyst_involvement:
+            bypassed.append(task_id)
+        elif has_impact_analysis and has_analyst_involvement:
+            activated += 1
+    return {
+        "total_p0_cross_layer": cross_layer,
+        "analyst_activated": activated,
+        "analyst_bypassed": len(bypassed),
+        "bypassed_tasks": bypassed,
+        "out_of_scope_analyst_bypassed": outside_bypassed,
+    }
+
+
 def check_agent_activation(*, evidence_path, plan_path, split_governance_table_row,
                            expand_task_ids, read_task_rows, is_completed):
     """SYSGAP-036: Check 20 — Analyst/Architect activation for P0 cross-layer tasks.
@@ -160,18 +222,6 @@ def check_agent_activation(*, evidence_path, plan_path, split_governance_table_r
     from checks import review_domain
     from checks.evidence_domain import _is_audit_or_review_type
     from governance_archive_data import parse_completed_task_ids
-
-    ARCH_LAYER_MAP = {
-        "skills/": "skills",
-        "commands/": "commands",
-        "agents/": "agents",
-        "infra/": "infra",
-        "adapters/": "adapters",
-        "project/": "project",
-        ".claude-plugin/": "claude-plugin",
-        ".codex-plugin/": "codex-plugin",
-        ".agents/": "agents-plugin",
-    }
 
     result = {
         "total_p0_cross_layer": 0,
@@ -237,57 +287,7 @@ def check_agent_activation(*, evidence_path, plan_path, split_governance_table_r
     eligible, outside, stats = review_domain._product_evidence_window(
         rows, p0_tasks, cutoff, _is_audit_or_review_type)
     result.update(stats)
-    result["out_of_scope_analyst_bypassed"] = 0
-
-    # A product row uses the entire task cell to establish the date. The legacy
-    # analysis/role inspection once inside the window also recognizes grouped tasks.
-    task_entries = {}
-    for parts, type_column in rows:
-        if len(parts) < 9:
-            continue
-        raw_ids = parts[2]
-        kind = type_column or 3
-        for tid in expand_task_ids(raw_ids) if re.search(r"[A-Z]+-\d+", raw_ids) else ():
-            task_entries.setdefault(tid, []).append((parts[1], parts[6], parts[7], parts[kind + 1], parts[kind]))
-
-    for task_id in sorted(eligible | outside):
-        entries = task_entries.get(task_id, [])
-        # Count architecture layers
-        all_locs = " ".join(file_loc for _, file_loc, _, _, _ in entries)
-        layers = set()
-        for prefix, layer_name in ARCH_LAYER_MAP.items():
-            if prefix in all_locs:
-                layers.add(layer_name)
-        if len(layers) < 2:
-            # Not cross-layer — skip (only single layer change)
-            continue
-
-
-
-        # Check for Analyst/Architect involvement
-        # Look for impact analysis evidence entries covering this task
-        has_impact_analysis = False
-        has_analyst_involvement = False
-
-        for _, _, entry_method, description, evd_type in entries:
-            if evd_type == "影响分析" or "影响分析" in description:
-                has_impact_analysis = True
-                if "Analyst" in entry_method or "Architect" in entry_method:
-                    has_analyst_involvement = True
-                if "Analyst:" in description or "Architect:" in description:
-                    has_analyst_involvement = True
-
-        if task_id in outside:
-            result["out_of_scope_analyst_bypassed"] += int(has_impact_analysis and not has_analyst_involvement)
-            continue
-        result["total_p0_cross_layer"] += 1
-        if has_impact_analysis and not has_analyst_involvement:
-            result["analyst_bypassed"] += 1
-            result["bypassed_tasks"].append(task_id)
-        elif has_impact_analysis and has_analyst_involvement:
-            result["analyst_activated"] += 1
-        # If no impact analysis at all, the task was completed without any
-        # analysis — not counted as "bypassed" (analysis step entirely skipped)
+    result.update(_count_analyst_involvement(rows, eligible, outside, expand_task_ids))
 
     result["pass"] = result["analyst_bypassed"] == 0
     result["reason"] = _activation_reason(result, read_note)

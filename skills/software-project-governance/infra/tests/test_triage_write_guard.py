@@ -2144,6 +2144,99 @@ def _mg_args(**kwargs):
     return types.SimpleNamespace(**defaults)
 
 
+class TaskStatusBlockActivationTests(unittest.TestCase):
+    _OP = "op-" + "1" * 32
+    _ROW = (
+        f"| R5-001 | 夹具票 | dev 〔{_OP}〕 | 备注独立于状态格 |"
+    )
+    _TABLE = "| ID | 标题 | 状态 | 备注 |\n|---|---|---|---|\n"
+    _LEDGER = "plan-tracker.md.ops.jsonl"
+
+    def _run_management(self, gov, families, action="activate_block"):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        args = _mg_args(**{action: families}, reason="FIX-598 rehearsal",
+                        authorized_by="test-coordinator")
+        with mock.patch("sys.stdout", stdout), mock.patch("sys.stderr", stderr):
+            code = wgs.run_guard_management_cli(action, args, governance_dir=gov)
+        return code, stderr.getvalue()
+
+    @staticmethod
+    def _snapshot(gov):
+        return {p.relative_to(gov): p.read_bytes() if p.is_file() else None
+                for p in gov.rglob("*")}
+
+    def test_unreceipted_anchor_refuses_multiple_families_without_writes(self):
+        with tempfile.TemporaryDirectory() as td:
+            gov = Path(td)
+            _activate(gov, ["review"])
+            (gov / "plan-tracker.md").write_text(
+                self._TABLE + self._ROW + "\n", encoding="utf-8")
+            before = self._snapshot(gov)
+            code, error = self._run_management(gov, "evidence,task_status")
+            self.assertEqual(code, 2)
+            self.assertIn("receipt_missing=1", error)
+            self.assertIn("R5-001", error)
+            self.assertIn(self._OP, error)
+            self.assertIn("invalid_write_after_digest=0", error)
+            self.assertEqual(self._snapshot(gov), before)
+
+    def test_every_task_receipt_must_have_a_write_after_digest(self):
+        with tempfile.TemporaryDirectory() as td:
+            gov = Path(td)
+            rows = [
+                {"record_kind": "task_row_update", "operation_id": self._OP},
+                {"record_kind": "task_row_update", "operation_id": self._OP,
+                 "row_after_sha256": "a" * 64},
+                {"record_kind": "task_row_update", "operation_id": "op-" + "2" * 32,
+                 "row_after_sha256": "g" * 64},
+                {"record_kind": "evidence_append", "operation_id": "op-" + "3" * 32},
+            ]
+            (gov / self._LEDGER).write_text(
+                "".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+            before = self._snapshot(gov)
+            code, error = self._run_management(gov, "task_status")
+            self.assertEqual(code, 2)
+            self.assertIn("receipt_missing=0", error)
+            self.assertIn("invalid_write_after_digest=2", error)
+            self.assertIn(self._OP, error)
+            self.assertIn(rows[2]["operation_id"], error)
+            self.assertEqual(self._snapshot(gov), before)
+
+    def test_clean_inventory_activates_and_invalid_inventory_does_not_stop_rollback(self):
+        from task_row_update import row_sha256
+
+        with tempfile.TemporaryDirectory() as td:
+            gov = Path(td)
+            (gov / "plan-tracker.md").write_text(
+                self._TABLE + self._ROW + "\n", encoding="utf-8")
+            receipt = {"record_kind": "task_row_update", "operation_id": self._OP,
+                       "row_after_sha256": row_sha256(self._ROW)}
+            ledger = gov / self._LEDGER
+            ledger.write_text(json.dumps(receipt) + "\n", encoding="utf-8")
+            self.assertEqual(
+                self._run_management(gov, "evidence,task_status"), (0, ""))
+            self.assertEqual(wgs.load_family_postures(gov),
+                             ({"evidence": "block", "task_status": "block"}, None))
+
+            ledger.unlink()
+            self.assertEqual(
+                self._run_management(gov, "task_status", "deactivate_block"), (0, ""))
+            self.assertEqual(wgs.load_family_postures(gov),
+                             ({"evidence": "block", "task_status": "warn"}, None))
+
+    def test_unreadable_inventory_is_not_treated_as_empty(self):
+        for name in ("plan-tracker.md", self._LEDGER):
+            with self.subTest(file=name), tempfile.TemporaryDirectory() as td:
+                gov = Path(td)
+                (gov / name).write_bytes(b"\xff\x80\n")
+                before = self._snapshot(gov)
+                code, error = self._run_management(gov, "task_status")
+                self.assertEqual(code, 2)
+                self.assertIn("task_status_inventory_unreadable", error)
+                self.assertIn(name, error)
+                self.assertEqual(self._snapshot(gov), before)
+
+
 class WriteGuardFamilyBlockPostureTests(unittest.TestCase):
     """FEAT-064 分族 BLOCK 机制：逐族姿态 / R2 BLOCK 翻转（基线钳制）/
     补救闭环 / fail-safe / 激活校验。默认全 WARN 时行为字节恒等（74 基线

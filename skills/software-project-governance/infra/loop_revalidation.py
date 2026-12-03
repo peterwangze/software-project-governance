@@ -112,14 +112,9 @@ def snapshot(root, unit, owner, *, product=None):
 
 def _recorded(root, unit, item, index):
     from checks.loop_receipts import verify_attempt
-    from loop_workflow import _review_receipt
-    verify_attempt(root, unit, item, index)
+    binding = verify_attempt(root, unit, item, index)
     ref = item["evidence_ref"]
     if ref.startswith("review-"):
-        import re
-        match = re.fullmatch(r"review-(.+-R\d+)(-[a-z0-9-]+)?\.md", ref)
-        review = "REVIEW-" + match[1] + (match[2] or "").upper()
-        _, binding, _ = _review_receipt(root, unit, item["gate"], review, published=True)
         return binding.get("outcome_check")
     raw = _project_path(Path(root), ".governance/" + ref).read_bytes()
     return json.loads(raw).get("outcome_check")

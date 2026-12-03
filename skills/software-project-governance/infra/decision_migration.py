@@ -87,9 +87,11 @@ from governance_store import (  # noqa: E402
     StoreError,
     _TargetLock,
     _atomic_write_bytes,
+    _decode_utf8,
     _line_ending_of,
 )
 import decision_repository as drepo  # noqa: E402
+from decision_repository import _read_input_bytes  # noqa: E402
 
 __all__ = [
     "COMMANDS",
@@ -120,9 +122,21 @@ def _migration_dir(governance_dir, migration_id) -> Path:
     return drepo.migration_root(governance_dir) / migration_id
 
 
-def _read_json(path: Path, *, what: str) -> dict:
+def _read_json(path: Path, *, what: str, allow_missing=False) -> dict | None:
     try:
-        return json.loads(path.read_bytes().decode("utf-8"))
+        if allow_missing:
+            # Only an absent directory entry is optional. A dangling link is
+            # present, so its failed open must reach the refusal below.
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return None
+            if not path.is_file():
+                _fail({
+                    "code": "manual_intervention",
+                    "detail": f"{path} ({what}) must be a readable regular JSON file",
+                })
+        document = json.loads(path.read_bytes().decode("utf-8"))
     except FileNotFoundError:
         _fail({
             "code": "manual_intervention",
@@ -130,12 +144,23 @@ def _read_json(path: Path, *, what: str) -> dict:
                       f"(crash/concurrency case ⑩: a missing gate input is "
                       f"a loud refusal, never a pass)",
         })
-    except (ValueError, UnicodeDecodeError) as exc:
+    except OSError as exc:
+        _fail({
+            "code": "manual_intervention",
+            "detail": f"cannot read {path} ({what}): {exc}",
+        })
+    except ValueError as exc:
         _fail({
             "code": "manual_intervention",
             "detail": f"{path} is not valid UTF-8 JSON ({exc}) — {what} "
                       f"unreadable is a loud failure",
         })
+    if not isinstance(document, dict):
+        _fail({
+            "code": "manual_intervention",
+            "detail": f"{path} — {what} must contain a JSON object",
+        })
+    return document
 
 
 def _require_authority(governance_dir, *, state=None, migration_id=None,
@@ -177,28 +202,38 @@ def _scan_pending_transactions(governance_dir) -> list:
     guard ledgers blocks the freeze (在途事务已收敛 ∧ 未决 ops 已分类)."""
     issues = []
     ops_path = governance_dir / "governance-store-ops.json"
-    if ops_path.is_file():
-        doc = _read_json(ops_path, what="ops ledger (freeze scan)")
-        for op_id, entry in (doc.get("operations") or {}).items():
-            if isinstance(entry, dict) and entry.get("status") == "pending":
+    ops = _read_json(ops_path, what="ops ledger (freeze scan)", allow_missing=True)
+    if ops is not None:
+        operations = ops.get("operations")
+        if not isinstance(operations, dict):
+            _fail({
+                "code": "manual_intervention",
+                "detail": f"{ops_path}: 'operations' must contain a JSON object",
+            })
+        for op_id, entry in operations.items():
+            if not isinstance(entry, dict) or entry.get("status") not in ("ok", "pending"):
+                _fail({
+                    "code": "manual_intervention",
+                    "detail": f"{ops_path}: ledger entry {op_id!r} has no recognized status",
+                })
+            if entry["status"] == "pending":
                 issues.append(
                     f"ops ledger: operation {op_id} "
                     f"({entry.get('command')}) is still pending — classify "
                     f"or resolve it before freezing decision writes")
     guard_path = governance_dir / ".write-guard-violations.json"
-    if guard_path.is_file():
-        try:
-            guard = json.loads(guard_path.read_bytes().decode("utf-8"))
-        except (ValueError, UnicodeDecodeError):
+    try:
+        guard = _read_json(guard_path, what="guard violations ledger (freeze scan)",
+                           allow_missing=True)
+    except StoreError as exc:
+        issues.append(
+            f"{exc.payload['detail']} — the FEAT-060 recovery leg must "
+            "resolve the ledger before a decision-store freeze")
+    else:
+        if guard is not None and guard.get("pending_txn") is not None:
             issues.append(
-                "guard violations ledger (.write-guard-violations.json) is "
-                "unreadable — the FEAT-060 recovery leg must resolve it "
-                "before a decision-store freeze (case ⑥ interlock)")
-        else:
-            if isinstance(guard, dict) and guard.get("pending_txn"):
-                issues.append(
-                    "guard violations ledger carries a pending transaction "
-                    "(FEAT-060) — resume or resolve it before freezing")
+                "guard violations ledger carries a pending transaction "
+                "(FEAT-060) — resume or resolve it before freezing")
     return issues
 
 
@@ -267,7 +302,9 @@ def freeze(*, governance_dir, migration_id, timeout_seconds=10.0):
                       f"{authority['state']}",
         })
     md_target = governance_dir / drepo.MD_FILE_NAME
-    current_digest = _sha256_hex(md_target.read_bytes())
+    md_bytes = _read_input_bytes(md_target)
+    _decode_utf8(md_target, md_bytes)
+    current_digest = _sha256_hex(md_bytes)
 
     # Closure ④ input fixed — the origin manifest was produced by the
     # independent read-only sampler and pins EXACTLY these bytes.
@@ -316,7 +353,7 @@ def freeze(*, governance_dir, migration_id, timeout_seconds=10.0):
         # Holding the md target lock IS the convergence proof for md
         # appends: an in-flight writer holds the same lock, so acquiring
         # it means none is mid-write.  Re-check the digest INSIDE the lock.
-        inside_digest = _sha256_hex(md_target.read_bytes())
+        inside_digest = _sha256_hex(_read_input_bytes(md_target))
         if inside_digest != current_digest:
             _fail({
                 "code": "revision_conflict",
@@ -326,7 +363,7 @@ def freeze(*, governance_dir, migration_id, timeout_seconds=10.0):
 
         def mutate(doc):
             doc["migration_id"] = migration_id
-            doc["manifest_digest"] = _sha256_hex(manifest_path.read_bytes())
+            doc["manifest_digest"] = _sha256_hex(_read_input_bytes(manifest_path))
             doc["frozen"] = {
                 "input_digest": inside_digest,
                 "manifest_file": str(manifest_path),
@@ -386,7 +423,8 @@ def shadow(*, governance_dir, migration_id, accept_variants=None,
     migration_dir = _migration_dir(governance_dir, migration_id)
     md_target = governance_dir / drepo.MD_FILE_NAME
     frozen_digest = _frozen_md_digest(authority)
-    md_bytes = md_target.read_bytes()
+    md_bytes = _read_input_bytes(md_target)
+    text = _decode_utf8(md_target, md_bytes)
     if _sha256_hex(md_bytes) != frozen_digest:
         _fail({
             "code": "revision_conflict",
@@ -395,7 +433,6 @@ def shadow(*, governance_dir, migration_id, accept_variants=None,
                       "the migration under a NEW migration id (冻结窗截断"
                       "收敛语义 = 完整性失败重启, 不视为已切换)",
         })
-    text = md_bytes.decode("utf-8")
     items = drepo.classify_md_document(text)
     acceptances = {}
     for raw in (accept_variants or []):
@@ -539,7 +576,7 @@ def activate(*, governance_dir, migration_id, owner_token,
             "detail": "verify verdict belongs to a different migration_id",
         })
     manifest_path = migration_dir / "input-manifest.json"
-    manifest_digest = _sha256_hex(manifest_path.read_bytes())
+    manifest_digest = _sha256_hex(_read_input_bytes(manifest_path))
     if verdict.get("manifest_digest") != manifest_digest:
         _fail({
             "code": "revision_conflict",
@@ -550,7 +587,7 @@ def activate(*, governance_dir, migration_id, owner_token,
     # Completeness gate (双向摘要复核, 方向 frozen→current): the md world
     # must still be exactly the frozen input.
     frozen_digest = _frozen_md_digest(authority)
-    md_bytes = md_target.read_bytes()
+    md_bytes = _read_input_bytes(md_target)
     if _sha256_hex(md_bytes) != frozen_digest:
         _fail({
             "code": "manual_intervention",
@@ -565,7 +602,7 @@ def activate(*, governance_dir, migration_id, owner_token,
     # must revalidate under the pinned shadow digest.
     shadow_report = _read_json(migration_dir / "shadow-report.json",
                                what="shadow report")
-    store_bytes = shadow_path.read_bytes()
+    store_bytes = _read_input_bytes(shadow_path)
     if _sha256_hex(store_bytes) != shadow_report.get("shadow_digest"):
         _fail({
             "code": "manual_intervention",
@@ -589,7 +626,7 @@ def activate(*, governance_dir, migration_id, owner_token,
 
     with _TargetLock(json_target, timeout_seconds):
         if json_target.is_file():
-            existing = json_target.read_bytes()
+            existing = _read_input_bytes(json_target)
             if _sha256_hex(existing) != _sha256_hex(expected_store_bytes):
                 _fail({
                     "code": "manual_intervention",
@@ -697,7 +734,7 @@ def rollback_begin(*, governance_dir, reason, owner_token,
     projection = drepo.projection_freshness(governance_dir)
     json_target = governance_dir / drepo.JSON_STORE_FILE
     with _TargetLock(json_target, timeout_seconds):
-        frozen_store_digest = _sha256_hex(json_target.read_bytes())
+        frozen_store_digest = _sha256_hex(_read_input_bytes(json_target))
         doc = drepo.write_authority_transition(
             governance_dir,
             from_state=drepo.STATE_JSON_ACTIVE,
@@ -729,10 +766,10 @@ def rollback_export(*, governance_dir, timeout_seconds=10.0):
     json_target = governance_dir / drepo.JSON_STORE_FILE
     md_target = governance_dir / drepo.MD_FILE_NAME
     with _TargetLock(json_target, timeout_seconds):
-        store_raw = json_target.read_bytes()
+        store_raw = _read_input_bytes(json_target)
         store = drepo.load_json_store(json_target)
         rendered = drepo.render_markdown(store)
-        md_ending = _line_ending_of(md_target.read_bytes()) \
+        md_ending = _line_ending_of(_read_input_bytes(md_target)) \
             if md_target.is_file() else "\n"
         body = rendered.replace("\n", md_ending) if md_ending != "\n" \
             else rendered
@@ -803,7 +840,7 @@ def rollback_activate(*, governance_dir, owner_token,
                       "check — md reactivation refused (case ⑩ gate)",
         })
     export_path = Path(report["export_path"])
-    export_bytes = export_path.read_bytes()
+    export_bytes = _read_input_bytes(export_path)
     journal_path = migration_dir / "rollback-journal.json"
     md_target = governance_dir / drepo.MD_FILE_NAME
     json_target = governance_dir / drepo.JSON_STORE_FILE
@@ -824,7 +861,7 @@ def rollback_activate(*, governance_dir, owner_token,
                           "P1-F3 gate or is incomplete; re-run "
                           "rollback-begin",
             })
-        current_store_digest = _sha256_hex(json_target.read_bytes())
+        current_store_digest = _sha256_hex(_read_input_bytes(json_target))
         if current_store_digest != frozen_store_digest:
             _fail({
                 "code": "manual_intervention",

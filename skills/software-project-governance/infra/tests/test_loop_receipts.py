@@ -32,6 +32,86 @@ class NativeReceiptTests(unittest.TestCase):
                                    tier="inner", check_command=[sys.executable, "-c", "print(3+4)"],
                                    expect_output="7", **kwargs)
 
+    def test_health_pass_reuses_verified_reads_but_rechecks_the_next_pass(self):
+        import os
+        from unittest.mock import patch
+
+        import governance_readers
+        from checks import loop_receipts
+        from review_record import write_review_record
+
+        task = "FIX-9218"
+        loop_workflow.start(self.root, unit_id=task, tier="inner", gate="G6",
+                            goal="Verify reused reads", acceptance="Sign the original review")
+        report = self.root / "report.md"
+        report.write_text("Independent assessment.\n审查结论：APPROVED\n", encoding="utf-8")
+        record = write_review_record(root=self.root, task_id=task, unit_id=task, gate_id="G6",
+                                     round_n=0, reviewer="independent-reviewer", result="APPROVED",
+                                     report_path=report.name)
+        self.assertNotIn("error", record, record)
+        ledger = self.gov / "evidence-log.md"
+        original = ledger.read_bytes()
+        stamp = ledger.stat()
+        with patch.object(governance_readers, "_project_loop_state",
+                          wraps=governance_readers._project_loop_state) as project, patch.object(
+                              loop_receipts, "_read_formal_rows", wraps=loop_receipts._read_formal_rows) as rows:
+            with governance_readers.health_snapshot():
+                self.assertEqual(receipt_issues(self.root), [])
+                first = governance_readers.loop_state(self.root)
+                self.assertEqual(first["units"][0]["runtime_status"], "completed")
+                first["units"].clear()
+                self.assertEqual(governance_readers.loop_state(self.root)["units"][0]["flow_unit_id"], task)
+                project.assert_called_once()
+                rows.assert_called_once()
+
+            ledger.write_bytes(original.replace(b" | G6 | ", b" | G7 | "))
+            os.utime(ledger, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            self.assertEqual(ledger.stat().st_size, stamp.st_size)
+            with governance_readers.health_snapshot():
+                self.assertIn("formal evidence row disagrees", str(receipt_issues(self.root)))
+                self.assertEqual(governance_readers.loop_state(self.root)["units"][0]["runtime_status"],
+                                 "unverified")
+            self.assertEqual((project.call_count, rows.call_count), (2, 2))
+
+    def test_health_pass_keeps_cold_coverage_and_hot_provenance_diagnostics_separate(self):
+        from unittest.mock import patch
+
+        from checks import review_domain
+        from governance_readers import health_snapshot
+        from review_record import _evidence_row
+
+        task = "FIX-9219"
+        row, _ = _evidence_row(task, 0, "APPROVED", "Code Reviewer", "report.md",
+                              "review-FIX-9219-R0.md", "2026-11-30", review_id="REVIEW-FIX-9219-R0",
+                              pins="report_sha256=0123456789ab; commit=123456789abc", gate_id="G6")
+        ledger = self.gov / "evidence-log.md"
+        ledger.write_text("# Evidence\n", encoding="utf-8")
+
+        def coverage():
+            _, issues = review_domain._parse_review_coverage_details(
+                evidence_path=ledger, review_dir=self.gov, cold_rows=[row])
+            self.assertTrue(any(issue.get("task_ids") == task for issue in issues))
+
+        def matching_provenance_findings():
+            return [finding for finding in review_domain.check_review_machine_provenance()["violations"]
+                    if finding["task_id"] == task and finding["rule"] == "REVIEW_IDENTITY"]
+
+        def cold_provenance():
+            self.assertEqual(matching_provenance_findings(), [])
+
+        with (
+            patch.object(review_domain._sources, "governance_dir", return_value=self.gov),
+            patch.object(review_domain._sources, "evidence_path", return_value=ledger),
+        ):
+            for scans in ((coverage, cold_provenance), (cold_provenance, coverage)):
+                with self.subTest(first_scan=scans[0].__name__), health_snapshot():
+                    for scan in scans:
+                        scan()
+
+            ledger.write_text("# Evidence\n" + row + "\n", encoding="utf-8")
+            with health_snapshot():
+                self.assertEqual(len(matching_provenance_findings()), 1)
+
     def test_gate_and_published_review_use_all_machine_blocker_fields(self):
         from unittest.mock import patch
         from review_record import write_review_record

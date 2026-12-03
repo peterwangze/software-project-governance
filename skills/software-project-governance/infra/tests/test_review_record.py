@@ -583,6 +583,70 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
             with self.subTest(beginning=beginning):
                 self.assertEqual(review_record._registration_verdict_tokens(beginning + tail), expected)
 
+    def test_english_conclusion_binds_and_rereads_the_native_gate(self):
+        from loop_workflow import start
+
+        cli = [sys.executable, "-X", "utf8", str(_INFRA_DIR / "verify_workflow.py")]
+        report = self.root / "report.md"
+        (self.root / "subject.txt").write_text("Staged artifact under review.\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(self.root), "add", "subject.txt"],
+                       check=True, capture_output=True)
+
+        def options(task):
+            start(self.root, unit_id=task, tier="inner", goal="Review the artifact",
+                  acceptance="Use the current report's English conclusion")
+            return ["review-record", "--task", task, "--reviewer", "Code Reviewer Noether",
+                    "--report", report.name, "--result", "APPROVED", "--unit", task,
+                    "--gate", "G6", "--bind-file", "subject.txt"]
+
+        for number, rejected in enumerate((
+                "An inline example is Conclusion: APPROVED.\n",
+                "> Conclusion: APPROVED\n",
+                "```text\nConclusion: APPROVED\n```\n",
+                "conclusion: APPROVED\n",
+                "Conclusion: APPROVED | NEEDS_CHANGE\n",
+                "Conclusion: NEEDS_CHANGE\n审查结论：APPROVED\n",
+                "Conclusion: APPROVED | NEEDS_CHANGE\n审查结论：APPROVED\n"), 300):
+            with self.subTest(report=rejected):
+                report.write_text(rejected, encoding="utf-8")
+                refused = subprocess.run(
+                    [*cli, *options(f"FIX-{number}")], cwd=self.root, capture_output=True,
+                    encoding="utf-8", timeout=30)
+                self.assertEqual(refused.returncode, 2, refused.stdout + refused.stderr)
+                self.assertEqual(json.loads(refused.stdout)["code"], "review_verdict")
+
+        task = "FIX-236"
+        report.write_text(
+            "# Prior example\n\n```text\n**NEEDS_CHANGE**\n"
+            "Conclusion: BLOCKED\n```\n\nConclusion: APPROVED\n",
+            encoding="utf-8")
+        registered = subprocess.run(
+            [*cli, *options(task)], cwd=self.root, capture_output=True,
+            encoding="utf-8", timeout=30)
+        self.assertEqual(registered.returncode, 0, registered.stdout + registered.stderr)
+        result = json.loads(registered.stdout)
+        self.assertTrue(result["artifacts"]["gate_applied"])
+        self.assertEqual(result["wiring"]["decision"], "exit")
+
+        reread = subprocess.run(
+            [*cli, "loop", "status", "--unit", task, "--json"], cwd=self.root,
+            capture_output=True, encoding="utf-8", timeout=30)
+        self.assertEqual(reread.returncode, 0, reread.stdout + reread.stderr)
+        unit = json.loads(reread.stdout)
+        self.assertEqual(unit["runtime_status"], "completed", unit)
+        self.assertEqual(unit["gate_status"], "passed", unit)
+        self.assertIn(Path(result["review_file"]).name, unit["evidence_refs"])
+        facts = review_record.derive_review_facts(self.root, task, [result["review_id"]])
+        self.assertEqual(facts["review"]["conclusion"], "APPROVED")
+
+    def test_english_conclusion_uses_existing_value_syntax(self):
+        for declaration, expected in (
+                ("Conclusion: NEEDS_CHANGE", {"NEEDS_CHANGE"}),
+                ("Conclusion ： **APPROVED_WITH_NOTES**", {"APPROVED_WITH_NOTES"}),
+                ("Conclusion:\tBLOCKED\n裁决：BLOCKED", {"BLOCKED"})):
+            with self.subTest(declaration=declaration):
+                self.assertEqual(review_record._registration_verdict_tokens(declaration), expected)
+
     def test_saved_report_text_keeps_legacy_compatibility(self):
         history = "A report recorded a completed check.\n裁决：NEEDS_CHANGE\n"
         self.assertEqual(review_record._report_verdict_tokens(history), set())
@@ -591,6 +655,10 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
         self.assertEqual(review_record._report_verdict_tokens(new), {"APPROVED", "NEEDS_CHANGE"})
         conflict = new + "审查裁决：BLOCKED\n"
         self.assertEqual(review_record._report_verdict_tokens(conflict), {"NEEDS_CHANGE"})
+        # Historically this English line was not a declaration, so it did
+        # not suppress the single established Chinese declaration.
+        self.assertEqual(review_record._report_verdict_tokens(new + "Conclusion: BLOCKED\n"),
+                         {"APPROVED", "NEEDS_CHANGE"})
 
     def test_awaiting_user_invalid_inputs_do_not_create_a_lock(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -674,6 +742,14 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
         ev = (self.root / ".governance" / "evidence-log.md").read_text(encoding="utf-8")
         self.assertIn("unresolved_blockers=0", ev)
         self.assertEqual(summary["review_id"], "REVIEW-FIX-236-R0")
+
+    def test_blocker_registration_filters_bare_mentions_once(self):
+        lines = ["__unresolved_blockers__", "`unresolved_blockers=0`"]
+        with mock.patch.object(
+                review_record, "_blocker_mention_only_line",
+                wraps=review_record._blocker_mention_only_line) as is_mention:
+            self.assertIsNone(review_record._registration_blocker_conflicts("\n".join(lines)))
+        self.assertEqual(is_mention.call_args_list, [mock.call(line) for line in lines])
 
     def test_notes_accept_zero_and_ignore_markdown_examples(self):
         report = self.root / "report.md"

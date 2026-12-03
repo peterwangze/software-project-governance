@@ -651,6 +651,8 @@ def shadow_lines(shadow):
 # ── 巨石接线入口（wiring；选择/渲染逻辑均在本模块）──────────────────────────
 def run_quick_checks(args, engine_runner):
     """Capture one real health run and render the selected quick or shadow report."""
+    from governance_readers import health_snapshot
+
     # Only quick opens the cache. Observers can always parse freshly read text directly.
     try:
         from engine_source import engine_source_scope
@@ -661,7 +663,8 @@ def run_quick_checks(args, engine_runner):
     with scope():
         notice = prepare_quick_args(args)
         output = io.StringIO()
-        with redirect_stdout(output):
+        snapshot = health_snapshot if getattr(args, "quick", False) else nullcontext
+        with snapshot(), redirect_stdout(output):
             issues = engine_runner(args)
         report = render_quick_output(output.getvalue(), args, engine_runner)
         return issues, notice + report

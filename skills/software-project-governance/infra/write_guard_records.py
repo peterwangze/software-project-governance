@@ -352,6 +352,19 @@ cells)."""
 _ROW_SHA256_RE = re.compile(r"[0-9a-f]{64}")
 
 
+def _task_row_after_digest(receipt):
+    digest = receipt.get("row_after_sha256")
+    if isinstance(digest, str) and _ROW_SHA256_RE.fullmatch(digest):
+        return digest
+    return None
+
+
+def _index_task_row_receipts(receipts):
+    # Append order is the tie-breaker for repeated operation IDs.
+    return {receipt["operation_id"]: receipt for receipt in receipts
+            if isinstance(receipt.get("operation_id"), str)}
+
+
 def _task_row_receipt_index(governance_dir, surface):
     """FIX-581: ``{operation_id: receipt}`` for one managed surface.
 
@@ -363,16 +376,26 @@ def _task_row_receipt_index(governance_dir, surface):
     judge, not a second state machine.
     """
     from task_row_update import _ledger_path_for, _read_receipts
-    index = {}
     try:
         ledger = _ledger_path_for(Path(governance_dir) / surface)
-        for receipt in _read_receipts(ledger):
-            operation_id = receipt.get("operation_id")
-            if isinstance(operation_id, str):
-                index[operation_id] = receipt
+        return _index_task_row_receipts(_read_receipts(ledger))
     except Exception:  # noqa: BLE001 — the cause judge never raises
-        return index
-    return index
+        return {}
+
+
+def _judge_task_row_receipt(status_cell, raw_line, receipts):
+    from task_row_update import row_operation_id, row_sha256
+
+    operation_id = row_operation_id(status_cell)
+    if operation_id is None:
+        return None, None
+    receipt = receipts.get(operation_id)
+    if receipt is None:
+        return TASK_ROW_RECEIPT_MISSING, operation_id
+    digest = _task_row_after_digest(receipt)
+    if digest is not None and raw_line is not None and row_sha256(raw_line) != digest:
+        return TASK_ROW_DIGEST_MISMATCH, operation_id
+    return None, operation_id
 
 
 def _task_row_receipt_cause(surface, content, governance_dir):
@@ -397,7 +420,6 @@ def _task_row_receipt_cause(surface, content, governance_dir):
     """
     if surface != "plan-tracker.md":
         return None
-    from task_row_update import row_operation_id, row_sha256
     receipts = _task_row_receipt_index(governance_dir, surface)
     raw_lines = content.split("\n")
 
@@ -407,27 +429,85 @@ def _task_row_receipt_cause(surface, content, governance_dir):
                 record.get("text") or "")
             if not cells:
                 return None, None
-            operation_id = row_operation_id(cells[-1])
-            if operation_id is None:
-                return None, None
-            receipt = receipts.get(operation_id)
-            if receipt is None:
-                return TASK_ROW_RECEIPT_MISSING, operation_id
-            digest = receipt.get("row_after_sha256")
-            if not isinstance(digest, str) \
-                    or _ROW_SHA256_RE.fullmatch(digest) is None:
-                return None, operation_id
             line_number = record.get("line")
-            if not isinstance(line_number, int) \
-                    or not 1 <= line_number <= len(raw_lines):
-                return None, operation_id
-            if row_sha256(raw_lines[line_number - 1]) != digest:
-                return TASK_ROW_DIGEST_MISMATCH, operation_id
-            return None, operation_id
+            raw_line = (raw_lines[line_number - 1]
+                        if isinstance(line_number, int)
+                        and 1 <= line_number <= len(raw_lines) else None)
+            return _judge_task_row_receipt(cells[-1], raw_line, receipts)
         except Exception:  # noqa: BLE001 — the cause judge never raises
             return None, None
 
     return _cause
+
+
+class TaskStatusInventoryError(RuntimeError):
+    """The activation preflight could not read an existing input."""
+
+
+def _task_status_inventory_rows(content):
+    """Use the declared status column, with the guard's legacy row fallback."""
+    from hot_governance_facts import _TASK_ID_CELL_RE
+    from task_priority import split_row_raw, task_row_layout
+
+    lines = content.split("\n")
+    layout = task_row_layout(content)
+    for index, info in layout.items():
+        line = lines[index]
+        cells = split_row_raw(line)[1]
+        status = info["status"]
+        id_column = info["id_column"]
+        if id_column is None:
+            id_column = 1
+        if status is not None and id_column < len(cells):
+            yield index + 1, cells[id_column].strip().strip("*"), cells[status], line
+
+    for record in _extract_managed_row_records(
+            "plan-tracker.md", content, task_id_pattern=_TASK_ID_CELL_RE):
+        number = record["line"]
+        if number - 1 not in layout:
+            cells = governance_readers.governance_table_cells(record["text"])
+            yield number, record["key"], cells[-1], lines[number - 1]
+
+
+def task_status_activation_census(governance_dir):
+    """Count and sample the two inventories required before task_status BLOCK.
+
+    Read the receipt ledger before the tracker: a concurrent writer can then
+    cause a retryable missing-receipt observation, since it publishes the row
+    before appending its receipt. The preflight itself creates no lockfiles.
+    Row/digest mismatches remain the regular guard's reconciliation concern.
+    """
+    from task_row_update import _ledger_path_for, _read_receipts
+
+    tracker = Path(governance_dir) / "plan-tracker.md"
+    ledger = _ledger_path_for(tracker)
+    try:
+        receipts = _read_receipts(ledger, strict_read=True)
+    except (OSError, UnicodeDecodeError) as exc:
+        raise TaskStatusInventoryError(f"{ledger}: {exc}") from exc
+    try:
+        content = tracker.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        content = ""
+    except (OSError, UnicodeDecodeError) as exc:
+        raise TaskStatusInventoryError(f"{tracker}: {exc}") from exc
+
+    index = _index_task_row_receipts(receipts)
+    missing = []
+    for number, task, status, line in _task_status_inventory_rows(content):
+        cause, operation_id = _judge_task_row_receipt(status, line, index)
+        if cause == TASK_ROW_RECEIPT_MISSING:
+            missing.append(f"L{number} {task!r} ({operation_id})")
+
+    invalid = []
+    for number, receipt in enumerate(receipts, 1):
+        if _task_row_after_digest(receipt) is None:
+            invalid.append(f"receipt #{number} ({receipt.get('operation_id')!r})")
+
+    return {
+        TASK_ROW_RECEIPT_MISSING: (len(missing), missing[:5]),
+        "invalid_write_after_digest": (len(invalid), invalid[:5]),
+    }
 
 
 def _row_family_credential_ok(surface, row_key, row_text, *, review_marker, store_prefix, operation_anchor):

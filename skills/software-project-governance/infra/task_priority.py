@@ -1511,9 +1511,9 @@ def _iter_task_table_rows_text(text: str, *, on_header=None):
         located by matching the header cell text (``ID`` / ``依赖`` /
         ``目标版本`` / ``状态``), not by hardcoded indices. This survives both
         the 7-col priority table and the archived-pointer variant.
-      - Fallback ID detection: if header indexing fails, the ID cell is the
-        first data cell matching ``^[A-Z]+-\\d+$`` (handles the malformed
-        leading-``**P0**`` rows at live lines 174-176).
+      - The declared ID column identifies a well-shaped row. A headerless
+        or width-mismatched row can use the first bare ID cell as a fallback
+        (the malformed leading-``**P0**`` rows are one example).
       - Headerless window table (FIX-251): a ``|`` row that DIRECTLY follows
         a heading and carries both a bare task ID cell and a status cell
         enters a headerless task table. Only identity, priority and status
@@ -1583,8 +1583,9 @@ def _iter_task_table_rows_text(text: str, *, on_header=None):
             after_heading = False
             continue
 
-        # Separator row: stay in table, do not parse.
+        # A separator belongs to the previous table row.
         if _SEPARATOR_RE.match(stripped):
+            after_heading = False
             continue
 
         cells = _split_row(line)
@@ -1631,11 +1632,10 @@ def _iter_task_table_rows_text(text: str, *, on_header=None):
         # ``in_table`` and the window's task IDs stay invisible to dependency
         # analysis (change-triage reported them as unknown-dep, fail-closed).
         # No dependency or version column is declared in a headerless window.
-        if (not in_table and after_heading
-                and _is_headerless_task_row(cells)):
-            in_table = True
-            col_index = {}
-            header_width = 0
+        if not in_table and after_heading:
+            # Only the first row can start a headerless table. An
+            # unrecognized heading row belongs to a different table.
+            in_table = _is_headerless_task_row(cells)
             after_heading = False
 
         if not in_table:
@@ -1805,14 +1805,8 @@ def task_row_status_columns(text: str) -> dict:
 # recognition can prove (task id and priority).
 
 _PRIORITY_VALUE_RE = re.compile(r"^P[0-3]$")
-# REL-108 S25 R1 (CR0-09): the ID column's value must be task-id shaped — a
-# prefix that starts with a letter and may carry digits (R5-001), a dash and
-# a numeric tail. Placeholders (待定, —) and an annotated whole string
-# (FIX-589（步一）) are NOT task ids: they are unread, never stripped or
-# guessed. This shape is a SUPERSET of the single source's ``_ID_CELL_RE``
-# (``^[A-Z]+-\d+$``), which cannot read a digit-bearing prefix — the
-# difference is pinned by a test and recorded for EV10; the single source is
-# deliberately NOT changed here.
+# A declared ID may carry digits in its prefix. The legacy anchor pattern
+# still controls content-based recognition when a column cannot identify it.
 _TASK_ID_SHAPE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]*-[0-9]+$")
 # The one small alias table (R1). It lives here ONLY — a reader asks for the
 # canonical name and never restates a header label.
@@ -1944,24 +1938,26 @@ def _named_header_columns(header_cells: list) -> dict:
     return columns
 
 
+def _declared_task_id(cells, index):
+    """Read a task ID from its identified column."""
+    value = _strip_paired_markdown(cells[index]) if index < len(cells) else ""
+    return value if _TASK_ID_SHAPE_RE.fullmatch(value) else None
+
+
 def _header_row_cells(line_index, cells, header_cells):
     """One header-driven row: the ID column's value is the task id.
 
-    The declared ID column is authoritative — a task id whose prefix carries
-    a digit (``R5-001``) is readable here even though the in-repo bare-ID
-    regex misses it, and another task-id-shaped cell in the row (a dependency
-    cell that is exactly one id, an old-row ``EVD-xxx`` cell) is never taken
-    as the task id. The value must be task-id shaped (CR0-09): a placeholder
-    or an annotated whole string is unread (the caller counts it). The
-    priority cell is served normalized (CR0-04); every other cell is raw.
+    The declared ID column handles prefixes such as ``R5-001`` and keeps
+    task IDs distinct from dependencies and evidence references. The caller
+    counts placeholders and annotated IDs as unread. The priority cell is
+    served normalized (CR0-04); every other cell is raw.
     """
     columns = _named_header_columns(header_cells)
     id_index = columns.get("ID")
     if id_index is None:
         return None
-    task_id = (_strip_paired_markdown(cells[id_index])
-               if id_index < len(cells) else "")
-    if not _TASK_ID_SHAPE_RE.match(task_id):
+    task_id = _declared_task_id(cells, id_index)
+    if task_id is None:
         return None
     named = {}
     for name, index in columns.items():
@@ -2178,9 +2174,8 @@ def _scan_demand_source(cells: list) -> str:
     return DEMAND_SOURCE_LEGACY
 
 
-def _parse_id_first_task_row(cells: list, col_index: dict,
-                             header_width: int = 0,
-                             known_task_ids=frozenset()):
+def _parse_id_first_task_row(cells, col_index, header_width, id_idx, task_id,
+                             known_task_ids):
     """Parse one ID-first (0.54-era) task-table row via header semantics.
 
     FIX-480 upgrade-path shape: the header leads with ``ID`` (the v0.54.1
@@ -2195,28 +2190,9 @@ def _parse_id_first_task_row(cells: list, col_index: dict,
     目标版本 on the stock 0.54 template) yields the empty value — never a
     guess from a neighbouring column.
 
-    The declared ID cell may carry markdown emphasis; a row whose declared
-    ID cell is not a bare ID falls back to the anchor scan (tolerating the
-    same malformed-row family the compact parser handles).
+    Both task table shapes receive the same resolved task identity.
     """
     n = len(cells)
-
-    task_id = ""
-    id_idx = col_index.get("id", -1)
-    if 0 <= id_idx < n:
-        cand = _strip_markdown(cells[id_idx])
-        if _ID_CELL_RE.match(cand):
-            task_id = cand
-    if not task_id:
-        # Anchor fallback (malformed rows: the declared ID cell drifted).
-        for i, c in enumerate(cells):
-            cand = _strip_markdown(c)
-            if _ID_CELL_RE.match(cand):
-                id_idx = i
-                task_id = cand
-                break
-    if not task_id:
-        return None
 
     def _cell_at(name):
         idx = col_index.get(name)
@@ -2254,6 +2230,21 @@ def _parse_id_first_task_row(cells: list, col_index: dict,
     )
 
 
+def _task_row_identity(cells, col_index, header_width):
+    id_index = col_index.get("id")
+    if id_index is not None:
+        task_id = _declared_task_id(cells, id_index)
+        if task_id is not None or len(cells) == header_width:
+            return id_index, task_id
+
+    # The legacy fallback handles headerless windows and shifted columns.
+    for index, cell in enumerate(cells):
+        candidate = _strip_markdown(cell)
+        if _ID_CELL_RE.fullmatch(candidate):
+            return index, candidate
+    return None, None
+
+
 def _parse_task_row(cells: list, col_index: dict, header_width: int = 0,
                     known_task_ids=frozenset()):
     """Parse one priority-table data row into a TaskDep, or None if not a task.
@@ -2266,18 +2257,8 @@ def _parse_task_row(cells: list, col_index: dict, header_width: int = 0,
     Without a header those fields stay empty. Status uses the shared accessor
     that tolerates extra pipes in closure prose and malformed row widths.
     """
-    # Locate the ID cell index (first bare-ID cell). This anchor is invariant
-    # to a duplicated leading priority cell.
-    id_idx = -1
-    task_id = ""
-    for i, c in enumerate(cells):
-        cand = _strip_markdown(c)
-        if _ID_CELL_RE.match(cand):
-            id_idx = i
-            task_id = cand
-            break
-
-    if not task_id:
+    id_idx, task_id = _task_row_identity(cells, col_index, header_width)
+    if task_id is None:
         return None
 
     # FIX-480 shape dispatch: an ID-first header (ID/任务ID declared at
@@ -2285,7 +2266,7 @@ def _parse_task_row(cells: list, col_index: dict, header_width: int = 0,
     # semantics — the compact relative offsets below do not apply to it.
     if col_index.get("id") == 0 and "status" in col_index:
         return _parse_id_first_task_row(cells, col_index, header_width,
-                                        known_task_ids)
+                                        id_idx, task_id, known_task_ids)
 
     n = len(cells)
 

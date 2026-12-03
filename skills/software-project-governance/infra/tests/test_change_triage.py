@@ -388,6 +388,42 @@ class SideEffectAnalysisTests(unittest.TestCase):
         self.assertTrue(result["requires_r1"])
         self.assertTrue(any("R1" in c for c in result["review_conditions"]))
 
+    def test_paired_heading_references_do_not_claim_real_environment_work(self):
+        for text in (
+                "按模板中的「真实环境任务」标题检查文档",
+                "核对“真实环境任务”一节",
+                "核对「真实环境任务」一节的标题",
+                '核对 "真实环境任务" 小节',
+                "核对 `## 真实环境任务`",
+                "「用户真实环境操作防护」"):
+            with self.subTest(text=text):
+                result = ct.analyze_side_effects(files=["docs/notes.md"], acceptance=text)
+                self.assertFalse(result["detected"])
+                self.assertFalse(result["requires_r1"])
+                self.assertEqual(result["issues"], [])
+
+    def test_heading_filter_preserves_operation_and_path_signals(self):
+        for text in (
+                "执行「真实环境任务」",
+                "执行「真实环境任务」一节中的步骤",
+                "按约定执行模板中的「真实环境任务」一节",
+                "卸载 `## 真实环境任务`",
+                "运行安装器，核对「真实环境任务」一节",
+                "按「真实环境任务」一节执行卸载",
+                "参见「真实环境任务」一节，随后执行卸载",
+                "按 `## 真实环境任务` 执行卸载",
+                "通过「真实环境任务」小节交叉核对，并在真实环境运行",
+                "复验「在真实环境运行安装器」",
+                "目标为 `$DSH_HOME/profile`",
+                "输入含未配对标题「真实环境任务"):
+            with self.subTest(text=text):
+                result = ct.analyze_side_effects(
+                    files=["docs/notes.md"], acceptance=text,
+                    declared="说明操作面及影响范围")
+                self.assertTrue(result["detected"])
+                self.assertTrue(result["requires_r1"])
+                self.assertEqual(result["issues"], [])
+
     def test_isolated_smoke_wording_is_outside_repo_but_not_real_env(self):
         """R5 standard wording（隔离环境安装冒烟+临时目录重定向）is compliant:
         installer execution IS an outside-repo side effect (declaration
@@ -516,11 +552,7 @@ class SideEffectAnalysisTests(unittest.TestCase):
         self.assertTrue(result["requires_r1"])
 
     def test_negation_context_still_triggers_real_env(self):
-        """P2-2 behavioral lock — the wording detector is context-blind by
-        design: a negation/quote context (「禁止修改 %USERPROFILE%」) still
-        triggers as a real-env touch (advisory over-trigger, never a silent
-        miss). The limitation is documented in the `analyze_side_effects`
-        docstring; behavior is intentionally unchanged (FIX-273 P2-2)."""
+        """FIX-273 P2-2: negation does not cancel a real-env path signal."""
         result = ct.analyze_side_effects(
             files=["skills/software-project-governance/infra/x.py"],
             acceptance="禁止修改 %USERPROFILE% 下的任意文件")
@@ -1159,6 +1191,48 @@ class ChangeTriageCliTests(unittest.TestCase):
             (self.gov / "change-triage" / "FIX-104.json")
             .read_text(encoding="utf-8"))
         self.assertTrue(record["analysis"]["side_effect"]["requires_r1"])
+
+    def test_cli_template_heading_citation_does_not_require_real_env_review(self):
+        done = self._run_cli(
+            "--task", "FIX-104", "--title", "工单模板", "--priority", "P2",
+            "--version", self.planned, "--depends-on", "FIX-100",
+            "--files", "skills/software-project-governance/references/agent-dispatch-template.md",
+            "--acceptance", (
+                "占位符表声明这三个字段，并在「Coordinator 填写」之后、"
+                "「真实环境任务」之前有 `## 工单修订` 一节（五条，顺序与设计稿相同）；"
+                "`behavior-protocol.md` M2.2b 有一段指向调度模板「工单修订」一节"
+            ),
+        )
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        side_effect = json.loads(done.stdout)["analysis"]["side_effect"]
+        self.assertFalse(side_effect["detected"])
+        self.assertFalse(side_effect["requires_r1"])
+        self.assertEqual(side_effect["issues"], [])
+
+    def test_cli_operation_with_heading_citation_still_requires_real_env_review(self):
+        declared = "涉及实际安装配置，影响范围为现有插件用户目录"
+        after_heading = "按「真实环境任务」一节运行安装器，迁移已有配置"
+        before_heading = "运行安装器，按约定执行模板中的「真实环境任务」一节"
+        for task, acceptance, declaration in (
+                ("FIX-104", after_heading, ""),
+                ("FIX-105", after_heading, declared),
+                ("FIX-106", before_heading, declared)):
+            with self.subTest(acceptance=acceptance, declared=bool(declaration)):
+                args = ("--side-effects", declaration) if declaration else ()
+                done = self._run_cli(
+                    "--task", task, "--title", "按步骤处理配置", "--priority", "P2",
+                    "--version", self.planned, "--depends-on", "FIX-100",
+                    "--files", "skills/software-project-governance/infra/x.py",
+                    "--acceptance", acceptance,
+                    *args,
+                )
+                self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+                side_effect = json.loads(done.stdout)["analysis"]["side_effect"]
+                self.assertTrue(side_effect["touches_real_env"])
+                self.assertTrue(side_effect["requires_r1"])
+                self.assertTrue(side_effect["review_conditions"])
+                self.assertEqual(side_effect["declared"], declaration)
+                self.assertIs(bool(side_effect["issues"]), not declaration)
 
     def test_cli_side_effects_declaration_end_to_end(self):
         """P3-3 (FIX-273): `--side-effects` is passed end to end through the

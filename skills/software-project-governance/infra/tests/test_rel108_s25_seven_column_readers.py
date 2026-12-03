@@ -57,7 +57,7 @@ LIVE_HEADER = "| 优先级 | ID | 事项 | 需求来源 | 目标版本 | 验收�
 
 def seven_rows():
     """Six task rows: P0 completed, plain active, bare 已完成, an EVD cell,
-    an ``R5-001`` ID (prefix carrying a digit — the in-repo regex misses it),
+    an ``R5-001`` ID (prefix carrying a digit),
     and a row whose dependency cell is exactly one task id."""
     return [
         "| P0 | FIX-9001 | 七列样本一 | — | 9.8.7 | 样本一验收 | ✅ 完成〔{0}〕 |"
@@ -313,21 +313,13 @@ class CellEntryReaderTests(unittest.TestCase):
         scan = tp.read_task_rows(NO_PROSE_TABLES)
         self.assertEqual([row.task_id for row in scan.rows], ["FIX-9001"])
 
-    def test_matrix_with_status_cell_flush_against_heading_is_a_phantom_row(self):
-        """(H) Pinned boundary: this matrix row IS read as a task row today.
-
-        A requirement-matrix row carrying an id-shaped cell (REQ-901) AND a
-        status-marker cell, directly under its heading, satisfies FIX-251's
-        headerless task-row shape, so the four readers see one phantom task.
-        The single parse source is out of this slice (EV10); changing the
-        behaviour must consciously change this assertion.
-        """
-        scan = tp.read_task_rows(MATRIX_WITH_STATUS_ROW)
-        self.assertEqual([row.task_id for row in scan.rows], ["REQ-901"])
-        self.assertTrue(scan.rows[0].headerless)
-        self.assertEqual(scan.rows[0].cell("优先级"), "P0")
-        # The headerless status convention takes the last non-empty cell.
-        self.assertEqual(scan.rows[0].cell("状态"), "走查")
+    def test_headed_matrix_with_status_cell_does_not_become_a_headerless_task_table(self):
+        text = MATRIX_WITH_STATUS_ROW + "\n" + seven_sample(rows=seven_rows()[:1])
+        scan = tp.read_task_rows(text)
+        self.assertEqual([row.task_id for row in scan.rows], ["FIX-9001"])
+        self.assertEqual(scan.unread_rows, 0)
+        self.assertEqual([task.task_id for task in tp.parse_task_dependencies(text)], ["FIX-9001"])
+        self.assertEqual(list(tp.task_row_layout(text)), [scan.rows[0].line_index])
 
 
 class CompletionPredicateTests(unittest.TestCase):
@@ -861,10 +853,8 @@ NO_PROSE_TABLES = "\n".join([
     "### 优先级一览", "", SEVEN_HEADER, SEVEN_SEP, seven_rows()[0], "",
 ])
 
-# Gap H (R2 Q13): a requirement matrix whose data row carries BOTH an
-# id-shaped cell and a status-marker cell, sitting DIRECTLY under its heading.
-# FIX-251's headerless window recognition reads it as a task row; the single
-# parse source is not changed in this slice (EV10), so the boundary is pinned.
+# Gap H (R2 Q13): a headed matrix with a task-shaped ID and status marker
+# exercises the boundary with FIX-251's headerless task window.
 MATRIX_WITH_STATUS_ROW = "\n".join([
     "# 计划跟踪", "",
     "## 需求跟踪矩阵",
@@ -893,6 +883,24 @@ class Check6CompletionPredicateTests(unittest.TestCase):
         self.assertEqual([d["tier_id"] for d in
                           result["completed_without_audit"]], ["0-A"])
         self.assertEqual(result["task_rows_read"], 2)
+
+    def test_unread_count_and_status_map_share_one_row_scan(self):
+        plan = TIER_PLAN + "\n" + "| P1 | — | 样本 | — | 9.8.7 | 验收 | ⏳ 待执行 |\n"
+        with patch.object(tp, "read_task_rows", wraps=tp.read_task_rows) as read_rows:
+            result = _run_bound("check_tier_audit_completeness", plan)
+        self.assertEqual(result["task_rows_read"], 2)
+        self.assertIn("未读 1 行", result["reason"])
+        read_rows.assert_called_once()
+
+    def test_public_zero_argument_status_override_still_controls_tier_completion(self):
+        def read_status():
+            return {"AUDIT-9401": "已完成", "AUDIT-9402": "已完成"}
+
+        plan = tier_plan("⏳ 待执行", "⏳ 待执行")
+        with patch.object(vw, "parse_task_status_map", read_status):
+            result = _run_bound("check_tier_audit_completeness", plan)
+        self.assertEqual([detail["tier_id"] for detail in result["completed_without_audit"]], ["0-A"])
+        self.assertEqual(result["all_details"][0]["task_statuses"], read_status())
 
     def test_terminated_tier_is_not_reported(self):
         result = _run_bound("check_tier_audit_completeness",
@@ -1175,24 +1183,29 @@ def _archive_strip(cell):
 
 
 class HotTableCompletionRegressionTests(unittest.TestCase):
-    """(9) — the hot-table completion set is the same after the extraction."""
+    """Hot-table completion uses the declared task identity."""
 
     def test_hot_table_completed_set(self):
-        """(9) The hot face keeps its completion set after the extraction.
-
-        The hot face reads through ``parse_task_dependencies`` (not through the
-        new entry point, S25 keeps reader one's parse source); that source's
-        ID anchor (``^[A-Z]+-\\d+$``) cannot read ``R5-001`` — verified here
-        and recorded for the version plan (design S25 §1: 单一解析源今天对
-        R5-001 怎样处理，实现时核对并记入版本计划).
-        """
+        """The hot face reads a declared ID with a digit in its prefix."""
         with tempfile.TemporaryDirectory() as td:
             _write(td, "plan-tracker.md", seven_sample())
             source = governance_archive_data.GovernanceDataSource(
                 Path(td) / ".governance")
             self.assertEqual(
                 source.get_all_completed_task_ids(),
-                frozenset({"FIX-9001", "FIX-9003", "FIX-9004"}))
+                frozenset({"FIX-9001", "FIX-9003", "FIX-9004", "R5-001"}))
+
+    def test_declared_digit_prefix_controls_status_and_never_borrows_the_dependency_id(self):
+        plan = seven_sample(rows=[
+            "| P1 | R5-001 | 已交付 | FIX-9701 | 9.8.7 | 验收 | 已完成 |",
+            "| P1 | R5-002 | 未交付 | FIX-9702 | 9.8.7 | 验收 | ⏳ 待执行 |",
+            "| P1 | R5-003（注记） | 待核对 | FIX-9703 | 9.8.7 | 验收 | 已完成 |",
+        ])
+        self.assertEqual([row.task_id for row in tp.read_task_rows(plan).rows], ["R5-001", "R5-002"])
+        with tempfile.TemporaryDirectory() as td:
+            _write(td, "plan-tracker.md", plan)
+            source = governance_archive_data.GovernanceDataSource(Path(td) / ".governance")
+            self.assertEqual(source.get_all_completed_task_ids(), frozenset({"R5-001"}))
 
     def test_terminated_hot_row_stays_in_flight(self):
         with tempfile.TemporaryDirectory() as td:

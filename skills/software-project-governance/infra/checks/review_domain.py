@@ -33,6 +33,8 @@ from contextlib import contextmanager
 from functools import lru_cache
 from datetime import date, timedelta
 
+from review_record import _BLOCKER_MARK_PATTERN
+
 # Each check owns one parser for its current evidence text. Readers already
 # holding it can finish after scope exit. Copied contexts see the detached slot.
 _review_context = {}
@@ -68,6 +70,12 @@ def _read_task_type_index(evidence_path):
     Returns dict task_id -> str (the concatenation of the row's type cell and
     description cell, lowercased). Best-effort: returns {} on read failure.
     """
+    from governance_readers import read_health_snapshot
+
+    return read_health_snapshot(_read_task_type_index_file, evidence_path).copy()
+
+
+def _read_task_type_index_file(evidence_path):
     if not evidence_path.is_file():
         return {}
     try:
@@ -79,7 +87,19 @@ def _read_task_type_index(evidence_path):
     parse = slot[0] if slot is not None else None
     if parse is None:
         return _parse_task_type_index(content)
-    return parse(content).copy()
+    return parse(content)
+
+
+def _aggregate_reviews(governance_dir):
+    from copy import copy
+
+    from governance_readers import read_health_snapshot
+    from review_identity import AggregateReviews
+
+    # Each caller adds diagnostics for the rows and files under its own check.
+    current = copy(read_health_snapshot(AggregateReviews, governance_dir))
+    current.issues = current.issues.copy()
+    return current
 
 
 def _parse_task_type_index(content):
@@ -506,12 +526,15 @@ def _cold_review_evidence_lines():
     globals (never its definition-time defaults) so test-time patching of
     EVIDENCE_PATH/SAMPLE_PATH propagates — fixture isolation preserved.
     """
-    SAMPLE_PATH = _sources.plan_path()
-    EVIDENCE_PATH = _sources.evidence_path()
-    GovernanceDataSource = _sources.archive_reader
+    from governance_readers import read_health_snapshot
+
+    return list(read_health_snapshot(_read_cold_review_evidence_lines, _sources.archive_reader,
+                                     _sources.plan_path(), _sources.evidence_path()))
+
+
+def _read_cold_review_evidence_lines(archive_reader, plan_path, evidence_path):
     try:
-        ds = GovernanceDataSource(
-            sample_path=SAMPLE_PATH, evidence_path=EVIDENCE_PATH)
+        ds = archive_reader(sample_path=plan_path, evidence_path=evidence_path)
         lines = [r["line"] for r in ds.get_all_family_rows("REVIEW")
                  if r["source"] == "cold"]
         lines.extend(r["line"] for r in ds.get_all_family_rows("EVD")
@@ -540,9 +563,8 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
     evidence_path = Path(evidence_path) if evidence_path is not None else EVIDENCE_PATH
     review_dir = Path(review_dir) if review_dir is not None else evidence_path.parent
 
-    from review_identity import AggregateReviews
     if current is None:
-        current = AggregateReviews(review_dir)
+        current = _aggregate_reviews(review_dir)
     if not evidence_path.is_file():
         return covered, current.issues
 
@@ -889,10 +911,17 @@ def _current_git_ref_is_missing(directory, repository_root):
 
 def _project_review_effective_date(plan_path, plan_text=None, *, deadline=None):
     """Return (date, read error); an incomplete Git query cannot establish absence."""
-    import subprocess
-
+    from governance_readers import read_health_snapshot
     if plan_text is None:
         plan_text = plan_path.read_text(encoding="utf-8")
+    if deadline is not None:
+        return _read_project_review_effective_date(plan_path, plan_text, deadline)
+    return read_health_snapshot(_read_project_review_effective_date, plan_path, plan_text, None)
+
+
+def _read_project_review_effective_date(plan_path, plan_text, deadline):
+    import subprocess
+
     fallback = (S26_RELEASE_UTC_DATE, None)
     if _includes_s26(plan_text) is not True:
         return fallback
@@ -1305,8 +1334,7 @@ def check_review_debt():
             })
 
     # 3. Build review coverage map (same logic as _parse_review_covered_tasks)
-    from review_identity import AggregateReviews
-    current_reviews = AggregateReviews(EVIDENCE_PATH.parent)
+    current_reviews = _aggregate_reviews(EVIDENCE_PATH.parent)
     review_covered, _ = _parse_review_coverage_details(current=current_reviews)
     if current_reviews.issues:
         result["unresolved_reviews"] = current_reviews.issues
@@ -1538,8 +1566,7 @@ def check_review_coverage():
             })
 
     # ── Build review coverage map ──
-    from review_identity import AggregateReviews
-    current_reviews = AggregateReviews(EVIDENCE_PATH.parent)
+    current_reviews = _aggregate_reviews(EVIDENCE_PATH.parent)
     review_covered, _ = _parse_review_coverage_details(current=current_reviews)
     if current_reviews.issues:
         result["unresolved_reviews"] = current_reviews.issues
@@ -2226,7 +2253,7 @@ _LEGACY_PROVABLY_ZERO_TOKEN_RE = re.compile(
 #: (``pre_whitelist=True``): a rule change must not turn chains that are
 #: green today red.
 BLOCKER_WHITELIST_EFFECTIVE_DATE = date(2026, 12, 1)
-_PROVABLY_ZERO_SEPARATOR = r"(?:[\s,;，；/／()（）]|`|\*\*|__)"
+_PROVABLY_ZERO_SEPARATOR = r"(?:[\s,;，；/／()（）]|" + _BLOCKER_MARK_PATTERN + r")"
 _PROVABLY_ZERO_COUNT_ITEM = r"P[0-3][=×xX](?:0|[1-9][0-9]*)"
 _PROVABLY_ZERO_TOKEN_RE = re.compile(
     r"^unresolved_blockers=0"
@@ -3565,8 +3592,7 @@ def _collect_live_review_sequences():
     GOVERNANCE_DIR = _sources.governance_dir()
     SAMPLE_PATH = _sources.plan_path()
     EVIDENCE_PATH = _sources.evidence_path()
-    from review_identity import AggregateReviews
-    current = AggregateReviews(GOVERNANCE_DIR)
+    current = _aggregate_reviews(GOVERNANCE_DIR)
     review_entries = []
     legacy_files = []
     completed = set()
@@ -4043,8 +4069,8 @@ def check_review_machine_provenance(review_rows=None, review_files=None,
         except Exception:
             return None
 
-    from review_identity import AggregateReviews, is_review_backup
-    current = AggregateReviews(GOVERNANCE_DIR) if review_rows is None and review_files is None else None
+    from review_identity import is_review_backup
+    current = _aggregate_reviews(GOVERNANCE_DIR) if review_rows is None and review_files is None else None
     formal_files = {}
     formal_rows = {}
 

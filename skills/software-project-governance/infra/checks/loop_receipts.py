@@ -5,6 +5,7 @@ import json
 import re
 from pathlib import Path
 
+from governance_readers import read_health_snapshot
 from loop_workflow import _payload, _review_receipt, runtime_path
 
 
@@ -54,6 +55,10 @@ def review_id_from_ref(ref):
 
 def checked_review_ledger(root):
     """Read the complete raw chain, including malformed or duplicated review facts."""
+    return read_health_snapshot(_read_checked_review_ledger, Path(root))
+
+
+def _read_checked_review_ledger(root):
     from authority_ledger import LedgerWriter
     try:
         writer = LedgerWriter(Path(root) / ".governance")
@@ -76,6 +81,10 @@ def review_events(ledger, review_id):
 
 
 def _formal_rows(root):
+    return read_health_snapshot(_read_formal_rows, Path(root))
+
+
+def _read_formal_rows(root):
     from archive_indexing import evidence_archive_files, iter_evidence_family_rows
     from delivery_acceptance import _project_path, _regular_stat
 
@@ -246,27 +255,41 @@ class PublishedReceiptScan:
 
     def __init__(self, evidence_refs):
         self.evidence_refs = evidence_refs
+        self._loaded = False
         self.objects = None
         self.formal_rows = None
 
     def objects_for(self, root, ledger):
-        if self.evidence_refs is not None:
+        if not self._loaded:
             from review_record import PublishedReviewObjects
-            selected = {review_id_from_ref(ref) for ref in self.evidence_refs}
+            selected = (None if self.evidence_refs is None else
+                        {review_id_from_ref(ref) for ref in self.evidence_refs})
+            self._loaded = True
             self.evidence_refs = None
             try:
                 self.objects = PublishedReviewObjects(root, (
                     row for row in ledger.state["reviews"] if isinstance(row, dict)
-                    and isinstance(row.get("review_id"), str) and row["review_id"] in selected))
+                    and isinstance(row.get("review_id"), str)
+                    and (selected is None or row["review_id"] in selected)))
             except (OSError, RuntimeError):
                 # Resolving the Git root may fail. The individual reader still judges the receipt.
                 pass
         return self.objects
 
 
+def _new_health_receipt_scan(root):
+    return PublishedReceiptScan(None)
+
+
+def health_receipt_scan(root, fallback):
+    """Combine batch Git object checks in a health pass and retain explicit scans elsewhere."""
+    return read_health_snapshot(_new_health_receipt_scan, Path(root), inactive=fallback)
+
+
 def verify_attempt(root, unit, item, attempt, *, ledger=None, review_objects=None, published_scan=None):
     """Verify the frozen receipt bound to this gate, unit and attempt."""
     ref = item["evidence_ref"]
+    binding = None
     if ref.startswith("review-"):
         review_id = review_id_from_ref(ref)
         if not review_id:
@@ -281,6 +304,7 @@ def verify_attempt(root, unit, item, attempt, *, ledger=None, review_objects=Non
         result = _observation_result(root, unit, item, attempt)
     if result != item["result"]:
         raise ValueError("gate result differs from its evidence")
+    return binding
 
 
 def receipt_issues(root):

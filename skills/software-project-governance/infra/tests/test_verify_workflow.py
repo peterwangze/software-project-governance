@@ -26064,10 +26064,11 @@ class HostContractBindingTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            shutil.copytree(_INFRA_DIR, root, dirs_exist_ok=True,
+            infra = root / "skills" / _INFRA_DIR.parent.name / "infra"
+            shutil.copytree(_INFRA_DIR, infra, dirs_exist_ok=True,
                             ignore=shutil.ignore_patterns("tests", "__pycache__", "*.pyc"))
-            entry = root / "verify_workflow.py"
-            owner = root / "workflow_cli.py"
+            entry = infra / "verify_workflow.py"
+            owner = infra / "workflow_cli.py"
             original = owner.read_text(encoding="utf-8")
             decorator = "@_refusal_boundary\ndef main"
             self.assertIn(decorator, original)

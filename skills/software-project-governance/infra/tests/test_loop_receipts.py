@@ -99,7 +99,10 @@ class NativeReceiptTests(unittest.TestCase):
         def cold_provenance():
             self.assertEqual(matching_provenance_findings(), [])
 
-        with patch.object(review_domain._sources, "governance_dir", return_value=self.gov):
+        with (
+            patch.object(review_domain._sources, "governance_dir", return_value=self.gov),
+            patch.object(review_domain._sources, "evidence_path", return_value=ledger),
+        ):
             for scans in ((coverage, cold_provenance), (cold_provenance, coverage)):
                 with self.subTest(first_scan=scans[0].__name__), health_snapshot():
                     for scan in scans:

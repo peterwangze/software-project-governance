@@ -3249,6 +3249,58 @@ class ReopenLineageTests(_CancellationFixture):
         self.assertEqual(events_a[-1]["event_type"], "closure_reopened")
 
 
+class TakeoverAdmissionTests(_WorkspaceFixture):
+
+    def _takeover(self, task, holder):
+        return _run_cli(
+            self.root, "takeover", "--task", task, "--new-holder", holder,
+            "--authorized-by", "test-coordinator", "--reason", "registered handoff")
+
+    def test_unregistered_takeover_task_leaves_no_generation_or_locks(self):
+        other_root = self.tmpdir / "other-project"
+        _build_workspace(other_root)
+        loop_workflow.start(other_root, unit_id="FIX-902", tier="inner",
+                            goal="Other project work", acceptance="Work can be reviewed")
+        before = _snapshot_tree(self.gov)
+        for task in ("NOPE-9", "FIX-902"):
+            with self.subTest(task=task):
+                code, payload = self._takeover(task, cc.new_closure_id())
+                self.assertEqual(code, 2, payload)
+                self.assertEqual(payload["code"], "schema_violation", payload)
+                self.assertEqual(payload["disposition"], "validation")
+                self.assertIn("no registered work unit owns this ticket", payload["cause"])
+                self.assertEqual(_snapshot_tree(self.gov), before)
+                self.assertFalse((self.gov / "closure-locks").exists())
+
+    def test_unreadable_task_registration_leaves_no_generation_or_locks(self):
+        loop_workflow.runtime_path(self.root).write_bytes(b"\xff")
+        before = _snapshot_tree(self.gov)
+
+        code, payload = self._takeover(TASK, cc.new_closure_id())
+
+        self.assertEqual(code, 2, payload)
+        self.assertEqual(payload["code"], "manual_intervention", payload)
+        self.assertEqual(payload["disposition"], "manual")
+        self.assertIn("flow-unit-runtime.json", payload["cause"])
+        self.assertEqual(_snapshot_tree(self.gov), before)
+        self.assertFalse((self.gov / "closure-locks").exists())
+
+    def test_registered_unfinished_task_can_reserve_new_holder(self):
+        task = "FIX-902"
+        loop_workflow.start(self.root, unit_id=task, tier="inner",
+                            goal="Unfinished work", acceptance="Work can be reviewed")
+        holder = cc.new_closure_id()
+        self.assertEqual(_chain_events(self.root, holder), [])
+
+        code, payload = self._takeover(task, holder)
+
+        self.assertEqual(code, 0, payload)
+        self.assertEqual(payload["generation"], 1)
+        self.assertEqual(payload["holder_closure_id"], holder)
+        self.assertIsNone(payload["prior_holder_closure_id"])
+        self.assertEqual(_chain_events(self.root, holder), [])
+
+
 class ExecutionGenerationFencingTests(_CancellationFixture):
     """异常接管 = 执行代际/fencing token 写入端校验: after the takeover
     promotes the generation, the OLD executor's writes are refused at the
@@ -4138,6 +4190,33 @@ class RunLockOwnershipTests(_WorkspaceFixture):
             with self.assertRaises(cc.LockContention):
                 with probe:
                     pass
+
+
+class ClosureSpecInputTests(_WorkspaceFixture):
+
+    def test_run_unreadable_spec_reports_manual_intervention(self):
+        spec = self.root / "chain-spec.json"
+        for problem in ("missing", "directory", "invalid UTF-8", "invalid JSON"):
+            with self.subTest(problem=problem):
+                if problem == "directory":
+                    spec.mkdir()
+                elif problem == "invalid UTF-8":
+                    spec.rmdir()
+                    spec.write_bytes(b"\xff")
+                elif problem == "invalid JSON":
+                    spec.write_bytes(b"{")
+                before = _snapshot_tree(self.gov)
+                code, payload = _run_cli(
+                    self.root, "run", "--task", TASK, "--spec", str(spec))
+                self.assertEqual(code, 2, payload)
+                self.assertIs(payload["error"], True)
+                self.assertEqual(payload["code"], "manual_intervention")
+                self.assertEqual(payload["disposition"], "manual")
+                self.assertEqual(payload["cause"], payload["detail"])
+                self.assertIn(spec.name, payload["cause"])
+                self.assertEqual(payload["remedy"], "按 `cause` 修正输入后重试")
+                self.assertEqual(payload["details"], {})
+                self.assertEqual(_snapshot_tree(self.gov), before)
 
 
 class UnknownClosureIdRefusalTests(_WorkspaceFixture):

@@ -677,7 +677,70 @@ def _release_handler_is_loadable(path, engine, function):
     return _release_owner_accepts(path, engine, function.name, result.value)
 
 
-def _has_dispatch(path, engine, statements, key, handler, *, composition=None):
+def _binding_is_unreferenced(statements, name):
+    """A syntactic reference makes the trusted binding uncertain here."""
+    for statement in statements:
+        for item in ast.walk(statement):
+            if name in (getattr(item, "id", None), getattr(item, "name", None),
+                        getattr(item, "rest", None)):
+                return False
+            if isinstance(item, ast.alias) and (item.asname or item.name.split(".")[0]) == name:
+                return False
+            if isinstance(item, (ast.Global, ast.Nonlocal)) and name in item.names:
+                return False
+    return True
+
+
+def _preserves_main_dispatch(main, owner):
+    """Only recognize the shipped refusal boundary's direct forwarding path."""
+    if not main.decorator_list:
+        return True
+    if [ast.unparse(item) for item in main.decorator_list] != ["_refusal_boundary"]:
+        return False
+
+    # Decorator lookups happen when main is defined, before later bindings.
+    scope = owner[:owner.index(main)]
+    boundary = _local_definition(scope, "_refusal_boundary")
+    wraps_module = _module_binding(scope, "functools")
+    if (boundary is None or boundary.decorator_list or boundary.returns is not None
+            or getattr(boundary, "type_params", ())
+            or ast.unparse(boundary.args) != "fn"
+            or not isinstance(wraps_module, ast.Import)
+            or not any(alias.name == "functools" and alias.asname in (None, "functools")
+                       for alias in wraps_module.names)):
+        return False
+    if (not _binding_is_unreferenced(scope[scope.index(boundary) + 1:],
+                                     "_refusal_boundary")
+            or not _binding_is_unreferenced(
+                (node for node in scope[scope.index(wraps_module) + 1:] if node is not boundary),
+                "functools")):
+        return False
+
+    body = boundary.body[1:] if ast.get_docstring(boundary) else boundary.body
+    if len(body) != 2 or not isinstance(body[0], ast.FunctionDef):
+        return False
+    wrapper, result = body
+    if (ast.unparse(result) != "return " + wrapper.name
+            or wrapper.returns is not None or getattr(wrapper, "type_params", ())
+            or ast.unparse(wrapper.args) != "argv=None"
+            or [ast.unparse(item) for item in wrapper.decorator_list] != ["functools.wraps(fn)"]
+            or len(wrapper.body) != 1):
+        return False
+
+    forwarding = wrapper.body[0]
+    return (isinstance(forwarding, ast.Try)
+            and not forwarding.finalbody and not forwarding.orelse
+            and len(forwarding.body) == 1
+            and ast.unparse(forwarding.body[0]) == "return fn(argv)"
+            and not _contains_yield(forwarding)
+            and _binding_is_unreferenced(forwarding.handlers, "fn"))
+
+
+def _has_dispatch(path, engine, main, key, handler, *, composition=None):
+    if main is None or not _preserves_main_dispatch(
+            main, composition if composition is not None else engine):
+        return False
+    statements = main.body
     args_parsed = any(
         isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "args" for t in node.targets)
         and isinstance(node.value, ast.Call) and ast.unparse(node.value.func) == "parser.parse_args"
@@ -1152,4 +1215,5 @@ def _registration_facts(path, tree, key, handler, functions, installed):
         else:
             has_handler = _release_handler_is_loadable(path, tree.body, functions.get(handler))
     return {"main": main is not None, "handler": has_handler,
-            "argparse": has_parser, "dispatch": _has_dispatch(path, tree.body, statements, key, handler, composition=composed or None)}
+            "argparse": has_parser, "dispatch": _has_dispatch(path, tree.body, main, key, handler,
+                                                             composition=schema if composed else None)}

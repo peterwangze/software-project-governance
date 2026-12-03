@@ -237,6 +237,27 @@ class ProductEvidenceWindowTests(unittest.TestCase):
             self.assertEqual(self.activation(override)["analyst_activated"], 1)
             self.assertEqual(self.activation(override)["total_p0_cross_layer"], 1)
 
+    def test_activation_counts_grouped_analysis_in_date_and_task_order(self):
+        task_ids = ("FIX-206", "FIX-204", "FIX-203", "FIX-201", "FIX-205", "FIX-202")
+        self.plan.write_text(self.header + "".join(map(self.task, task_ids)), encoding="utf-8")
+        self.evd.write_text(
+            "".join(self.evidence(index, task, "2026-12-03" if task != "FIX-206" else "2026-11-30")
+                    for index, task in enumerate(task_ids[:5], 1))
+            + self.evidence(6, "FIX-202", "2026-12-03").replace("skills/a infra/b", "skills/a")
+            + self.evidence(7, "FIX-203, FIX-201", "2026-11-29", "影响分析")
+            + self.evidence(8, "FIX-204", "2026-12-02", "影响分析").replace("说明", "Architect: 核对")
+            + self.evidence(9, "FIX-206", "2026-11-29", "影响分析"), encoding="utf-8")
+
+        with patch.object(review_domain, "S26_RELEASE_UTC_DATE", self.start):
+            result = self.activation()
+        self.assertEqual(result["total_p0_cross_layer"], 4)
+        self.assertEqual(result["analyst_activated"], 1)
+        self.assertEqual(result["analyst_bypassed"], 2)
+        self.assertEqual(result["bypassed_tasks"], ["FIX-201", "FIX-203"])
+        self.assertEqual(result["out_of_scope_analyst_bypassed"], 1)
+        self.assertEqual(result["reason"],
+                         "2 P0 cross-layer task(s) with impact analysis but no Analyst (6 task rows read)")
+
     def test_only_incomplete_product_hits_remain_available_for_disclosure(self):
         self.plan.write_text(self.header + self.task("FIX-8", status="进行中"), encoding="utf-8")
         self.evd.write_text(self.evidence(1, "FIX-8", "2026-12-01"), encoding="utf-8")

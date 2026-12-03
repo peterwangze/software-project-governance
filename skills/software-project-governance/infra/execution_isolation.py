@@ -272,8 +272,10 @@ def _directory_case_sensitive(parent, inherited):
     try:
         with os.scandir(parent) as entries:
             for entry in entries:
-                variant = entry.name.swapcase()
-                if variant == entry.name:
+                name = entry.name
+                variant = name.swapcase()
+                # Length-changing Unicode mappings such as ß → SS are unreliable probes.
+                if variant == name or len(variant) != len(name):
                     continue
                 try:
                     return not os.path.samefile(entry.path, parent / variant)

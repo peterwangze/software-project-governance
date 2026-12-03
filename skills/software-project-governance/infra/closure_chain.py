@@ -3003,9 +3003,10 @@ def takeover_execution(root: Path, task: str, new_holder: str, *,
     """FEAT-063 异常接管 — promote the task's execution generation and
     bind a new holder closure (the fencing token's write side).
 
-    Gates (zero-write refusals): task id + ``--new-holder`` closure-id
-    form; ``authorized_by``/``reason`` (the FEAT-062 field discipline —
-    explicit HUMAN authorization). The promotion serializes on (a) the
+    Gates (zero-write refusals): a task registered in this project,
+    ``--new-holder`` closure-id form, and ``authorized_by``/``reason``
+    (the FEAT-062 field discipline — explicit HUMAN authorization).
+    The promotion serializes on (a) the
     generations record lock and (b) the PRIOR holder's per-closure run
     lock — an in-flight chain refuses ``lock_contention`` (retryable,
     zero changes), so a takeover never fences a run that is mid-flight.
@@ -3025,10 +3026,10 @@ def takeover_execution(root: Path, task: str, new_holder: str, *,
     refuses ``revision_conflict`` loudly (and can be re-bound with
     another takeover) instead of writing through.
 
-    First takeover on a task (no record): binds generation 1 with no
-    prior holder — nothing is fenced yet, the world only gains the
-    authority record. An unreadable record refuses manual_intervention
-    (unjudgeable authority)."""
+    First takeover on a registered task binds generation 1 with no
+    recorded prior holder. The replacement can reserve a freshly
+    allocated closure id before its first run. Unreadable task or
+    generation state refuses manual_intervention."""
     root = Path(root)
     if not isinstance(task, str) or not task.strip():
         return {"error": True, "code": "schema_violation",
@@ -3040,6 +3041,21 @@ def takeover_execution(root: Path, task: str, new_holder: str, *,
         new_holder, {"authorized_by": authorized_by, "reason": reason})
     if field_refusal is not None:
         return field_refusal
+    from loop_workflow import _payload, runtime_path
+
+    runtime = runtime_path(root)
+    try:
+        units = _payload(runtime)["flow_units"]
+    except (OSError, ValueError) as exc:
+        return {"task": task, "new_holder": new_holder, "error": True,
+                "code": "manual_intervention", "disposition": "manual",
+                "detail": f"cannot read registered work units from {runtime}: {exc}"}
+    if not any(unit["task_id"] == task for unit in units):
+        return {"task": task, "new_holder": new_holder, "error": True,
+                "code": "schema_violation", "disposition": "validation",
+                "detail": f"{task}: no registered work unit owns this ticket "
+                          "in the selected project; use loop status to check "
+                          "its registered work units"}
     data, error = _load_execution_generations(root)
     if error:
         return {"task": task, "new_holder": new_holder, "error": True,
@@ -3487,10 +3503,11 @@ def build_parser() -> argparse.ArgumentParser:
                        "writes are refused afterwards; heartbeat timeout "
                        "is NEVER a stop proof, explicit authorization "
                        "required)")
-    p.add_argument("--task", required=True)
+    p.add_argument("--task", required=True,
+                   help="task id already registered in the selected project")
     p.add_argument("--new-holder", required=True, dest="new_holder",
-                   help="closure id of the new executor (fencing-token "
-                        "holder)")
+                   help="closure id of the new executor; a fresh id may "
+                        "be reserved before its first run")
     p.add_argument("--authorized-by", required=True,
                    help="explicit human authorizer recorded in the "
                         "generation record (明确授权者 — heartbeat "
@@ -3575,8 +3592,17 @@ def cmd_run(args: argparse.Namespace) -> int:
     CLOSURE_SCHEMA_WINDOW.require_supported("closure_chain", 
                                             args.schema_version)
     if args.spec:
-        spec_data = json.loads(
-            Path(args.spec).read_text(encoding="utf-8"))
+        try:
+            spec_data = json.loads(Path(args.spec).read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+            from cli_diagnostics import CLOSURE_VALIDATION_REMEDY
+
+            payload = {"error": True, "code": "manual_intervention",
+                       "detail": f"cannot read --spec {args.spec} as UTF-8 JSON: {exc}",
+                       "remedy": CLOSURE_VALIDATION_REMEDY}
+            _emit_envelope(payload, 2)
+            print(json.dumps(payload, ensure_ascii=False, indent=2))
+            return 2
     else:
         spec_data = _builtin_spec(args.chain)
     spec = parse_chain_spec(spec_data)

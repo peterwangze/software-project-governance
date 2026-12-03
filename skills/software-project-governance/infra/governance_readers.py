@@ -3,7 +3,38 @@
 import json
 import re
 from collections import defaultdict, namedtuple
+from contextlib import contextmanager
+from contextvars import ContextVar
+from copy import deepcopy
 from pathlib import Path
+
+
+_health_snapshot = ContextVar("health_snapshot", default=None)
+_READ_FRESH = object()
+
+
+@contextmanager
+def health_snapshot():
+    """Share read-only facts among observers of this one health pass."""
+    slot = [{}]
+    token = _health_snapshot.set(slot)
+    try:
+        yield
+    finally:
+        slot[0] = None
+        _health_snapshot.reset(token)
+
+
+def read_health_snapshot(reader, *args, inactive=_READ_FRESH):
+    """Capture a fact at first use. Standalone readers always re-read it."""
+    slot = _health_snapshot.get()
+    snapshot = slot[0] if slot is not None else None
+    if snapshot is None:
+        return reader(*args) if inactive is _READ_FRESH else inactive
+    key = (reader, *args)
+    if key not in snapshot:
+        snapshot[key] = reader(*args)
+    return snapshot[key]
 
 
 def _learning_view(root, unit, *, latest_only, owner=None):
@@ -173,6 +204,13 @@ def _loop_wip_sample(root, path):
 def loop_state(root, *, latest_learning_only=False, include_wip=False):
     """Read and validate one committed snapshot for every unit in this project."""
     root = Path(root)
+    slot = _health_snapshot.get()
+    if include_wip or slot is None or slot[0] is None:
+        return _project_loop_state(root, latest_learning_only, include_wip)
+    return deepcopy(read_health_snapshot(_project_loop_state, root, latest_learning_only, False))
+
+
+def _project_loop_state(root, latest_learning_only, include_wip):
     path = root / ".governance" / "flow-unit-runtime.json"
     if include_wip:
         state, flags, config, coherent = _loop_wip_sample(root, path)

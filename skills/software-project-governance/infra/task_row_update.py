@@ -1014,14 +1014,19 @@ def _ledger_path_for(target: Path) -> Path:
     return target.parent / (target.name + ".ops.jsonl")
 
 
-def _read_receipts(ledger: Path) -> List[Dict[str, Any]]:
+def _read_receipts(ledger: Path, *, strict_read: bool = False) -> List[Dict[str, Any]]:
     """Parse receipt rows; torn/malformed lines are skipped (append-only
-    reader precedent, loop_event_log口径). Never raises."""
-    if not ledger.is_file():
+    reader precedent, loop_event_log口径). The activation census opts in
+    to read errors so an unreadable existing ledger does not look empty."""
+    if not strict_read and not ledger.is_file():
         return []
     try:
         text = ledger.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return []
     except (OSError, UnicodeDecodeError):
+        if strict_read:
+            raise
         return []
     receipts: List[Dict[str, Any]] = []
     for line in text.splitlines():

@@ -42,6 +42,7 @@ import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
@@ -731,6 +732,37 @@ class LegacyLockCompatibilityTests(IsolationTestCase):
         self.assertTrue(judged["allowed"], judged)
 
 
+class DirectoryUnicodeProbeTests(IsolationTestCase):
+    def test_expanding_case_mapping_leaves_the_next_entry_to_reveal_the_rule(self):
+        expanded = SimpleNamespace(name="ß.txt", path=str(self.repo / "ß.txt"), is_symlink=lambda: False)
+        ordinary = SimpleNamespace(name="plain.txt", path=str(self.repo / "plain.txt"))
+        for same_entry in (True, False):
+            with self.subTest(case_sensitive=not same_entry):
+                scan = mock.MagicMock()
+                scan.return_value.__enter__.return_value = iter((expanded, ordinary))
+
+                def samefile(original, candidate):
+                    if original == expanded.path:
+                        raise FileNotFoundError(candidate)
+                    return same_entry
+
+                lookup = mock.Mock(side_effect=samefile)
+                filesystem = SimpleNamespace(name="posix", scandir=scan, path=SimpleNamespace(samefile=lookup))
+                with mock.patch.object(ei, "os", filesystem):
+                    self.assertIs(ei._directory_case_sensitive(self.repo, inherited=True), not same_entry)
+                lookup.assert_called_once_with(ordinary.path, self.repo / "PLAIN.TXT")
+
+    def test_only_length_changing_aliases_leave_the_inherited_rule(self):
+        expanded = SimpleNamespace(name="ß.txt", path=str(self.repo / "ß.txt"), is_symlink=lambda: False)
+        scan = mock.MagicMock()
+        scan.return_value.__enter__.return_value = iter((expanded,))
+        lookup = mock.Mock(side_effect=FileNotFoundError)
+        filesystem = SimpleNamespace(name="posix", scandir=scan, path=SimpleNamespace(samefile=lookup))
+        with mock.patch.object(ei, "os", filesystem):
+            self.assertIs(ei._directory_case_sensitive(self.repo, inherited=False), False)
+        lookup.assert_not_called()
+
+
 class DirectoryRuleMemoTests(IsolationTestCase):
     """FIX-607: a directory's revealed lookup rule is reused; nothing else is."""
 
@@ -793,6 +825,7 @@ class DirectoryRuleMemoTests(IsolationTestCase):
     def test_observation_taken_before_a_boundary_is_not_kept(self):
         # 纪元（设计复核 DR607-01）：探测期间落进来一次清空（模拟另一线程的写操作），清空前的观察不写回；清空之后的观察照记。
         real, boundary = ei._directory_case_sensitive, []
+
         def probe_then_mutate(*args, **kwargs):
             rule = real(*args, **kwargs)
             if not boundary:
@@ -826,7 +859,8 @@ class DirectoryRuleMemoTests(IsolationTestCase):
                 first = ei._domain_key(self.gov, "Reports/Note.MD")
                 self.assertEqual((probe.call_count, len(ei._DIRECTORY_RULES)), (2, 1))
                 second = ei._domain_key(self.gov, "docs/Other.MD")
-                self.assertEqual((probe.call_count, len(ei._DIRECTORY_RULES), second), (4, 1, "docs/Other.MD"))
+                self.assertEqual((probe.call_count, len(ei._DIRECTORY_RULES), first, second),
+                                 (4, 1, "Reports/Note.MD", "docs/Other.MD"))
 
     def test_unanchorable_relative_path_falls_back_to_the_probe(self):
         # 回退：相对路径锚不定（abspath 抛 OSError）时不抛、不记忆，直接走原函数并原样传 inherited——与改前同一条路。

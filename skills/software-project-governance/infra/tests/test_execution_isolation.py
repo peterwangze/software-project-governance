@@ -825,6 +825,7 @@ class DirectoryRuleMemoTests(IsolationTestCase):
     def test_observation_taken_before_a_boundary_is_not_kept(self):
         # 纪元（设计复核 DR607-01）：探测期间落进来一次清空（模拟另一线程的写操作），清空前的观察不写回；清空之后的观察照记。
         real, boundary = ei._directory_case_sensitive, []
+
         def probe_then_mutate(*args, **kwargs):
             rule = real(*args, **kwargs)
             if not boundary:
@@ -858,7 +859,8 @@ class DirectoryRuleMemoTests(IsolationTestCase):
                 first = ei._domain_key(self.gov, "Reports/Note.MD")
                 self.assertEqual((probe.call_count, len(ei._DIRECTORY_RULES)), (2, 1))
                 second = ei._domain_key(self.gov, "docs/Other.MD")
-                self.assertEqual((probe.call_count, len(ei._DIRECTORY_RULES), second), (4, 1, "docs/Other.MD"))
+                self.assertEqual((probe.call_count, len(ei._DIRECTORY_RULES), first, second),
+                                 (4, 1, "Reports/Note.MD", "docs/Other.MD"))
 
     def test_unanchorable_relative_path_falls_back_to_the_probe(self):
         # 回退：相对路径锚不定（abspath 抛 OSError）时不抛、不记忆，直接走原函数并原样传 inherited——与改前同一条路。

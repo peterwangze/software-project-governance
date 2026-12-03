@@ -42,6 +42,7 @@ import time
 import unittest
 from datetime import datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
@@ -729,6 +730,37 @@ class LegacyLockCompatibilityTests(IsolationTestCase):
                     legacy_shape=True)
         judged = self.judge("FIX-100", [domain])
         self.assertTrue(judged["allowed"], judged)
+
+
+class DirectoryUnicodeProbeTests(IsolationTestCase):
+    def test_expanding_case_mapping_leaves_the_next_entry_to_reveal_the_rule(self):
+        expanded = SimpleNamespace(name="ß.txt", path=str(self.repo / "ß.txt"), is_symlink=lambda: False)
+        ordinary = SimpleNamespace(name="plain.txt", path=str(self.repo / "plain.txt"))
+        for same_entry in (True, False):
+            with self.subTest(case_sensitive=not same_entry):
+                scan = mock.MagicMock()
+                scan.return_value.__enter__.return_value = iter((expanded, ordinary))
+
+                def samefile(original, candidate):
+                    if original == expanded.path:
+                        raise FileNotFoundError(candidate)
+                    return same_entry
+
+                lookup = mock.Mock(side_effect=samefile)
+                filesystem = SimpleNamespace(name="posix", scandir=scan, path=SimpleNamespace(samefile=lookup))
+                with mock.patch.object(ei, "os", filesystem):
+                    self.assertIs(ei._directory_case_sensitive(self.repo, inherited=True), not same_entry)
+                lookup.assert_called_once_with(ordinary.path, self.repo / "PLAIN.TXT")
+
+    def test_only_length_changing_aliases_leave_the_inherited_rule(self):
+        expanded = SimpleNamespace(name="ß.txt", path=str(self.repo / "ß.txt"), is_symlink=lambda: False)
+        scan = mock.MagicMock()
+        scan.return_value.__enter__.return_value = iter((expanded,))
+        lookup = mock.Mock(side_effect=FileNotFoundError)
+        filesystem = SimpleNamespace(name="posix", scandir=scan, path=SimpleNamespace(samefile=lookup))
+        with mock.patch.object(ei, "os", filesystem):
+            self.assertIs(ei._directory_case_sensitive(self.repo, inherited=False), False)
+        lookup.assert_not_called()
 
 
 class DirectoryRuleMemoTests(IsolationTestCase):

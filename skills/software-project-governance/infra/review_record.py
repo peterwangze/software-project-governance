@@ -236,13 +236,19 @@ def _resolve_report_face(report_path, root=None):
 _REPORT_DECLARATION_LABEL = r"(?:结论|审查结论|裁决|审查裁决)"
 _REPORT_DECLARATION_COLON = r"[ \t]*[：:]"
 _REPORT_DECLARATION_VALUE = r"(APPROVED_WITH_NOTES|APPROVED|NEEDS_CHANGE|BLOCKED)"
+_REPORT_DECLARATION_CONTENT = (
+    rf"[ \t]*(?P<bold_value>\*\*)?{_REPORT_DECLARATION_VALUE}(?(bold_value)\*\*)"
+)
 _REPORT_DECLARATION_RE = re.compile(
     rf"(?:{_REPORT_DECLARATION_LABEL}{_REPORT_DECLARATION_COLON}"
     rf"|\*\*{_REPORT_DECLARATION_LABEL}[ \t]*\*\*{_REPORT_DECLARATION_COLON}"
     rf"|\*\*{_REPORT_DECLARATION_LABEL}{_REPORT_DECLARATION_COLON}[ \t]*\*\*)"
-    rf"[ \t]*(?P<bold_value>\*\*)?{_REPORT_DECLARATION_VALUE}(?(bold_value)\*\*)")
+    rf"{_REPORT_DECLARATION_CONTENT}")
 _REPORT_BOLD_DECLARATION_RE = re.compile(
     rf"\*\*{_REPORT_DECLARATION_LABEL}{_REPORT_DECLARATION_COLON}[ \t]*{_REPORT_DECLARATION_VALUE}\*\*")
+_REPORT_ENGLISH_CONCLUSION_RE = re.compile(rf"Conclusion{_REPORT_DECLARATION_COLON}(.*)")
+_REPORT_DECLARATION_CONTENT_RE = re.compile(_REPORT_DECLARATION_CONTENT)
+_INVALID_ENGLISH_CONCLUSION = "invalid Conclusion declaration"
 _REPORT_LIST_CONTENT_RE = re.compile(r" {0,3}(?:[-+*]|[0-9]{1,9}[.)])(?P<gap> +|$)")
 _REPORT_FENCE_RE = re.compile(r" {0,3}([`]{3,}|~{3,})(.*)$")
 _REPORT_THEMATIC_BREAK_RE = re.compile(r" {0,3}(?:(?:\* *){3,}|(?:- *){3,}|(?:_ *){3,})")
@@ -250,7 +256,7 @@ _REPORT_PARAGRAPH_INTERRUPT_RE = re.compile(r" {0,3}(?:#{1,6}(?: |$)|>|<!--)")
 _REPORT_SETEXT_RE = re.compile(r" {0,3}(?:=+|-+) *")
 _REPORT_QUOTE_PREFIX_RE = re.compile(r"(?: {0,3}> ?)+")
 _SCOPED_VERDICT_REMEDY = (
-    "State the current verdict on its own line using 结论、审查结论、裁决 or 审查裁决, "
+    "State the current verdict on its own line using Conclusion, 结论、审查结论、裁决 or 审查裁决, "
     "for example 审查结论：APPROVED. Correct conflicting declarations in this round's report "
     "and reference earlier reports by path.")
 
@@ -348,14 +354,22 @@ def _report_declaration_lines(text):
         yield physical.strip(" \t")
 
 
-def _registration_verdict_tokens(text):
-    tokens = set()
+def _report_declarations(text):
+    established, english = set(), set()
     for line in _report_declaration_lines(text):
         if match := _VERDICT_BOLD_RE.fullmatch(line) or _REPORT_BOLD_DECLARATION_RE.fullmatch(line):
-            tokens.add(match[1])
+            established.add(match[1])
         elif match := _REPORT_DECLARATION_RE.fullmatch(line):
-            tokens.add(match[2])
-    return tokens
+            established.add(match[2])
+        elif match := _REPORT_ENGLISH_CONCLUSION_RE.fullmatch(line):
+            value = _REPORT_DECLARATION_CONTENT_RE.fullmatch(match[1])
+            english.add(value[2] if value else _INVALID_ENGLISH_CONCLUSION)
+    return established, english
+
+
+def _registration_verdict_tokens(text):
+    established, english = _report_declarations(text)
+    return established | english
 
 
 def _legacy_report_verdict_tokens(text):
@@ -368,9 +382,14 @@ def _report_verdict_tokens(text):
     """Compatibility view for textual conflicts in an already authenticated receipt."""
     legacy = _legacy_report_verdict_tokens(text)
     if legacy:
-        declared = _registration_verdict_tokens(text)
-        if len(declared) == 1:
-            legacy.update(declared)
+        established, english = _report_declarations(text)
+        if len(established) == 1:
+            legacy.update(established)
+        elif not established and len(english) == 1 and _INVALID_ENGLISH_CONCLUSION not in english:
+            # A fresh English conclusion can coexist with bold examples seen
+            # by the old scanner. The new label cannot displace a verdict
+            # that was already visible under the established grammar.
+            legacy.update(english)
     return legacy
 
 

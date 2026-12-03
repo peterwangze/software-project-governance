@@ -208,7 +208,8 @@
 
 新会话接手后续演进时，按以下顺序快速恢复上下文，避免信息损失：
 
-1. 运行 0.102.1 `governance-bootstrap --format json` 与 `question-batch list --json`，核对 `Q-0001` 是否已取得用户答复。
-2. 查阅本文档与 `.governance/plan-tracker.md` 路线图段，确认当前推进版本号（缺陷修复线优先于演进线）。
-3. 任何新版本开工前，按 M7.5 对本版范围内各切片/缺陷逐条执行 `change-triage` 建行，再由 Architect 补齐详细设计并经 Design Reviewer 独立复核后进入开发。
-4. 严禁修改历史只读消费样本目录（`D:\AI\agent\zcode\agent\EarthOnlineGameMaster`）；未经用户明确答复，不得擅自合并/关闭 PR #38/#39 或删除本地旧工作目录与分支。
+1. **本仓跨会话分支协作原则（P9 / `DEC-529`，仅适用于本仓库自身维护）**：每个独立分支的演进须自行保证交付质量（独立审查、门禁与回归通过），完成后优先合入远程主干；其他会话启动开发时优先同步远程主干的最新修改，再从主干拉出自己的独立分支开发，避免跨会话复用他人未合入分支。
+2. 运行 0.102.1 `governance-bootstrap --format json` 与 `question-batch list --json`，核对 `Q-0001` 是否已取得用户答复。
+3. 查阅本文档与 `.governance/plan-tracker.md` 路线图段，确认当前推进版本号（缺陷修复线优先于演进线）。
+4. 任何新版本开工前，按 M7.5 对本版范围内各切片/缺陷逐条执行 `change-triage` 建行，再由 Architect 补齐详细设计并经 Design Reviewer 独立复核后进入开发。
+5. 严禁修改历史只读消费样本目录（`D:\AI\agent\zcode\agent\EarthOnlineGameMaster`）；未经用户明确答复，不得擅自合并/关闭 PR #38/#39 或删除本地旧工作目录与分支。

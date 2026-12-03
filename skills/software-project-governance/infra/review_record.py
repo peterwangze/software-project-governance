@@ -617,7 +617,7 @@ def _git_output(repo_root, *argv, input_bytes=None):
     try:
         proc = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(repo_root), *argv],
-            capture_output=True, timeout=30, input=input_bytes)
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=30, input=input_bytes)
     except (OSError, subprocess.SubprocessError):
         return None
     if proc.returncode != 0:
@@ -629,6 +629,7 @@ def _git_output(repo_root, *argv, input_bytes=None):
 def _file_binding(root, spec):
     """Pin working bytes using Git clean filters and Git's recorded file types."""
     from delivery_acceptance import _plain_stat
+    from governance_readers import read_health_snapshot
     root = Path(root).resolve()
     path = root / spec
     try:
@@ -667,9 +668,10 @@ def _file_binding(root, spec):
     if not blob or not re.fullmatch(_GIT_OID, blob):
         return {"path": spec, "hash": "unavailable"}
     if path.is_file():
-        if mode == "120000" and entry[1] == blob and _git_output(root, "config", "--bool", "core.symlinks") == "false":
+        if mode == "120000" and entry[1] == blob and read_health_snapshot(
+                _git_output, root, "config", "--bool", "core.symlinks") == "false":
             return {"path": spec, "hash": blob, "mode": mode}
-        if _git_output(root, "config", "--bool", "core.filemode") == "true":
+        if read_health_snapshot(_git_output, root, "config", "--bool", "core.filemode") == "true":
             mode = "100755" if path.stat().st_mode & 0o100 else "100644"
         elif mode not in ("100644", "100755"):
             mode = "100644"
@@ -870,6 +872,9 @@ class PublishedReviewObjects:
                 self._types[oid] = expected
 
     def verify(self, review_file, root):
+        return self.verify_record(review_file, root, current_worktree=False)
+
+    def verify_record(self, review_file, root, *, current_worktree, record_text=None):
         # Only directly confirmed, matching OIDs take the fast path. Missing
         # objects, tags, abbreviated names and failed/malformed Git responses
         # retain the individual reader's HEAD and type-discrimination checks.
@@ -877,7 +882,8 @@ class PublishedReviewObjects:
             confirmed = self._types if Path(root).resolve() == self.root else {}
         except (OSError, RuntimeError):
             confirmed = {}
-        return _verify_review_trust(review_file, root, current_worktree=False, confirmed=confirmed)
+        return _verify_review_trust(review_file, root, current_worktree=current_worktree,
+                                    confirmed=confirmed, record_text=record_text)
 
 
 def verify_review_trust(review_file, repo_root=None, *, current_worktree=True):
@@ -901,18 +907,20 @@ def verify_review_trust(review_file, repo_root=None, *, current_worktree=True):
     return _verify_review_trust(review_file, repo_root, current_worktree=current_worktree, confirmed={})
 
 
-def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed):
+def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed, record_text=None):
     face = {
         "review_file": str(review_file),
         "verdict": "UNKNOWN",
         "checks": [],
         "reason": "",
     }
-    try:
-        text = Path(review_file).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        face["reason"] = "record unreadable: {0}".format(exc)
-        return face
+    text = record_text
+    if text is None:
+        try:
+            text = Path(review_file).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            face["reason"] = "record unreadable: {0}".format(exc)
+            return face
     sha_match = _REPORT_SHA_FIELD_RE.search(text)
     if sha_match is None:
         face["verdict"] = "UNPINNED"

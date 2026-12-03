@@ -701,9 +701,10 @@ def _commit_start_locked(path, candidate, unit):
 
 def release_issues(root, unit_id, version):
     from checks.loop_receipts import PublishedReceiptScan
+    from governance_readers import read_health_snapshot
 
     try:
-        state = _payload(runtime_path(root))
+        state = read_health_snapshot(_payload, runtime_path(root))
         units = [unit for unit in state["flow_units"] if unit["gate_state"]["gate_id"] == "G9"
                  and unit.get("release_version") == version and version
                  and (not unit_id or unit["flow_unit_id"] == unit_id)]
@@ -1165,10 +1166,11 @@ def review_binding(root, task, unit_id=None, gate=None, *, allowed_gates=None, p
 def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None, review_objects=None,
                     published_scan=None, expected_delta_base=None):
     """Match the machine record to its committed review transaction and pinned report."""
-    from checks.loop_receipts import checked_review_ledger, formal_review
+    from checks.loop_receipts import checked_review_ledger, formal_review, health_receipt_scan
     from review_record import verify_review_trust
     if not REVIEW_ID.fullmatch(review_id):
         raise ValueError("expected a recorded review id")
+    trust_scan = health_receipt_scan(root, published_scan if published else None)
     writer = ledger if ledger is not None else checked_review_ledger(root)
     name, text, receipt = formal_review(root, unit, gate, review_id, ledger=writer, scan=published_scan)
     review = runtime_path(root).parent / name
@@ -1225,9 +1227,11 @@ def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None
         actual_pins = sorted(re.findall(r"^- " + field + r": (.+)=([^=\s]+)$", text, re.MULTILINE))
         if actual_pins != expected_pins:
             raise ValueError("review snapshot file bindings disagree with ledger")
-    if published and published_scan is not None:
-        review_objects = published_scan.objects_for(root, writer)
-    if published and review_objects is not None:
+    if trust_scan is not None:
+        review_objects = trust_scan.objects_for(root, writer)
+    if review_objects is not None and trust_scan is not None and trust_scan is not published_scan:
+        trust = review_objects.verify_record(review, root, current_worktree=not published, record_text=text)
+    elif published and review_objects is not None:
         trust = review_objects.verify(review, root)
     else:
         trust = verify_review_trust(review, repo_root=root, current_worktree=not published)

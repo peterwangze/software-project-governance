@@ -175,6 +175,33 @@ class _ForceFixture(unittest.TestCase):
 
 
 class RecordOnlyForceTests(_ForceFixture):
+    def test_reusing_the_original_verdict_keeps_one_current_review(self):
+        from review_identity import AggregateReviews
+
+        initial = self.report.read_bytes()
+        transactions = []
+        for verdict, force in (("APPROVED", False), ("NEEDS_CHANGE", True), ("APPROVED", True)):
+            if verdict == "NEEDS_CHANGE":
+                self.report.write_bytes(initial.replace(b"APPROVED", b"NEEDS_CHANGE"))
+            else:
+                self.report.write_bytes(initial)
+            args = ("--record-only", "--force") if force else ("--record-only",)
+            result = self.review_record(verdict, *args)
+            self.assertEqual(result.returncode, 0, result.stderr or result.stdout)
+            payload = json.loads(result.stdout)
+            transactions.append(payload["ledger"]["transaction_id"])
+            aggregate = AggregateReviews(self.gov)
+            self.assertEqual(aggregate.issues, [])
+            current, = aggregate.current
+            self.assertEqual(current.file.verdict, verdict)
+            self.assertEqual(current.candidate.event["transaction_id"], transactions[-1])
+            self.assertEqual([old.candidate.event["transaction_id"] for old in current.history],
+                             transactions[:-1])
+
+        physical_locations = [entry.row.location for entry in (*current.history, current)]
+        self.assertEqual(len(set(physical_locations)), 3)
+        self.assertEqual(len(self.backups()), 2)
+
     def test_force_overwrites_independent_record_with_backup_and_markers(self):
         first = self.review_record("APPROVED", "--record-only")
         self.assertEqual(first.returncode, 0, first.stderr)

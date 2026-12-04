@@ -92,9 +92,9 @@ def status_task_row_hints(root, result, units):
     return result
 
 
-def _active_table(text):
-    """Find one supported active table and return its columns and insertion line."""
-    from task_priority import _split_row
+def active_task_table_spans(text, *, creation=False):
+    """Return contiguous task tables under the active section, in document order."""
+    from task_priority import _iter_task_table_rows_text, _split_row
 
     lines = text.split("\n")
     starts = [i for i, line in enumerate(lines) if line.strip() == _HEADING]
@@ -103,21 +103,43 @@ def _active_table(text):
     start = starts[0] + 1
     end = next((i for i in range(start, len(lines))
                 if lines[i].lstrip().startswith(("# ", "## "))), len(lines))
-    for header in range(start, end - 1):
-        cols = tuple(_split_row(lines[header]))
-        if cols not in (ACTIVE_TASK_COLUMNS, _LEGACY_COLUMNS):
+    recognized = []
+    for _ in _iter_task_table_rows_text("\n".join(lines[start:end]), on_header=recognized.append):
+        pass
+    accepted = {ACTIVE_TASK_COLUMNS, _LEGACY_COLUMNS} if creation else {tuple(columns) for columns in recognized}
+    headers = [
+        index for index in range(start, end)
+        if lines[index].lstrip().startswith("|") and tuple(_split_row(lines[index])) in accepted
+    ]
+    if not headers:
+        shape = "supported seven-column task table" if creation else "supported task table"
+        raise ValueError(f"{_HEADING} has no {shape}")
+    spans = []
+    # Creation always belongs to the first canonical table. Supplementary
+    # tables under separate headings can retain rows from earlier sessions.
+    for header in headers[:1] if creation else headers:
+        columns = _split_row(lines[header])
+        separator = _split_row(lines[header + 1]) if header + 1 < end else []
+        if len(separator) != len(columns) or not all(_SEPARATOR.fullmatch(cell) for cell in separator):
+            if creation:
+                raise ValueError(f"the active task table at line {header + 1} has no valid separator")
             continue
-        separator = _split_row(lines[header + 1])
-        if len(separator) != len(cols) or not all(_SEPARATOR.fullmatch(cell) for cell in separator):
-            raise ValueError(f"the active task table at line {header + 1} has no valid separator")
-        position = header + 2
-        for row in range(position, end):
-            cell_line = lines[row].strip()
-            if not cell_line.startswith("|") or tuple(_split_row(cell_line)) in (ACTIVE_TASK_COLUMNS, _LEGACY_COLUMNS):
-                break
-            position = row + 1
-        return cols, position
-    raise ValueError(f"{_HEADING} has no supported seven-column task table")
+        data_start = header + 2
+        position = data_start
+        while (position < end and lines[position].lstrip().startswith("|")
+               and _split_row(lines[position]) not in recognized):
+            position += 1
+        spans.append((header, data_start, position))
+    if not spans:
+        raise ValueError(f"{_HEADING} has no task table with a valid separator")
+    return lines, spans
+
+
+def _active_table(text):
+    from task_priority import _split_row
+
+    lines, ((header, _data_start, position),) = active_task_table_spans(text, creation=True)
+    return tuple(_split_row(lines[header])), position
 
 
 def _cell_value(option, value):

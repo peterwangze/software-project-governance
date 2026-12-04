@@ -1335,6 +1335,18 @@ def _pending_ledger_intent(ledger):
     return ledger.with_name(ledger.name + ".row-mutation.ledger-pending.json")
 
 
+def _pending_archive_row_path(target):
+    return target.parent / "archive" / "task-row-operations" / "pending.json"
+
+
+def _require_no_pending_archive(target):
+    target = target.resolve()
+    if (target.name == "plan-tracker.md" and target.parent.name == ".governance"
+            and os.path.lexists(_pending_archive_row_path(target))):
+        from task_row_archive import require_no_pending
+        require_no_pending(target.parent.parent)
+
+
 def _canonical_receipt_ledger(target, ledger):
     """Resolve a shared ledger and exclude resources that cannot be a receipt log."""
     ledger = ledger.resolve()
@@ -1363,6 +1375,10 @@ def _validate_ledger_role(ledger):
 
 
 def _check_pending_row(target, ledger_path, text, operation_id, fingerprint, *, write):
+    try:
+        _require_no_pending_archive(target)
+    except (OSError, ValueError) as exc:
+        return _validation_result(operation_id, "cross_record_violation", str(exc))
     ledger_path = ledger_path.resolve()
     if not (os.path.lexists(_pending_row_intent(target)) or
             os.path.lexists(_pending_ledger_intent(ledger_path))):

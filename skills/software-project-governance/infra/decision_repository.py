@@ -330,7 +330,10 @@ def _validate_authority_document(doc, path: Path) -> dict:
 
 
 def load_authority(governance_dir, *, expected_epoch=None) -> dict:
-    """Load the persisted authority marker (absent = initial md world).
+    """Load the persisted authority marker.
+
+    A missing marker means initial Markdown only when no durable trace of
+    JSON authority survives.
 
     ``expected_epoch`` implements epoch fencing: a caller working from a
     stale snapshot is refused ``epoch_conflict`` with the observed epoch,
@@ -339,6 +342,7 @@ def load_authority(governance_dir, *, expected_epoch=None) -> dict:
     path = _authority_path(governance_dir)
     raw = _read_input_bytes(path, allow_missing=True)
     if raw is None:
+        _verify_initial_authority_absence(governance_dir, path)
         authority = initial_authority()
     else:
         try:
@@ -368,6 +372,29 @@ def load_authority(governance_dir, *, expected_epoch=None) -> dict:
                 "observed_epoch": authority["epoch"],
             })
     return authority
+
+
+def _verify_initial_authority_absence(governance_dir, authority_path):
+    artifacts = (
+        authority_path,
+        authority_json_path(governance_dir),
+        migration_root(governance_dir) / PROJECTION_CHECKPOINT_FILE,
+    )
+    for artifact in artifacts:
+        try:
+            artifact.lstat()
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            _fail({
+                "code": "manual_intervention",
+                "detail": f"cannot verify initial Markdown authority: cannot inspect {artifact}: {exc}",
+            })
+        _fail({
+            "code": "manual_intervention",
+            "detail": f"decision authority marker {authority_path} could not be read, "
+                      f"but {artifact} exists; cannot safely default to Markdown authority",
+        })
 
 
 def write_authority_transition(governance_dir, *, from_state, to_state,
@@ -957,16 +984,23 @@ def _checkpoint_path(governance_dir) -> Path:
     return migration_root(governance_dir) / PROJECTION_CHECKPOINT_FILE
 
 
-def load_projection_checkpoint(governance_dir) -> dict:
+def load_projection_checkpoint(governance_dir, *, expected_digest=None) -> dict:
     """Load the persisted projection checkpoint (absent = no projection
     debt recorded).  The checkpoint is the SEPARATE durable expression of
     projection state — the authority commit result never lives here
-    (C1-ARCH-06: 权威提交结果与投影结果分开持久表达)."""
+    (C1-ARCH-06: 权威提交结果与投影结果分开持久表达). The optional
+    digest pins the exact checkpoint bytes used for a release decision."""
     path = _checkpoint_path(governance_dir)
     if not path.is_file():
         return {"present": False, "status": "no_checkpoint"}
     try:
-        doc = json.loads(path.read_bytes().decode("utf-8"))
+        raw = path.read_bytes()
+        if expected_digest is not None and _sha256_hex(raw) != expected_digest:
+            _fail({
+                "code": "revision_conflict",
+                "detail": f"{path}: projection checkpoint changed under its pinned digest",
+            })
+        doc = json.loads(raw.decode("utf-8"))
     except (ValueError, UnicodeDecodeError) as exc:
         _fail({
             "code": "manual_intervention",

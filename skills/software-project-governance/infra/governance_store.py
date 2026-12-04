@@ -3390,4 +3390,7 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    # decision_repository imports this module's StoreError. Keep that
+    # exception identical to the class caught by the standalone writer.
+    sys.modules.setdefault("governance_store", sys.modules[__name__])
     sys.exit(main())

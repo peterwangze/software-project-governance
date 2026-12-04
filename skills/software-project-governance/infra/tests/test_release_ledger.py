@@ -16,7 +16,10 @@ if str(INFRA) not in sys.path:
 
 from checks.commit import check_release_lineage
 from release.context import RepositoryContext
-from release.ledger import derive_effective_state, event_integrity, validate_release_ledger
+from release.ledger import (
+    default_decision_resolver, derive_effective_state, event_integrity,
+    validate_release_ledger,
+)
 from release.projection import build_projection_plan, check_projections, write_projections
 from release.schema_validation import validate_schema
 from release.quality import probe_quality_tools
@@ -1126,6 +1129,334 @@ class ReleaseModuleBoundaryTests(unittest.TestCase):
                                 f"{path.name}:{node.lineno}: re-export alias {alias.asname or alias.name}"
                             )
         self.assertEqual(violations,[])
+
+
+class ReleaseDecisionProjectionTests(unittest.TestCase):
+    def setUp(self):
+        import decision_repository as repository
+
+        workdir = tempfile.TemporaryDirectory()
+        self.addCleanup(workdir.cleanup)
+        self.root = Path(workdir.name)
+        self.gov = self.root / ".governance"
+        self.gov.mkdir()
+        self.repository = repository
+        self.md = self.gov / repository.MD_FILE_NAME
+        self.store = self.gov / repository.JSON_STORE_FILE
+        self.resolve = default_decision_resolver(RepositoryContext(self.root))
+        self.commit = "a" * 40
+        self.authorization = {
+            "decision_id": "DEC-123", "action": "approved", "version": "0.80.0",
+            "commit": self.commit, "tag": "v0.80.0", "status": "approved",
+        }
+        self.line = "HISTORICAL_TAG_AUTHORIZATION_JSON: " + json.dumps(self.authorization) + "\n"
+        self.md.write_text("# Decisions\n", encoding="utf-8")
+
+    def _activate(self, *, authorized=False):
+        repository = self.repository
+        if authorized:
+            self.md.write_text(self.line, encoding="utf-8")
+        store = repository.build_store_from_document(
+            repository.classify_md_document(self.md.read_text(encoding="utf-8")),
+        )
+        repository.write_authority_transition(
+            self.gov, from_state=repository.STATE_MD_ACTIVE,
+            to_state=repository.STATE_CUTOVER_FROZEN, expected_epoch=0,
+        )
+        self.store.write_text(json.dumps(store), encoding="utf-8")
+        repository.write_authority_transition(
+            self.gov, from_state=repository.STATE_CUTOVER_FROZEN,
+            to_state=repository.STATE_JSON_ACTIVE, expected_epoch=1,
+        )
+        repository.project_store_to_markdown(self.gov, reason="release test fixture")
+
+    def _authorized(self):
+        return self.resolve("DEC-123", "0.80.0", self.commit)
+
+    def test_markdown_authority_accepts_existing_cold_mapping(self):
+        self._cold_authorization()
+        self.assertTrue(self._authorized())
+        self.md.write_text(self.line, encoding="utf-8")
+        self.assertFalse(self._authorized())  # hot/cold collision remains ambiguous
+
+    def _cold_authorization(self):
+        archive = self.gov / "archive/decisions"
+        archive.mkdir(parents=True)
+        cold = archive / "earlier.md"
+        cold.write_text(self.line, encoding="utf-8")
+        return cold
+
+    def test_resolver_rejects_authority_epoch_change_during_cold_read(self):
+        cold = self._cold_authorization()
+        original = Path.read_text
+
+        def freeze_after_cold_read(path, *args, **kwargs):
+            text = original(path, *args, **kwargs)
+            if path == cold:
+                self.repository.write_authority_transition(
+                    self.gov, from_state=self.repository.STATE_MD_ACTIVE,
+                    to_state=self.repository.STATE_CUTOVER_FROZEN, expected_epoch=0,
+                )
+            return text
+
+        self.assertTrue(self._authorized())
+        with mock.patch.object(Path, "read_text", freeze_after_cold_read):
+            self.assertFalse(self._authorized())
+
+    def test_resolver_rejects_json_store_commit_during_cold_read(self):
+        from governance_store import decision_append
+
+        self._activate()
+        cold = self._cold_authorization()
+        original = Path.read_text
+        appended = False
+
+        def append_after_cold_read(path, *args, **kwargs):
+            nonlocal appended
+            text = original(path, *args, **kwargs)
+            if path == cold and not appended:
+                appended = True
+                result = decision_append(
+                    decider="fixture", content="concurrent decision", basis="fixture",
+                    governance_dir=self.gov, repo_root=self.root, date="2026-12-04",
+                )
+                self.assertEqual(result["code"], "ok", result)
+            return text
+
+        self.assertTrue(self._authorized())
+        with mock.patch.object(Path, "read_text", append_after_cold_read):
+            self.assertFalse(self._authorized())
+        self.assertTrue(self._authorized())
+
+    def test_json_authority_rejects_stale_projection_and_accepts_fresh_mapping(self):
+        self._activate()
+        self.assertFalse(self._authorized())
+        self.md.write_text(self.line, encoding="utf-8")
+        self.assertFalse(self._authorized())
+        self.repository.project_store_to_markdown(self.gov, reason="repair fixture")
+        self.assertFalse(self._authorized())
+
+    def test_json_authority_rejects_missing_and_corrupt_projection_and_checkpoint(self):
+        self._activate(authorized=True)
+        self.assertTrue(self._authorized())
+        checkpoint = self.repository.migration_root(self.gov) / self.repository.PROJECTION_CHECKPOINT_FILE
+        for path in (self.md, checkpoint, self.store):
+            original = path.read_bytes()
+            for changed in (None, b"\xff"):
+                with self.subTest(path=path.name, changed=changed):
+                    if changed is None:
+                        path.unlink()
+                    else:
+                        path.write_bytes(changed)
+                    self.assertFalse(self._authorized())
+                    path.write_bytes(original)
+            self.assertTrue(self._authorized())
+
+    def test_missing_authority_never_uses_projection_with_store_or_checkpoint_evidence(self):
+        from release.ledger import read_release_decision_projection
+
+        self._activate(authorized=True)
+        self.assertTrue(self._authorized())
+        (self.gov / self.repository.AUTHORITY_STATE_FILE).unlink()
+        checkpoint = self.repository.migration_root(self.gov) / self.repository.PROJECTION_CHECKPOINT_FILE
+        stored_checkpoint = checkpoint.read_bytes()
+
+        for evidence in (self.store, checkpoint):
+            with self.subTest(evidence=evidence.name):
+                if evidence == self.store:
+                    checkpoint.unlink()
+                else:
+                    self.store.unlink()
+                    checkpoint.write_bytes(stored_checkpoint)
+                report, view = read_release_decision_projection(self.gov, include_markdown=True)
+                self.assertFalse(report["pass"])
+                self.assertIsNone(view)
+                self.assertIn(evidence.name, report["issues"][0])
+                self.assertFalse(self._authorized())
+
+    def test_standalone_decision_writer_returns_structured_authority_refusal(self):
+        self._activate()
+        (self.gov / self.repository.AUTHORITY_STATE_FILE).unlink()
+        source = self.md.read_bytes(), self.store.read_bytes()
+        completed = subprocess.run(
+            [sys.executable, "-I", "-X", "utf8", str(INFRA / "governance_store.py"),
+             "--project-root", str(self.root), "decision-append", "--decider", "fixture",
+             "--content", "does not belong in the projection", "--basis", "fixture",
+             "--date", "2026-12-04"],
+            capture_output=True, encoding="utf-8", timeout=25,
+        )
+        self.assertEqual(completed.returncode, 2, completed.stderr)
+        payload = json.loads(completed.stdout)
+        self.assertTrue(payload["error"])
+        self.assertEqual(payload["code"], "manual_intervention")
+        self.assertIn("cannot safely default to Markdown authority", payload["detail"])
+        self.assertEqual((self.md.read_bytes(), self.store.read_bytes()), source)
+
+    def test_explicit_markdown_rollback_accepts_existing_legacy_mapping(self):
+        self._activate(authorized=True)
+        self.repository.write_authority_transition(
+            self.gov, from_state=self.repository.STATE_JSON_ACTIVE,
+            to_state=self.repository.STATE_ROLLBACK_FROZEN, expected_epoch=2,
+        )
+        self.repository.write_authority_transition(
+            self.gov, from_state=self.repository.STATE_ROLLBACK_FROZEN,
+            to_state=self.repository.STATE_MD_ACTIVE, expected_epoch=3,
+        )
+        self.assertTrue(self.store.is_file())
+        self.assertTrue(self._authorized())
+
+    def test_dangling_store_or_unverifiable_artifact_refuses_initial_markdown(self):
+        self.md.write_text(self.line, encoding="utf-8")
+        original = Path.lstat
+
+        def denied(path, *args, **kwargs):
+            if path == self.store:
+                raise PermissionError("fixture state directory cannot be inspected")
+            return original(path, *args, **kwargs)
+
+        with mock.patch.object(Path, "lstat", denied):
+            self.assertFalse(self._authorized())
+        try:
+            self.store.symlink_to(self.gov / "missing-store")
+        except OSError as exc:
+            self.skipTest(f"cannot create symlink on this host: {exc}")
+        self.assertFalse(self._authorized())
+
+    def test_release_resolver_rejects_transition_window(self):
+        self.md.write_text(self.line, encoding="utf-8")
+        self.assertTrue(self._authorized())
+        self.repository.write_authority_transition(
+            self.gov, from_state=self.repository.STATE_MD_ACTIVE,
+            to_state=self.repository.STATE_CUTOVER_FROZEN, expected_epoch=0,
+        )
+        self.assertFalse(self._authorized())
+        self.repository.write_authority_transition(
+            self.gov, from_state=self.repository.STATE_CUTOVER_FROZEN,
+            to_state=self.repository.STATE_JSON_ACTIVE, expected_epoch=1,
+        )
+        self.repository.write_authority_transition(
+            self.gov, from_state=self.repository.STATE_JSON_ACTIVE,
+            to_state=self.repository.STATE_ROLLBACK_FROZEN, expected_epoch=2,
+        )
+        self.assertFalse(self._authorized())
+
+    def test_verified_projection_is_not_replaced_between_validation_and_consumption(self):
+        self._activate()
+        original = self.repository.load_json_store
+
+        def replace_projection(path, *, expected_digest):
+            result = original(path, expected_digest=expected_digest)
+            self.md.write_text(self.line, encoding="utf-8")
+            return result
+
+        with mock.patch.object(self.repository, "load_json_store", side_effect=replace_projection):
+            self.assertFalse(self._authorized())
+
+    def test_store_digest_binds_the_bytes_used_by_the_codec(self):
+        self._activate(authorized=True)
+        original = self.repository.load_json_store
+
+        def replace_store(path, *, expected_digest):
+            data = path.read_bytes()
+            path.write_bytes(data + b"\n")
+            return original(path, expected_digest=expected_digest)
+
+        with mock.patch.object(self.repository, "load_json_store", side_effect=replace_store):
+            self.assertFalse(self._authorized())
+
+    def test_public_release_gate_fences_all_checks_and_preserves_initial_failure(self):
+        import shutil
+        import textwrap
+
+        self._activate(authorized=True)
+        (self.gov / "plan-tracker.md").write_text("# Tracker\n", encoding="utf-8")
+        script = textwrap.dedent("""
+            from pathlib import Path
+            import sys
+            from unittest.mock import patch
+
+            sys.path.insert(0, sys.argv[1])
+            root, scenario = Path(sys.argv[2]), sys.argv[3]
+            govern = root / ".governance"
+            import decision_repository as repository
+            import loop_workflow
+            import release_readiness
+            import verify_workflow
+
+            md = govern / repository.MD_FILE_NAME
+            if scenario == "repair":
+                md.write_text("# Stale Markdown\\n", encoding="utf-8")
+            if scenario == "authority_lost":
+                (govern / repository.AUTHORITY_STATE_FILE).unlink()
+
+            original = release_readiness.changelog
+            def late_change(*args, **kwargs):
+                result = original(*args, **kwargs)
+                if scenario == "freeze":
+                    repository.write_authority_transition(
+                        govern, from_state=repository.STATE_JSON_ACTIVE,
+                        to_state=repository.STATE_ROLLBACK_FROZEN, expected_epoch=2,
+                    )
+                elif scenario == "drift":
+                    md.write_text("# Drifted Markdown\\n", encoding="utf-8")
+                elif scenario in ("checkpoint", "repair"):
+                    repository.project_store_to_markdown(govern, reason="late fixture write")
+                return result
+
+            with patch.object(loop_workflow, "release_issues", return_value=[]), \\
+                 patch.object(release_readiness, "changelog", side_effect=late_change):
+                sys.exit(verify_workflow.main([
+                    "--project-root", str(root), "check-release", "--skip-execution-gates", "--json",
+                ]) or 0)
+        """)
+        cases = {
+            "unchanged": (0, "fresh"),
+            "freeze": (1, "frozen"),
+            "drift": (1, "stale"),
+            "checkpoint": (1, "changed"),
+            "repair": (1, "stale"),
+            "authority_lost": (1, "corrupt"),
+        }
+        for scenario, (code, status) in cases.items():
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
+                shutil.copytree(self.gov, Path(directory) / ".governance")
+                completed = subprocess.run(
+                    [sys.executable, "-I", "-X", "utf8", "-c", script,
+                     str(INFRA), directory, scenario],
+                    capture_output=True, encoding="utf-8", timeout=45,
+                )
+                payload = json.loads(completed.stdout)
+                self.assertEqual(completed.returncode, code, payload)
+                self.assertEqual(payload["pass"], code == 0, payload)
+                projection = payload["details"]["decision_projection"]
+                self.assertEqual(projection["status"], status)
+                if scenario == "checkpoint":
+                    self.assertEqual(projection["initial"]["md_digest"], projection["recheck"]["md_digest"])
+                    self.assertNotEqual(
+                        projection["initial"]["checkpoint_digest"], projection["recheck"]["checkpoint_digest"],
+                    )
+                if scenario == "repair":
+                    self.assertFalse(projection["initial"]["pass"])
+                    self.assertTrue(projection["recheck"]["pass"])
+
+    def test_public_release_gate_reports_projection_failure_without_tag_authorization(self):
+        def check_release():
+            result = subprocess.run(
+                [sys.executable, "-I", "-X", "utf8", str(INFRA / "verify_workflow.py"),
+                 "--project-root", str(self.root), "check-release", "--skip-execution-gates", "--json"],
+                capture_output=True, encoding="utf-8", timeout=45,
+            )
+            return result, json.loads(result.stdout)
+
+        self._activate(authorized=True)
+        _, fresh = check_release()
+        self.assertEqual(fresh["details"]["decision_projection"]["status"], "fresh")
+        self.md.write_text("# Stale projection\n", encoding="utf-8")
+        result, stale = check_release()
+        self.assertEqual(result.returncode, 1)
+        self.assertFalse(stale["pass"])
+        self.assertEqual(stale["details"]["decision_projection"]["status"], "stale")
+        self.assertTrue(any(issue.startswith("decision projection: ") for issue in stale["issues"]))
 
 
 class QualityProbeTests(unittest.TestCase):

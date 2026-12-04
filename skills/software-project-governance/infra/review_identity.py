@@ -303,7 +303,7 @@ def _pre_native_file_binding(candidate, record_date):
     return stamp < _NATIVE_GATE_INTRODUCED and abs((recorded_day - stamp.date()).days) <= 1
 
 
-def _row_for(ref, candidate, verdict, record_date, rows):
+def _matching_rows(ref, candidate, verdict, record_date, rows, *, allow_identical=False):
     from review_record import _evidence_pins, _evidence_row
 
     if candidate.issue:
@@ -337,7 +337,7 @@ def _row_for(ref, candidate, verdict, record_date, rows):
         return render(historical_gate)
 
     exact = [row for row in rows if row.text == expected(row)]
-    if len(exact) != 1:
+    if len(exact) != 1 and not (allow_identical and len({row.text for row in exact}) == 1):
         # Both the pre-native writer and a current record-only review can
         # leave this same file-binding payload without identifying the writer.
         if (len(rows) == 1 and entry.keys() == _FILE_BINDING_EVENT_FIELDS
@@ -351,7 +351,57 @@ def _row_for(ref, candidate, verdict, record_date, rows):
         report = ", ".join(row.location for row in rows) or "no hot or cold occurrence"
         issue = "multiple physical matches" if exact else "missing or conflicting identity, artifacts or state"
         raise ValueError(f"{ref}: evidence row {issue} ({report}) for {candidate.describe()}")
-    return exact[0]
+    return exact
+
+
+def _resolve_chain_rows(ref, verified, sources):
+    """Account for one physical row per verified transaction, including repeats."""
+    repeated = len(verified) > 1
+    groups = defaultdict(list)
+    for index, (candidate, record) in enumerate(verified):
+        matches = _matching_rows(ref, candidate, record.verdict, record.date, sources,
+                                 allow_identical=repeated)
+        groups[matches[0].text].append((index, matches))
+
+    resolved = [None] * len(verified)
+    used_rows = set()
+    for group in groups.values():
+        matches = group[0][1]
+        if len(group) != len(matches):
+            locations = ", ".join(row.location for row in matches)
+            issue = "multiple" if len(matches) > len(group) else "missing"
+            raise ValueError(f"{ref}: evidence row {issue} physical matches ({locations}) for "
+                             f"{len(group)} verified transactions and {len(matches)} rows")
+        # Identical historical projections carry no transaction identifier.
+        # The full verified force chain accounts for the exact multiplicity;
+        # pairing equivalent bytes in scan order gives each transaction a
+        # different physical row without interpreting file order as authority.
+        for (index, _), row in zip(group, matches):
+            candidate, record = verified[index]
+            resolved[index] = ResolvedReview(candidate, record, row)
+            used_rows.add(row)
+    if repeated:
+        identity = verified[-1][0].identity
+        for row in sources:
+            fields = row.text.split("|")
+            if (row not in used_rows and len(fields) > 7 and fields[2].strip() == identity.task
+                    and fields[7].strip() == (identity.reviewer or "unknown")):
+                raise ValueError(f"{ref}: evidence row {row.location} has no verified force transaction")
+    return resolved
+
+
+def _verify_force_transactions(ref, chain):
+    """A same-identity replacement requires distinct, independent transactions."""
+    if len(chain) < 2:
+        return
+    for key in ("transaction_id", "event_id"):
+        values = [candidate.event.get(key) for candidate in chain]
+        if any(not isinstance(value, str) or not value for value in values) or len(set(values)) != len(chain):
+            raise ValueError(f"{ref}: force chain requires a distinct {key} for each replacement")
+    # Before the writer protected an existing gate record from replacement,
+    # a record-only force could leave a bound first transaction in history.
+    if any(candidate.payload.get("loop_binding") for candidate in chain[1:]):
+        raise ValueError(f"{ref}: a replacement in a force chain cannot bind a gate")
 
 
 class MissingReviewFile(ValueError):
@@ -410,7 +460,8 @@ class ReviewIdentities:
         identity = chain[-1].identity
         path = gov / identity.filename
         verified = []
-        used_rows, used_files = set(), set()
+        used_files = set()
+        _verify_force_transactions(ref, chain)
         for candidate in reversed(chain):
             if path in used_files:
                 raise ValueError(f"{ref}: cyclic force evidence")
@@ -420,11 +471,7 @@ class ReviewIdentities:
                 _verify_machine(candidate, record)
             except (OSError, KeyError, TypeError, UnicodeError, ValueError) as exc:
                 raise ValueError(f"{ref}: cannot verify {candidate.describe()}: {exc}") from exc
-            row = _row_for(ref, candidate, record.verdict, record.date, sources)
-            if row in used_rows:
-                raise ValueError(f"{ref}: evidence row {row.location} cannot prove multiple transactions")
-            used_rows.add(row)
-            verified.append(ResolvedReview(candidate, record, row))
+            verified.append((candidate, record))
             force = record.field("force_overwrite", required=False)
             if len(used_files) == len(chain):
                 if force is not None:
@@ -437,8 +484,8 @@ class ReviewIdentities:
             if not match or not re.fullmatch(re.escape(Path(identity.filename).stem) + r"\.pre-\d{8}T\d{12}\.md", match[1]):
                 raise ValueError(f"{ref}: invalid force backup name for {identity.filename}")
             path = gov / match[1]
-        current, *history = verified
-        return ResolvedReview(current.candidate, current.file, current.row, tuple(reversed(history)))
+        *history, current = _resolve_chain_rows(ref, list(reversed(verified)), sources)
+        return ResolvedReview(current.candidate, current.file, current.row, tuple(history))
 
 
 def is_review_backup(name):
@@ -497,7 +544,7 @@ class AggregateReviews:
         fields = rows[0].text.split("|")
         try:
             day = date.fromisoformat(fields[8].strip()).isoformat()
-            row = _row_for(ref, candidate, candidate.payload["verdict"], day, rows)
+            row, = _matching_rows(ref, candidate, candidate.payload["verdict"], day, rows)
             return row.location
         except (IndexError, KeyError, TypeError, ValueError):
             return None

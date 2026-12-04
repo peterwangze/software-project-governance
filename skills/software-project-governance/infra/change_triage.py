@@ -1853,11 +1853,10 @@ def _intake_demand_source(task_id, priority, demand_source, demand_basis):
 
 
 TASK_ROW_REMEDY = (
-    "任务表里还没有 {0} 的行：受理记录已写入 {1}。请先在计划跟踪的优先级表里"
-    "补上这一行（任务号、事项、依赖、目标版本、状态格），再继续该任务")
+    "任务表里还没有 {0} 的行。受理记录：{1}。建行提示：{2}")
 
 
-def _task_row_hints(live_task_ids, task_id, record_path) -> dict:
+def _task_row_hints(live_task_ids, task_id, record_path, record, plan_text) -> dict:
     """The two task-row output columns — ONE formula for both call paths.
 
     Design S8d / CR0-08: the accepted ticket's row may be missing; the
@@ -1867,7 +1866,13 @@ def _task_row_hints(live_task_ids, task_id, record_path) -> dict:
     missing = task_id not in live_task_ids
     hints = {"task_row_missing": missing}
     if missing:
-        hints["task_row_remedy"] = TASK_ROW_REMEDY.format(task_id, record_path)
+        from task_row_mutations import creation_command
+
+        command = creation_command(
+            task_id, title=record.get("title"), priority=record.get("priority"),
+            acceptance=record.get("acceptance"), version=record.get("target_version"),
+            depends_on=record.get("depends_on") or (), plan_text=plan_text)
+        hints["task_row_remedy"] = TASK_ROW_REMEDY.format(task_id, record_path, command)
     return hints
 
 
@@ -2465,7 +2470,7 @@ def _prepare_triage(*, task_id: str, title: str = "", priority: str,
     # REL-108 S8d — the accepted ticket may have no task-table row yet. A
     # success-output column, never an error: the triage is booked.
     summary.update(_task_row_hints(
-        live_task_ids, task_id, summary["record_path"]))
+        live_task_ids, task_id, summary["record_path"], record, plan_tracker_text))
     return record, records_dir, evidence_path, summary, evidence_row
 
 
@@ -2740,7 +2745,7 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
             if commit is None:
                 return None
             commit(unit, candidate)
-            hints = _task_row_hints(live_ids, args.task, str(record_path))
+            hints = _task_row_hints(live_ids, args.task, str(record_path), stored, plan)
             if entry_hints := classified["dependency_entry_hints"]:
                 hints["analysis"] = {"dependency": {"dependency_entry_hints": entry_hints}}
             return _with_archive_read_errors(

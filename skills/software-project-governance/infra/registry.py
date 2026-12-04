@@ -427,6 +427,7 @@ _COMMANDS: Tuple[Tuple[CommandKey, str], ...] = (
     ("stages", "workflow_gate_bindings.cmd_stages"),
     ("status", "workflow_context_bindings.cmd_status"),
     ("task-priority-analysis", "workflow_guard_bindings.cmd_task_priority_analysis"),
+    ("task-row-create", "task_row_update.cmd_task_row_create"),
     ("task-row-update", "task_row_update.cmd_task_row_update"),
     ("verify", "release_check_bindings.cmd_verify"),
     ("write-guard-bootstrap", "workflow_guard_bindings.cmd_write_guard_bootstrap"),

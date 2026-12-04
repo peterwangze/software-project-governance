@@ -61,6 +61,8 @@ def cmd_web_console(
     """Expose the optional local Web console through the primary CLI/client path."""
     paths = web_console_paths()
     url = web_console_url(args.host, args.port)
+    json_mode = getattr(args, "_cli_format", None) == "json"
+    child_output = {"stdout": sys.stderr, "stderr": subprocess.STDOUT} if json_mode else {}
     if getattr(args, "governance_entry", False):
         args.start = True
 
@@ -180,7 +182,7 @@ def cmd_web_console(
         timeout = install_timeout()
         try:
             install_result = subprocess.run(
-                [npm, "install"], cwd=paths["web_dir"], timeout=timeout
+                [npm, "install"], cwd=paths["web_dir"], timeout=timeout, **child_output,
             )
         except subprocess.TimeoutExpired:
             print("Status: blocked")
@@ -244,9 +246,19 @@ def cmd_web_console(
     ]
 
     if args.foreground:
-        print("\nStatus: starting in foreground")
-        print("Stop with Ctrl+C.")
-        os.execvpe(command[0], command, os.environ)
+        if not json_mode:
+            print("\nStatus: starting in foreground")
+            print("Stop with Ctrl+C.")
+            os.execvpe(command[0], command, os.environ)
+        else:
+            print("\nStatus: starting in foreground. Stop with Ctrl+C.", file=sys.stderr)
+            try:
+                code = subprocess.run(command, **child_output).returncode
+            except KeyboardInterrupt:
+                code = 130
+            code = 128 - code if code < 0 else code
+            print(f"\nStatus: foreground process exited ({code})")
+            return code
 
     log_handle = paths["log"].open("a", encoding="utf-8")
     log_handle.write(f"\n--- web-console start {now().isoformat(timespec='seconds')} ---\n")

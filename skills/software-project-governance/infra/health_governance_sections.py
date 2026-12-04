@@ -1,5 +1,7 @@
 """Full governance report sections for governance records, references, and host health."""
 
+from governance_check_cli import emit_health_issue
+
 
 def section_1_evidence_completeness(emit_evidence_completeness, check_evidence_completeness):
     issue_count = 0
@@ -32,7 +34,7 @@ def section_2b_decision_premises(check_decision_premise):
         _premise_detail = _premise_verdict["detail"]
         if _collapsed:
             issue_count += len(_collapsed)
-            print(f"│  [WARN] {len(_collapsed)} collapsed premise(s):")
+            emit_health_issue("2b", "WARN", f"{len(_collapsed)} collapsed premise(s):")
             for _dec_id in _collapsed:
                 _detail = _premise_detail[_dec_id]
                 print(f"│    - {_dec_id}: premise collapsed — re-review "
@@ -47,7 +49,7 @@ def section_2b_decision_premises(check_decision_premise):
             print("│  [PASS] No declared premises (FIX-463 face idle).")
     except (OSError, ValueError) as _premise_exc:
         issue_count += 1
-        print(f"│  [WARN] premise face unreadable: {_premise_exc}")
+        emit_health_issue("2b", "WARN", f"premise face unreadable: {_premise_exc}")
     print("└──────────────────────────────────────────────────────┘")
     return issue_count
 
@@ -60,11 +62,11 @@ def section_3_gate_consistency(check_gate_consistency):
         for issue in gate_issues:
             if issue["type"] == "loop_receipt":
                 issue_count += 1
-                print(f"│  [FAIL] {issue['detail']}")
+                emit_health_issue("3", "FAIL", f"{issue['detail']}")
             elif issue["type"] == "completed_tasks_missing_evidence":
                 tasks_list = issue["detail"]
                 issue_count += len(tasks_list)
-                print(f"│  [WARN] Completed tasks without evidence:")
+                emit_health_issue("3", "WARN", f"Completed tasks without evidence:")
                 for tid in tasks_list:
                     print(f"│    - {tid}")
             elif issue["type"] == "orphan_evidence":
@@ -104,7 +106,7 @@ def section_5_protocol_compliance(check_protocol_compliance):
         print(f"│  [INFO] {pc_issues['dri_reason']}")
     elif pc_issues["dri_violations"]:
         pc_count += len(pc_issues["dri_violations"])
-        print(f"│  [WARN] {len(pc_issues['dri_violations'])} active task(s) with DRI violations:")
+        emit_health_issue("5", "WARN", f"{len(pc_issues['dri_violations'])} active task(s) with DRI violations:")
         for v in pc_issues["dri_violations"]:
             print(f"│    - {v['task_id']} ({v['status']}): {', '.join(v['violations'])}")
         if pc_issues.get("dri_reason"):
@@ -118,7 +120,7 @@ def section_5_protocol_compliance(check_protocol_compliance):
 
     if pc_issues["evidence_format"]:
         pc_count += len(pc_issues["evidence_format"])
-        print(f"│  [WARN] {len(pc_issues['evidence_format'])} evidence entry(ies) with missing required fields:")
+        emit_health_issue("5", "WARN", f"{len(pc_issues['evidence_format'])} evidence entry(ies) with missing required fields:")
         for v in pc_issues["evidence_format"][:10]:  # Limit output
             print(f"│    - {v}")
         if len(pc_issues["evidence_format"]) > 10:
@@ -154,7 +156,7 @@ def section_6_tier_audits(check_tier_audit_completeness):
         for detail in tier_result["completed_without_audit"]:
             ta_issues += 1
             issue_count += 1
-            print(f"│  [WARN] Tier {detail['tier_id']}: {detail['completed_count']}/{detail['task_count']} tasks completed but NO audit evidence ({detail['audit_evidence_id']}).")
+            emit_health_issue("6", "WARN", f"Tier {detail['tier_id']}: {detail['completed_count']}/{detail['task_count']} tasks completed but NO audit evidence ({detail['audit_evidence_id']}).")
             for tid, status in detail["task_statuses"].items():
                 print(f"│    - {tid}: {status}")
 
@@ -197,7 +199,7 @@ def section_9_task_deadlines(check_task_deadline):
     elif overdue_tasks:
         issue_count += len(overdue_tasks)
         reason = td_result.get("reason") or f"{len(overdue_tasks)} active task(s) with plan-complete date passed:"
-        print(f"│  [WARN] {reason}")
+        emit_health_issue("9", "WARN", f"{reason}")
         for t in overdue_tasks:
             print(f"│    - {t['task_id']} ({t['priority']}, {t['status']}): due {t['plan_complete']} ({t['days_overdue']}d overdue)")
     else:
@@ -221,7 +223,7 @@ def section_12_cross_references(
         if xr_result["dangling"]:
             xr_issues += len(xr_result["dangling"])
             issue_count += len(xr_result["dangling"])
-            print(f"│  [WARN] {len(xr_result['dangling'])} dangling reference(s):")
+            emit_health_issue("12", "WARN", f"{len(xr_result['dangling'])} dangling reference(s):")
             for d in xr_result["dangling"][:10]:
                 print(f"│    - {d['source']}:{d['line']} -> {d['target']}")
             if len(xr_result["dangling"]) > 10:
@@ -231,7 +233,7 @@ def section_12_cross_references(
         if xr_result["deprecated"]:
             xr_issues += len(xr_result["deprecated"])
             issue_count += len(xr_result["deprecated"])
-            print(f"│  [WARN] {len(xr_result['deprecated'])} deprecated path(s):")
+            emit_health_issue("12", "WARN", f"{len(xr_result['deprecated'])} deprecated path(s):")
             for d in xr_result["deprecated"][:10]:
                 print(f"│    - {d['source']}:{d['line']}: {d['target']} ({d['deprecated_pattern']})")
             if len(xr_result["deprecated"]) > 10:
@@ -241,7 +243,7 @@ def section_12_cross_references(
         if xr_result["cycles"]:
             xr_issues += len(xr_result["cycles"])
             issue_count += len(xr_result["cycles"])
-            print(f"│  [WARN] {len(xr_result['cycles'])} circular reference(s):")
+            emit_health_issue("12", "WARN", f"{len(xr_result['cycles'])} circular reference(s):")
             for cycle in xr_result["cycles"]:
                 print(f"│    - {' -> '.join(cycle)}")
         else:
@@ -253,7 +255,7 @@ def section_12_cross_references(
         if xr_quote:
             xr_issues += len(xr_quote)
             issue_count += len(xr_quote)
-            print(f"│  [WARN] {len(xr_quote)} quote-sync issue(s):")
+            emit_health_issue("12", "WARN", f"{len(xr_quote)} quote-sync issue(s):")
             for issue in xr_quote[:10]:
                 print(f"│    - {issue}")
             if len(xr_quote) > 10:
@@ -270,7 +272,7 @@ def section_12_cross_references(
         if xr_channel_issues:
             xr_issues += len(xr_channel_issues)
             issue_count += len(xr_channel_issues)
-            print(f"│  [WARN] {len(xr_channel_issues)} exploration-channel "
+            emit_health_issue("12", "WARN", f"{len(xr_channel_issues)} exploration-channel "
                   f"evidence-form issue(s) (FEAT-088 F-A3):")
             for issue in xr_channel_issues[:10]:
                 print(f"│    - {issue}")
@@ -282,12 +284,12 @@ def section_12_cross_references(
                   f"carry dated anchors — host-tool liveness itself is NOT "
                   f"probed, see check-exploration-channels).")
         for advisory in (xr_channels.get("advisories") or [])[:5]:
-            print(f"│  [ADVISORY] {advisory}")
+            emit_health_issue("12", "ADVISORY", f"{advisory}")
         # FIX-436 (F-B3 / DEC-317): M10.2 sample-report exploration-block
         # presence advisory — WARN-class, disclosed but deliberately NOT
         # counted (same non-blocking discipline as the advisories above).
         for advisory in check_exploration_sample_advisories():
-            print(f"│  [ADVISORY] {advisory}")
+            emit_health_issue("12", "ADVISORY", f"{advisory}")
         if xr_issues == 0:
             print(f"│  [PASS] Cross-reference graph is clean.")
     else:
@@ -350,10 +352,10 @@ def section_25_untracked_files(check_untracked_files):
         actionable_entry_files = uf_result.get("actionable_entry_files", [])
         issue_count += len(actionable_entry_files)
         if actionable_entry_files:
-            print(f"│  [WARN] {count} untracked file(s) detected "
+            emit_health_issue("25", "WARN", f"{count} untracked file(s) detected "
                   f"({len(actionable_entry_files)} actionable entry surface file(s)):")
         else:
-            print(f"│  [WARN] {count} untracked file(s) detected (ordinary scratch/non-blocking):")
+            emit_health_issue("25", "WARN", f"{count} untracked file(s) detected (ordinary scratch/non-blocking):")
         # Group by directory
         by_dir = {}
         for f in uf_result["untracked_files"]:
@@ -423,7 +425,7 @@ def section_27_archives(check_archive_integrity):
         print(f"│  Archive triggers: {', '.join(ai_result.get('archive_triggers', [])) or 'none'}")
     if ai_result["issues"]:
         issue_count += len(ai_result["issues"])
-        print(f"│  [WARN] {len(ai_result['issues'])} archive integrity issue(s):")
+        emit_health_issue("27", "WARN", f"{len(ai_result['issues'])} archive integrity issue(s):")
         for issue in ai_result["issues"]:
             print(f"│    - {issue}")
     else:
@@ -448,7 +450,7 @@ def section_28c_hot_facts(check_hot_fact_source_consistency, _host_plugin_roots_
               "section/snapshot consistency still checked.")
     if hfs_issues:
         issue_count += len(hfs_issues)
-        print(f"│  [FAIL] {len(hfs_issues)} hot fact-source issue(s):")
+        emit_health_issue("28c", "FAIL", f"{len(hfs_issues)} hot fact-source issue(s):")
         for issue in hfs_issues[:10]:
             print(f"│    - {issue}")
         if len(hfs_issues) > 10:
@@ -465,7 +467,7 @@ def section_28g_governance_context(check_governance_context):
     context_issues = check_governance_context()
     if context_issues:
         issue_count += len(context_issues)
-        print(f"│  [FAIL] {len(context_issues)} governance context issue(s):")
+        emit_health_issue("28g", "FAIL", f"{len(context_issues)} governance context issue(s):")
         for issue in context_issues[:10]:
             print(f"│    - {issue}")
         if len(context_issues) > 10:
@@ -533,11 +535,11 @@ def section_35_snapshot_freshness(check_snapshot_freshness):
     print(f"│  Verdict: {cr35['verdict']}")
     if cr35["violations"]:
         issue_count += len(cr35["violations"])
-        print(f"│  [FAIL] {len(cr35['violations'])} violation(s):")
+        emit_health_issue("35", "FAIL", f"{len(cr35['violations'])} violation(s):")
         for v in cr35["violations"][:8]:
             print(f"│    - [{v['rule']}] {v['reason']}")
     elif cr35["warnings"]:
-        print(f"│  [WARN] {len(cr35['warnings'])} warning(s):")
+        emit_health_issue("35", "WARN", f"{len(cr35['warnings'])} warning(s):")
         for w in cr35["warnings"][:8]:
             print(f"│    - [{w['rule']}] {w['reason']}")
     else:
@@ -568,10 +570,10 @@ def section_43_question_channel(root, args):
     failures, warnings = check_question_channel(root)
     issue_count = 0
     for finding in failures:
-        print(f"│  [FAIL] {finding}")
+        emit_health_issue("43", "FAIL", f"{finding}")
         issue_count += 1
     for finding in warnings:
-        print(f"│  [WARN] {finding}")
+        emit_health_issue("43", "WARN", f"{finding}")
     if not failures and not warnings:
         print("│  [PASS] 待裁决事项及决定回指符合检查条件")
     print("└──────────────────────────────────────────────────────┘")

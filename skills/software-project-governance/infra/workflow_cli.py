@@ -4,7 +4,10 @@ import argparse
 import functools
 import sys
 
-from resolve_entry import extract_project_root_arg as _extract_project_root_arg
+from resolve_entry import (
+    extract_project_root_arg as _extract_project_root_arg,
+    split_cli_format,
+)
 
 import workflow_cli_checks
 import workflow_cli_operations
@@ -55,7 +58,21 @@ def build_cli_parser(parser_argv, *, root, quality_dimensions, runtime_platforms
     workflow_cli_operations.register_write_guard(subparsers)
     workflow_cli_operations.register_ledger_writers(subparsers)
     workflow_cli_operations.register_authority_and_isolation(subparsers)
+    _register_output_format(parser)
     return parser, subparsers
+
+
+def _register_output_format(parser):
+    """Add the shared format switch without replacing any command-owned options."""
+    if "--format" not in parser._option_string_actions:
+        parser.add_argument(
+            "--format", choices=("text", "json"), default=argparse.SUPPRESS,
+            help="Select text or machine-readable JSON output.",
+        )
+    for action in parser._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            for child in set(action.choices.values()):
+                _register_output_format(child)
 
 
 def register_navigation(subparsers):
@@ -372,6 +389,8 @@ def _refusal_boundary(fn):
     @functools.wraps(fn)
     def guarded(argv=None):
         try:
+            if _requested_output_format(argv) == "json":
+                return _render_json_command(fn, argv)
             return fn(argv)
         except Exception as exc:
             from cli_diagnostics import Refusal, exit_code_for, refused_exc, render_text
@@ -381,6 +400,18 @@ def _refusal_boundary(fn):
             sys.exit(exit_code_for(_dispatch_command(), exc.code))
 
     return guarded
+
+
+def _requested_output_format(argv):
+    items = list(sys.argv[1:] if argv is None else argv)
+    return split_cli_format(items)[0]
+
+
+def _render_json_command(run, argv):
+    from cli_diagnostics import render_command_json
+
+    _record_dispatch_command(None)
+    return render_command_json(lambda: run(argv), command=_dispatch_command)
 
 
 @_refusal_boundary
@@ -398,7 +429,12 @@ def main(argv=None):
 
     parser, _ = build_runtime_parser(parser_argv)
     args = parser.parse_args(parser_argv)
-    _record_dispatch_command(getattr(args, "command", None))
+    _record_dispatch_command(args.command or "verify")
+    args._cli_format = split_cli_format(parser_argv)[0]
+    if args._cli_format is not None:
+        args.format = args._cli_format
+        if hasattr(args, "json"):
+            args.json = args._cli_format == "json"
     if args.project_root and explicit_project_root is None:
         explicit_project_root = args.project_root
     args.project_root = explicit_project_root

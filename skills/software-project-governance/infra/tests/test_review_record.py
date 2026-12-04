@@ -14,6 +14,7 @@ import hashlib
 import io
 import os
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -1122,6 +1123,104 @@ class ReviewRecordOverwriteGuardTests(unittest.TestCase):
         self.assertEqual(backups[1].read_text(encoding="utf-8"), v2)
         self.assertIn("**审查结论**: **APPROVED**",
                       self.review_file.read_text(encoding="utf-8"))
+
+    def test_identical_force_projections_resolve_across_hot_and_cold_evidence(self):
+        from review_identity import AggregateReviews
+
+        for verdict, force in (("APPROVED", False), ("NEEDS_CHANGE", True), ("APPROVED", True)):
+            result = self._write(result=verdict, force=force)
+            self.assertFalse(result.get("error"), result)
+        initial = self.evidence_log.read_bytes()
+        rows = [line for line in initial.splitlines(keepends=True)
+                if line.startswith(b"| REVIEW-FIX-236-R0 |")]
+        self.assertEqual(len(rows), 3)
+        self.assertEqual(rows[0].strip(), rows[2].strip())
+        archive = self.gov / "archive" / "evidence" / "evidence-review-v0.90.0-0.90.0.md"
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b"# Archive\n\n" + rows[2] + rows[1])
+        self.evidence_log.write_bytes(rows[0])
+
+        aggregate = AggregateReviews(self.gov)
+        self.assertEqual(aggregate.issues, [])
+        current, = aggregate.current
+        self.assertEqual(current.candidate.event["transaction_id"], result["ledger"]["transaction_id"])
+        self.assertEqual([entry.file.verdict for entry in (*current.history, current)],
+                         ["APPROVED", "NEEDS_CHANGE", "APPROVED"])
+        self.assertEqual(len({entry.row.location for entry in (*current.history, current)}), 3)
+
+    def test_force_chain_rejects_missing_extra_or_altered_evidence(self):
+        from authority_ledger import ledger_paths
+        from review_identity import AggregateReviews
+
+        for verdict, force in (("APPROVED", False), ("NEEDS_CHANGE", True), ("APPROVED", True)):
+            result = self._write(result=verdict, force=force)
+            self.assertFalse(result.get("error"), result)
+        initial = self.evidence_log.read_bytes()
+        repeat = next(line for line in initial.splitlines(keepends=True)
+                      if line.startswith(b"| REVIEW-FIX-236-R0 |"))
+        altered = repeat.replace(b"APPROVED", b"ABORTED")
+        for content, reason in (
+            (initial + repeat, "multiple physical matches"),
+            (initial.replace(repeat, b"", 1), "missing physical matches"),
+            (initial + altered, "has no verified force transaction"),
+            (initial.replace(repeat, altered, 1), "missing physical matches"),
+        ):
+            with self.subTest(reason=reason):
+                self.evidence_log.write_bytes(content)
+                aggregate = AggregateReviews(self.gov)
+                self.assertEqual(aggregate.current, [])
+                self.assertIn(reason, aggregate.issues[0]["reason"])
+
+        self.evidence_log.write_bytes(initial)
+        backup = Path(result["previous_record_backup"])
+        original_backup = backup.read_bytes()
+        changed_backup = re.sub(
+            rb"(?m)(- force_overwrite: previous record preserved at )[^\r\n]+",
+            rb"\1" + backup.name.encode(), original_backup)
+        self.assertNotEqual(changed_backup, original_backup)
+        backup.write_bytes(changed_backup)
+        aggregate = AggregateReviews(self.gov)
+        self.assertEqual(aggregate.current, [])
+        self.assertIn("cyclic force evidence", aggregate.issues[0]["reason"])
+        backup.write_bytes(original_backup)
+
+        ledger = ledger_paths(self.gov)[1]
+        original_ledger = ledger.read_bytes()
+        ledger.write_bytes(original_ledger.replace(b"NEEDS_CHANGE", b"ABORTED", 1))
+        aggregate = AggregateReviews(self.gov)
+        self.assertEqual(aggregate.current, [])
+        self.assertIn("review ledger integrity check failed", aggregate.issues[0]["reason"])
+        ledger.write_bytes(original_ledger)
+
+        backup.unlink()
+        aggregate = AggregateReviews(self.gov)
+        self.assertEqual(aggregate.current, [])
+        self.assertIn("cannot verify", aggregate.issues[0]["reason"])
+
+    def test_force_chain_requires_separate_transactions(self):
+        from authority_ledger import _read_events_raw, ledger_paths
+        from review_identity import ReviewIdentities
+
+        self.assertFalse(self._write().get("error"))
+        self.assertFalse(self._write(result="NEEDS_CHANGE", force=True).get("error"))
+        events, integrity = _read_events_raw(ledger_paths(self.gov)[1])
+        self.assertTrue(integrity["ok"], integrity)
+        original, replacement = [event for event in events if event["kind"] == "review_recorded"]
+        replacement["transaction_id"] = original["transaction_id"]
+        identities = ReviewIdentities(self.root, events)
+        with self.assertRaisesRegex(ValueError, "distinct transaction_id"):
+            identities.resolve("REVIEW-FIX-236-R0", task="FIX-236")
+
+    def test_single_review_cannot_use_a_duplicate_row_without_another_transaction(self):
+        from review_identity import AggregateReviews
+
+        result = self._write()
+        self.assertFalse(result.get("error"), result)
+        data = self.evidence_log.read_bytes()
+        self.evidence_log.write_bytes(data + data)
+        aggregate = AggregateReviews(self.gov)
+        self.assertEqual(aggregate.current, [])
+        self.assertIn("multiple physical matches", aggregate.issues[0]["reason"])
 
     def test_force_on_fresh_record_is_plain_write(self):
         summary = self._write(force=True)

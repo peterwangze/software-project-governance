@@ -190,6 +190,7 @@ _RECORD_KEYS = frozenset({
 #: Line-classification buckets of the md document model (C1-ARCH-05: every
 #: candidate line has a source position and a parse destination).
 CLASS_RECORD = "record"
+CLASS_ERRATUM = "erratum"
 CLASS_TABLE_HEADER = "table_header"
 CLASS_TABLE_SEPARATOR = "table_separator"
 CLASS_CONTENT = "content"
@@ -501,6 +502,15 @@ def _live5_provenance(cells):
     return None
 
 
+_ERRATUM_CELL = re.compile(r"(DEC-[0-9]+)([①-⑳])(?:（(?:勘误|补记)(?:[，、][^（）]+)?）)?")
+
+
+def _erratum_identity(cells):
+    """An annotated historical five-cell row, outside the numeric ID system."""
+    match = _ERRATUM_CELL.fullmatch(cells[0]) if len(cells) == _LIVE5_COLUMNS else None
+    return (match[1] + match[2], match[1]) if match else None
+
+
 def classify_md_document(text: str) -> list:
     """Classify EVERY line of the md decision log (C1-ARCH-05).
 
@@ -552,6 +562,10 @@ def classify_md_document(text: str) -> list:
                 "provenance": (_live5_provenance(cells)
                                if shape == _SHAPE_LIVE5 else None),
             })
+        elif erratum := _erratum_identity(cells):
+            erratum_id, parent_id = erratum
+            items.append({"kind": CLASS_ERRATUM, "line_no": line_no, "text": line,
+                          "id": erratum_id, "parent_id": parent_id})
         elif all(not cell for cell in cells):
             items.append({"kind": CLASS_UNRESOLVED, "line_no": line_no,
                           "text": line, "reason": "pipe row with only "
@@ -574,7 +588,7 @@ def classify_md_document(text: str) -> list:
 
 
 def build_store_from_document(items, *, variant_acceptances=None,
-                              duplicate_acceptances=None) -> dict:
+                              duplicate_acceptances=None, erratum_acceptances=None) -> dict:
     """Build the JSON store model from classified items (shadow migration).
 
     ``variant_acceptances`` maps ``DEC-n`` → an explicit acceptance note;
@@ -589,11 +603,34 @@ def build_store_from_document(items, *, variant_acceptances=None,
     """
     variant_acceptances = dict(variant_acceptances or {})
     duplicate_acceptances = dict(duplicate_acceptances or {})
+    erratum_acceptances = dict(erratum_acceptances or {})
     records = []
     items_out = []
     seen_ids = {}
     duplicates = {}
+    errata = set()
+    canonical_counts = {}
     for item in items:
+        if item["kind"] == CLASS_RECORD:
+            dec_id = item["id"]
+            canonical_counts[dec_id] = canonical_counts.get(dec_id, 0) + 1
+    for item in items:
+        if item["kind"] == CLASS_ERRATUM:
+            erratum_id = item["id"]
+            parent_id = item["parent_id"]
+            note = erratum_acceptances.get(erratum_id)
+            if not isinstance(note, str) or not note.strip():
+                _fail({"code": "schema_violation",
+                       "detail": f"line {item['line_no']} is historical erratum {erratum_id} — "
+                                 "use --accept-erratum for this exact row to preserve its bytes"})
+            if erratum_id in errata or canonical_counts.get(parent_id) != 1:
+                _fail({"code": "cross_record_violation",
+                       "detail": f"historical erratum {erratum_id} requires one original row "
+                                 f"and one unambiguous parent {parent_id}"})
+            errata.add(erratum_id)
+            items_out.append({"kind": CLASS_ERRATUM, "id": erratum_id,
+                              "parent_id": parent_id, "text": item["text"], "acceptance": note})
+            continue
         if item["kind"] != CLASS_RECORD:
             if item["kind"] == CLASS_UNRESOLVED:
                 _fail({
@@ -612,7 +649,7 @@ def build_store_from_document(items, *, variant_acceptances=None,
         dec_id = item["id"]
         if dec_id in seen_ids:
             acceptance = duplicate_acceptances.get(dec_id)
-            if acceptance is None:
+            if not isinstance(acceptance, str) or not acceptance.strip():
                 _fail({
                     "code": "cross_record_violation",
                     "detail": f"duplicate record id {dec_id} (lines "
@@ -628,7 +665,7 @@ def build_store_from_document(items, *, variant_acceptances=None,
         acceptance = None
         if shape == _SHAPE_VARIANT:
             acceptance = variant_acceptances.get(dec_id)
-            if acceptance is None:
+            if not isinstance(acceptance, str) or not acceptance.strip():
                 _fail({
                     "code": "schema_violation",
                     "detail": f"line {item['line_no']} is a {dec_id} "
@@ -662,6 +699,8 @@ def build_store_from_document(items, *, variant_acceptances=None,
             record["variant_acceptance"] = acceptance_note
         records.append(record)
         items_out.append({"kind": CLASS_RECORD, "id": dec_id})
+    if unused := sorted(erratum_acceptances.keys() - errata):
+        _fail({"code": "schema_violation", "detail": f"unused --accept-erratum IDs: {unused}"})
     return {
         "format": STORE_FORMAT,
         "schema_version": STORE_SCHEMA_VERSION,
@@ -844,6 +883,23 @@ def load_json_store(path: Path, *, expected_digest=None) -> dict:
                           f"row_raw — projection/rollback fidelity would "
                           f"be lost; refusing",
             })
+    verified_errata = set()
+    for item in items:
+        if not isinstance(item, dict) or item.get("kind") != CLASS_ERRATUM:
+            continue
+        text = item.get("text")
+        identity = _erratum_identity(_split_row(text)) if isinstance(text, str) else None
+        erratum_id, parent_id = item.get("id"), item.get("parent_id")
+        note = item.get("acceptance")
+        if (set(item) != {"kind", "id", "parent_id", "text", "acceptance"}
+                or identity is None or identity != (erratum_id, parent_id)
+                or erratum_id in verified_errata or parent_id not in seen
+                or parent_id in duplicate_acceptances
+                or not isinstance(note, str) or not note.strip()
+                or len(text.splitlines()) != 1):
+            _fail({"code": "schema_violation",
+                   "detail": f"{path}: invalid historical erratum item {erratum_id!r}"})
+        verified_errata.add(erratum_id)
     return doc
 
 

@@ -53,6 +53,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 
@@ -114,6 +115,9 @@ def _record_id_of(cells):
     return match.group(1) if match else None
 
 
+_ARCHIVED_ERRATUM = re.compile(r"(DEC-[0-9]+)([①-⑳])(?:（(?:勘误|补记)(?:[，、][^（）]+)?）)?")
+
+
 def classify_lines_legacy(text: str) -> list:
     """The OLD parser's classification of every line (independent
     implementation of the ARCH-05 coverage face)."""
@@ -140,7 +144,13 @@ def classify_lines_legacy(text: str) -> list:
                           "id": record_id, "cells": cells,
                           "row_raw": line})
             continue
-        if "编号" in cells[0]:
+        historical = _ARCHIVED_ERRATUM.fullmatch(cells[0]) if len(cells) == 5 else None
+        if historical:
+            parent, ordinal = historical.groups()
+            items.append({"kind": "erratum", "line_no": line_no, "text": line,
+                          "id": parent + ordinal, "parent_id": parent})
+            continue
+        if "编号" in cells[0] or cells[0].lower() == "id":
             items.append({"kind": "table_header", "line_no": line_no,
                           "text": line, "cells": cells})
             continue
@@ -215,13 +225,15 @@ def _read_json_or_fail(path: Path, issues: list, what: str):
         return json.loads(path.read_bytes().decode("utf-8"))
     except FileNotFoundError:
         issues.append(f"{what}: {path} does not exist")
+    except OSError as exc:
+        issues.append(f"{what}: {path} could not be read ({exc})")
     except (ValueError, UnicodeDecodeError) as exc:
         issues.append(f"{what}: {path} is not valid UTF-8 JSON ({exc})")
     return None
 
 
 def check_input_integrity(gov_dir: Path, manifest: dict,
-                          migration_id: str) -> dict:
+                          migration_id: str, archive=None) -> dict:
     """Class A — 原始文件集合完整性: the retained origin manifest must
     still describe the CURRENT md bytes (independent re-sample; a
     mismatch demands a NEW migration id, never a silent re-pin)."""
@@ -229,10 +241,14 @@ def check_input_integrity(gov_dir: Path, manifest: dict,
     current = hashlib.sha256(md_path.read_bytes()).hexdigest()
     files = manifest.get("files") or {}
     md_entry = files.get(MD_FILE_NAME) or {}
-    ok = md_entry.get("sha256") == current \
-        and manifest.get("migration_id") == migration_id
+    archived = {name: entry for name, entry in files.items() if name.startswith("archive/")}
+    _, actual_archive, archive_issues = archive if archive is not None else _decision_archive(gov_dir)
+    ok = (md_entry.get("sha256") == current and manifest.get("migration_id") == migration_id
+          and archived == actual_archive and not archive_issues)
     return {
         "class": "A_原始文件集合完整性",
+        "archive_files_sampled": len(archived),
+        "archive_issues": archive_issues,
         "verdict": "PASS" if ok else "FAIL",
         "manifest_md_sha256": md_entry.get("sha256"),
         "resampled_md_sha256": current,
@@ -245,6 +261,29 @@ def check_input_integrity(gov_dir: Path, manifest: dict,
     }
 
 
+def _document_differences(md_items, store_items, md_by_id):
+    if not isinstance(store_items, list) or len(md_items) != len(store_items):
+        return [{"diff": "ordered document item count differs"}]
+    diffs = []
+    seen_errata = set()
+    for position, (source, target) in enumerate(zip(md_items, store_items), 1):
+        kind = source["kind"]
+        if (not isinstance(target, dict) or target.get("kind") != kind
+                or target.get("id") != source.get("id")
+                or target.get("text") != source.get("text") or kind == "unresolved"):
+            diffs.append({"line": position, "diff": "ordered document item diverges"})
+        elif kind == "erratum":
+            erratum_id = source["id"]
+            parent = source["parent_id"]
+            note = target.get("acceptance")
+            if (target.get("parent_id") != parent or len(md_by_id.get(parent, ())) != 1
+                    or erratum_id in seen_errata or not isinstance(note, str) or not note.strip()):
+                diffs.append({"id": erratum_id, "line": position,
+                              "diff": "erratum requires an explicit note and one unambiguous parent"})
+            seen_errata.add(erratum_id)
+    return diffs
+
+
 def check_logical_equivalence(md_items: list, store_doc: dict) -> dict:
     """Class B — 逻辑记录等价性: old-parser md records vs shadow JSON
     records — ID multiset equality + per-ID ORDERED cells comparison
@@ -254,7 +293,11 @@ def check_logical_equivalence(md_items: list, store_doc: dict) -> dict:
     conversion (历史勘正不得混入格式转换), never a normalization
     opportunity."""
     md_records = [item for item in md_items if item["kind"] == "record"]
-    store_records = store_doc.get("records") or []
+    store_records = store_doc.get("records")
+    if not isinstance(store_records, list) or any(
+            not isinstance(row, dict) or not isinstance(row.get("id"), str)
+            or not isinstance(row.get("cells"), list) for row in store_records):
+        return {"verdict": "FAIL", "detail": "malformed store records", "diffs": []}
 
     def grouped(records):
         order = []
@@ -272,7 +315,14 @@ def check_logical_equivalence(md_items: list, store_doc: dict) -> dict:
         [{**r, "id": r.get("id")} for r in store_records])
     dup_store = sorted(i for i in store_order if len(store_by_id[i]) > 1)
     dup_md = sorted(i for i in md_order if len(md_by_id[i]) > 1)
-    diffs = []
+    diffs = _document_differences(md_items, store_doc.get("items"), md_by_id)
+    if [row["id"] for row in md_records] != [row["id"] for row in store_records]:
+        diffs.append({"diff": "ordered decision record IDs diverge"})
+    duplicate_notes = store_doc.get("duplicate_acceptances") or {}
+    if not isinstance(duplicate_notes, dict) or any(
+            not isinstance(duplicate_notes.get(key), str) or not duplicate_notes[key].strip()
+            for key in dup_md):
+        diffs.append({"diff": "duplicate decisions require explicit per-ID notes"})
     md_ids = set(md_by_id)
     store_ids = set(store_by_id)
     for dec_id in sorted(md_ids - store_ids):
@@ -294,6 +344,11 @@ def check_logical_equivalence(md_items: list, store_doc: dict) -> dict:
                 zip(md_by_id[dec_id], store_by_id[dec_id])):
             md_cells = md_item["cells"]
             st_cells = st_record.get("cells")
+            if len(md_cells) not in (5, 11):
+                note = st_record.get("variant_acceptance")
+                if not isinstance(note, str) or not note.strip():
+                    diffs.append({"id": dec_id, "occurrence": position,
+                                  "diff": "variant row requires an explicit note"})
             if st_cells != md_cells:
                 diff_cells = [
                     {"index": i, "md": (md_cells[i] if i < len(md_cells)
@@ -329,39 +384,168 @@ def check_logical_equivalence(md_items: list, store_doc: dict) -> dict:
     }
 
 
-def check_ops_integrity(gov_dir: Path, md_items: list) -> dict:
-    """Class C — 已提交操作完整性: every committed decision-append
-    operation's provenance marker must be findable in the record world
-    (ops ↔ records 对账; an op whose record vanished is a dangling
-    reference and blocks)."""
-    ledger = _read_json_or_fail(gov_dir / OPS_LEDGER_NAME, [],
-                                "ops ledger") or {}
-    operations = ledger.get("operations") or {}
-    world_text = "\n".join(
-        item.get("row_raw", item.get("text", "")) for item in md_items)
+_DECISION_ARCHIVE_REF = re.compile(r"archive/decisions/[A-Za-z0-9_.~-]+[.]md")
+_DECISION_INDEX_ROW = re.compile(r"\|\s*(DEC-[0-9]+)\s*\|.+\|\s*(.*?)\s*\|\s*")
+_ARCHIVE_DECISION_HEADER = re.compile(r"##\s+(DEC-[0-9]+):.*")
+_DECISION_OP_MARKER = re.compile(
+    r"[（(]机器写入：governance-store decision-append (op-[0-9a-f]+)[；;]schema v1"
+    r"(?:[；;]premise=\{[^{}]+\})?[）)]\s*$"
+)
+
+
+def _snapshot_entry(raw):
+    return {"sha256": hashlib.sha256(raw).hexdigest(), "size_bytes": len(raw)}
+
+
+def _decision_archive(gov_dir):
+    """Read the registered DEC volumes and exact ID→volume edges independently."""
+    issues = []
+    files = {}
+    witnesses = defaultdict(list)
+    index = gov_dir / "archive/index.md"
+    volumes = gov_dir / "archive/decisions"
+    refs = defaultdict(set)
+
+    def read(path):
+        try:
+            if path.resolve() != gov_dir.resolve() / path.relative_to(gov_dir):
+                raise ValueError("archive path traverses a link")
+            raw = path.read_bytes()
+            text = raw.decode("utf-8")
+        except (OSError, ValueError, RuntimeError) as exc:
+            issues.append(f"{path.relative_to(gov_dir).as_posix()}: {exc}")
+            return ""
+        files[path.relative_to(gov_dir).as_posix()] = _snapshot_entry(raw)
+        return text
+
+    if index.exists() or index.is_symlink():
+        inside = False
+        for line in read(index).splitlines():
+            if line.startswith("## "):
+                inside = line.strip() == "## Decision 索引"
+                continue
+            if not inside or not line.lstrip().startswith("|"):
+                continue
+            match = _DECISION_INDEX_ROW.fullmatch(line.strip())
+            if match is None:
+                cells = _split_row_legacy(line)
+                if (cells and cells[0] == "Decision ID") or (
+                        cells and all(cell and set(cell) <= set("-: ") for cell in cells)):
+                    continue
+                issues.append("malformed decision index row")
+                continue
+            dec_id, ref = match.groups()
+            if not _DECISION_ARCHIVE_REF.fullmatch(ref):
+                issues.append(f"{dec_id}: invalid decision archive path {ref!r}")
+                continue
+            if dec_id in refs[ref]:
+                issues.append(f"{dec_id}: duplicate decision index row for {ref}")
+            refs[ref].add(dec_id)
+    listed = {path.relative_to(gov_dir).as_posix() for path in volumes.glob("*.md")}
+    if listed and not index.exists():
+        issues.append("decision archive volumes exist without an archive index")
+
+    for ref in sorted(listed | refs.keys()):
+        path = gov_dir / ref
+        current_id = None
+        original_row_seen = False
+        for number, line in enumerate(read(path).splitlines(), 1):
+            if line.startswith("## "):
+                header = _ARCHIVE_DECISION_HEADER.fullmatch(line)
+                current_id = header[1] if header else None
+                original_row_seen = False
+            if not line.startswith("> |"):
+                continue
+            cells = _split_row_legacy(line[2:])
+            row_id = _record_id_of(cells)
+            is_original = not original_row_seen
+            original_row_seen = original_row_seen or row_id is not None
+            marker = _DECISION_OP_MARKER.search(cells[4]) if len(cells) == 5 else None
+            if marker is None:
+                continue
+            if not is_original or current_id is None or current_id != row_id or current_id not in refs[ref]:
+                issues.append(f"{ref}:{number}: decision operation lacks a matching indexed section")
+                continue
+            witnesses[marker[1]].append(f"{ref}:{number}")
+    return witnesses, files, issues
+
+
+def check_ops_integrity(gov_dir: Path, md_items: list, archive=None) -> dict:
+    """Class C — each committed append has exactly one registered row witness."""
+    issues = []
+    ledger_path = gov_dir / OPS_LEDGER_NAME
+    ledger = (_read_json_or_fail(ledger_path, issues, "ops ledger")
+              if ledger_path.exists() or ledger_path.is_symlink() else {"operations": {}})
+    operations = ledger.get("operations") if isinstance(ledger, dict) else None
+    if not isinstance(operations, dict):
+        issues.append("ops ledger operations must be an object")
+        operations = {}
+    cold_witnesses, _, archive_issues = archive if archive is not None else _decision_archive(gov_dir)
+    hot_witnesses = Counter()
+    for item in md_items:
+        cells = item.get("cells", ())
+        if item["kind"] == "record" and len(cells) == 5:
+            marker = _DECISION_OP_MARKER.search(cells[4])
+            if marker:
+                hot_witnesses[marker[1]] += 1
     append_ops = {
         op_id: entry for op_id, entry in operations.items()
-        if isinstance(entry, dict)
-        and entry.get("command") == "decision-append"
+        if isinstance(entry, dict) and entry.get("command") == "decision-append"
     }
-    missing = [op_id for op_id in sorted(append_ops)
-               if f"governance-store decision-append {op_id}"
-               not in world_text]
-    pending = [op_id for op_id, entry in append_ops.items()
-               if entry.get("status") == "pending"]
-    ok = not missing
+    total = {op_id: hot_witnesses[op_id] + len(cold_witnesses.get(op_id, ())) for op_id in append_ops}
+    missing = sorted(op_id for op_id, count in total.items() if count == 0)
+    duplicates = sorted(op_id for op_id, count in total.items() if count > 1)
+    pending = sorted(op_id for op_id, entry in append_ops.items() if entry.get("status") != "ok")
+    ok = not (issues or archive_issues or missing or duplicates or pending)
     return {
         "class": "C_已提交操作完整性",
         "verdict": "PASS" if ok else "FAIL",
         "decision_append_ops_total": len(append_ops),
-        "ops_reconciled": len(append_ops) - len(missing),
+        "ops_reconciled": sum(count == 1 for count in total.values()),
+        "ops_reconciled_hot": sum(total[op_id] == hot_witnesses[op_id] == 1 for op_id in total),
+        "ops_reconciled_cold": sum(total[op_id] == 1 and not hot_witnesses[op_id] for op_id in total),
         "ops_missing_in_world": missing,
+        "ops_duplicate_in_world": duplicates,
         "ops_pending": pending,
-        "detail": None if ok else
-                  "every committed append must be represented in the "
-                  "record world (markers are the idempotency identity "
-                  "preserved across format conversion)",
+        "archive_issues": archive_issues,
+        "ledger_issues": issues,
+        "detail": None if ok else "each committed append needs exactly one valid hot or indexed cold witness",
     }
+
+def _verified_lock_dispositions(gov_dir, migration_id, issues):
+    """Independently bind the frozen operator disposition to both complete ops records."""
+    state_path = gov_dir / ".decision-store-state.json"
+    if not state_path.exists() and not state_path.is_symlink():
+        return None
+    state = _read_json_or_fail(state_path, issues, "decision authority state")
+    if not isinstance(state, dict):
+        return None
+    frozen = state.get("frozen")
+    if not isinstance(frozen, dict) or "lock_dispositions" not in frozen:
+        return None
+    witness = frozen["lock_dispositions"]
+    ledger = _read_json_or_fail(gov_dir / OPS_LEDGER_NAME, issues, "lock dispositions ops")
+    operations = ledger.get("operations") if isinstance(ledger, dict) else None
+    if (state.get("migration_id") != migration_id or not isinstance(witness, dict)
+            or not isinstance(witness.get("entries"), list) or not witness["entries"]
+            or not isinstance(operations, dict)):
+        issues.append("malformed or foreign frozen lock dispositions")
+        return None
+    for entry in witness["entries"]:
+        if not isinstance(entry, dict):
+            issues.append("malformed frozen lock disposition entry")
+            continue
+        for id_key, digest_key in (("operation_id", "operation_sha256"),
+                                   ("release_operation_id", "release_sha256")):
+            op_id = entry.get(id_key)
+            doc = operations.get(op_id) if isinstance(op_id, str) else None
+            if not isinstance(doc, dict):
+                issues.append(f"lock disposition references missing operation {op_id!r}")
+                continue
+            canonical = json.dumps(doc, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            if hashlib.sha256(canonical.encode("utf-8")).hexdigest() != entry.get(digest_key):
+                issues.append(f"lock disposition operation digest drifted: {op_id}")
+    return witness
 
 
 def check_coverage(md_items: list) -> dict:
@@ -429,16 +613,15 @@ def cmd_sample(args) -> int:
         }, ensure_ascii=False, indent=2))
         return 1
     md_bytes = md_path.read_bytes()
+    _, archive_files, archive_issues = _decision_archive(gov_dir)
+    if archive_issues:
+        print(json.dumps({"verdict": "FAIL", "archive_issues": archive_issues}, ensure_ascii=False))
+        return 1
     manifest = {
         "migration_id": args.migration_id,
         "produced_by": "decision_migration_verify.sample",
         "produced_at": datetime.now().replace(microsecond=0).isoformat(),
-        "files": {
-            MD_FILE_NAME: {
-                "sha256": hashlib.sha256(md_bytes).hexdigest(),
-                "size_bytes": len(md_bytes),
-            },
-        },
+        "files": {MD_FILE_NAME: _snapshot_entry(md_bytes), **archive_files},
         "environment": environment_report(gov_dir.parent),
         "note": "独立只读步骤产物 — 切换程序不得覆盖本文件 (ARCH-03)",
     }
@@ -493,6 +676,8 @@ def cmd_verify(args) -> int:
         "line_coverage_report": None,
         "per_id_field_diffs": None,
         "ops_reconciliation": None,
+        "shadow_digest": None,
+        "lock_dispositions": _verified_lock_dispositions(gov_dir, args.migration_id, issues),
         "independence_declaration": None,
     }
     env_issues = _env_gate(report["environment"])
@@ -501,8 +686,14 @@ def cmd_verify(args) -> int:
     shadow_path = migration_dir / "shadow" / STORE_FILE_NAME
     shadow_doc = None
     if shadow_path.is_file():
-        shadow_doc = _read_json_or_fail(shadow_path, issues,
-                                        "shadow store")
+        try:
+            shadow_bytes = shadow_path.read_bytes()
+            shadow_doc = json.loads(shadow_bytes.decode("utf-8"))
+            if not isinstance(shadow_doc, dict):
+                issues.append("shadow store root is not a JSON object")
+            report["shadow_digest"] = hashlib.sha256(shadow_bytes).hexdigest()
+        except (OSError, ValueError) as exc:
+            issues.append(f"shadow store unreadable: {exc}")
     else:
         issues.append(f"shadow store missing: {shadow_path}")
 
@@ -510,13 +701,14 @@ def cmd_verify(args) -> int:
     if md_path.is_file():
         md_text = md_path.read_bytes().decode("utf-8")
         md_items = classify_lines_legacy(md_text)
+        archive = _decision_archive(gov_dir)
         coverage = check_coverage(md_items)
         report["line_coverage_report"] = coverage
         if coverage["verdict"] == "FAIL":
             issues.append("coverage gate FAILED (unresolved lines block)")
         if manifest is not None:
             class_a = check_input_integrity(gov_dir, manifest,
-                                            args.migration_id)
+                                            args.migration_id, archive)
             report["input_snapshot_identity"] = class_a
             report["origin_manifest"] = {
                 "path": str(migration_dir / "input-manifest.json"),
@@ -535,7 +727,7 @@ def cmd_verify(args) -> int:
                 if class_b["verdict"] == "FAIL":
                     issues.append("equivalence gate FAILED: "
                                   + str(class_b.get("detail")))
-        class_c = check_ops_integrity(gov_dir, md_items)
+        class_c = check_ops_integrity(gov_dir, md_items, archive)
         report["ops_reconciliation"] = class_c
         if class_c["verdict"] == "FAIL":
             issues.append("ops-integrity gate FAILED: "
@@ -577,9 +769,9 @@ def cmd_verify(args) -> int:
             "the engine (verify_workflow.py) still reads the md "
             "projection face; JSON-era wiring of the freshness gate into "
             "the publish face is a cutover-ticket obligation",
-            "the archive consumer (archive.py) still rewrites the md "
-            "projection face — under JSON authority it must route through "
-            "the write service or be frozen during migration windows",
+            "decision archive writes are deferred outside MD_ACTIVE; "
+            "any production cutover must explicitly approve its frozen window "
+            "and a supported write route or operational recovery plan",
         ],
         "declaration": "independent BY STRUCTURE (separate process, "
                        "separate parser, forbidden-import gate) with the "
@@ -594,39 +786,64 @@ def cmd_verify(args) -> int:
 
 def cmd_reverse_check(args) -> int:
     gov_dir = Path(args.gov_dir)
-    migration_root = Path(args.migration_root)
-    migration_dir = migration_root / args.migration_id
-    issues = []
+    migration_dir = Path(args.migration_root) / args.migration_id
     export_path = migration_dir / "rollback-export.md"
-    try:
-        export_text = export_path.read_bytes().decode("utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        print(json.dumps({"verdict": "FAIL",
-                          "issues": [f"rollback export unreadable: {exc}"]},
-                         ensure_ascii=False, indent=2))
-        return 1
     store_path = gov_dir / STORE_FILE_NAME
-    store_source = str(store_path)
-    if not store_path.is_file():
-        # Rehearsal world (no activation yet): the migration's shadow
-        # store is the JSON-side baseline the export must round-trip.
+    backend = "json"
+    issues = []
+    epoch = None
+    frozen_digest = None
+    if args.require_frozen:
+        authority = _read_json_or_fail(gov_dir / ".decision-store-state.json", issues, "rollback authority")
+        if isinstance(authority, dict):
+            frozen = authority.get("frozen")
+            epoch = authority.get("epoch")
+            frozen_digest = frozen.get("frozen_store_digest") if isinstance(frozen, dict) else None
+            if (authority.get("state") != "ROLLBACK_FROZEN" or authority.get("backend") != "json"
+                    or authority.get("migration_id") != args.migration_id
+                    or type(epoch) is not int or epoch < 0 or not isinstance(frozen_digest, str)):
+                issues.append("reverse check requires the current frozen JSON authority for this migration")
+        elif not issues:
+            issues.append("rollback authority is not a JSON object")
+        issues.extend(_env_gate(environment_report(gov_dir.parent)))
+    elif not store_path.is_file():
+        # Standalone shadow replay is diagnostic and cannot activate a rollback.
         store_path = migration_dir / "shadow" / STORE_FILE_NAME
-        store_source = f"{store_path} (shadow fallback — rehearsal world)"
-    store_doc = _read_json_or_fail(store_path, issues, "decision store")
-    if store_doc is None:
-        print(json.dumps({"verdict": "FAIL", "issues": issues},
-                         ensure_ascii=False, indent=2))
-        return 1
-    export_items = classify_lines_legacy(export_text)
-    equivalence = check_logical_equivalence(export_items, store_doc)
+        backend = "shadow"
+
     result = {
         "tool": "decision_migration_verify.reverse-check",
         "migration_id": args.migration_id,
+        "rollback_epoch": epoch,
+        "store_backend": backend,
         "export_path": str(export_path),
-        "store_source": store_source,
-        "equivalence": equivalence,
-        "verdict": equivalence["verdict"],
+        "store_source": str(store_path),
+        "export_digest": None,
+        "store_digest": None,
+        "equivalence": None,
+        "issues": issues,
     }
+    if not issues:
+        try:
+            export_raw = export_path.read_bytes()
+            store_raw = store_path.read_bytes()
+            export_text = export_raw.decode("utf-8")
+            store_doc = json.loads(store_raw.decode("utf-8"))
+            result["export_digest"] = hashlib.sha256(export_raw).hexdigest()
+            result["store_digest"] = hashlib.sha256(store_raw).hexdigest()
+        except (OSError, ValueError) as exc:
+            issues.append(f"rollback input unreadable: {exc}")
+        else:
+            if args.require_frozen and result["store_digest"] != frozen_digest:
+                issues.append("rollback JSON bytes differ from the frozen store digest")
+            shape_issues = check_store_shape(store_doc)
+            issues.extend(shape_issues)
+            if not shape_issues:
+                result["equivalence"] = check_logical_equivalence(
+                    classify_lines_legacy(export_text), store_doc)
+                if result["equivalence"]["verdict"] != "PASS":
+                    issues.append("rollback export does not represent the verified JSON store")
+    result["verdict"] = "FAIL" if issues else "PASS"
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result["verdict"] == "PASS" else 1
 
@@ -665,9 +882,7 @@ def _shadow_from(md_text: str) -> dict:
     return {
         "format": "decision-store", "schema_version": 1,
         "records": records,
-        "items": [{"kind": (i["kind"] if i["kind"] != "record"
-                            else "record"),
-                   "id": i.get("id"), "text": i.get("text")}
+        "items": [{key: i[key] for key in ("kind", "id", "parent_id", "text") if key in i}
                   for i in items],
     }
 
@@ -819,6 +1034,8 @@ def build_parser():
     p.add_argument("--gov-dir", required=True)
     p.add_argument("--migration-id", required=True)
     p.add_argument("--migration-root", required=True)
+    p.add_argument("--require-frozen", action="store_true",
+                   help="bind proof to current frozen JSON authority; no shadow fallback")
 
     p = sub.add_parser("negative-suite", help="injected-fault gate proof")
     p.add_argument("--out", default=None)

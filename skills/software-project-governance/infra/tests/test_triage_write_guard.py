@@ -2942,13 +2942,13 @@ class Feat061CompositionBlockTests(unittest.TestCase):
             items = drepo.classify_md_document(
                 (gov / "decision-log.md").read_text(encoding="utf-8"))
             store = drepo.build_store_from_document(items)
-            (gov / drepo.JSON_STORE_FILE).write_text(
-                json.dumps(store, ensure_ascii=False, indent=2) + "\n",
-                encoding="utf-8")
             drepo.write_authority_transition(
                 gov, from_state=drepo.STATE_MD_ACTIVE,
                 to_state=drepo.STATE_CUTOVER_FROZEN, expected_epoch=0,
                 owner_token="tok-comp")
+            (gov / drepo.JSON_STORE_FILE).write_text(
+                json.dumps(store, ensure_ascii=False, indent=2) + "\n",
+                encoding="utf-8")
             drepo.write_authority_transition(
                 gov, from_state=drepo.STATE_CUTOVER_FROZEN,
                 to_state=drepo.STATE_JSON_ACTIVE, expected_epoch=1,

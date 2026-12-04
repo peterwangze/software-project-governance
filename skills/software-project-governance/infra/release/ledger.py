@@ -22,18 +22,110 @@ PROVENANCE_STATES = {"native", "historical_backfill"}
 DecisionResolver = Callable[[str, str, str], bool]
 
 
+def _decision_projection_failure(status, detail):
+    return {"pass": False, "status": status, "issues": [detail]}, None
+
+
+def read_release_decision_projection(governance_dir, *, include_markdown=False):
+    """Validate release freshness and optionally return the exact checked Markdown."""
+    from decision_repository import (
+        JSON_STORE_FILE, MD_FILE_NAME, PROJECTION_CHECKPOINT_FILE,
+        STATE_JSON_ACTIVE, STATE_MD_ACTIVE, load_authority, load_json_store,
+        load_projection_checkpoint, migration_root, render_markdown,
+    )
+    from governance_store import StoreError
+
+    governance_dir = Path(governance_dir)
+    md_path = governance_dir / MD_FILE_NAME
+    try:
+        authority = load_authority(governance_dir)
+        state = authority["state"]
+        if state == STATE_MD_ACTIVE:
+            markdown, md_digest = None, None
+            if include_markdown:
+                try:
+                    raw = md_path.read_bytes()
+                except FileNotFoundError:
+                    markdown = ""
+                else:
+                    markdown = raw.decode("utf-8", errors="replace")
+                    md_digest = sha256(raw).hexdigest()
+            if load_authority(governance_dir) != authority:
+                return _decision_projection_failure("changed", "decision authority changed while reading Markdown")
+            return {
+                "pass": True, "issues": [], "status": "not_applicable", "skipped": True,
+                "skip_reason": "Markdown is authoritative (MD_ACTIVE)",
+                "authority": state, "epoch": authority["epoch"],
+                "generation": authority["generation"], "md_digest": md_digest,
+            }, markdown
+        if state != STATE_JSON_ACTIVE:
+            return _decision_projection_failure("frozen", f"decision authority is in the {state} transition window")
+
+        store_path = governance_dir / JSON_STORE_FILE
+        store_digest = sha256(store_path.read_bytes()).hexdigest()
+        store = load_json_store(store_path, expected_digest=store_digest)
+        try:
+            raw = md_path.read_bytes()
+        except FileNotFoundError:
+            return _decision_projection_failure("missing", "JSON authority has no Markdown decision projection")
+        markdown = raw.decode("utf-8")
+        md_digest = sha256(raw).hexdigest()
+        expected = render_markdown(store)
+        if markdown.replace("\r\n", "\n").rstrip("\n") != expected.rstrip("\n"):
+            return _decision_projection_failure("stale", "Markdown decision projection diverges from the authoritative store")
+
+        checkpoint_path = migration_root(governance_dir) / PROJECTION_CHECKPOINT_FILE
+        try:
+            checkpoint_raw = checkpoint_path.read_bytes()
+        except FileNotFoundError:
+            return _decision_projection_failure("missing", "decision projection checkpoint is missing")
+        checkpoint_digest = sha256(checkpoint_raw).hexdigest()
+        checkpoint = load_projection_checkpoint(governance_dir, expected_digest=checkpoint_digest)
+        if not checkpoint["present"]:
+            return _decision_projection_failure("missing", "decision projection checkpoint is missing")
+        if (checkpoint["status"] != "fresh"
+                or checkpoint.get("input_store_digest") != store_digest
+                or checkpoint.get("md_digest") != md_digest):
+            return _decision_projection_failure("stale", "decision projection checkpoint does not match the verified store and projection")
+
+        # Return the consumed bytes only after fencing the read of all three
+        # files against the same authority epoch.
+        if (md_path.read_bytes() != raw or checkpoint_path.read_bytes() != checkpoint_raw
+                or sha256(store_path.read_bytes()).hexdigest() != store_digest
+                or load_authority(governance_dir) != authority):
+            return _decision_projection_failure("changed", "decision authority or projection changed during release verification")
+        return {
+            "pass": True, "issues": [], "status": "fresh",
+            "authority": state, "epoch": authority["epoch"],
+            "generation": authority["generation"],
+            "store_digest": store_digest, "md_digest": md_digest,
+            "checkpoint_digest": checkpoint_digest,
+        }, markdown if include_markdown else None
+    except StoreError as exc:
+        return _decision_projection_failure("corrupt", exc.payload.get("detail") or str(exc))
+    except (OSError, ValueError) as exc:
+        return _decision_projection_failure("corrupt", f"decisions could not be verified: {exc}")
+
+
 def default_decision_resolver(context: RepositoryContext) -> DecisionResolver:
-    sources = [context.root / ".governance/decision-log.md"]
-    sources.extend(sorted((context.root / ".governance/archive/decisions").glob("*.md")))
+    governance_dir = context.root / ".governance"
 
     def resolve(decision_id: str, version: str, commit: str) -> bool:
+        projection, markdown = read_release_decision_projection(governance_dir, include_markdown=True)
+        if not projection["pass"]:
+            return False
         prefix = "HISTORICAL_TAG_AUTHORIZATION_JSON: "
         exact_keys = {"decision_id", "action", "version", "commit", "tag", "status"}
         matching_records = []
+        sources = [markdown]
+        try:
+            for path in sorted((governance_dir / "archive/decisions").glob("*.md")):
+                if path.is_file():
+                    sources.append(path.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            return False
         for source in sources:
-            if not source.is_file():
-                continue
-            for line in source.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in source.splitlines():
                 stripped = line.strip()
                 if not stripped.startswith(prefix):
                     continue
@@ -53,14 +145,15 @@ def default_decision_resolver(context: RepositoryContext) -> DecisionResolver:
         if len(matching_records) != 1:
             return False
         record = matching_records[0]
-        return record == {
-            "decision_id": decision_id,
-            "action": "approved",
-            "version": version,
-            "commit": commit,
-            "tag": f"v{version}",
-            "status": record.get("status"),
-        } and record["status"] in {"approved", "active"}
+        if (record["action"] != "approved" or record["tag"] != f"v{version}"
+                or record["status"] not in ("approved", "active")):
+            return False
+
+        # Cold archives are separate artifacts read after the hot decision
+        # view. A new authority or changed store/hot projection invalidates
+        # the mixed observation, even when the token in the archive is valid.
+        latest, _ = read_release_decision_projection(governance_dir, include_markdown=True)
+        return latest == projection
 
     return resolve
 

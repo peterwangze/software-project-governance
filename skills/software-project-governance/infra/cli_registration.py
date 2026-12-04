@@ -728,10 +728,12 @@ def _preserves_main_dispatch(main, owner):
         return False
 
     forwarding = wrapper.body[0]
-    return (isinstance(forwarding, ast.Try)
-            and not forwarding.finalbody and not forwarding.orelse
-            and len(forwarding.body) == 1
-            and ast.unparse(forwarding.body[0]) == "return fn(argv)"
+    if not isinstance(forwarding, ast.Try) or forwarding.finalbody or forwarding.orelse:
+        return False
+    calls = [ast.unparse(statement) for statement in forwarding.body]
+    json_dispatch = ("if _requested_output_format(argv) == 'json':\n"
+                     "    return _render_json_command(fn, argv)")
+    return (calls in (["return fn(argv)"], [json_dispatch, "return fn(argv)"])
             and not _contains_yield(forwarding)
             and _binding_is_unreferenced(forwarding.handlers, "fn"))
 
@@ -928,6 +930,31 @@ def _runtime_factory_inputs(path, body, schema, wrapper, installed):
     return True
 
 
+def _format_extension_preserves_registration(schema):
+    function = _local_definition(schema, "_register_output_format")
+    if function is None or function.decorator_list or ast.unparse(function.args) != "parser":
+        return False
+    body = function.body[1:] if ast.get_docstring(function) else function.body
+    if len(body) != 2 or not isinstance(body[0], ast.If):
+        return False
+    install, recurse = body
+    if (ast.unparse(install.test) != "'--format' not in parser._option_string_actions"
+            or install.orelse or len(install.body) != 1 or not isinstance(install.body[0], ast.Expr)):
+        return False
+    call = install.body[0].value
+    return (isinstance(call, ast.Call) and ast.unparse(call.func) == "parser.add_argument"
+            and [ast.unparse(argument) for argument in call.args] == ["'--format'"]
+            and all(keyword.arg in ("choices", "default", "help")
+                    and (isinstance(keyword.value, ast.Constant)
+                         or ast.unparse(keyword.value) in ("('text', 'json')", "argparse.SUPPRESS"))
+                    for keyword in call.keywords)
+            and ast.unparse(recurse) == (
+                "for action in parser._actions:\n"
+                "    if isinstance(action, argparse._SubParsersAction):\n"
+                "        for child in set(action.choices.values()):\n"
+                "            _register_output_format(child)"))
+
+
 def _schema_declares_parser(path, wrapper, invocation, key, *, runtime_schema=None, installed=None):
     """Follow the shipped wrapper and its called families in this checkout only."""
     binds = _binds_schema_call if runtime_schema is None else _composed_schema_call
@@ -982,6 +1009,11 @@ def _schema_declares_parser(path, wrapper, invocation, key, *, runtime_schema=No
         if not has_group or not isinstance(statement, ast.Expr) or not isinstance(statement.value, ast.Call):
             continue
         call = statement.value
+        if (statement is builder.body[-2]
+                and ast.unparse(call) == "_register_output_format(parser)"):
+            if not _format_extension_preserves_registration(schema):
+                return False
+            continue
         module, _, name = ast.unparse(call.func).rpartition(".")
         if module not in sources or not name.startswith("register_"):
             return False

@@ -256,6 +256,7 @@ from archive_indexing import (  # noqa: E402
     _extract_row_families_from_archive_file,
     _extract_tasks_from_archive_file,
     _is_unstructured_archive_file,
+    _is_single_task_archive,
     _make_archive_filename,
     _parse_archive_version_range,
     _unstructured_archive_description,
@@ -613,6 +614,24 @@ def _run_entity_migrations(result, families, version_start, version_end,
 
 def migrate_by_version(version_start, version_end, dry_run=False, migrate_evidence=True,
                        explain=None, row_family="EVD"):
+    if dry_run:
+        return _migrate_by_version(version_start, version_end, dry_run, migrate_evidence,
+                                   explain, row_family)
+
+    from task_row_archive import ArchiveRowError, require_no_pending
+    from task_row_update import LockContention, _write_lock
+
+    try:
+        with _write_lock(_plan_tracker()):
+            require_no_pending(ROOT)
+            return _migrate_by_version(version_start, version_end, dry_run, migrate_evidence,
+                                       explain, row_family)
+    except (ArchiveRowError, LockContention) as exc:
+        raise BigTableMigrationError({"code": "manual_intervention", "detail": str(exc)}) from exc
+
+
+def _migrate_by_version(version_start, version_end, dry_run, migrate_evidence,
+                        explain, row_family):
     """Archive completed tasks (and optionally evidence) for a version range.
 
     Args:
@@ -848,6 +867,19 @@ def build_index():
                         decision_entries, risk_entries, narrative_entries,
                         damaged_files
     """
+    from task_row_archive import require_no_pending
+    from task_row_update import _write_lock
+
+    _ensure_archive_dirs()
+    with _write_lock(_index_path()):
+        require_no_pending(ROOT)
+        index_text, result = _render_archive_index()
+        _index_path().write_text(index_text, encoding="utf-8")
+    return result
+
+
+def _render_archive_index(*, exclude_task_volume=None):
+    """Render the current archive without changing the index or its directories."""
     result = {
         "status": "created",
         "task_entries": 0,
@@ -858,14 +890,13 @@ def build_index():
         "damaged_files": [],
     }
 
-    _ensure_archive_dirs()
-
     def _md_files(subdir):
         return [f for f in sorted((_archive_dir() / subdir).glob("*.md"))
                 if f.name != ".gitkeep"]
 
     task_entries, narrative_entries, damaged_files = \
-        collect_task_index_entries(_md_files("tasks"))
+        collect_task_index_entries(
+            [path for path in _md_files("tasks") if path != exclude_task_volume])
     evidence_entries, family_entries, ev_narrative, ev_damaged = \
         collect_evidence_index_entries(_md_files("evidence"))
     narrative_entries.extend(ev_narrative)
@@ -891,9 +922,7 @@ def build_index():
         task_entries, evidence_entries, family_entries, decision_entries,
         risk_entries, narrative_entries)
 
-    _index_path().write_text("\n".join(index_lines), encoding="utf-8")
-
-    return result
+    return "\n".join(index_lines), result
 
 
 # ── Integrity Verification ─────────────────────────────────────────
@@ -1078,6 +1107,18 @@ def rebuild_index():
 
 
 def rollback_last_migration():
+    from task_row_archive import ArchiveRowError, require_no_pending
+    from task_row_update import LockContention, _write_lock
+
+    try:
+        with _write_lock(_plan_tracker()):
+            require_no_pending(ROOT)
+            return _rollback_last_migration()
+    except (ArchiveRowError, LockContention) as exc:
+        return {"success": False, "rolled_back_file": None, "rolled_back_files": [], "details": str(exc)}
+
+
+def _rollback_last_migration():
     """Rollback the most recent migration by:
     1. Finding the most recently modified archive file
     2. Rolling back same-name task/evidence archive files as one migration group
@@ -1102,7 +1143,7 @@ def rollback_last_migration():
         d = _archive_dir() / subdir
         if d.exists():
             for f in d.glob("*.md"):
-                if f.name != ".gitkeep":
+                if f.name != ".gitkeep" and not (subdir == "tasks" and _is_single_task_archive(f)):
                     stat_result = f.stat()
                     incremental_priority = 1 if "-incremental-" in f.name else 0
                     recent_files.append(
@@ -1641,6 +1682,12 @@ def _apply_project_root_override(project_root):
     HOST_PROJECT_ROOT = host_root
 
 
+def archive_task_row(**request):
+    from task_row_archive import archive_row
+
+    return archive_row(ROOT, render_index=_render_archive_index, **request)
+
+
 def main(argv=None):
     """CLI for archive operations."""
     raw_argv = list(sys.argv[1:] if argv is None else argv)
@@ -1673,6 +1720,8 @@ def main(argv=None):
     impl = globals()
     if args.command == "migrate":
         _archive_cli._cli_cmd_migrate(args, migrate_parser, impl)
+    elif args.command == "archive-row":
+        _archive_cli._cli_cmd_archive_row(args, impl)
     elif args.command == "migrate-big-table":
         _archive_cli._cli_cmd_migrate_big_table(args, impl)
     elif args.command == "scan-families":

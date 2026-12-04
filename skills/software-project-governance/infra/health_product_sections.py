@@ -1,5 +1,7 @@
 """Full governance report sections for the installed product and its integration checks."""
 
+from governance_check_cli import emit_health_issue
+
 
 def section_7_commit_traceability(
     product_gate_active, check_commit_task_references, _print_product_gate_skipped,
@@ -16,7 +18,7 @@ def section_7_commit_traceability(
             print(f"│  Recent commits checked: {total}")
             if without > 0:
                 issue_count += without
-                print(f"│  [WARN] {without} commit(s) without task ID reference:")
+                emit_health_issue("7", "WARN", f"{without} commit(s) without task ID reference:")
                 for c in ct_result["issues"]:
                     msg_short = c["message"][:70] + ("..." if len(c["message"]) > 70 else "")
                     print(f"│    - {c['sha']}: {msg_short}")
@@ -45,14 +47,14 @@ def section_11_manifest(product_gate_active, check_manifest_consistency, _print_
             print(f"│  Actual files on disk:       {mc_result['actual_count']}")
             if mc_missing:
                 issue_count += len(mc_missing)
-                print(f"│  [WARN] {len(mc_missing)} file(s) in manifest but missing on disk:")
+                emit_health_issue("11", "WARN", f"{len(mc_missing)} file(s) in manifest but missing on disk:")
                 for m in mc_missing:
                     print(f"│    - {m}")
             else:
                 print(f"│  [PASS] No missing files (all manifest entries exist on disk).")
             if mc_untracked:
                 issue_count += len(mc_untracked)
-                print(f"│  [WARN] {len(mc_untracked)} file(s) on disk but not in manifest:")
+                emit_health_issue("11", "WARN", f"{len(mc_untracked)} file(s) on disk but not in manifest:")
                 for u in mc_untracked:
                     print(f"│    - {u}")
             else:
@@ -75,7 +77,7 @@ def section_15_commit_scope(product_gate_active, check_commit_scope, _print_prod
             print(f"│  Recent commits checked: {cs_result['total_checked']}")
             if cs_issues:
                 issue_count += len(cs_issues)
-                print(f"│  [WARN] {len(cs_issues)} scope discipline issue(s):")
+                emit_health_issue("15", "WARN", f"{len(cs_issues)} scope discipline issue(s):")
                 for v in cs_issues[:10]:
                     detail = v.get("detail", "")
                     sha = v.get("sha", "?")
@@ -100,7 +102,7 @@ def section_24_version(product_gate_active, check_version_consistency, _print_pr
         vc_warn = [i for i in vc_issues if i.startswith("[WARN]")]
         if vc_fail:
             issue_count += len(vc_fail)
-            print(f"│  [FAIL] {len(vc_fail)} version mismatch(es):")
+            emit_health_issue("24", "FAIL", f"{len(vc_fail)} version mismatch(es):")
             for v in vc_fail:
                 print(f"│    - {v}")
         else:
@@ -128,7 +130,7 @@ def section_28b_projection_sync(
             print(f"│  Untracked local projection copies skipped: {ps_result['mirrors_skipped_untracked']}")
         if ps_result["issues"]:
             issue_count += len(ps_result["issues"])
-            print(f"│  [FAIL] {len(ps_result['issues'])} projection sync issue(s):")
+            emit_health_issue("28b", "FAIL", f"{len(ps_result['issues'])} projection sync issue(s):")
             for issue in ps_result["issues"][:10]:
                 print(f"│    - {issue}")
             if len(ps_result["issues"]) > 10:
@@ -150,7 +152,7 @@ def section_28d_runtime_matrix(
         rrm_issues = check_runtime_readiness_matrix()
         if rrm_issues:
             issue_count += len(rrm_issues)
-            print(f"│  [FAIL] {len(rrm_issues)} runtime/readiness matrix issue(s):")
+            emit_health_issue("28d", "FAIL", f"{len(rrm_issues)} runtime/readiness matrix issue(s):")
             for issue in rrm_issues[:10]:
                 print(f"│    - {issue}")
             if len(rrm_issues) > 10:
@@ -172,7 +174,7 @@ def section_28e_first_session(
         fsm_issues = check_first_session_measurement()
         if fsm_issues:
             issue_count += len(fsm_issues)
-            print(f"│  [FAIL] {len(fsm_issues)} first-session measurement issue(s):")
+            emit_health_issue("28e", "FAIL", f"{len(fsm_issues)} first-session measurement issue(s):")
             for issue in fsm_issues[:10]:
                 print(f"│    - {issue}")
             if len(fsm_issues) > 10:
@@ -194,7 +196,7 @@ def section_28f_governance_packs(
         gp_issues = check_governance_packs()
         if gp_issues:
             issue_count += len(gp_issues)
-            print(f"│  [FAIL] {len(gp_issues)} governance pack registry issue(s):")
+            emit_health_issue("28f", "FAIL", f"{len(gp_issues)} governance pack registry issue(s):")
             for issue in gp_issues[:10]:
                 print(f"│    - {issue}")
             if len(gp_issues) > 10:
@@ -216,7 +218,7 @@ def section_28h_readme_guidance(
         readme_pack_issues = check_readme_pack_guidance()
         if readme_pack_issues:
             issue_count += len(readme_pack_issues)
-            print(f"│  [FAIL] {len(readme_pack_issues)} README pack guidance issue(s):")
+            emit_health_issue("28h", "FAIL", f"{len(readme_pack_issues)} README pack guidance issue(s):")
             for issue in readme_pack_issues[:10]:
                 print(f"│    - {issue}")
             if len(readme_pack_issues) > 10:
@@ -238,7 +240,7 @@ def section_28i_pack_status(
         pack_status_issues = check_governance_pack_status()
         if pack_status_issues:
             issue_count += len(pack_status_issues)
-            print(f"│  [FAIL] {len(pack_status_issues)} governance pack status/release issue(s):")
+            emit_health_issue("28i", "FAIL", f"{len(pack_status_issues)} governance pack status/release issue(s):")
             for issue in pack_status_issues[:10]:
                 print(f"│    - {issue}")
             if len(pack_status_issues) > 10:
@@ -257,7 +259,7 @@ def section_28j_capability_context(check_capability_context):
     capability_context_issues = check_capability_context()
     if capability_context_issues:
         issue_count += len(capability_context_issues)
-        print(f"│  [FAIL] {len(capability_context_issues)} capability context issue(s):")
+        emit_health_issue("28j", "FAIL", f"{len(capability_context_issues)} capability context issue(s):")
         for issue in capability_context_issues[:10]:
             print(f"│    - {issue}")
         if len(capability_context_issues) > 10:
@@ -277,7 +279,7 @@ def section_28k_capability_registry(
         capability_registry_issues = check_capability_registry()
         if capability_registry_issues:
             issue_count += len(capability_registry_issues)
-            print(f"│  [FAIL] {len(capability_registry_issues)} capability registry issue(s):")
+            emit_health_issue("28k", "FAIL", f"{len(capability_registry_issues)} capability registry issue(s):")
             for issue in capability_registry_issues[:10]:
                 print(f"│    - {issue}")
             if len(capability_registry_issues) > 10:
@@ -296,7 +298,7 @@ def section_28l_host_capabilities(check_host_capability_context):
     host_capability_issues = check_host_capability_context()
     if host_capability_issues:
         issue_count += len(host_capability_issues)
-        print(f"│  [FAIL] {len(host_capability_issues)} restricted host capability issue(s):")
+        emit_health_issue("28l", "FAIL", f"{len(host_capability_issues)} restricted host capability issue(s):")
         for issue in host_capability_issues[:10]:
             print(f"│    - {issue}")
         if len(host_capability_issues) > 10:
@@ -316,7 +318,7 @@ def section_28n_agent_loading(
         mainstream_loading_issues = check_mainstream_agent_loading()
         if mainstream_loading_issues:
             issue_count += len(mainstream_loading_issues)
-            print(f"│  [FAIL] {len(mainstream_loading_issues)} mainstream agent loading issue(s):")
+            emit_health_issue("28n", "FAIL", f"{len(mainstream_loading_issues)} mainstream agent loading issue(s):")
             for issue in mainstream_loading_issues[:10]:
                 print(f"│    - {issue}")
             if len(mainstream_loading_issues) > 10:
@@ -351,7 +353,7 @@ def section_28o_architecture_health(
             if len(arch["findings"]) > 8:
                 print(f"│    ... and {len(arch['findings']) - 8} more")
             if s["errors"] and not fatal:
-                print("│  [ADVISORY] fatal_on_error=false — does not block release")
+                emit_health_issue("28o", "ADVISORY", "fatal_on_error=false — does not block release")
             elif s["errors"] and fatal:
                 issue_count += s["errors"]
                 print("│  [FATAL] fatal_on_error=true — counting toward gate")
@@ -446,7 +448,7 @@ def section_28t_readme_evidence(
         print(f"│  Verdict: {rel28t['verdict']}")
         if rel28t["warnings"]:
             shown28t = rel28t["warnings"][:8]
-            print(f"│  [WARN] {len(rel28t['warnings'])} claim-evidence WARN(s)"
+            emit_health_issue("28t", "WARN", f"{len(rel28t['warnings'])} claim-evidence WARN(s)"
                   f" (showing first {len(shown28t)}):")
             for w in shown28t:
                 print(f"│    - [{w['rule']}] {w.get('claim_id') or '-'}: "
@@ -488,7 +490,7 @@ def section_33_injection_contract(
               + (f"; {ic33['staged_summary']}" if ic33["staged_summary"] else ""))
         if ic33["issues"]:
             issue_count += len(ic33["issues"])
-            print(f"│  [FAIL] {len(ic33['issues'])} injection-contract issue(s):")
+            emit_health_issue("33", "FAIL", f"{len(ic33['issues'])} injection-contract issue(s):")
             for issue in ic33["issues"]:
                 print(f"│    - {issue}")
         else:
@@ -496,10 +498,10 @@ def section_33_injection_contract(
         ib33 = emit_injection_budget_section()
         if ib33["issues"]:
             issue_count += len(ib33["issues"])
-            print(f"│  [FAIL] {len(ib33['issues'])} injection-budget issue(s):\n"
+            emit_health_issue("33", "FAIL", f"{len(ib33['issues'])} injection-budget issue(s):\n"
                   + "\n".join(f"│    - {issue}" for issue in ib33["issues"]))
         elif ib33["verdict"] == "ADVISORY":
-            print(f"│  [ADVISORY] resident set {ib33['tokens']} tok, budget "
+            emit_health_issue("33", "ADVISORY", f"resident set {ib33['tokens']} tok, budget "
                   f"{ib33['budget_tokens']} tok; gated over-budget tiers: "
                   f"{', '.join(ib33['gated_over_budget_tiers']) or 'none'}")
         else:

@@ -94,9 +94,18 @@ DEFERRED_LITERAL_WORDS = (
     "待以后", "后续处理", "后续完善", "待后续", "留待", "择期",
     "登记待", "待收尾", "留池", "候选池", "下版处理", "延后处理",
 )
-# Regex-shaped words (ADR §3.2.1 词集末项: the retired 候选池 practice
-# residue — 0.9[4-9] pools named after future versions).
-DEFERRED_PATTERN_WORDS = (re.compile(r"0\.9[4-9]\s*池"),)
+_FUTURE_POINT = (
+    r"(?:(?:[RGSW][0-9]+|v?[0-9]+\.[0-9]+\.[0-9]+|[0-9]{4}-[0-9]{2}-[0-9]{2})(?![A-Za-z0-9]|\.[0-9])|"
+    r"下(?:一|个)?(?:轮|次|版|期|周|月|年|阶段|会话|迭代|冲刺)|以后|后续|明天|明日|后天|"
+    r"[\w \t-]{1,12}?(?:之后|以后|结束后|完成后|通过后))"
+)
+# Match the action itself for the observation ledger. Keep 延后处理 under its
+# existing word and distinguish 延后段 from deferring a named task or segment.
+DEFERRED_PATTERN_WORDS = (
+    re.compile(r"0\.9[4-9]\s*池"),
+    re.compile(r"(?<![保预停存滞残遗])留到(?=[ \t]*" + _FUTURE_POINT + r")"),
+    re.compile(r"延后(?!处理|[ \t]*(?:区段|段落?)(?=$|[|，,。.;；!?！？：:、）) \t\r\n]))"),
+)
 
 # ── 三件套之二：否定语境窗口（规范级第四判定要素）────────────────────────
 # Rule quotations may precede or follow the hit (DEC-301). An equals sign
@@ -160,6 +169,44 @@ _PLAN_SOURCE = re.compile(r"(?:规划|盘点|清单|快照)[（(—–-]+$")
 _UNREALIZED = re.compile(r"(?:未能|尚未|未|不再|不能|不得|禁止|并非|不是|不|没有|"
                          r"取消了?|解除了?|撤销了?|拟|计划|准备|待|将要|将|须|需|应|要)(?:立即|直接|继续)?"
                          + _OBJECT + "$")
+_NO_POSTPONEMENT = re.compile(r"(?:没有|并未|尚未|未曾|未)" + _OBJECT + r"$")
+_COMPELLED_POSTPONEMENT = re.compile(
+    r"(?:不得|不能|无法|没法|无从|不可能|不可|不可以|难以)(?:再|继续)?不"
+    + _OBJECT + r"(?:再|继续)?$")
+# A causal or contrastive connective introduces its own predicate. Only the
+# text after the last such link can supply a quantifier for the current verb.
+_POSTPONEMENT_CLAUSE_LINK = re.compile(r"因此|因而|所以(?!然)|于是|从而|进而|故而|为此|然而|但是|不过")
+_UNIVERSAL_POSTPONEMENT = re.compile(
+    r"(?:无一?|(?:没有|并无|不存在|无)(?:任何|任一|哪|谁|人|[一1])"
+    r"(?:(?!且|但|而|仍|却|又|故|并|不|拟|未)[\w \t-]){0,12}?)"
+    r"不" + _OBJECT + r"(?:再|继续)?$")
+_APPROVAL = r"(?:审定|批准|确认|授权|裁定)"
+_APPROVED_SCHEDULE = re.compile(
+    r"(?:按|按照|依|依照|依据)[ \t]*DEC-[0-9]+[ \t]*(?:已经|已|明确)?"
+    + _APPROVAL + r"的?(?:发布|交付|实施|复核)?(?:版本)?(?:排期|计划)$")
+_ACTION_APPROVAL = re.compile(
+    r"(?:已经|已)?(?:经|由)[ \t]*DEC-[0-9]+[ \t]*(?:已经|已|明确)?" + _APPROVAL)
+_SCHEDULE_DESTINATION = {
+    "留到": re.compile(r"[ \t]*" + _FUTURE_POINT),
+    "延后": re.compile(r"[ \t]*(?:到|至)[ \t]*" + _FUTURE_POINT),
+}
+_SCHEDULE_FOLLOW_UP = re.compile(
+    r"[ \t]*(?:之后|以后|后)?[ \t]*(?:(?:再|才)?(?:处理|实施|交付|执行|发布|复核|验证|上线)[ \t]*)?"
+)
+_NEXT_SCHEDULE_SUBJECT = re.compile(
+    r"[ \t]*(?:而|但(?:是)?|且|同时|并且?|然而|不过)[ \t]*"
+    r"(?:另一|其[余他]|另(?:外)?[ \t]*(?:有|[0-9一二三四五六七八九十两几数]+[ \t]*(?:个|项|件|条|组)))")
+_POSTPONEMENT_CITATION = re.compile(
+    r"(?:引用|摘录|转述|参见)[ \t]*(?:DEC|ADR|EVD)-[0-9]+[ \t]*(?:的)?[ \t]*$")
+_POSTPONED_TASK_DONE = re.compile(
+    r"的(?:(?!但|而|又|另|仍|尚|未|不得|准备|预计|拟|将|待)[\w \t-]){1,10}?(?:已经|均已|已)"
+    r"(?:办结|结案|收口|完成|恢复执行|补做完|落地|复核完成)(?:了)?"
+    r"(?:[ \t）)]*$|(?P<continuation>[ \t]*(?:而|且|并且|但|又|随后|"
+    r"并(?=[ \t]*(?:已|通过|经[\w \t-]{0,8}?(?:验收|核验))))(?=[ \t]*\w)))")
+_EXTERNAL_RELEASE_NOTE = re.compile(
+    r"^[ \t]*(?:(?:据悉|获悉|获知|消息称|公告称|仅记录)[ \t]*)?"
+    r"(?:外部|第三方|上游)(?:项目|依赖|组件|服务|供应商|平台|工具)?"
+    r"[ \t]*(?:[A-Za-z0-9_-]+[ \t]*)?的?(?:版本|发行版)的?(?:发布时间|发布日期|发版时间)$")
 
 
 # ── 行族范围与豁免（D3 豁免清单）──────────────────────────────────────────
@@ -267,7 +314,7 @@ def _pool_note(text, start, end, window):
     return bool(item and _pool_item_note(before, text[item.end():item.end() + window]))
 
 
-def _exempt_context(before, after, expression):
+def _exempt_context(before, after, expression, *, allow_denial=True):
     before = _CLAUSE_EDGE.split(before)[-1]
     after = _CLAUSE_EDGE.split(after)[0]
     # A quoted action can include an object after the hit, as in 「留待复核」=违规.
@@ -283,7 +330,7 @@ def _exempt_context(before, after, expression):
     after = after.lstrip(_QUOTES_AND_SPACE)
     if _RULE_REFERENCE.match(after) or _RULE_JUDGEMENT.match(after):
         return True
-    if _affirmed_prefix(_DENIAL, before):
+    if allow_denial and _affirmed_prefix(_DENIAL, before):
         return True
     if "池" in expression:
         return bool(_affirmed_prefix(_POOL_EXIT, before)
@@ -299,6 +346,58 @@ def _quoted_rule_repair(text, start, end, window):
     if not before or not after or not _RULE_CITATION.search(before[:-1]):
         return False
     return (before[-1], after[0]) in _QUOTE_PAIRS and bool(_CLOSED_GAP.match(after[1:]))
+
+
+def _postponement_note(text, start, end, word, window):
+    # Structured notes need space for a citation, decision, or named subject.
+    # The ordinary denial rule still uses its eight-character, same-clause bound.
+    left = max(0, start - 3 * window)
+    right = end + 3 * window
+    prefix = text[left:start]
+    suffix = text[end:right]
+    before = _CLAUSE_EDGE.split(prefix)[-1]
+    after = _CLAUSE_EDGE.split(suffix)[0]
+    subject = _POSTPONEMENT_CLAUSE_LINK.split(before)[-1].rstrip(_QUOTES_AND_SPACE)
+    # Parse scope before looking for a bare final 不 in the legacy window.
+    affirmative = (_affirmed_prefix(_COMPELLED_POSTPONEMENT, subject)
+                   or _affirmed_prefix(_UNIVERSAL_POSTPONEMENT, subject))
+    if _exempt_context(before[-window:], after[:window], word, allow_denial=not affirmative):
+        return True
+    if not affirmative and _affirmed_prefix(_NO_POSTPONEMENT, before[-window:].rstrip()):
+        return True
+
+    destination = _SCHEDULE_DESTINATION[word].match(after)
+    end_of_clause = right >= len(text) or len(after) < len(suffix)
+    predicate_end = _SCHEDULE_FOLLOW_UP.match(after, destination.end() if destination else 0).end()
+    if destination and _approved_postponement(before.rstrip(), after, predicate_end, end_of_clause):
+        return True
+
+    # A clipped window cannot establish a full subject or completion note.
+    if (word == "延后" and (not left or len(before) < len(prefix))
+            and _EXTERNAL_RELEASE_NOTE.match(before.rstrip())):
+        return True
+    completed = _POSTPONED_TASK_DONE.match(after, predicate_end)
+    if completed and (completed["continuation"] or end_of_clause):
+        return True
+    for opening, closing in _QUOTE_PAIRS:
+        cite, has_opening, quoted_prefix = before.rpartition(opening)
+        body, has_closing, _ = after.partition(closing)
+        if (has_opening and has_closing and closing not in quoted_prefix and opening not in body
+                and _affirmed_prefix(_POSTPONEMENT_CITATION, cite)):
+            return True
+    return False
+
+
+def _approved_postponement(before, after, predicate_end, end_of_clause):
+    # A decision must govern this action, as its stated basis or its own
+    # approval predicate. Prior approval of the schedule as a noun is insufficient.
+    approval = _ACTION_APPROVAL.match(after, predicate_end)
+    if approval:
+        predicate_end = approval.end()
+    elif not _affirmed_prefix(_APPROVED_SCHEDULE, before):
+        return False
+    return bool((end_of_clause and not after[predicate_end:].strip())
+                or _NEXT_SCHEDULE_SUBJECT.match(after, predicate_end))
 
 
 def _overlapping_spans(spans):
@@ -344,13 +443,17 @@ def scan_deferred_hits(row_text):
         note = (_quoted_rule_repair(text, phrase_start, phrase_end, window)
                 or "池" in phrase and _pool_note(text, phrase_start, phrase_end, window))
         for start, end, word in group:
-            before = text[max(0, start - window):phrase_start]
-            after = text[phrase_end:end + window]
+            if word in _SCHEDULE_DESTINATION:
+                exempt = _postponement_note(text, start, end, word, window)
+            else:
+                before = text[max(0, start - window):phrase_start]
+                after = text[phrase_end:end + window]
+                exempt = _exempt_context(before, after, phrase)
             hits.append({
                 "word": word,
                 "start": start,
                 "end": end,
-                "negative_context_hit": note or _exempt_context(before, after, phrase),
+                "negative_context_hit": note or exempt,
             })
     return tuple(hits)
 

@@ -392,6 +392,28 @@ def extract_project_root_arg(argv):
     return project_root, filtered
 
 
+def split_cli_format(argv):
+    """Return the last explicit output format and argv without valid format switches."""
+    selected = None
+    remaining = []
+    index = 0
+    while index < len(argv):
+        value = argv[index]
+        if value == "--":
+            remaining.extend(argv[index:])
+            break
+        if value == "--format" and argv[index + 1:index + 2] in (["text"], ["json"]):
+            selected = argv[index + 1]
+            index += 2
+            continue
+        if value in ("--format=text", "--format=json"):
+            selected = value.partition("=")[2]
+        else:
+            remaining.append(value)
+        index += 1
+    return selected, remaining
+
+
 def validate_project_root(project_root):
     """Validate an explicit --project-root value (fail-closed, FIX-245).
 
@@ -505,6 +527,9 @@ def main(argv=None):
     return 0
 
 
+_BOOTSTRAP_FALLBACK = object()
+
+
 def _dispatch_bootstrap_if_selected(argv):
     """Dispatch the standalone bootstrap handler before loading the workflow engine.
     Unrecognized arguments stay with the full parser, which owns global usage.
@@ -513,18 +538,35 @@ def _dispatch_bootstrap_if_selected(argv):
         explicit, remaining = extract_project_root_arg(argv)
     except ValueError:
         return  # main renders the historical extraction error
+    output_format, remaining = split_cli_format(remaining)
     if remaining[:1] != ["governance-bootstrap"]:
         return
-    import argparse
+    if output_format == "json":
+        from cli_diagnostics import render_command_json
+
+        result = render_command_json(
+            lambda: _run_bootstrap_cli(remaining, explicit, output_format),
+            command=lambda: "governance-bootstrap",
+            fallback=_BOOTSTRAP_FALLBACK,
+        )
+    else:
+        result = _run_bootstrap_cli(remaining, explicit, output_format)
+    if result is not _BOOTSTRAP_FALLBACK:
+        sys.exit(result)
+
+
+def _run_bootstrap_cli(remaining, explicit, output_format):
     import registry
     from bootstrap_aggregate import add_arguments
     parser = argparse.ArgumentParser(prog="verify_workflow governance-bootstrap")
     add_arguments(parser)
     args, unknown = parser.parse_known_args(remaining[1:])
     if unknown:
-        return
+        return _BOOTSTRAP_FALLBACK
     args.command = remaining[0]
     args.project_root = explicit
+    if output_format is not None:
+        args.format = output_format
     if explicit is not None:
         host, error = validate_project_root(explicit)
         if error is not None:
@@ -532,7 +574,7 @@ def _dispatch_bootstrap_if_selected(argv):
             print(f"verify_workflow: error: invalid-project-root — {display} ({error})", file=sys.stderr)
             sys.exit(2)
         args._validated_host_root = host
-    sys.exit(registry.load_handler(args.command, parsed_args=True)(args))
+    return registry.load_handler(args.command, parsed_args=True)(args)
 
 
 if __name__ == "__main__":

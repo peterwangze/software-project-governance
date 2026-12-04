@@ -78,6 +78,14 @@ def _build_archive_arg_parser():
                                 "version range (0.92 behavior). An explicit "
                                 "--row-family always wins.")
 
+    row_p = subparsers.add_parser("archive-row", help="Archive one completed task row or undo its archive")
+    row_mode = row_p.add_mutually_exclusive_group(required=True)
+    row_mode.add_argument("--task", help="Task ID in the active task table")
+    row_mode.add_argument("--undo", action="store_true", help="Restore a row by its archive operation ID")
+    row_p.add_argument("--version", help="Version group (X.Y.Z); defaults to the row's planned version")
+    row_p.add_argument("--operation-id", help="Stable operation ID; required with --undo")
+    row_p.add_argument("--dry-run", action="store_true", help="Preview the operation without any writes")
+
     # build-index
     subparsers.add_parser("build-index", help="Rebuild archive/index.md from archive files")
 
@@ -274,9 +282,33 @@ def _cli_cmd_scan_families(args, impl):
         print(f"  Per-line TSV report: {args.output}")
 
 
+def _cli_cmd_archive_row(args, impl):
+    try:
+        result = impl["archive_task_row"](
+            task=args.task, version=args.version, operation_id=args.operation_id,
+            undo=args.undo, dry_run=args.dry_run)
+    except (OSError, ValueError) as exc:
+        print(f"archive-row: {exc}", file=sys.stderr)
+        sys.exit(1)
+    print(result["details"])
+    print(f"  Operation: {result['operation_id']}")
+    print(f"  Archive file: {result['archive_file']}")
+
+
+def _cli_index_action(impl, method):
+    from task_row_archive import ArchiveRowError
+    from task_row_update import LockContention
+
+    try:
+        return impl[method]()
+    except (ArchiveRowError, LockContention) as exc:
+        print(f"archive: {exc}", file=sys.stderr)
+        sys.exit(1)
+
+
 def _cli_cmd_build_index(args, impl):
     """FIX-417 (moved verbatim from main): the build-index subcommand."""
-    result = impl["build_index"]()
+    result = _cli_index_action(impl, "build_index")
     print(f"  Status: {result['status']}")
     print(f"  Task entries: {result['task_entries']}")
     print(f"  Evidence entries: {result['evidence_entries']}")
@@ -287,7 +319,7 @@ def _cli_cmd_build_index(args, impl):
 def _cli_cmd_rebuild_index(args, impl):
     """FIX-417 (moved verbatim from main): the rebuild-index subcommand
     (FIX-384 B-7a recovery entry)."""
-    result = impl["rebuild_index"]()
+    result = _cli_index_action(impl, "rebuild_index")
     print(
         f"  Status: {'rebuilt' if result['changed'] else 'unchanged (idempotent no-op equivalent)'}"
     )

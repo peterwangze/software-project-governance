@@ -709,6 +709,8 @@ def render_quick_output(captured, args, engine_runner=None):
     out = []
     if mode == "quick":
         report = quick_report(captured)
+        if getattr(args, "_cli_format", None) == "json":
+            args._quick_health_report = report
         out.extend(report.lines())
         if bool(getattr(args, "shadow", False)) and engine_runner is not None:
             full_issues, full_text = _capture_full_run(args, engine_runner)
@@ -725,12 +727,14 @@ def render_quick_output(captured, args, engine_runner=None):
 
 def _capture_full_run(args, engine_runner):
     """Run the engine full face (``quick``/``shadow`` cleared) and capture stdout."""
+    from governance_check_cli import capture_health_issues
+
     previous = (getattr(args, "quick", False), getattr(args, "shadow", False))
     buf = io.StringIO()
     try:
         setattr(args, "quick", False)
         setattr(args, "shadow", False)
-        with redirect_stdout(buf):
+        with capture_health_issues(), redirect_stdout(buf):
             issues = engine_runner(args)
     finally:
         setattr(args, "quick", previous[0])

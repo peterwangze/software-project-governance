@@ -166,6 +166,25 @@ def _version_from_archive_filename(filepath):
         return m.group(1)
     return None
 
+def _is_single_task_archive(filepath):
+    if not filepath.name.startswith("task-row-op-"):
+        return False
+    from contracts import OPERATION_ID_PATTERN
+    return re.fullmatch(rf"task-row-{OPERATION_ID_PATTERN}\.md", filepath.name) is not None
+
+
+def _extract_single_task_archive(content):
+    """Read the transplanted task-table header and its archive version group."""
+    from task_priority import parse_task_dependencies
+
+    version = next(
+        (version for line in content.splitlines()
+         if (version := _parse_version_from_title(line)[0]) is not None),
+        "unknown",
+    )
+    return [(task.task_id, task.status, version) for task in parse_task_dependencies(content)]
+
+
 def _extract_tasks_from_archive_file(filepath):
     """Extract task IDs and statuses from an archive file.
 
@@ -185,6 +204,8 @@ def _extract_tasks_from_archive_file(filepath):
     # IDs still have to match strict regexes, so replacement characters can
     # never fabricate a phantom entry.
     content = filepath.read_text(encoding="utf-8", errors="replace")
+    if _is_single_task_archive(filepath):
+        return _extract_single_task_archive(content)
     results = []
     current_version = None
     # FIX-171: pre-compute the filename-derived version once. It is only used
@@ -507,7 +528,13 @@ def collect_task_index_entries(files):
         except OSError:
             rows = []  # unreadable → registered below with a damage label
         if rows:
+            single_task_volume = _is_single_task_archive(f)
             for task_id, status, version in rows:
+                if single_task_volume:
+                    from task_priority import task_row_is_completed
+                    if task_row_is_completed(status):
+                        # Keep the original state and anchor in the volume.
+                        status = "已完成"
                 task_entries.append({
                     "id": task_id,
                     "status": status or "?",

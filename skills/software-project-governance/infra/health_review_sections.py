@@ -1,5 +1,7 @@
 """Full governance report sections for review, agent execution, and working policy."""
 
+from governance_check_cli import emit_health_issue
+
 
 def section_10_user_questions(
     product_gate_active, check_m5_compliance_with_record_scope, _print_product_gate_skipped,
@@ -21,17 +23,17 @@ def section_10_user_questions(
             warnings = [i for i in m5_issues if i["severity"] == "WARNING"]
             issue_count += len(blocking) + len(errors)
             if blocking:
-                print(f"│  [BLOCKING] {len(blocking)} M5 anti-pattern(s) — source files containing")
+                emit_health_issue("10", "BLOCKING", f"{len(blocking)} M5 anti-pattern(s) — source files containing")
                 print(f"│             inline question instructions (M5.1 violation):")
                 for b in blocking:
                     print(f"│    - {b['file']}:{b['line']}: {b['text'][:80]}")
                     print(f"│      Fix: {b['fix']}")
             if errors:
-                print(f"│  [ERROR] {len(errors)} M5 structural gap(s):")
+                emit_health_issue("10", "ERROR", f"{len(errors)} M5 structural gap(s):")
                 for e in errors:
                     print(f"│    - {e['file']}: {e['text'][:80]}")
             if warnings:
-                print(f"│  [WARN] {len(warnings)} M5 coverage warning(s):")
+                emit_health_issue("10", "WARN", f"{len(warnings)} M5 coverage warning(s):")
                 for w in warnings:
                     print(f"│    - {w['file']}: {w['text'][:80]}")
         else:
@@ -99,7 +101,7 @@ def section_19_team_review(check_agent_team_review):
         print(f"│  [INFO] {message}")
     if atr_result["unreviewed"] > 0:
         issue_count += atr_result["unreviewed"]
-        print(f"│  [FAIL] {atr_result['unreviewed']} product-code task(s) without review evidence:")
+        emit_health_issue("19", "FAIL", f"{atr_result['unreviewed']} product-code task(s) without review evidence:")
         for tid in atr_result["review_gap_tasks"]:
             print(f"│    - {tid}")
     elif not review_scope_unverified(atr_result):
@@ -130,7 +132,7 @@ def section_20_agent_activation(check_agent_activation):
         print(f"│  [INFO] {aa_result['reason']}")
     elif aa_result["analyst_bypassed"] > 0:
         issue_count += aa_result["analyst_bypassed"]
-        print(f"│  [FAIL] {aa_result['analyst_bypassed']} task(s) with impact analysis but no Analyst:")
+        emit_health_issue("20", "FAIL", f"{aa_result['analyst_bypassed']} task(s) with impact analysis but no Analyst:")
         for tid in aa_result["bypassed_tasks"]:
             print(f"│    - {tid}")
         if aa_result.get("reason"):
@@ -150,13 +152,13 @@ def section_21_review_debt(check_review_debt, DEGRADED_FUSE_THRESHOLD):
     # FIX-174 (DEC-094): spawn-gap (M7.4 step 4.5b) + degraded-fuse (step 4.6).
     if rd_result["review_debt_count"] > 0:
         issue_count += rd_result["review_debt_count"]
-        print(f"│  [FAIL] {rd_result['review_debt_count']} product-code task(s) with review debt:")
+        emit_health_issue("21", "FAIL", f"{rd_result['review_debt_count']} product-code task(s) with review debt:")
         for tid in rd_result["review_debt_tasks"]:
             print(f"│    - {tid}")
     if rd_result.get("degraded_fuse_tasks"):
         fuse_count = len(rd_result["degraded_fuse_tasks"])
         issue_count += fuse_count
-        print(f"│  [FAIL] {fuse_count} task(s) hit degraded-fuse "
+        emit_health_issue("21", "FAIL", f"{fuse_count} task(s) hit degraded-fuse "
               f"(≥{DEGRADED_FUSE_THRESHOLD} degraded reviews, M7.4 step 4.6):")
         for tid in rd_result["degraded_fuse_tasks"]:
             print(f"│    - {tid}")
@@ -178,7 +180,7 @@ def section_22_review_coverage(check_review_coverage):
     print(f"│  Coverage: {rc_result['coverage_pct']}%")
     if rc_result["unreviewed"] > 0:
         issue_count += rc_result["unreviewed"]
-        print(f"│  [WARN] {rc_result['unreviewed']} unreviewed product-code task(s):")
+        emit_health_issue("22", "WARN", f"{rc_result['unreviewed']} unreviewed product-code task(s):")
         for tid in rc_result["unreviewed_tasks"]:
             print(f"│    - {tid}")
     else:
@@ -197,7 +199,7 @@ def section_23_profile(check_profile_consistency):
     print(f"│  Profile: {pc_result['profile']}")
     if pc_result["issues"]:
         issue_count += len(pc_result["issues"])
-        print(f"│  [WARN] {len(pc_result['issues'])} profile consistency issue(s):")
+        emit_health_issue("23", "WARN", f"{len(pc_result['issues'])} profile consistency issue(s):")
         for issue in pc_result["issues"]:
             print(f"│    - {issue}")
     else:
@@ -217,7 +219,7 @@ def section_28_review_fallback(check_governance_review_fallback_policy):
             print(f"│    - {skipped}")
     if gr_result["issues"]:
         issue_count += len(gr_result["issues"])
-        print(f"│  [FAIL] {len(gr_result['issues'])} /governance-review fallback policy issue(s):")
+        emit_health_issue("28", "FAIL", f"{len(gr_result['issues'])} /governance-review fallback policy issue(s):")
         for issue in gr_result["issues"]:
             print(f"│    - [{issue['type']}] {issue['file']}: {issue['detail']}")
     else:
@@ -237,11 +239,11 @@ def section_29_runtime_triggers(check_m5_runtime_triggers):
     print(f"│  Verdict: {m5rt['verdict']}")
     if m5rt["violations"]:
         issue_count += len(m5rt["violations"])
-        print(f"│  [FAIL] {len(m5rt['violations'])} M5 runtime violation(s):")
+        emit_health_issue("29", "FAIL", f"{len(m5rt['violations'])} M5 runtime violation(s):")
         for v in m5rt["violations"]:
             print(f"│    - [{v['trigger']}] {v['source']}: {v['reason']}")
     elif m5rt["warnings"]:
-        print(f"│  [WARN] {len(m5rt['warnings'])} M5.4b notification-prefix WARN(s):")
+        emit_health_issue("29", "WARN", f"{len(m5rt['warnings'])} M5.4b notification-prefix WARN(s):")
         for w in m5rt["warnings"]:
             print(f"│    - [{w['trigger']}] {w['source']}: {w['reason']}")
     else:
@@ -260,11 +262,11 @@ def section_30_review_closure(check_review_closure):
     print(f"│  Verdict: {rc30['verdict']}")
     if rc30["violations"]:
         issue_count += len(rc30["violations"])
-        print(f"│  [FAIL] {len(rc30['violations'])} closure violation(s):")
+        emit_health_issue("30", "FAIL", f"{len(rc30['violations'])} closure violation(s):")
         for v in rc30["violations"]:
             print(f"│    - [{v['rule']}] {v.get('task_id','')}: {v['reason']}")
     elif rc30["warnings"]:
-        print(f"│  [WARN] {len(rc30['warnings'])} closure WARN(s):")
+        emit_health_issue("30", "WARN", f"{len(rc30['warnings'])} closure WARN(s):")
         for w in rc30["warnings"]:
             print(f"│    - [{w['rule']}] {w.get('task_id','')}: {w['reason']}")
     else:
@@ -313,7 +315,7 @@ def section_30c_review_provenance(check_review_machine_provenance):
     if mp30c.get("violations"):
         issue_count += len(mp30c["violations"])
         shown = mp30c["violations"][:8]
-        print(f"│  [FAIL] {len(mp30c['violations'])} machine-provenance "
+        emit_health_issue("30c", "FAIL", f"{len(mp30c['violations'])} machine-provenance "
               f"violation(s) (showing first {len(shown)}):")
         for v in shown:
             print(f"│    - [{v['rule']}] {v.get('task_id','')}: {v['reason']}")
@@ -324,10 +326,10 @@ def section_30c_review_provenance(check_review_machine_provenance):
         identity_notices = sum(w["rule"] == "REVIEW_IDENTITY" for w in mp30c["warnings"])
         if identity_notices:
             undated = len(mp30c["warnings"]) - identity_notices
-            print(f"│  [WARN] {identity_notices} historical review identity notice(s), "
+            emit_health_issue("30c", "WARN", f"{identity_notices} historical review identity notice(s), "
                   f"{undated} undated-record WARN(s) (showing first {len(shown)}):")
         else:
-            print(f"│  [WARN] {len(mp30c['warnings'])} undated-record WARN(s)"
+            emit_health_issue("30c", "WARN", f"{len(mp30c['warnings'])} undated-record WARN(s)"
                   f" (V6d tightening, showing first {len(shown)}):")
         for w in shown:
             print(f"│    - [{w['rule']}] {w.get('task_id','')}: {w['reason']}")
@@ -376,7 +378,7 @@ def section_39_completion_gate(check_r1_completion_gate):
           f"incomplete + {st39['tasks_skipped_unlanded']} unlanded)")
     print(f"│  Verdict: {cr39['verdict']}")
     if cr39["warnings"]:
-        print(f"│  [WARN] {len(cr39['warnings'])} missing R1 evidence row(s):")
+        emit_health_issue("39", "WARN", f"{len(cr39['warnings'])} missing R1 evidence row(s):")
         for w in cr39["warnings"][:8]:
             print(f"│    - [{w['rule']}] {w['task_id']}: {w['reason']}")
         if len(cr39["warnings"]) > 8:
@@ -411,7 +413,7 @@ def section_41_priority_inversion(_provenance_rows_for_governance):
               f"{cov41['labeled']}, coverage {cov41['ratio']:.0%})")
         if inv41["status"] == "FAIL":
             issue_count += len(inv41["issues"])
-            print(f"│  [FAIL] {len(inv41['issues'])} issue(s):")
+            emit_health_issue("41", "FAIL", f"{len(inv41['issues'])} issue(s):")
             for issue in inv41["issues"][:8]:
                 print(f"│    - {issue}")
             if len(inv41["issues"]) > 8:
@@ -423,7 +425,7 @@ def section_41_priority_inversion(_provenance_rows_for_governance):
             print("│  [PASS] 无同级倒挂（INV-1）/停放倒挂（INV-2）命中")
         for warning in inv41["warnings"][:6]:
             if inv41["status"] != "SKIP":
-                print(f"│  [WARN] {warning}")
+                emit_health_issue("41", "WARN", f"{warning}")
     print("└──────────────────────────────────────────────────────┘")
     return issue_count
 
@@ -458,7 +460,7 @@ def section_42_discovery_closure(_collect_session_closure_events, _DEFERRED_LEDG
         # Orchestration fallback — disclosed WARN, never a plain SKIP and
         # never a silent zero (CR-R1-2: 编排异常兜底 ≠ 真空面).
         print(f"│  {window_note42}")
-        print(f"│  [WARN] {skip42['reason']}")
+        emit_health_issue("42", "WARN", f"{skip42['reason']}")
         print("│  deferred 检测面数据缺失——按降级披露（不静默），修复台账/"
               "行族读取后复跑（ADR-021 §2.4 / FEAT-081 CR-R1-2）")
     else:
@@ -472,7 +474,7 @@ def section_42_discovery_closure(_collect_session_closure_events, _DEFERRED_LEDG
             print("│  [PASS] session_closure_rate == 1.0 ∧ "
                   "deferred_detections == 0（DEC-288 M2 生效判据）")
         else:
-            print("│  [WARN] 闭环率 <100% 或 deferred 检测 >0——观察期 WARN "
+            emit_health_issue("42", "WARN", "闭环率 <100% 或 deferred 检测 >0——观察期 WARN "
                   "起步，渐进 FAIL 翻转经 decision-log 入账（ADR-021 §3.2.3）")
             for unclosed in rate42["unclosed_ids"][:5]:
                 print(f"│    - unclosed: {unclosed}")

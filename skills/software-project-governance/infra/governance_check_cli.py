@@ -1,7 +1,9 @@
 """Dispatch full and quick governance checks and their summary presentations."""
 
-from contextlib import redirect_stdout
+from contextlib import contextmanager, redirect_stdout
+from contextvars import ContextVar
 import io
+import json
 import re
 import sys
 
@@ -34,11 +36,13 @@ def cmd_check_governance(args):
     if getattr(args, "scope", "full") == "quick":
         setattr(args, "quick", True)
 
+    if getattr(args, "_cli_format", None) == "json":
+        return _run_native_health_report(args)
+
     if getattr(args, "quick", False) or getattr(args, "shadow", False):
         # FEAT-026 Slice-2 wiring: the selector owns the four-state contract and
         # the S-A/S-B shadow channel; the engine only provides the run + capture.
-        from quickscan_selector import run_quick_checks
-        all_issues, output = run_quick_checks(args, _run_full_engine_checks)
+        all_issues, output = _run_requested_health_checks(args)
         print(output, end="")
     elif getattr(args, "summary_only", False):
         buf = io.StringIO()
@@ -51,6 +55,74 @@ def cmd_check_governance(args):
 
     if getattr(args, "fail_on_issues", False) and all_issues > 0:
         sys.exit(1)
+
+
+_HEALTH_ISSUES = ContextVar("health_issues", default=None)
+
+
+@contextmanager
+def capture_health_issues():
+    issues = []
+    token = _HEALTH_ISSUES.set(issues)
+    try:
+        yield issues
+    finally:
+        _HEALTH_ISSUES.reset(token)
+
+
+def emit_health_issue(check, severity, message, *, prefix="│  ", location=None):
+    """Render an issue while making its facts available to native JSON."""
+    print(f"{prefix}[{severity}] {message}")
+    issues = _HEALTH_ISSUES.get()
+    if issues is not None and severity in ("FAIL", "BLOCKING", "ERROR", "WARN", "ADVISORY"):
+        issues.append({
+            "severity": severity, "check": check, "message": message, "location": location,
+        })
+
+
+def _run_requested_health_checks(args):
+    if getattr(args, "quick", False) or getattr(args, "shadow", False):
+        from quickscan_selector import run_quick_checks
+
+        return run_quick_checks(args, _run_full_engine_checks)
+    return _run_full_engine_checks(args), ""
+
+
+def _run_native_health_report(args):
+    quick_requested = bool(getattr(args, "quick", False) or getattr(args, "shadow", False))
+    with capture_health_issues() as issues, redirect_stdout(io.StringIO()):
+        all_issues, _ = _run_requested_health_checks(args)
+
+    level = getattr(args, "summary_level", None) or "standard"
+    summary = {
+        "issues_count": all_issues,
+        "mode": "full",
+    }
+    report = getattr(args, "_quick_health_report", None)
+    if report is not None:
+        summary.update(
+            mode=report.mode, issues_count=None if report.issues_unknown else report.issues,
+            passed=report.passed, failed=report.failed, not_run=report.not_run,
+            cache_reused=report.cached, undetermined=report.undetermined,
+        )
+    severity_rank = {"FAIL": 0, "BLOCKING": 0, "ERROR": 0, "WARN": 1, "ADVISORY": 2}
+    first_issues = sorted(issues, key=lambda issue: severity_rank[issue["severity"]])
+    if level == "lightweight":
+        first_issues = [issue for issue in first_issues if severity_rank[issue["severity"]] == 0][:1]
+    elif level == "standard":
+        first_issues = first_issues[:_summary_detail_cap()]
+    exit_code = int(bool(getattr(args, "fail_on_issues", False) and all_issues > 0))
+    print(json.dumps({
+        "schema": "governance-cli/1",
+        "command": "check-governance",
+        "scope": "quick" if quick_requested else "full",
+        "level": level,
+        "summary": summary,
+        "first_issues": first_issues,
+        "ok": exit_code == 0,
+        "exit_code": exit_code,
+    }, ensure_ascii=False))
+    return exit_code
 
 
 def _run_full_engine_checks(args):

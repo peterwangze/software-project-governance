@@ -24,6 +24,179 @@ class DeferredContextTests(unittest.TestCase):
         self.assert_hits("无 --no-verify）= P2 遗留待安排（需宿主插件安装面更新）。",
                          [("留待", True)])
 
+    def test_archived_future_handoffs_and_work_limit_deferrals(self):
+        cases = (
+            ("两条对设计稿的小触点留到 R3 之后一并提给 Architect", "留到"),
+            ("Coordinator 不改它的署名稿，留到 R3 之后的下一次 Architect 写入", "留到"),
+            ("单元的 G6 应用因 WIP 预算已满而延后", "延后"),
+            ("复验留到下轮收口，登记仍可继续", "留到"),
+            ("合入因检查队列占用而延后", "延后"),
+            ("切换留到验收通过后", "留到"),
+            ("集成留到 v0.105.0", "留到"),
+            ("复盘延后至 2027-01-09", "延后"),
+            ("继续延后段落复查", "延后"),
+        )
+        for phrase, word in cases:
+            with self.subTest(phrase=phrase):
+                self.assert_hits(phrase, [(word, True)])
+
+    def test_postponement_notes_only_exempt_the_bound_action(self):
+        cases = (
+            ("按 DEC-914 批准的排期留到 R4 处理；另一项因预算而延后",
+             [("留到", False), ("延后", True)]),
+            ("按 DEC-120 已确认的交付计划延后至 2027-01-09，复验留到下周",
+             [("延后", False), ("留到", True)]),
+            ("引用 EVD-54 的「留到 R4 后」原文 | 另一项留到 R5 后",
+             [("留到", False), ("留到", True)]),
+            ("原先延后的校验已完成；当前复核尚未延后；另一项延后",
+             [("延后", False), ("延后", False), ("延后", True)]),
+            ("不得延后本次复核 | 不必留到下版", [("延后", False), ("留到", False)]),
+            ("按 DEC-914 批准的排期 | 留到 R4", [("留到", True)]),
+            ("并非按 DEC-914 批准的排期留到 R4", [("留到", True)]),
+            ("未经 DEC-914 批准的排期延后至 R4；另一项未获批准却延后",
+             [("延后", True), ("延后", True)]),
+            ("拟按 DEC-914 排期留到 R4", [("留到", True)]),
+            ("参见 EVD-54，原问题仍按决定留到 R4", [("留到", True)]),
+            ("引用 EVD-54「延后」原文但复核还是延后", [("延后", False), ("延后", True)]),
+            ("延后的校验尚未完成；延后的复核已完成规划", [("延后", True), ("延后", True)]),
+        )
+        for phrase, expected in cases:
+            with self.subTest(phrase=phrase):
+                self.assert_hits(phrase, expected)
+
+    def test_postponement_lexical_distinctions(self):
+        self.assert_hits("名称保留到 S26；停留到验收通过后；发布全检覆盖延后段", [])
+        self.assert_hits("剩余缺陷延后处理；不得延后处理热修",
+                         [("延后处理", True), ("延后处理", False)])
+
+    def test_external_release_fact_does_not_exempt_a_project_action(self):
+        self.assert_hits("获悉上游 SDK 的版本发布时间延后；所以本次复核也延后",
+                         [("延后", False), ("延后", True)])
+        self.assert_hits("第三方供应商版本发布日期延后。现有验证继续", [("延后", False)])
+        self.assert_hits("本项目版本发布时间延后；本组决定将上游版本发布时间延后",
+                         [("延后", True), ("延后", True)])
+
+    def test_approval_of_original_schedule_does_not_cover_unapproved_deferral(self):
+        phrase = "经 DEC-914 批准的排期延后至 R4 未获许可但已自行执行"
+        self.assert_hits(phrase, [("延后", True)])
+        self.assert_hits("按 DEC-22 审定的排期留到下轮交付但这次改期尚未获批",
+                         [("留到", True)])
+        self.assert_hits("经 DEC-43 批准的排期延后至 S4 的决定并未得到同意",
+                         [("延后", True)])
+        self.assert_hits("按 DEC-22 审定的排期延后至下轮但另一项未经批准",
+                         [("延后", False)])
+        self.assert_hits("按 DEC-914 批准的排期延后至 R4，另一项未经批准仍延后",
+                         [("延后", False), ("延后", True)])
+
+    def test_compelled_actions_are_not_negated(self):
+        self.assert_hits("原有事项无法不延后", [("延后", True)])
+        self.assert_hits("由于测试环境无法继续使用本次修复无法不留到下轮",
+                         [("留到", True)])
+        self.assert_hits("现在没法不留到下轮；仍不能不延后；本次不得不延后",
+                         [("留到", True), ("延后", True), ("延后", True)])
+        self.assert_hits("引用 DEC-914「无法不延后」原文；不能延后本次复核",
+                         [("延后", False), ("延后", False)])
+        self.assert_hits("不能、并明确不延后；尚未将其延后",
+                         [("延后", False), ("延后", False)])
+
+    def test_completion_claim_covers_only_the_completed_past_action(self):
+        self.assert_hits("原先延后的校验已完成而另有复核延后",
+                         [("延后", False), ("延后", True)])
+        self.assert_hits("原先延后的校验已经完成且结果已经核验", [("延后", False)])
+        self.assert_hits("原本延后的复核已经完成并且已核验；新的审查因队列延后",
+                         [("延后", False), ("延后", True)])
+        self.assert_hits("原先留到下轮复核的校验已完成而复查留到下周",
+                         [("留到", False), ("留到", True)])
+        self.assert_hits("原先延后的校验已完成并行计划；延后的验收尚未完成",
+                         [("延后", True), ("延后", True)])
+
+    def test_approval_attaches_to_the_current_schedule_action(self):
+        cases = (
+            ("经 DEC-914 批准的排期延后至 R4 的申请未获许可但已自行执行", True),
+            ("经 DEC-914 批准的排期延后至 R4 的提议没有获准却已执行", True),
+            ("按 DEC-914 批准的排期延后至 R4 的请求尚未复议而已经执行", True),
+            ("经 DEC-914 批准的排期延后至 R4", True),
+            ("按 DEC-914 批准的排期延后至 R3", False),
+            ("按 DEC-914 批准的排期延后至 R3 处理但另一项未经批准", False),
+            ("复验延后至 R3 经 DEC-914 批准", False),
+            ("复验延后至 R3 待 DEC-914 批准", True),
+        )
+        for phrase, active in cases:
+            with self.subTest(phrase=phrase):
+                self.assert_hits(phrase, [("延后", active)])
+
+    def test_universal_double_negation_describes_actual_postponement(self):
+        self.assert_hits("本轮校验无一不延后", [("延后", True)])
+        self.assert_hits("本轮没有一个子项不留到下轮", [("留到", True)])
+        self.assert_hits("没有任何独立回归交付子项目不延后", [("延后", True)])
+        self.assert_hits("这批无一项复验不延后；其余无不留到下周",
+                         [("延后", True), ("留到", True)])
+        self.assert_hits("一项当前没有延后；没有一个事项延期但仍不得延后",
+                         [("延后", False), ("延后", False)])
+        self.assert_hits("引用 DEC-914「没有一个子项不留到下轮」原文但复核延后",
+                         [("留到", False), ("延后", True)])
+        self.assert_hits("这项复核刻不容缓不能延后", [("延后", False)])
+
+    def test_causal_clause_does_not_govern_a_later_negated_action(self):
+        cases = (
+            ("没有任何阻塞项因此不延后本次发布", [("延后", False)]),
+            ("本轮没有任一失败所以不留到下轮", [("留到", False)]),
+            ("本轮没有一个阻塞项所以不延后发布", [("延后", False)]),
+            ("没有任何阻塞项因而仍不能延后本次发布", [("延后", False)]),
+            ("没有任一失败却不留到下轮，另一个任务仍延期后续处理",
+             [("留到", False), ("后续处理", True)]),
+            ("没有任何阻塞项因此不得不延后本次发布", [("延后", True)]),
+            ("没有失败所以本轮校验无一不延后", [("延后", True)]),
+            ("没有一个延期原因不留到下轮解释", [("留到", True)]),
+        )
+        for phrase, expected in cases:
+            with self.subTest(phrase=phrase):
+                self.assert_hits(phrase, expected)
+
+    def test_approved_action_can_end_before_a_different_subject(self):
+        cases = (
+            ("按 DEC-914 批准的排期延后至 R3 但另外一项仍延后",
+             [("延后", False), ("延后", True)]),
+            ("按 DEC-914 批准的排期留到 R3 而另外两个子项留到下轮",
+             [("留到", False), ("留到", True)]),
+            ("复验延后至 R3 已由 DEC-914 批准但是其余任务延后",
+             [("延后", False), ("延后", True)]),
+            ("按 DEC-914 批准的排期留到 R4 但另外还要审批",
+             [("留到", True)]),
+            ("按 DEC-914 批准的排期延后至 R4 的申请未获许可但另有事项延后",
+             [("延后", True), ("延后", True)]),
+        )
+        for phrase, expected in cases:
+            with self.subTest(phrase=phrase):
+                self.assert_hits(phrase, expected)
+
+    def test_approved_action_ends_before_another_named_subject(self):
+        self.assert_hits("按 DEC-914 批准的排期延后至 R3 但另一部门仍延后",
+                         [("延后", False), ("延后", True)])
+        self.assert_hits("按 DEC-914 批准的排期留到 R3 而另一团队仍留到下轮",
+                         [("留到", False), ("留到", True)])
+        self.assert_hits("按 DEC-914 批准的排期延后至 R3 但另一部门已按期发布",
+                         [("延后", False)])
+
+    def test_explicit_subject_shift_keeps_earlier_and_extended_forms(self):
+        for joiner in ("而", "但", "且", "同时", "并", "并且", "但是"):
+            for subject in ("另一流程", "另一组", "另有复核", "其余任务",
+                            "另外一项", "另外两组", "其他团队"):
+                with self.subTest(joiner=joiner, subject=subject):
+                    self.assert_hits(f"按 DEC-914 批准的排期延后至 R3 {joiner}{subject}仍延后",
+                                     [("延后", False), ("延后", True)])
+
+    def test_completed_acceptance_and_subsequent_action_keep_separate_observations(self):
+        self.assert_hits("原先延后的复核已完成并通过验收", [("延后", False)])
+        self.assert_hits("原先延后的复核已完成并通过验收而另一个任务延后",
+                         [("延后", False), ("延后", True)])
+        self.assert_hits("原先留到下轮的复核已完成并已核验而另一个任务留到下周",
+                         [("留到", False), ("留到", True)])
+        self.assert_hits("延后的复核已完成并经 QA 验收但另一项复验延后",
+                         [("延后", False), ("延后", True)])
+        self.assert_hits("延后的复核已完成并行验证；延后的另项已完成并发测试",
+                         [("延后", True), ("延后", True)])
+
     def test_quotes_and_assignments_in_the_same_row(self):
         row = "规则写明「登记待以后」=违规；状态=登记待以后；另项「留待复核」视为违规"
         self.assert_hits(row, [("登记待", False), ("待以后", False), ("登记待", True),

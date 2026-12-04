@@ -284,8 +284,12 @@ def check_release_readiness(
         return {"pass": False, "issues": [replay_hint],
                 "details": {"release_replay": {"pass": False, "issues": [replay_hint]}}}
 
+    from release.ledger import read_release_decision_projection
+
     details = {}
     issues = []
+    decision_dir = paths.HOST_PROJECT_ROOT / ".governance"
+    projection, _ = read_release_decision_projection(decision_dir, include_markdown=True)
     if plugin_release:
         gate.version_consistency(details, issues, governance_checks.check_version_consistency())
         gate.pack_status(details, issues, host_checks.check_governance_pack_status())
@@ -320,7 +324,27 @@ def check_release_readiness(
     exceptions = _release_exception_block()
     if exceptions is not None:
         details["governance_exceptions"] = exceptions
+
+    verified, _ = read_release_decision_projection(decision_dir, include_markdown=True)
+    projection = _release_projection_verdict(projection, verified)
+    details["decision_projection"] = projection
+    issues.extend(f"decision projection: {issue}" for issue in projection["issues"])
     return {"pass": not issues, "issues": issues, "details": details}
+
+
+def _release_projection_verdict(initial, verified):
+    """Preserve the first failure and refuse changes between valid checks."""
+    if initial == verified:
+        return initial
+    if initial["pass"] and verified["pass"]:
+        return {
+            "pass": False, "status": "changed",
+            "issues": ["decision authority or projection changed while running release checks"],
+            "initial": initial, "recheck": verified,
+        }
+    failure = initial if not initial["pass"] else verified
+    combined = list(dict.fromkeys([*initial["issues"], *verified["issues"]]))
+    return {**failure, "issues": combined, "initial": initial, "recheck": verified}
 
 
 def _run_git_lineage(args, root=None):

@@ -28,6 +28,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from collections import Counter
 from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
@@ -235,6 +236,84 @@ class EnvelopeShapeTest(unittest.TestCase):
         self.assertEqual(payload["cause"], "constructed inline")
 
 
+class _MigrationDiagnosticSites(ast.NodeVisitor):
+    """Resolve direct imports and simple local bindings in one source file."""
+
+    def __init__(self):
+        self.names = {"_fail": "_fail"}
+        self.function = None
+        self.catches_store_error = False
+        self.helper_calls = []
+        self.raise_sites = Counter()
+
+    def _resolve(self, node):
+        if isinstance(node, ast.Name):
+            return self.names.get(node.id)
+        if isinstance(node, ast.Attribute) and self._resolve(node.value) == "governance_store":
+            if node.attr == "StoreError":
+                return "StoreError"
+        if isinstance(node, ast.Call) and self._resolve(node.func) == "StoreError":
+            return "StoreError instance"
+        return None
+
+    def visit_Import(self, node):
+        for name in node.names:
+            binding = name.asname or name.name.split(".")[0]
+            self.names[binding] = "governance_store" if name.name == "governance_store" else None
+
+    def visit_ImportFrom(self, node):
+        for name in node.names:
+            self.names[name.asname or name.name] = (
+                "StoreError" if node.module == "governance_store" and name.name == "StoreError" else None
+            )
+
+    def visit_Assign(self, node):
+        self.generic_visit(node)
+        resolved = self._resolve(node.value)
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                self.names[target.id] = resolved
+
+    def visit_AnnAssign(self, node):
+        self.generic_visit(node)
+        if isinstance(node.target, ast.Name) and node.value is not None:
+            self.names[node.target.id] = self._resolve(node.value)
+
+    def visit_FunctionDef(self, node):
+        names, function, catches = self.names, self.function, self.catches_store_error
+        self.names = names.copy()
+        for arg in ast.walk(node.args):
+            if isinstance(arg, ast.arg):
+                self.names[arg.arg] = None
+        self.function = node.name
+        self.catches_store_error = False
+        self.generic_visit(node)
+        self.names, self.function, self.catches_store_error = names, function, catches
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+
+    def visit_ExceptHandler(self, node):
+        names, catches = self.names, self.catches_store_error
+        self.names = names.copy()
+        self.catches_store_error = self._resolve(node.type) == "StoreError"
+        if node.name:
+            self.names[node.name] = "StoreError instance" if self.catches_store_error else None
+        self.generic_visit(node)
+        self.names, self.catches_store_error = names, catches
+
+    def visit_Call(self, node):
+        if self._resolve(node.func) == "_fail":
+            self.helper_calls.append((node, self.function))
+        self.generic_visit(node)
+
+    def visit_Raise(self, node):
+        if self._resolve(node.exc) in {"StoreError", "StoreError instance"} or (
+            node.exc is None and self.catches_store_error
+        ):
+            self.raise_sites[self.function] += 1
+        self.generic_visit(node)
+
+
 class ClosedCodeTableTest(unittest.TestCase):
     """T5: every writer family's code/disposition table agrees with ours."""
 
@@ -364,42 +443,28 @@ class ClosedCodeTableTest(unittest.TestCase):
         self.assertGreaterEqual(seen, 5)
 
     def test_decision_migration_fail_codes_and_store_error_sites(self):
-        """R4 T5: ``_fail({...})`` literal codes and the raise-site set.
+        """T5: inventory literal refusal codes and count local StoreError raises.
 
-        Every literal ``code`` in a ``_fail({...})`` call must be in the
-        closed table.  ``raise StoreError(`` sites are recorded by function
-        name (not line) and must equal the registration set ``{_fail}`` —
-        a new raise site goes red.  A future dynamic ``_fail(payload)``
-        call must be listed here by name (there is none today); silently
-        skipping one would reopen the blind area this guard closes.
+        Count a second raise in the same function, calls via imported aliases,
+        and non-call raises of a locally bound or caught StoreError. Count
+        bare re-raises only in a handler for StoreError. Dynamic _fail payloads
+        need explicit registration. Cross-module raises in governance_store
+        (_refuse) and decision_repository (_fail) remain outside this scan.
+        test_decision_migration.py exercises lock_contention end to end.
         """
         source = (_INFRA_DIR / "decision_migration.py").read_text(
             encoding="utf-8")
-        tree = ast.parse(source)
-        parents = {}
-        for node in ast.walk(tree):
-            for child in ast.iter_child_nodes(node):
-                parents[child] = node
+        self._assert_decision_migration_diagnostic_sites(source)
 
-        def innermost_function(node):
-            current = parents.get(node)
-            while current is not None:
-                if isinstance(current, (ast.FunctionDef,
-                                        ast.AsyncFunctionDef)):
-                    return current.name
-                current = parents.get(current)
-            return None
-
+    def _assert_decision_migration_diagnostic_sites(self, source):
+        sites = _MigrationDiagnosticSites()
+        sites.visit(ast.parse(source))
         codes = set()
         dynamic = []
-        for node in ast.walk(tree):
-            if not (isinstance(node, ast.Call)
-                    and isinstance(node.func, ast.Name)
-                    and node.func.id == "_fail"):
-                continue
+        for node, function in sites.helper_calls:
             argument = node.args[0] if node.args else None
             if not isinstance(argument, ast.Dict):
-                dynamic.append((node.lineno, innermost_function(node)))
+                dynamic.append((node.lineno, function))
                 continue
             pairs = {key.value: value
                      for key, value in zip(argument.keys, argument.values)
@@ -422,14 +487,38 @@ class ClosedCodeTableTest(unittest.TestCase):
             self.assertIn(code, cd.DIAGNOSTIC_CODES, code)
             self.assertIn(cd.disposition_for(code), ERROR_DISPOSITIONS, code)
 
-        raise_sites = set()
-        for node in ast.walk(tree):
-            if (isinstance(node, ast.Raise)
-                    and isinstance(node.exc, ast.Call)
-                    and isinstance(node.exc.func, ast.Name)
-                    and node.exc.func.id == "StoreError"):
-                raise_sites.add(innermost_function(node))
-        self.assertEqual(raise_sites, {"_fail"})
+        self.assertEqual(sites.raise_sites, {"_fail": 1})
+
+    def test_decision_migration_diagnostic_guard_rejects_unregistered_paths(self):
+        source = (_INFRA_DIR / "decision_migration.py").read_text(encoding="utf-8")
+        direct_raise = "    raise StoreError(payload)"
+        mutations = (
+            ("second raise in _fail", source.replace(direct_raise, f"{direct_raise}\n{direct_raise}", 1)),
+            ("renamed helper with unknown code",
+             source + '\nrenamed_fail = _fail\nrenamed_fail({"code": "unknown_code"})\n'),
+            ("assigned instance of imported alias",
+             source + "\nfrom governance_store import StoreError as Alias\n"
+             "def extra_raise(payload):\n    err = Alias(payload)\n    raise err\n"),
+            ("named re-raise", source + "\ndef extra_raise():\n"
+             "    try:\n        work()\n    except StoreError as err:\n        raise err\n"),
+            ("bare re-raise", source + "\ndef extra_raise():\n"
+             "    try:\n        work()\n    except StoreError:\n        raise\n"),
+        )
+        for case, mutated_source in mutations:
+            with self.subTest(case=case):
+                self.assertNotEqual(mutated_source, source)
+                with self.assertRaises(AssertionError):
+                    self._assert_decision_migration_diagnostic_sites(mutated_source)
+
+        unrelated_reraise = (
+            "\ndef propagate_value_error():\n"
+            "    try:\n        work()\n    except ValueError:\n        raise\n"
+        )
+        self._assert_decision_migration_diagnostic_sites(source + unrelated_reraise)
+        aliased_source = source.replace("    StoreError,\n", "    StoreError as Alias,\n", 1)
+        aliased_source = aliased_source.replace(direct_raise, "    raise Alias(payload)", 1)
+        self.assertNotEqual(aliased_source, source)
+        self._assert_decision_migration_diagnostic_sites(aliased_source)
 
     def test_emit_helper_is_gone(self):
         # §2.10: the unused unified writer is removed; S1b introduces the

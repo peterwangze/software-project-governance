@@ -2536,19 +2536,18 @@ def _disposition_exit_code(code: str) -> int:
 
 
 def _parse_refs(pairs: Optional[List[str]]) -> Tuple[EvidenceRef, ...]:
-    """Rehydrate ``kind=value`` strings into typed EvidenceRefs (explicitly
-    typed — the FEAT-049 writer responsibility).  Unknown kinds and
-    malformed pairs fail closed as schema violations."""
+    """Rehydrate the CLI's typed evidence references without guessing kinds."""
+    from cli_diagnostics import split_ref_argument
+
     if not pairs:
         return ()
     refs: List[EvidenceRef] = []
     for pair in pairs:
-        if "=" not in pair:
+        kind, value = split_ref_argument(pair)
+        if not value:
             raise ValueError(
-                "--refs entry {0!r}: expected 'kind=value' with kind one of "
+                "--refs entry {0!r}: expected 'kind:value' with kind one of "
                 "the contract's evidence reference kinds".format(pair))
-        kind, _, value = pair.partition("=")
-        kind, value = kind.strip(), value.strip()
         try:
             refs.append(EvidenceRef(kind=kind, value=value))
         except ValueError as exc:
@@ -2871,10 +2870,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--reason", default=None,
                         help="Human-readable reason recorded on the receipt; "
                              "required for --dry-run and execute")
+    from cli_diagnostics import REF_ARGUMENT_METAVAR
     parser.add_argument("--refs", action="append", default=[],
-                        metavar="KIND=VALUE",
-                        help="Typed evidence reference (e.g. "
-                             "repo_file=path/to/file); repeatable")
+                        metavar=REF_ARGUMENT_METAVAR,
+                        help="Typed evidence reference (e.g. repo_file:path/to/file; "
+                             "accepts KIND=VALUE too); repeatable")
     parser.add_argument("--operation-id", default=None,
                         help="Operation id for retry/idempotency (op- + 32 "
                              "hex); minted fresh when omitted — pass the "

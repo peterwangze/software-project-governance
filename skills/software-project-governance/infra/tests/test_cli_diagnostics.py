@@ -325,7 +325,13 @@ class ClosedCodeTableTest(unittest.TestCase):
         self.assertEqual(existing & new, set())
         self.assertEqual(l0 & new, set())
         self.assertEqual(cd.DIAGNOSTIC_CODES, existing | l0 | new)
-        self.assertEqual(len(new), 9)
+        s1a = {
+            "command_refused", "unit_already_exists", "review_round_not_integer",
+            "review_record_exists", "unknown_governance_id", "governance_root_unresolved",
+            "control_character", "task_table_parse_error", "unknown_dependency",
+        }
+        self.assertTrue(s1a <= new)
+        self.assertEqual(new - s1a, {"internal_error"})
 
     def test_every_code_has_a_known_disposition(self):
         # ``ok`` is the success result code (RESULT_OK), carried in the closed

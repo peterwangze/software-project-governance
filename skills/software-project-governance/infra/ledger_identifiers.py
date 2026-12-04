@@ -404,6 +404,8 @@ def _baseline_display(text):
 
 
 def _print_reference_delta(result, indent):
+    from governance_check_cli import emit_health_issue
+
     data = result["baseline"]
     basis = f"基线 {data['established_on']}，依据 {_baseline_display(data['basis'])}" if data else "无有效项目基线"
     stock = 0
@@ -433,7 +435,7 @@ def _print_reference_delta(result, indent):
                 detail += "，原基线未提供可用的完整行见证，无法唯一指出新增来源"
             descriptions.append(detail)
         remainder = f" ... and {len(excess) - 10} more" if len(excess) > 10 else ""
-        print(f"{indent}[WARN] {label}（{len(excess)} 个记号）：" + "；".join(descriptions) + remainder)
+        emit_health_issue("13", "WARN", f"{label}（{len(excess)} 个记号）：" + "；".join(descriptions) + remainder, prefix=indent)
 
     gap_stock = sum(len(group["stock"]) for group in result["gap_changes"].values())
     for family, amounts in result["gap_changes"].items():
@@ -449,12 +451,14 @@ def _print_reference_delta(result, indent):
 
 def _sequential_report(result, *, standalone):
     """Render the same comparison using the blocking rules of each public caller."""
+    from governance_check_cli import emit_health_issue
+
     indent = "  " if standalone else "│  "
     issues = 0
     failed = False
     for message in result["baseline_diagnostics"]:
         level = "INFO" if result["baseline"] else "WARN"
-        print(f"{indent}[{level}] {_baseline_display(message)}")
+        emit_health_issue("13", level, f"{_baseline_display(message)}", prefix=indent)
     for family, change in result["gap_changes"].items():
         new = change["new"]
         if new:
@@ -462,7 +466,7 @@ def _sequential_report(result, *, standalone):
             if family != "EVD":
                 issues += 1
             level = "FAIL" if standalone else ("INFO" if family == "EVD" else "WARN")
-            print(f"{indent}[{level}] {family}-ID gaps: missing {new}")
+            emit_health_issue("13", level, f"{family}-ID gaps: missing {new}", prefix=indent)
         if change["stock"]:
             print(f"{indent}[INFO] {family}-ID gaps: {len(change['stock'])} baseline gap(s)")
         elif not new:
@@ -471,7 +475,7 @@ def _sequential_report(result, *, standalone):
     parse_error = result["task_table_parse_error"]
     if parse_error:
         level = "FAIL" if standalone else "WARN"
-        print(f"{indent}[{level}] task_table_parse_error — plan-tracker task table could not be parsed: {parse_error}")
+        emit_health_issue("13", level, f"task_table_parse_error — plan-tracker task table could not be parsed: {parse_error}", prefix=indent)
         print(f"{indent}[未评估] cross-referenced task IDs — 任务表读不出来，先修任务表再读")
         print(f"{indent}[未评估] completed tasks without evidence — task table unreadable")
         failed = True
@@ -481,7 +485,7 @@ def _sequential_report(result, *, standalone):
         if missing:
             issues += len(missing)
             level = "FAIL" if standalone else "WARN"
-            print(f"{indent}[{level}] {len(missing)} completed task(s) without evidence: {missing if standalone else missing[:10]}")
+            emit_health_issue("13", level, f"{len(missing)} completed task(s) without evidence: {missing if standalone else missing[:10]}", prefix=indent)
         else:
             print(f"{indent}[PASS] All completed tasks have evidence entries.")
         failed = failed or has_excess or bool(missing)

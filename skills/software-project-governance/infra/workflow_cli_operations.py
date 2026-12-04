@@ -310,9 +310,8 @@ def register_change_requests(subparsers):
                              "Replaying an intake keeps its original members. Tasks without a unit and unknown task IDs are refused. "
                              "Non-task references such as RISK-/DEC- are listed as hints. Other text is checked for task IDs; "
                              "unmatched or partial entries are reported as hints.")
-    ctri_p.add_argument("--files", required=True,
-                        help="Comma-separated product files the task will "
-                             "modify (quick lane covers .governance/ only)")
+    from cli_diagnostics import FILES_ARGUMENT_HELP
+    ctri_p.add_argument("--files", required=True, help=FILES_ARGUMENT_HELP)
     ctri_p.add_argument("--reason", default="",
                         help="Triage rationale (priority determination)")
     ctri_p.add_argument("--acceptance", default="",
@@ -493,8 +492,8 @@ def register_write_guard(subparsers):
     )
     ala_p.add_argument("--task", required=True,
                        help="Dispatch task id (PREFIX-NNN)")
-    ala_p.add_argument("--files", required=True,
-                       help="多个路径写进同一个 --files，逗号分隔（仓库相对路径）")
+    from cli_diagnostics import FILES_ARGUMENT_HELP
+    ala_p.add_argument("--files", required=True, help=FILES_ARGUMENT_HELP)
     ala_p.add_argument("--expected-new", default="",
                        help="Comma-separated subset of --files the task "
                             "will create (not on disk yet) — the "
@@ -530,6 +529,9 @@ def register_ledger_writers(subparsers):
              "receipts; --inspect is the read-only observation surface",
     )
     task_row_update.add_arguments(tru_p)
+    trc_p = subparsers.add_parser(
+        "task-row-create", help="Add one governed row to the active task table")
+    task_row_update.add_create_arguments(trc_p)
 
     # governance_store writer family (FEAT-055 / 0.86.0 batch 2.0 —
     # FEAT-046): locks-extend / locks-amend / locks-release (FIX-370) /

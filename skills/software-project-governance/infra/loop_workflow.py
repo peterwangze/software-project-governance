@@ -873,15 +873,16 @@ def _run(root, args):
     if args.action == "gate":
         return gate_review(root, args.unit, args.gate, args.review)
     from governance_readers import loop_state
+    from task_row_mutations import status_task_row_hints
     report = loop_state(root, include_wip=True)
     if args.unit:
         for unit in report["units"]:
             if unit["flow_unit_id"] == args.unit:
-                return unit
+                return status_task_row_hints(root, unit, report["units"])
         if report.get("message"):
             raise ValueError(report["message"])
         raise _unknown_unit(args.unit)
-    return report
+    return status_task_row_hints(root, report, report["units"])
 
 
 def _continue_recheck(path, unit, phase, reopening):

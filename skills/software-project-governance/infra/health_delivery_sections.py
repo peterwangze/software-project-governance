@@ -1,17 +1,19 @@
 """Full governance report sections for delivery contracts, evidence, and acceptance."""
 
+from governance_check_cli import emit_health_issue
 
-def _report_task_contract(result, count_label, ready, empty, passed):
+
+def _report_task_contract(check, result, count_label, ready, empty, passed):
     print(f"│  {count_label}: {len(result['required_tasks'])}")
     issues = 0
     if result["issues"]:
         issues += len(result["issues"])
         for issue in result["issues"]:
-            print(f"│  [FAIL] {issue}")
+            emit_health_issue(check, "FAIL", f"{issue}")
     for entry in result["entries"]:
         if entry["status"] == "FAIL":
             issues += 1
-            print(f"│  [FAIL] {entry['task_id']}: {', '.join(entry['issues'])}")
+            emit_health_issue(check, "FAIL", f"{entry['task_id']}: {', '.join(entry['issues'])}")
         else:
             print(f"│  [PASS] {entry['task_id']}: {ready}")
     if not result["required_tasks"]:
@@ -27,7 +29,7 @@ def section_16_goal_alignment(check_goal_alignment):
     ga_result = check_goal_alignment()
     ga_issues = 0
     if not ga_result["has_project_goal"]:
-        print(f"│  [WARN] plan-tracker missing 项目目标 field.")
+        emit_health_issue("16", "WARN", f"plan-tracker missing 项目目标 field.")
         ga_issues += 1
     else:
         project_goal_short = ga_result["project_goal"][:60]
@@ -44,13 +46,13 @@ def section_16_goal_alignment(check_goal_alignment):
             if e["status"] == "FAIL":
                 ga_issues += 1
                 if not e["has_goal"]:
-                    print(f"│  [FAIL] {e['task_id']} ({e['evd_id']}): 缺少 目标对齐: 字段")
+                    emit_health_issue("16", "FAIL", f"{e['task_id']} ({e['evd_id']}): 缺少 目标对齐: 字段")
                 else:
-                    print(f"│  [FAIL] {e['task_id']} ({e['evd_id']}): 目标对齐: 仅 {e['goal_len']} chars (需 >= 30)")
+                    emit_health_issue("16", "FAIL", f"{e['task_id']} ({e['evd_id']}): 目标对齐: 仅 {e['goal_len']} chars (需 >= 30)")
             elif e["status"] == "PASS":
                 print(f"│  [PASS] {e['task_id']} ({e['evd_id']}): {e['goal_len']} chars")
         if ga_result["duplicates"]:
-            print(f"│  [WARN] {len(ga_result['duplicates'])} duplicate goal alignment(s) (template reuse):")
+            emit_health_issue("16", "WARN", f"{len(ga_result['duplicates'])} duplicate goal alignment(s) (template reuse):")
             for t1, t2 in ga_result["duplicates"][:5]:
                 print(f"│    - {t1} <-> {t2}")
             if len(ga_result["duplicates"]) > 5:
@@ -82,15 +84,15 @@ def section_17_user_impact(check_user_impact):
                 ui_issues += 1
                 issue_count += 1
                 for issue in e["issues"]:
-                    print(f"│  [BLOCKING] {e['task_id']} ({e['evd_id']}): {issue}")
+                    emit_health_issue("17", "BLOCKING", f"{e['task_id']} ({e['evd_id']}): {issue}")
             elif e["status"] == "FAIL":
                 ui_issues += 1
                 issue_count += 1
                 for issue in e["issues"]:
-                    print(f"│  [FAIL] {e['task_id']} ({e['evd_id']}): {issue}")
+                    emit_health_issue("17", "FAIL", f"{e['task_id']} ({e['evd_id']}): {issue}")
             elif e["status"] == "WARN":
                 for issue in e["issues"]:
-                    print(f"│  [WARN] {e['task_id']} ({e['evd_id']}): {issue}")
+                    emit_health_issue("17", "WARN", f"{e['task_id']} ({e['evd_id']}): {issue}")
             else:
                 print(f"│  [PASS] {e['task_id']} ({e['evd_id']}): "
                       f"获得={e['obtain']}, 体验变化={e['exp_change']}, "
@@ -115,7 +117,7 @@ def section_18_fact_grounding(check_fact_grounding):
             if e["status"] == "FAIL":
                 fg_issues += 1
                 for issue in e["issues"]:
-                    print(f"│  [FAIL] {e['task_id']} ({e['evd_id']}): {issue}")
+                    emit_health_issue("18", "FAIL", f"{e['task_id']} ({e['evd_id']}): {issue}")
             else:
                 print(f"│  [PASS] {e['task_id']} ({e['evd_id']}): 事实依据 {e['fact_len']} chars")
     else:
@@ -138,7 +140,7 @@ def section_18b_structured_evidence(check_structured_evidence):
             if e["status"] == "FAIL":
                 se_issues += 1
                 for issue in e["issues"]:
-                    print(f"│  [FAIL] {e['task_id']} ({e['evd_id']}): {issue}")
+                    emit_health_issue("18b", "FAIL", f"{e['task_id']} ({e['evd_id']}): {issue}")
             else:
                 print(f"│  [PASS] {e['task_id']} ({e['evd_id']}): "
                       f"{e['commands']} command(s), {e['files_changed']} file(s)")
@@ -154,7 +156,7 @@ def section_18b_structured_evidence(check_structured_evidence):
 def section_18c_execution_packets(check_execution_packets):
     print("\n┌─ Check 18c: AI Execution Packet (FIX-084) ───────────┐")
     issues = _report_task_contract(
-        check_execution_packets(), "Required active P0/P1 packet(s)", "execution packet ready",
+        "18c", check_execution_packets(), "Required active P0/P1 packet(s)", "execution packet ready",
         "No active P0/P1 tasks require execution packets.", "Execution packet check passed.",
     )
     print("└──────────────────────────────────────────────────────┘")
@@ -164,7 +166,7 @@ def section_18c_execution_packets(check_execution_packets):
 def section_18d_product_outcomes(check_product_success_contracts, render_rb2_goal_contract_block):
     print("\n┌─ Check 18d: Product Success Contract (FIX-088) ──────┐")
     issues = _report_task_contract(
-        check_product_success_contracts(), "Required active P0/P1 contract(s)", "product success contract ready",
+        "18d", check_product_success_contracts(), "Required active P0/P1 contract(s)", "product success contract ready",
         "No active P0/P1 tasks require product success contracts.", "Product success contract check passed.",
     )
     print("└──────────────────────────────────────────────────────┘")
@@ -175,7 +177,7 @@ def section_18d_product_outcomes(check_product_success_contracts, render_rb2_goa
 def section_18e_acceptance(check_acceptance_contracts):
     print("\n┌─ Check 18e: Executable Acceptance Contract (FIX-089) ┐")
     issues = _report_task_contract(
-        check_acceptance_contracts(), "Required active P0/P1 acceptance contract(s)", "acceptance contract ready",
+        "18e", check_acceptance_contracts(), "Required active P0/P1 acceptance contract(s)", "acceptance contract ready",
         "No active P0/P1 tasks require acceptance contracts.", "Executable acceptance contract check passed.",
     )
     print("└──────────────────────────────────────────────────────┘")
@@ -185,7 +187,7 @@ def section_18e_acceptance(check_acceptance_contracts):
 def section_18f_quality_budget(check_quality_budget):
     print("\n┌─ Check 18f: Quality Budget Gate (FIX-090) ───────────┐")
     issues = _report_task_contract(
-        check_quality_budget(), "Required active P0/P1 quality budget(s)", "quality budget ready",
+        "18f", check_quality_budget(), "Required active P0/P1 quality budget(s)", "quality budget ready",
         "No active P0/P1 tasks require quality budgets.", "Quality budget check passed.",
     )
     print("└──────────────────────────────────────────────────────┘")
@@ -195,7 +197,7 @@ def section_18f_quality_budget(check_quality_budget):
 def section_18g_vertical_slices(check_vertical_slices):
     print("\n┌─ Check 18g: Vertical Slice Delivery Packets (FIX-091) ┐")
     issues = _report_task_contract(
-        check_vertical_slices(), "Required active P0/P1 vertical slice(s)", "vertical slice ready",
+        "18g", check_vertical_slices(), "Required active P0/P1 vertical slice(s)", "vertical slice ready",
         "No active P0/P1 tasks require vertical slices.", "Vertical slice check passed.",
     )
     print("└──────────────────────────────────────────────────────┘")
@@ -209,11 +211,11 @@ def section_18h_scaffolds(check_deterministic_scaffolds):
     scaffold_issues = len(scaffold_result["issues"])
     print(f"│  Required scaffold type(s): {len(scaffold_result['required_types'])}")
     for issue in scaffold_result["issues"]:
-        print(f"│  [FAIL] {issue}")
+        emit_health_issue("18h", "FAIL", f"{issue}")
     for entry in scaffold_result["entries"]:
         if entry["status"] == "FAIL":
             scaffold_issues += 1
-            print(f"│  [FAIL] {entry['scaffold_type']}: {', '.join(entry['issues'])}")
+            emit_health_issue("18h", "FAIL", f"{entry['scaffold_type']}: {', '.join(entry['issues'])}")
         else:
             print(f"│  [PASS] {entry['scaffold_type']}: deterministic scaffold ready")
     if scaffold_issues == 0:
@@ -231,17 +233,17 @@ def section_18i_interruption_policy(check_interruption_policy):
     print(f"│  Policy example(s): {len(interruption_result['examples'])}")
     print(f"│  Active packet policy field(s): {len(interruption_result['required_tasks'])}")
     for issue in interruption_result["issues"]:
-        print(f"│  [FAIL] {issue}")
+        emit_health_issue("18i", "FAIL", f"{issue}")
     for example in interruption_result["examples"]:
         if example["actual_action"] == example["expected_action"]:
             print(f"│  [PASS] {example['id']}: {example['actual_action']}")
         else:
             interruption_issues += 1
-            print(f"│  [FAIL] {example['id']}: expected {example['expected_action']}, got {example['actual_action']}")
+            emit_health_issue("18i", "FAIL", f"{example['id']}: expected {example['expected_action']}, got {example['actual_action']}")
     for entry in interruption_result["entries"]:
         if entry["status"] == "FAIL":
             interruption_issues += 1
-            print(f"│  [FAIL] {entry['task_id']}: {', '.join(entry['issues'])}")
+            emit_health_issue("18i", "FAIL", f"{entry['task_id']}: {', '.join(entry['issues'])}")
         else:
             print(f"│  [PASS] {entry['task_id']}: interruption policy ready")
     if interruption_issues == 0:
@@ -266,7 +268,7 @@ def section_32_change_triage(check_change_triage):
           f"exempt: {ct32['tasks_exempt']}")
     if ct32["issues"]:
         issue_count += len(ct32["issues"])
-        print(f"│  [FAIL] {len(ct32['issues'])} change-control triage issue(s):")
+        emit_health_issue("32", "FAIL", f"{len(ct32['issues'])} change-control triage issue(s):")
         for issue in ct32["issues"]:
             print(f"│    - {issue}")
     else:
@@ -291,11 +293,11 @@ def section_34_completion_recommendations(check_completion_recommendation):
     print(f"│  Verdict: {cr34['verdict']}")
     if cr34["violations"]:
         issue_count += len(cr34["violations"])
-        print(f"│  [FAIL] {len(cr34['violations'])} violation(s):")
+        emit_health_issue("34", "FAIL", f"{len(cr34['violations'])} violation(s):")
         for v in cr34["violations"][:8]:
             print(f"│    - [{v['rule']}] {v.get('task_id','')}: {v['reason']}")
     elif cr34["warnings"]:
-        print(f"│  [WARN] {len(cr34['warnings'])} warning(s):")
+        emit_health_issue("34", "WARN", f"{len(cr34['warnings'])} warning(s):")
         for w in cr34["warnings"]:
             print(f"│    - [{w['rule']}] {w['reason']}")
     else:
@@ -319,7 +321,7 @@ def section_37_release_gates(release_unit_issues, HOST_PROJECT_ROOT):
     print("\n┌─ Check 37: Release work-unit evidence ─────┐")
     violations = release_unit_issues(HOST_PROJECT_ROOT)
     for issue in violations:
-        print(f"│  [FAIL] {issue}")
+        emit_health_issue("37", "FAIL", f"{issue}")
     if not violations:
         print("│  [PASS] No unsupported release certification")
     issue_count += len(violations)
@@ -357,11 +359,11 @@ def section_38_ci_evidence(check_ci_evidence):
           f"{st38['remote_state'] or '—'})")
     print(f"│  Verdict: {cr38['verdict']}")
     if cr38["violations"]:
-        print(f"│  [FAIL] {len(cr38['violations'])} violation(s):")
+        emit_health_issue("38", "FAIL", f"{len(cr38['violations'])} violation(s):")
         for v in cr38["violations"][:8]:
             print(f"│    - [{v['rule']}] {v['reason']}")
     if cr38["warnings"]:
-        print(f"│  [WARN] {len(cr38['warnings'])} warning(s):")
+        emit_health_issue("38", "WARN", f"{len(cr38['warnings'])} warning(s):")
         for w in cr38["warnings"][:8]:
             print(f"│    - [{w['rule']}] {w['reason']}")
     if not cr38["violations"] and not cr38["warnings"]:

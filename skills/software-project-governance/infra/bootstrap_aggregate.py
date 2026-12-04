@@ -592,6 +592,10 @@ def _build_payload(
         builder.check_budget("loops")
         loops = loop_state(host_root, latest_learning_only=True, include_wip=include_wip)
         payload["loops"] = loops
+        from task_row_mutations import reconcile_tasks
+
+        if hints := reconcile_tasks(plan_text, loops["units"]):
+            payload["task_row_reconciliation"] = next(iter(hints.values()))
         has_open_units = any(unit["runtime_status"] != "completed" for unit in loops["units"])
         builder.check_budget("project")
         config = parse_project_config(plan_text)
@@ -685,6 +689,8 @@ def _health_face():
 
 def _next_actions(payload, envelope):
     actions = []
+    if command := payload.get("task_row_reconciliation"):
+        actions.append(f"对齐任务行：{command}")
     loops = payload.get("loops", {})
     if loops.get("state") in {"invalid", "empty"}:
         actions.append(loops["message"])

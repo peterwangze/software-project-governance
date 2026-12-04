@@ -823,6 +823,33 @@ def _management_refusal(error, detail):
     return {"ok": False, "error": error, "detail": detail}
 
 
+_MANAGEMENT_REMEDIES = {
+    "schema_violation": "Supply the required management arguments shown in --help.",
+    "unknown_action": "Choose a supported management action from --help.",
+    "unknown_family": "Choose a managed family shown in --help.",
+    "task_status_inventory_unreadable": "Restore read access to the task inventory and retry.",
+    "task_status_inventory_invalid": "Verify the listed task rows and receipts, then restore or replay them through their original writers.",
+    "posture_config_unreadable": "Repair the posture configuration before retrying.",
+    "no_block_active": "Use --show-posture to verify the active posture.",
+    "ledger_corrupt": "Repair the write-guard violation ledger before retrying.",
+    "break_glass_active": "Use --break-show to inspect the current window.",
+    "ledger_lock_busy": "Wait for the current ledger transaction to finish and retry.",
+    "no_active_break_glass": "Use --break-show to verify the current window.",
+}
+
+
+def _emit_management_refusal(action, refusal, as_json):
+    error, detail = refusal["error"], refusal["detail"]
+    if as_json:
+        from cli_diagnostics import envelope_fields
+
+        payload = dict(refusal, action=action)
+        payload.update(envelope_fields(error, detail, remedy=_MANAGEMENT_REMEDIES[error]))
+        print(json.dumps(payload, ensure_ascii=False))
+    else:
+        print(f"[REFUSED] write-guard {action}: {detail} ({error})", file=sys.stderr)
+
+
 def load_family_postures(governance_dir):
     """Load the guard-owned posture config → ``(postures, issue)``.
 
@@ -1739,9 +1766,7 @@ def run_guard_management_cli(action, args, *, governance_dir, now=None):
                                       "unknown management action {0!r}"
                                       .format(action))
     if refusal is not None:
-        print("[REFUSED] write-guard {0}: {1} ({2})".format(
-            action, refusal.get("detail"), refusal.get("error")),
-            file=sys.stderr)
+        _emit_management_refusal(action, refusal, getattr(args, "_cli_format", None) == "json")
         return 2
     for line in _management_report_lines(action, payload or {},
                                          governance_dir, now=now):

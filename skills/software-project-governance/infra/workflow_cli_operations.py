@@ -529,6 +529,9 @@ def register_ledger_writers(subparsers):
              "receipts; --inspect is the read-only observation surface",
     )
     task_row_update.add_arguments(tru_p)
+    trc_p = subparsers.add_parser(
+        "task-row-create", help="Add one governed row to the active task table")
+    task_row_update.add_create_arguments(trc_p)
 
     # governance_store writer family (FEAT-055 / 0.86.0 batch 2.0 —
     # FEAT-046): locks-extend / locks-amend / locks-release (FIX-370) /

@@ -164,8 +164,8 @@
           "check-user-interruption-policy"
         ]
       },
-      "handler_count": 104,
-      "key_count": 106,
+      "handler_count": 105,
+      "key_count": 107,
       "keys": [
         "agent-locks-acquire",
         "agent-runtime-e2e",
@@ -269,6 +269,7 @@
         "stages",
         "status",
         "task-priority-analysis",
+        "task-row-create",
         "task-row-update",
         "verify",
         "web-console",

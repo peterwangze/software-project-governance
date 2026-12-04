@@ -96,11 +96,19 @@ def _verify_runner(path, module):
                 raise ValueError(f"{path}: unsupported operation between the full-check sum and return")
 
 
-def _governance_command_consumes(command):
+def _governance_command_consumes(command, native=None, requested=None):
     """Recognize the full arm of the shipped scope dispatch and its exit verdict."""
     if not _plain_function(command, "cmd_check_governance", "args"):
         return False
     body = _body(command)
+    if len(body) == 5:
+        native_route = body[2]
+        if (ast.unparse(native_route) != (
+                "if getattr(args, '_cli_format', None) == 'json':\n"
+                "    return _run_native_health_report(args)")
+                or not _native_health_consumes_engine(native, requested)):
+            return False
+        body = body[:2] + body[3:]
     if len(body) != 4:
         return False
     configure, scope, routing, verdict = body
@@ -111,11 +119,15 @@ def _governance_command_consumes(command):
             or ast.unparse(scope.test) != "getattr(args, 'scope', 'full') == 'quick'"
             or [ast.unparse(node) for node in scope.body] != ["setattr(args, 'quick', True)"]):
         return False
+    quick_route = [
+        "from quickscan_selector import run_quick_checks",
+        "all_issues, output = run_quick_checks(args, _run_full_engine_checks)",
+    ]
+    if requested is not None:
+        quick_route = ["all_issues, output = _run_requested_health_checks(args)"]
     if (not isinstance(routing, ast.If)
             or ast.unparse(routing.test) != "getattr(args, 'quick', False) or getattr(args, 'shadow', False)"
-            or [ast.unparse(node) for node in routing.body] != [
-                "from quickscan_selector import run_quick_checks",
-                "all_issues, output = run_quick_checks(args, _run_full_engine_checks)", "print(output, end='')"]
+            or [ast.unparse(node) for node in routing.body] != [*quick_route, "print(output, end='')"]
             or len(routing.orelse) != 1 or not isinstance(routing.orelse[0], ast.If)):
         return False
     summary = routing.orelse[0]
@@ -126,6 +138,25 @@ def _governance_command_consumes(command):
             and isinstance(verdict, ast.If) and not verdict.orelse
             and ast.unparse(verdict.test) == "getattr(args, 'fail_on_issues', False) and all_issues > 0"
             and [ast.unparse(node) for node in verdict.body] == ["sys.exit(1)"])
+
+
+def _native_health_consumes_engine(function, requested):
+    if (not _plain_function(function, "_run_native_health_report", "args")
+            or not _plain_function(requested, "_run_requested_health_checks", "args")):
+        return False
+    body = _body(function)
+    return (len(body) >= 3
+            and ast.unparse(body[0]) == (
+                "quick_requested = bool(getattr(args, 'quick', False) or getattr(args, 'shadow', False))")
+            and ast.unparse(body[1]) == (
+                "with capture_health_issues() as issues, redirect_stdout(io.StringIO()):\n"
+                "    all_issues, _ = _run_requested_health_checks(args)")
+            and [ast.unparse(step) for step in _body(requested)] == [
+                "if getattr(args, 'quick', False) or getattr(args, 'shadow', False):\n"
+                "    from quickscan_selector import run_quick_checks\n"
+                "    return run_quick_checks(args, _run_full_engine_checks)",
+                "return (_run_full_engine_checks(args), '')",
+            ])
 
 
 def _declaration(module, name):
@@ -194,8 +225,13 @@ def _split_report_bindings(engine_path, tree, installed):
     if not all(facts.values()):
         raise ValueError(f"{engine_path}: check-governance is disconnected from the public dispatcher")
     command_path, _, command_tree = _report_module(engine_path, "governance_check_cli", installed)
-    functions = _engine_functions(command_path, command_tree, {"cmd_check_governance", "_run_full_engine_checks"})
-    if not _governance_command_consumes(functions.get("cmd_check_governance")):
+    functions = _engine_functions(command_path, command_tree, {
+        "cmd_check_governance", "_run_full_engine_checks", "_run_native_health_report",
+        "_run_requested_health_checks",
+    })
+    if not _governance_command_consumes(
+            functions.get("cmd_check_governance"), functions.get("_run_native_health_report"),
+            functions.get("_run_requested_health_checks")):
         raise ValueError(f"{command_path}: check-governance no longer calls the full engine")
     selector_path, _, selector_tree = _report_module(engine_path, "workflow_report_selection", installed)
     selectors = _engine_functions(selector_path, selector_tree, {

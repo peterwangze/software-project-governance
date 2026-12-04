@@ -205,18 +205,27 @@ class ReviewSources:
         return _status_is_completed_cell(cell)
 
     def reviewer_roles(self):
-        """Formal reviewer roles from the loop-engineering registry.
+        """Formal role names for the shared normalizer, or none on read failure."""
+        roles, _ = self.reviewer_registry()
+        return roles
 
-        REL-108 S22: the read side loads this table once per scan and hands
-        it to the shared normalizer. Fail-closed to no roles when the
-        registry is unreadable.
-        """
+    def reviewer_registry(self):
+        """Read the formal roles once, retaining the cause if unavailable."""
         from loop_engine import load_loop_registry
-        registry, issues = load_loop_registry()
-        if issues or not isinstance(registry, dict):
-            return ()
+        try:
+            registry, issues = load_loop_registry()
+        except UnicodeDecodeError as exc:
+            return (), f"loop-engineering registry is not valid UTF-8: {exc}"
+        except OSError as exc:
+            return (), f"cannot read loop-engineering registry: {exc}"
+        if issues:
+            return (), "\n".join(issues)
+        if not isinstance(registry, dict):
+            return (), "loop-engineering registry must be a JSON object"
         roles = registry.get("reviewer_gates")
-        return tuple(roles) if isinstance(roles, dict) else ()
+        if not isinstance(roles, dict):
+            return (), "loop-engineering registry must contain a reviewer_gates object"
+        return tuple(roles), None
 
 
 _sources = ReviewSources()
@@ -546,7 +555,7 @@ def _read_cold_review_evidence_lines(archive_reader, plan_path, evidence_path):
 
 
 def _parse_review_coverage_details(evidence_path=None, review_dir=None,
-                                   cold_rows=None, current=None):
+                                   cold_rows=None, current=None, *, reviewer_roles=None):
     """Parse independent review coverage and ignored review-like entries.
 
     FEAT-076: in LIVE mode (evidence_path not injected) the cold-layer
@@ -572,7 +581,8 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
     if cold_rows is None and live_mode:
         cold_rows = _cold_review_evidence_lines()
     # REL-108 S22: the formal-role table is loaded once per scan, not per row.
-    reviewer_roles = _sources.reviewer_roles()
+    if reviewer_roles is None:
+        reviewer_roles = _sources.reviewer_roles()
 
     def credit(task, source):
         sources = covered.setdefault(task, [])
@@ -1065,6 +1075,7 @@ def check_agent_team_review():
     from itertools import chain
     from governance_readers import split_governance_table_row
 
+    reviewer_roles, registry_issue = _sources.reviewer_registry()
     path = _sources.evidence_path()
     completed = _sources.completed_task_ids()
     hot_text = path.read_text(encoding="utf-8") if path.is_file() else ""
@@ -1077,14 +1088,20 @@ def check_agent_team_review():
     # Preserve the review parser's established REVIEW then EVD ordering.
     cold_reviews = [line for prefix in ("| REVIEW-", "| EVD-") for lines in cold_docs for line in lines
                     if line.strip().startswith(prefix)]
-    covered, ignored = _parse_review_coverage_details(cold_rows=cold_reviews) if completed and path.is_file() else ({}, [])
+    covered, ignored = ({}, [])
+    if completed and path.is_file():
+        covered, ignored = _parse_review_coverage_details(
+            cold_rows=cold_reviews, reviewer_roles=reviewer_roles)
     missing = sorted(eligible.difference(covered))
-    return {
+    result = {
         **stats, "scope_date_error": date_error, "unreadable_evidence_sources": unreadable,
         "total_tasks": len(eligible), "reviewed": len(eligible) - len(missing),
         "unreviewed": len(missing), "review_gap_tasks": missing, "ignored_review_entries": ignored,
         "out_of_scope_unreviewed": len(outside.difference(covered)), "pass": None if date_error else not missing,
     }
+    if registry_issue:
+        result["reviewer_registry_issue"] = registry_issue
+    return result
 
 
 # ── SYSGAP-042: Review Debt Check (Check 21) ─────────────────────
@@ -1286,6 +1303,9 @@ def check_review_debt():
         "degraded_fuse_tasks": [],
         "pass": True,
     }
+    reviewer_roles, registry_issue = _sources.reviewer_registry()
+    if registry_issue:
+        result["reviewer_registry_issue"] = registry_issue
 
     if not SAMPLE_PATH.is_file():
         return result
@@ -1335,7 +1355,8 @@ def check_review_debt():
 
     # 3. Build review coverage map (same logic as _parse_review_covered_tasks)
     current_reviews = _aggregate_reviews(EVIDENCE_PATH.parent)
-    review_covered, _ = _parse_review_coverage_details(current=current_reviews)
+    review_covered, _ = _parse_review_coverage_details(
+        current=current_reviews, reviewer_roles=reviewer_roles)
     if current_reviews.issues:
         result["unresolved_reviews"] = current_reviews.issues
     degraded_evidence = "\n".join(line for line in evidence_content.splitlines()
@@ -1518,6 +1539,9 @@ def check_review_coverage():
         "coverage_pct": 0.0,
         "pass": True,
     }
+    reviewer_roles, registry_issue = _sources.reviewer_registry()
+    if registry_issue:
+        result["reviewer_registry_issue"] = registry_issue
 
     if not SAMPLE_PATH.is_file():
         return result
@@ -1567,7 +1591,8 @@ def check_review_coverage():
 
     # ── Build review coverage map ──
     current_reviews = _aggregate_reviews(EVIDENCE_PATH.parent)
-    review_covered, _ = _parse_review_coverage_details(current=current_reviews)
+    review_covered, _ = _parse_review_coverage_details(
+        current=current_reviews, reviewer_roles=reviewer_roles)
     if current_reviews.issues:
         result["unresolved_reviews"] = current_reviews.issues
 

@@ -91,15 +91,16 @@ except Exception:  # pragma: no cover — fallback path, exercised by layout
 def _write_archive_file(filepath, header, body_lines):
     """Write an archive file with standardized header."""
     with open(filepath, "w", encoding="utf-8") as f:
-        f.write(header)
-        f.write("\n")
-        f.write("\n".join(body_lines))
-        f.write("\n")
+        f.write(_render_archive_file_text(header, body_lines))
 
+
+
+def _render_archive_file_text(header, body_lines):
+    return header + "\n" + "\n".join(body_lines) + "\n"
 
 
 def _build_archive_header(version_start, version_end, category, entry_count,
-                          prev_file=None, next_file=None):
+                          prev_file=None, next_file=None, *, scope=None):
     """Build standardized archive file header.
 
     category: 'tasks', 'evidence', 'decisions', 'risks'
@@ -117,10 +118,12 @@ def _build_archive_header(version_start, version_end, category, entry_count,
     }
     label, source = category_labels.get(category, (f"归档 {category} 记录", ""))
 
+    if scope is None:
+        scope = f"{source} {version_start}~{version_end} 版本的所有 {category}"
     lines = [
         f"# {label} — v{version_start} ~ v{version_end}",
         f"- **归档日期**: {date.today().isoformat()}",
-        f"- **归档范围**: {source} {version_start}~{version_end} 版本的所有 {category}",
+        f"- **归档范围**: {scope}",
         f"- **条目数**: {entry_count}",
     ]
     if prev_file:

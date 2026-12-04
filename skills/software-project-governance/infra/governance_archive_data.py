@@ -219,8 +219,15 @@ class GovernanceDataSource:
 
     def _extract_task_ids(self, file_path):
         """Extract task IDs and statuses from an archive task file."""
+        from archive_indexing import _extract_single_task_archive, _is_single_task_archive
+        from task_priority import parse_task_dependencies, task_row_is_completed
+
         results = []
         content = file_path.read_text(encoding="utf-8")
+        if _is_single_task_archive(file_path):
+            return [{"id": task_id, "status": status, "version": version}
+                    for task_id, status, version in _extract_single_task_archive(content)]
+
         current_version = None
         for line in content.split("\n"):
             stripped = line.strip()
@@ -236,6 +243,19 @@ class GovernanceDataSource:
                 parts = self._table_cells(line)
                 status = parts[9] if len(parts) >= 10 else "?"
                 results.append({"id": task_id, "status": status, "version": current_version})
+        # Old volumes sometimes put compact task rows under a legacy header.
+        # Keep the legacy claims, and supplement them with the shared reader.
+        legacy = {}
+        for entry in results:
+            legacy.setdefault(entry["id"], []).append(entry)
+        for task in parse_task_dependencies(content):
+            entries = legacy.get(task.task_id)
+            if entries is None:
+                results.append({"id": task.task_id, "status": task.status,
+                                "version": task.target_version or None})
+            elif (task_row_is_completed(task.status)
+                  and not any(task_row_is_completed(entry["status"]) for entry in entries)):
+                entries[0]["status"] = task.status
         return results
 
     def get_all_task_ids(self):

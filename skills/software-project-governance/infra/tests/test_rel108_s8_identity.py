@@ -1073,8 +1073,9 @@ class ArchiveReadDiagnosticsTests(unittest.TestCase):
         from loop_event_log import _cross_process_lock
         from loop_paro_engine import _commit_lock
 
-        # Signal after the public command finishes preflight and reaches the
-        # real writer lock. The rebuilt index must be visible before it enters.
+        # Signal after preflight and before the real writer acquires its lock.
+        # Publish both facts in that window. The volume reader can already
+        # prove the task exists before the index is rebuilt.
         observe_lock = """
 import os
 from pathlib import Path
@@ -1107,10 +1108,6 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                 if starting_index == "bad UTF-8":
                     index.write_bytes(b"\xff")
                 volume = archive / "tasks/legacy-v0.1.0.md"
-                volume.write_text(
-                    "### v0.1.0 — 完成\n\n| **P2** | ZZQ-891 | 原任务 | — | 0.1.0 | closed | ✅ 完成 |\n",
-                    encoding="utf-8",
-                )
 
                 runtime = gov / "flow-unit-runtime.json"
                 command = [
@@ -1126,6 +1123,11 @@ runpy.run_path(sys.argv[0], run_name="__main__")
                         try:
                             signal = reader.submit(intake.stdout.readline).result(timeout=15)
                             self.assertEqual(signal.strip(), f"preflight-complete {intake.pid}")
+                            volume.write_text(
+                                "### v0.1.0 — 完成\n\n"
+                                "| **P2** | ZZQ-891 | 原任务 | — | 0.1.0 | closed | ✅ 完成 |\n",
+                                encoding="utf-8",
+                            )
                             rebuilt = subprocess.run(
                                 [*publisher, "rebuild-index"], cwd=root, capture_output=True, encoding="utf-8", timeout=30,
                             )

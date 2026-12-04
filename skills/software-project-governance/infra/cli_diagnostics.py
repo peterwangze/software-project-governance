@@ -28,11 +28,24 @@ import sys
 import traceback
 from types import MappingProxyType
 
+
 from contracts import (
     ERROR_CODE_DISPOSITIONS,
     ERROR_DISPOSITIONS,
     RESULT_OK,
 )
+
+FILES_ARGUMENT_HELP = "仓库相对路径用逗号或分号分隔，写在同一个 --files 参数中"
+REF_ARGUMENT_METAVAR = "KIND:VALUE"
+
+
+def split_ref_argument(text):
+    """Split before the first delimiter, preserving later URL/path punctuation."""
+    for index, char in enumerate(text):
+        if char in ":=":
+            return text[:index].strip(), text[index + 1:].strip()
+    return text.strip(), ""
+
 
 __all__ = [
     "DIAGNOSTIC_CODES",
@@ -259,10 +272,21 @@ EXISTING_STRING_CODES = (
     "scope_ruling_required",
     "blocked_unauthorized",
     "unauthorized_resume",
+    # Existing write-guard management refusals, structured as of S1b.
+    "task_status_inventory_unreadable",
+    "task_status_inventory_invalid",
+    "unknown_family",
+    "posture_config_unreadable",
+    "no_block_active",
+    "ledger_corrupt",
+    "break_glass_active",
+    "ledger_lock_busy",
+    "no_active_break_glass",
+    "unknown_action",
 )
 
-#: The nine codes this release registers (design §S1a "新码只登记用到的
-#: 9 个").  None collides with an existing code.
+#: Nine S1a codes and the S1b composition-root internal error.
+#: None collides with an existing code.
 NEW_DIAGNOSTIC_CODES = (
     "command_refused",
     "unit_already_exists",
@@ -273,6 +297,7 @@ NEW_DIAGNOSTIC_CODES = (
     "control_character",
     "task_table_parse_error",
     "unknown_dependency",
+    "internal_error",
 )
 
 #: Closed table: existing string codes + the eight L0 codes + the new codes.
@@ -331,6 +356,17 @@ CODE_DISPOSITIONS = MappingProxyType({
     "scope_ruling_required": "conflict",
     "blocked_unauthorized": "conflict",
     "unauthorized_resume": "conflict",
+    "task_status_inventory_unreadable": "manual",
+    "task_status_inventory_invalid": "manual",
+    "unknown_family": "validation",
+    "posture_config_unreadable": "manual",
+    "no_block_active": "validation",
+    "ledger_corrupt": "manual",
+    "break_glass_active": "conflict",
+    "ledger_lock_busy": "retryable",
+    "no_active_break_glass": "validation",
+    "unknown_action": "validation",
+    "internal_error": "manual",
 })
 
 
@@ -458,6 +494,59 @@ def with_command_remedy(command, payload):
             and command in COMMAND_REMEDIES):
         payload["remedy"] = COMMAND_REMEDIES[command]
     return payload
+
+
+def render_command_json(run, *, command, fallback=None):
+    """Call a command once, preserving its exit status and native JSON payload."""
+    from contextlib import redirect_stdout
+    from io import StringIO
+
+    class Capture(StringIO):
+        encoding = "utf-8"
+
+        def reconfigure(self, **_settings):
+            pass
+
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8", errors="replace")
+
+    payload = None
+    with redirect_stdout(Capture()) as captured:
+        try:
+            result = run()
+        except SystemExit as exc:
+            result = exc.code
+            if result is not None and not isinstance(result, int):
+                print(result, file=sys.stderr)
+                payload = refused(result)
+                result = 1
+        except Refusal as exc:
+            payload = refused_exc(exc)
+            result = exit_code_for(command(), exc.code)
+        except Exception as exc:
+            payload = refused(str(exc), code="internal_error",
+                              details={"traceback": traceback.format_exc()})
+            result = 1
+
+    if fallback is not None and result is fallback:
+        return fallback
+
+    output = captured.getvalue()
+    if payload is None:
+        try:
+            json.loads(output)
+        except ValueError:
+            code = result or 0
+            payload = {"schema": "governance-cli/1",
+                       "command": command(), "ok": code == 0,
+                       "exit_code": code, "output": output}
+        else:
+            print(output, end="" if output.endswith("\n") else "\n")
+            return result
+    print(json.dumps(payload, ensure_ascii=False))
+    return result
 
 
 def _traceback_pin_enabled():

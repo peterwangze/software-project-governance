@@ -1028,6 +1028,10 @@ def _read_receipts(ledger: Path, *, strict_read: bool = False) -> List[Dict[str,
         if strict_read:
             raise
         return []
+    return _receipt_rows(text)
+
+
+def _receipt_rows(text: str) -> List[Dict[str, Any]]:
     receipts: List[Dict[str, Any]] = []
     for line in text.splitlines():
         line = line.strip()
@@ -1292,25 +1296,127 @@ def _require_row_exit(target, task_id, to_state, project_root, locks=None):
     require_task_exit(project, task_id)
 
 
+def _require_all_row_units(target, task_id, project_root):
+    """A shortcut needs strict K2 completion in addition to certified exits."""
+    from change_triage import units_completed_task_ids
+    from loop_workflow import _payload, runtime_path
+
+    project = _project_owner(target, project_root)
+    if project is None:
+        raise ValueError("one-step completion needs a governance project and completed work units")
+    units = _payload(runtime_path(project))["flow_units"]
+    if task_id not in units_completed_task_ids(units):
+        raise ValueError(f"{task_id}: one-step closure requires all registered work units to be completed")
+    _require_row_exit(target, task_id, "completed", project)
+
+
+def _completion_chain(state):
+    path = ("triaged", "dev", "review", "approved", "completed")
+    if state == "blocked":
+        return ("blocked", *path[1:])
+    if state not in path[:-1]:
+        raise ValueError(f"task row state {state!r} cannot move to completed")
+    return path[path.index(state):]
+
+
+def _build_row_chain(row, chain, operation_id, column):
+    for source, destination in zip(chain, chain[1:]):
+        require_task_transition(source, destination)
+        row = build_candidate_row(row, from_state=source, to_state=destination,
+                                  operation_id=operation_id, status_column=column)
+    return row
+
+
+def _pending_row_intent(target):
+    return target.with_name(target.name + ".row-mutation.pending.json")
+
+
+def _pending_ledger_intent(ledger):
+    return ledger.with_name(ledger.name + ".row-mutation.ledger-pending.json")
+
+
+def _pending_archive_row_path(target):
+    return target.parent / "archive" / "task-row-operations" / "pending.json"
+
+
+def _require_no_pending_archive(target):
+    target = target.resolve()
+    if (target.name == "plan-tracker.md" and target.parent.name == ".governance"
+            and os.path.lexists(_pending_archive_row_path(target))):
+        from task_row_archive import require_no_pending
+        require_no_pending(target.parent.parent)
+
+
+def _canonical_receipt_ledger(target, ledger):
+    """Resolve a shared ledger and exclude resources that cannot be a receipt log."""
+    ledger = ledger.resolve()
+    target_resolved = target.resolve()
+    if (target_resolved in {ledger, ledger.with_name(ledger.name + ".lock"), _pending_ledger_intent(ledger)}
+            or ledger.name == "flow-unit-runtime.json"
+            or ledger.name.endswith((".lock", ".row-mutation.pending.json", ".row-mutation.ledger-pending.json"))):
+        raise ValueError("task table, runtime, and receipt ledger must be distinct files")
+    if ledger.is_file() and ledger.stat().st_nlink > 1:
+        raise ValueError("the receipt ledger must not have hard-link aliases")
+    return ledger
+
+
+def _validate_ledger_role(ledger):
+    """An existing task table is not a valid ledger, including crossed paths."""
+    from task_priority import read_task_rows
+
+    try:
+        text = _read_file_text(ledger)
+    except FileNotFoundError:
+        return
+    if "|" in text:
+        tables = read_task_rows(text)
+        if tables.headers or tables.rows:
+            raise ValueError("a task table cannot be used as the receipt ledger")
+
+
+def _check_pending_row(target, ledger_path, text, operation_id, fingerprint, *, write):
+    try:
+        _require_no_pending_archive(target)
+    except (OSError, ValueError) as exc:
+        return _validation_result(operation_id, "cross_record_violation", str(exc))
+    ledger_path = ledger_path.resolve()
+    if not (os.path.lexists(_pending_row_intent(target)) or
+            os.path.lexists(_pending_ledger_intent(ledger_path))):
+        return None
+    from task_row_mutations import recover_pending
+
+    return recover_pending(sys.modules[__name__], target=target, ledger=ledger_path, text=text,
+                           operation_id=operation_id, fingerprint=fingerprint, write=write)
+
+
 def _locked_replay(*, target, ledger_path, operation_id, fingerprint,
                    expected_revision, locks):
-    """Target lock → in-lock re-read → receipt replay → content CAS.
+    """Hold canonical target and ledger locks across replay, CAS and commit.
 
-    Returns ``(text, observed, result)``: ``result`` is None to proceed,
+    Returns ``(text, observed, result, ledger_path)``: ``result`` is None to proceed,
     otherwise it is the WriterResult the caller returns unchanged (lock
     contention, unreadable target, replay, operation-id conflict, revision
     conflict). The caller's runtime lock (when one applies) is already held
     OUTSIDE this helper — the writers' documented lock order.
     """
     try:
-        locks.enter_context(_write_lock(target))
+        ledger_path = _canonical_receipt_ledger(target, ledger_path)
+        # Crossed table/ledger paths are invalid. Check before acquiring
+        # either lock so two rejected callers cannot wait on each other's table.
+        try:
+            _validate_ledger_role(ledger_path)
+        except UnicodeError:
+            pass  # A concurrently appended ledger may contain a partial UTF-8 read.
+        locks.enter_context(_write_lock(target.resolve()))
+        locks.enter_context(_write_lock(ledger_path))
+        _validate_ledger_role(ledger_path)
     except LockContention as exc:
         return "", 0, WriterResult(
             operation_id=operation_id, code="lock_contention",
-            detail=str(exc))
-    except (OSError, ValueError) as exc:
+            detail=str(exc)), ledger_path
+    except (OSError, RuntimeError, ValueError) as exc:
         return "", 0, _validation_result(
-            operation_id, "cross_record_violation", str(exc))
+            operation_id, "cross_record_violation", str(exc)), ledger_path
     # Step 3 re-reads the world UNDER the lock (the caller's pre-lock read
     # was advisory; this one is the truth the write is judged against).
     try:
@@ -1319,19 +1425,37 @@ def _locked_replay(*, target, ledger_path, operation_id, fingerprint,
         return "", 0, WriterResult(
             operation_id=operation_id, code="manual_intervention",
             detail="target unreadable under lock ({0}): {1}".format(
-                type(exc).__name__, exc))
-    return _check_replay_and_revision(text, ledger_path, operation_id,
-                                      fingerprint, expected_revision)
+                type(exc).__name__, exc)), ledger_path
+    if pending := _check_pending_row(target, ledger_path, text, operation_id, fingerprint, write=True):
+        return "", 0, pending, ledger_path
+    snapshot = _check_replay_and_revision(text, ledger_path, operation_id,
+                                         fingerprint, expected_revision, target=target)
+    return (*snapshot, ledger_path)
 
 
 def _check_replay_and_revision(text, ledger_path, operation_id, fingerprint,
-                               expected_revision):
+                               expected_revision, *, target=None):
     """Read the original receipt before judging CAS against this snapshot."""
     observed = revision_of(text)
     receipts = _read_receipts(ledger_path)
-    stored = next(
-        (r for r in receipts if r.get("operation_id") == operation_id),
-        None)
+    matches = [r for r in receipts if r.get("operation_id") == operation_id]
+    if len(matches) > 1:
+        return "", 0, WriterResult(
+            operation_id=operation_id, code="manual_intervention",
+            detail=f"the receipt ledger contains duplicate entries for operation {operation_id}")
+    stored = matches[0] if matches else None
+    if stored and target is not None and stored.get("target_file"):
+        if not isinstance(stored["target_file"], str):
+            return "", 0, WriterResult(
+                operation_id=operation_id, code="manual_intervention",
+                detail=f"the receipt for operation {operation_id} has an invalid target file")
+        stored_target = Path(stored["target_file"])
+        legacy_default = (not stored_target.is_absolute() and stored_target.name == target.name
+                          and ledger_path.resolve() == _ledger_path_for(target).resolve())
+        if not legacy_default and stored_target.resolve() != target.resolve():
+            return "", 0, WriterResult(
+                operation_id=operation_id, code="operation_id_conflict", observed_revision=observed,
+                detail=f"operation {operation_id} already belongs to a different task table")
     stored_fp = stored.get("input_fingerprint") if stored else None
     try:
         decision = decide_operation_replay(stored_fp, fingerprint)
@@ -1433,7 +1557,7 @@ def _commit_row_and_receipt(
     target: Path,
     text: str,
     row_index: int,
-    row_line: str,
+    row_line: Optional[str],
     candidate_row: str,
     receipt: Dict[str, Any],
     ledger_path: Path,
@@ -1441,6 +1565,7 @@ def _commit_row_and_receipt(
     task_id: str,
     expected_state: str,
     extra_check=None,
+    recoverable=False,
 ):
     """Splice, atomic write, receipt append, write-after re-read — shared.
 
@@ -1455,19 +1580,43 @@ def _commit_row_and_receipt(
     WriterResult the caller returns unchanged.
     """
     lines = text.split("\n")
-    original = lines[row_index]
-    ending = "\r" if original.endswith("\r") else ""
-    content = original[:-1] if ending else original
-    if content != row_line:
-        return WriterResult(
-            operation_id=operation_id, code="manual_intervention",
-            detail="the anchored row changed between location and commit "
-                   "(revision {0}) — adjudicate; nothing was written"
-                   .format(revision_of(text))), 0
-    lines[row_index] = candidate_row + ending
+    if row_line is None:
+        # A creation inserts immediately after the active table's last line.
+        # Preserve the previous line's ending, including a missing final LF.
+        previous = lines[row_index - 1]
+        ending = "\r" if previous.endswith("\r") else ""
+        if row_index == len(lines):
+            if len(lines) > 1 and lines[-2].endswith("\r"):
+                lines[-1] += "\r"
+            lines.append(candidate_row)
+        else:
+            lines.insert(row_index, candidate_row + ending)
+    else:
+        original = lines[row_index]
+        ending = "\r" if original.endswith("\r") else ""
+        content = original[:-1] if ending else original
+        if content != row_line:
+            return WriterResult(
+                operation_id=operation_id, code="manual_intervention",
+                detail="the anchored row changed between location and commit "
+                       "(revision {0}) — adjudicate; nothing was written"
+                       .format(revision_of(text))), 0
+        lines[row_index] = candidate_row + ending
     new_text = "\n".join(lines)
     new_revision = revision_of(new_text)
+    receipt = dict(receipt)
+    receipt["revision_after"] = new_revision
+    receipt["row_after_sha256"] = row_sha256(candidate_row)
+    writer_result = dict(receipt.get("writer_result") or {})
+    writer_result["new_revision"] = new_revision
+    receipt["writer_result"] = writer_result
     _sweep_stale_temps(target)
+    if recoverable:
+        from task_row_mutations import commit_pending
+
+        failure = commit_pending(sys.modules[__name__], target=target, ledger=ledger_path,
+                                 before=text, after=new_text, receipt=receipt)
+        return failure, new_revision
     try:
         _atomic_write(target, new_text)
     except OSError as exc:
@@ -1477,12 +1626,6 @@ def _commit_row_and_receipt(
                    .format(type(exc).__name__, exc)), 0
     # Receipt under the same lock: replace + ledger-append serialize as one
     # composite action against every writer of this target.
-    receipt = dict(receipt)
-    receipt["revision_after"] = new_revision
-    receipt["row_after_sha256"] = row_sha256(candidate_row)
-    writer_result = dict(receipt.get("writer_result") or {})
-    writer_result["new_revision"] = new_revision
-    receipt["writer_result"] = writer_result
     try:
         _append_receipt(ledger_path, receipt)
     except OSError as exc:
@@ -1542,7 +1685,7 @@ def execute_update(
     *,
     target: Path,
     task_id: str,
-    from_state: str,
+    from_state: Optional[str],
     to_state: str,
     reason: str,
     evidence_refs: Tuple[EvidenceRef, ...] = (),
@@ -1613,7 +1756,8 @@ def execute_update(
     if not task_id:
         return _validation_result(
             operation_id, "schema_violation", "task_id must be non-empty")
-    if from_state not in TASK_STATES:
+    one_step = from_state is None and to_state == "completed"
+    if not one_step and from_state not in TASK_STATES:
         return _validation_result(
             operation_id, "schema_violation",
             "from_state {0!r} not in TASK_STATES {1}".format(
@@ -1624,7 +1768,8 @@ def execute_update(
             "to_state {0!r} not in TASK_STATES {1}".format(
                 to_state, TASK_STATES))
     try:
-        require_task_transition(from_state, to_state)
+        if not one_step:
+            require_task_transition(from_state, to_state)
     except ValueError as exc:
         detail = str(exc)
         if from_state == "committed":
@@ -1644,11 +1789,12 @@ def execute_update(
     fingerprint = canonical_input_fingerprint(
         operation_id=operation_id,
         task_id=task_id,
-        from_state=from_state,
+        from_state=from_state or "",
         to_state=to_state,
         reason=reason,
         evidence_refs=evidence_refs,
         schema_version=schema_version,
+        action="complete_chain" if one_step else None,
     )
     try:
         # WriterRequest construction is itself a fail-closed contract gate
@@ -1678,12 +1824,17 @@ def execute_update(
 
     with contextlib.ExitStack() as locks:
         try:
-            _require_row_exit(target, task_id, to_state, project_root, locks)
+            if one_step:
+                project = _project_owner(target, project_root)
+                if project is not None:
+                    _runtime_lock(project, locks)
+            else:
+                _require_row_exit(target, task_id, to_state, project_root, locks)
         except LockContention as exc:
             return WriterResult(operation_id=operation_id, code="lock_contention", detail=str(exc))
         except (OSError, ValueError) as exc:
             return _validation_result(operation_id, "cross_record_violation", str(exc))
-        text, observed, failure = _locked_replay(
+        text, observed, failure, ledger_path = _locked_replay(
             target=target, ledger_path=ledger_path,
             operation_id=operation_id, fingerprint=fingerprint,
             expected_revision=expected_revision, locks=locks)
@@ -1691,6 +1842,8 @@ def execute_update(
             return failure
 
         try:
+            if one_step:
+                _require_all_row_units(target, task_id, project_root)
             row_index, row_line, row_column = _locate_row_with_column(
                 text, task_id)
         except ValueError as exc:
@@ -1703,7 +1856,7 @@ def execute_update(
                 "anchored row's status cell matches no known state marker "
                 "(record-family v1; legacy rows need manual triage); "
                 + _HANDWRITTEN_REMEDY.format(task_id))
-        if current != from_state:
+        if (current == to_state if one_step else current != from_state):
             detail = ("state-level CAS: row is {0!r}, request expects "
                       "{1!r}".format(current, from_state))
             if current == to_state:
@@ -1721,9 +1874,8 @@ def execute_update(
 
         # Step 4: compute the candidate, then atomically commit it.
         try:
-            candidate_row = build_candidate_row(
-                row_line, from_state=from_state, to_state=to_state,
-                operation_id=operation_id, status_column=row_column)
+            chain = _completion_chain(current) if one_step else (from_state, to_state)
+            candidate_row = _build_row_chain(row_line, chain, operation_id, row_column)
         except ValueError as exc:
             return _validation_result(operation_id, "schema_violation",
                                       str(exc))
@@ -1739,11 +1891,11 @@ def execute_update(
             "writer": WRITER_ID,
             "operation_id": operation_id,
             "task_id": task_id,
-            "from_state": from_state,
+            "from_state": chain[0],
             "to_state": to_state,
             "reason": reason,
             "timestamp": timestamp,
-            "target_file": str(target),
+            "target_file": str(target.resolve()),
             "revision_before": observed,
             "status_cell_before": status_cell_before,
             "row_before_sha256": row_sha256(row_line),
@@ -1760,12 +1912,14 @@ def execute_update(
             },
             "enforcement": "WARN",
         }
+        if one_step:
+            receipt.update(action="complete_chain", transition_chain=list(chain))
         failure, new_revision = _commit_row_and_receipt(
             target=target, text=text, row_index=row_index,
             row_line=row_line, candidate_row=candidate_row,
             receipt=receipt, ledger_path=ledger_path,
             operation_id=operation_id, task_id=task_id,
-            expected_state=to_state)
+            expected_state=to_state, recoverable=one_step)
         if failure is not None:
             return failure
 
@@ -1773,7 +1927,7 @@ def execute_update(
             operation_id=operation_id, code=RESULT_OK,
             new_revision=new_revision, execution="succeeded",
             detail="row {0}: {1} -> {2} (receipt {3})".format(
-                task_id, from_state, to_state, operation_id),
+                task_id, chain[0], to_state, operation_id),
         )
 
 
@@ -1849,7 +2003,7 @@ def _anchor_receipt(*, schema_version: int, operation_id: str, task_id: str,
         "to_state": effective,
         "reason": basis,
         "timestamp": timestamp,
-        "target_file": str(target),
+        "target_file": str(target.resolve()),
         "revision_before": observed,
         "status_cell_before": status_cell_before,
         "row_before_sha256": row_sha256(row_line),
@@ -1973,10 +2127,16 @@ def _anchor_operation(*, target, task_id, basis, state, anchor_for, evidence_ref
             return _validation_result(
                 operation_id, "cross_record_violation", str(exc))
         if dry_run:
-            text, observed, failure = _check_replay_and_revision(
-                text, ledger_path, operation_id, fingerprint, expected_revision)
+            try:
+                _validate_ledger_role(_canonical_receipt_ledger(target, ledger_path))
+            except (OSError, RuntimeError, ValueError) as exc:
+                return _validation_result(operation_id, "cross_record_violation", str(exc))
+            failure = _check_pending_row(target, ledger_path, text, operation_id, fingerprint, write=False)
+            if failure is None:
+                text, observed, failure = _check_replay_and_revision(
+                    text, ledger_path, operation_id, fingerprint, expected_revision, target=target)
         else:
-            text, observed, failure = _locked_replay(
+            text, observed, failure, ledger_path = _locked_replay(
                 target=target, ledger_path=ledger_path,
                 operation_id=operation_id, fingerprint=fingerprint,
                 expected_revision=expected_revision, locks=locks)
@@ -2255,7 +2415,7 @@ def execute_refresh(
                 type(exc).__name__, exc))
 
     with contextlib.ExitStack() as locks:
-        text, observed, failure = _locked_replay(
+        text, observed, failure, ledger_path = _locked_replay(
             target=target, ledger_path=ledger_path,
             operation_id=operation_id, fingerprint=fingerprint,
             expected_revision=expected_revision, locks=locks)
@@ -2368,7 +2528,7 @@ def execute_refresh(
             "stale_phrases_removed": list(stale),
             "completion_marker_restored": marker_missing,
             "timestamp": timestamp,
-            "target_file": str(target),
+            "target_file": str(target.resolve()),
             "revision_before": observed,
             "status_cell_before": cell_core,
             "row_before_sha256": row_sha256(row_line),
@@ -2536,19 +2696,18 @@ def _disposition_exit_code(code: str) -> int:
 
 
 def _parse_refs(pairs: Optional[List[str]]) -> Tuple[EvidenceRef, ...]:
-    """Rehydrate ``kind=value`` strings into typed EvidenceRefs (explicitly
-    typed — the FEAT-049 writer responsibility).  Unknown kinds and
-    malformed pairs fail closed as schema violations."""
+    """Rehydrate the CLI's typed evidence references without guessing kinds."""
+    from cli_diagnostics import split_ref_argument
+
     if not pairs:
         return ()
     refs: List[EvidenceRef] = []
     for pair in pairs:
-        if "=" not in pair:
+        kind, value = split_ref_argument(pair)
+        if not value:
             raise ValueError(
-                "--refs entry {0!r}: expected 'kind=value' with kind one of "
+                "--refs entry {0!r}: expected 'kind=value' or 'kind:value' with kind one of "
                 "the contract's evidence reference kinds".format(pair))
-        kind, _, value = pair.partition("=")
-        kind, value = kind.strip(), value.strip()
         try:
             refs.append(EvidenceRef(kind=kind, value=value))
         except ValueError as exc:
@@ -2614,13 +2773,15 @@ def _dry_run(
     *,
     target: Path,
     task_id: str,
-    from_state: str,
+    from_state: Optional[str],
     to_state: str,
     reason: str,
     refs: Tuple[EvidenceRef, ...],
     operation_id: str,
     schema_version: int,
     project_root: Optional[Path] = None,
+    ledger: Optional[Path] = None,
+    expected_revision: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Full pre-flight with ZERO writes and ZERO locks (validation-only).
 
@@ -2651,8 +2812,9 @@ def _dry_run(
         return payload
     payload["observed_revision"] = revision_of(text)
 
+    one_step = from_state is None and to_state == "completed"
     refusal: Optional[Dict[str, str]] = None
-    if from_state not in TASK_STATES or to_state not in TASK_STATES:
+    if (not one_step and from_state not in TASK_STATES) or to_state not in TASK_STATES:
         refusal = {"code": "schema_violation",
                    "detail": "from/to must both be members of TASK_STATES"}
     elif SCHEMA_VERSION_WINDOW.supports(schema_version) is False:
@@ -2661,17 +2823,34 @@ def _dry_run(
                              .format(schema_version,
                                      SCHEMA_VERSION_WINDOW.minimum,
                                      SCHEMA_VERSION_WINDOW.current)}
-    else:
+    elif not one_step:
         try:
             require_task_transition(from_state, to_state)
         except ValueError as exc:
             refusal = {"code": "illegal_transition", "detail": str(exc)}
+    if refusal is None and one_step:
+        ledger_path = ledger if ledger is not None else _ledger_path_for(target)
+        fingerprint = canonical_input_fingerprint(
+            operation_id=operation_id, task_id=task_id.strip(), from_state="", to_state=to_state,
+            reason=reason, evidence_refs=refs, schema_version=schema_version, action="complete_chain")
+        result = _check_pending_row(target, ledger_path, text, operation_id, fingerprint, write=False)
+        if result is None:
+            _, _, result = _check_replay_and_revision(
+                text, ledger_path, operation_id, fingerprint, expected_revision, target=target)
+        if result is not None:
+            face = {"operation_id": operation_id, "code": result.code, "detail": result.detail}
+            if result.code == RESULT_OK:
+                return {**payload, "would_execute": False, "preview_result": {**face, "replayed": True}}
+            return {**payload, "would_execute": False, "refusal": face}
     if refusal is None:
         # The machine-facts gate runs BEFORE the row read (DR23-R1-04's 丙
         # expectation): a row without units/archive proof is refused
         # cross_record_violation even when its status cell is fine.
         try:
-            _require_row_exit(target, task_id, to_state, project_root)
+            if one_step:
+                _require_all_row_units(target, task_id, project_root)
+            else:
+                _require_row_exit(target, task_id, to_state, project_root)
         except (OSError, ValueError) as exc:
             refusal = {"code": "cross_record_violation", "detail": str(exc)}
     if refusal is None:
@@ -2687,16 +2866,15 @@ def _dry_run(
                        "detail": "status cell matches no known state "
                                  "marker (record-family v1); "
                                  + _HANDWRITTEN_REMEDY.format(task_id)}
-        elif current != from_state:
+        elif (current == to_state if one_step else current != from_state):
             refusal = {"code": "revision_conflict",
                        "detail": "state-level CAS: row is {0!r}, "
                                  "request expects {1!r}".format(
                                      current, from_state)}
         else:
             try:
-                candidate = build_candidate_row(
-                    row_line, from_state=from_state, to_state=to_state,
-                    operation_id=operation_id, status_column=row_column)
+                chain = _completion_chain(current) if one_step else (from_state, to_state)
+                candidate = _build_row_chain(row_line, chain, operation_id, row_column)
             except ValueError as exc:
                 # A splice the reader refuses is a schema violation — NOT a
                 # cross-record one (DR23-R1-04: unit-registered + splice
@@ -2708,6 +2886,8 @@ def _dry_run(
                     "row_before": row_line,
                     "row_after": candidate,
                 }
+                if one_step:
+                    payload["preview"]["transition_chain"] = list(chain)
     payload["would_execute"] = refusal is None
     if refusal is not None:
         payload["refusal"] = refusal
@@ -2847,6 +3027,20 @@ def _dry_run_refresh(
     return payload
 
 
+def add_create_arguments(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--task", required=True, help="New task ID")
+    parser.add_argument("--title", required=True, help="Task description")
+    parser.add_argument("--priority", required=True, help="P0, P1 or P2")
+    parser.add_argument("--acceptance", required=True, help="Completion criteria")
+    parser.add_argument("--depends-on", action="append", default=[], help="Other task IDs, separated by commas")
+    parser.add_argument("--version", help="Target release version (default: 未规划版本)")
+    parser.add_argument("--dry-run", action="store_true", help="Preview without locks or writes")
+    parser.add_argument("--operation-id", help="Reuse the same op-<32 hex> ID to retry")
+    parser.add_argument("--expected-revision", type=int, help="Require the tracker to match this content revision")
+    parser.add_argument("--json", action="store_true", default=True, help="Write JSON (default)")
+    parser.add_argument("--text", dest="json", action="store_false", help="Write human-readable output")
+
+
 def add_arguments(parser: argparse.ArgumentParser) -> None:
     """The module-owned option fact source (single source of truth).
 
@@ -2863,7 +3057,7 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--from", dest="from_state", default=None,
                         choices=list(TASK_STATES),
                         help="Expected current state (state-level CAS; "
-                             "required for --dry-run and execute)")
+                             "omit with --to completed for one-step closure)")
     parser.add_argument("--to", dest="to_state", default=None,
                         choices=list(TASK_STATES),
                         help="Target state — a legal TASK_TRANSITIONS "
@@ -2871,10 +3065,11 @@ def add_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--reason", default=None,
                         help="Human-readable reason recorded on the receipt; "
                              "required for --dry-run and execute")
+    from cli_diagnostics import REF_ARGUMENT_METAVAR
     parser.add_argument("--refs", action="append", default=[],
-                        metavar="KIND=VALUE",
-                        help="Typed evidence reference (e.g. "
-                             "repo_file=path/to/file); repeatable")
+                        metavar=REF_ARGUMENT_METAVAR,
+                        help="Typed evidence reference (e.g. repo_file:path/to/file; "
+                             "accepts KIND=VALUE too); repeatable")
     parser.add_argument("--operation-id", default=None,
                         help="Operation id for retry/idempotency (op- + 32 "
                              "hex); minted fresh when omitted — pass the "
@@ -3084,6 +3279,16 @@ def _execute(args: argparse.Namespace,
     if not args.inspect:
         from ledger_identifiers import control_character_refusal
 
+        if args.dry_run:
+            try:
+                candidate_ledger = ledger if ledger is not None else _ledger_path_for(target)
+                _validate_ledger_role(_canonical_receipt_ledger(target, candidate_ledger))
+            except (OSError, RuntimeError, ValueError) as exc:
+                payload = _result_refusal(str(exc), cause_key="receipt_ledger_invalid",
+                                          remedy="传入独立于任务表与运行时文件的回执账本。")
+                _emit({**payload, "mode": "dry-run", "would_execute": False, "writes_performed": 0,
+                       "lock_acquired": False, "refusal": payload["result"]}, args.json)
+                return ExitCode.VALIDATION
         reason = (("--basis", args.basis) if getattr(args, "anchor", False)
                   else ("--reason", args.reason))
         refusal = control_character_refusal(reason, ("--refs", args.refs))
@@ -3189,11 +3394,14 @@ def _execute(args: argparse.Namespace,
             return ExitCode.REPLAY if replayed else ExitCode.OK
         return _disposition_exit_code(result.code)
 
-    # Both remaining modes (dry-run, execute) need the full transition
-    # triple; a missing member is a usage-level schema refusal.
+    # Preserve the explicit single-hop contract. Only the new implicit
+    # completed path supplies a default reason and infers the source.
+    one_step = args.from_state is None and args.to_state == "completed"
+    reason = (args.reason if args.reason is not None else
+              "Reconcile task row with certified work-unit exits" if one_step else None)
     missing = [name for name, value in (
-        ("--from", args.from_state), ("--to", args.to_state),
-        ("--reason", args.reason)) if value is None]
+        ("--from", "inferred" if one_step else args.from_state), ("--to", args.to_state),
+        ("--reason", reason)) if value is None]
     if missing:
         parser.error(
             "{0} are required for --dry-run/execute (use --inspect for a "
@@ -3217,16 +3425,16 @@ def _execute(args: argparse.Namespace,
         operation_id = args.operation_id or new_operation_id()
         payload = _dry_run(
             target=target, task_id=args.task, from_state=args.from_state,
-            to_state=args.to_state, reason=args.reason, refs=refs,
+            to_state=args.to_state, reason=reason, refs=refs,
             operation_id=operation_id, schema_version=args.schema_version,
-            project_root=project)
+            project_root=project, ledger=ledger, expected_revision=args.expected_revision)
         _emit({"mode": "dry-run", **payload}, args.json)
-        return ExitCode.OK if payload["would_execute"] \
+        return ExitCode.OK if payload["would_execute"] or payload.get("preview_result", {}).get("replayed") \
             else _disposition_exit_code(payload["refusal"]["code"])
 
     result = execute_update(
         target=target, task_id=args.task, from_state=args.from_state,
-        to_state=args.to_state, reason=args.reason, evidence_refs=refs,
+        to_state=args.to_state, reason=reason, evidence_refs=refs,
         operation_id=args.operation_id,
         expected_revision=args.expected_revision,
         schema_version=args.schema_version, ledger=ledger, project_root=project)
@@ -3242,10 +3450,16 @@ def _execute(args: argparse.Namespace,
     # FEAT-093 dual-write mirror (progressive, OFF by default; see
     # mirror_authority_ledger for the honesty contract).
     if result.code == RESULT_OK and not replayed:
+        actual_from = args.from_state
+        if one_step:
+            receipts = _read_receipts(ledger if ledger is not None else _ledger_path_for(target))
+            receipt = next((r for r in receipts if r.get("operation_id") == result.operation_id), {})
+            actual_from = receipt.get("from_state")
         result_face["authority_ledger"] = mirror_authority_ledger(
             target, task_id=args.task, action="state_flip",
-            from_state=args.from_state, to_state=args.to_state,
-            reason=args.reason, operation_id=result.operation_id)
+            from_state=actual_from, to_state=args.to_state,
+            reason=reason, operation_id=result.operation_id) if actual_from is not None else {
+                "status": "failed", "detail": "completion receipt unavailable for mirroring"}
     _emit({"mode": "result", "result": result_face}, args.json)
     if result.code == RESULT_OK:
         return ExitCode.REPLAY if replayed else ExitCode.OK
@@ -3270,6 +3484,12 @@ def cmd_task_row_update(args) -> int:
     caliber).
     """
     return _execute(args, _build_parser())
+
+
+def cmd_task_row_create(args) -> int:
+    from task_row_mutations import cmd_task_row_create as run
+
+    return run(args)
 
 
 # ── FEAT-093 authority-ledger dual-write mirror (progressive, OFF by default)

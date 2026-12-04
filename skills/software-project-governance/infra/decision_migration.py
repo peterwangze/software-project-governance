@@ -69,11 +69,13 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import uuid
+from contextlib import ExitStack
 from datetime import datetime
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 # ``python -I`` does not put the script directory on sys.path; re-add it before
 # the first local import so direct invocation starts (FIX-556).
@@ -84,14 +86,18 @@ if _INFRA_DIR not in sys.path:
 # Reused primitives (single lock/atomic-write source discipline).
 from contracts import ERROR_CODE_DISPOSITIONS  # noqa: E402
 from governance_store import (  # noqa: E402
+    LEDGER_FILE_NAME as OPS_LEDGER_FILE,
     StoreError,
     _TargetLock,
     _atomic_write_bytes,
     _decode_utf8,
     _line_ending_of,
+    _load_ledger,
+    _validate_locks_schema,
 )
 import decision_repository as drepo  # noqa: E402
 from decision_repository import _read_input_bytes  # noqa: E402
+import write_guard_state as guard_state  # noqa: E402
 
 __all__ = [
     "COMMANDS",
@@ -104,6 +110,7 @@ VERIFY_SCRIPT = Path(__file__).resolve().parent / "decision_migration_verify.py"
 _JOURNAL_INTENT = "intent"
 _JOURNAL_COMMITTED = "committed"
 _JOURNAL_FINALIZED = "finalized"
+_JOURNAL_ROLLBACK_VERIFIED = "rollback_export_verified"
 
 
 def _fail(payload):
@@ -197,45 +204,215 @@ def _require_authority(governance_dir, *, state=None, migration_id=None,
     return authority
 
 
-def _scan_pending_transactions(governance_dir) -> list:
-    """ARCH-02 closure input: every UNRESOLVED transaction in the ops and
-    guard ledgers blocks the freeze (在途事务已收敛 ∧ 未决 ops 已分类)."""
-    issues = []
-    ops_path = governance_dir / "governance-store-ops.json"
-    ops = _read_json(ops_path, what="ops ledger (freeze scan)", allow_missing=True)
-    if ops is not None:
-        operations = ops.get("operations")
-        if not isinstance(operations, dict):
-            _fail({
-                "code": "manual_intervention",
-                "detail": f"{ops_path}: 'operations' must contain a JSON object",
-            })
-        for op_id, entry in operations.items():
-            if not isinstance(entry, dict) or entry.get("status") not in ("ok", "pending"):
-                _fail({
-                    "code": "manual_intervention",
-                    "detail": f"{ops_path}: ledger entry {op_id!r} has no recognized status",
-                })
-            if entry["status"] == "pending":
-                issues.append(
-                    f"ops ledger: operation {op_id} "
-                    f"({entry.get('command')}) is still pending — classify "
-                    f"or resolve it before freezing decision writes")
-    guard_path = governance_dir / ".write-guard-violations.json"
-    try:
-        guard = _read_json(guard_path, what="guard violations ledger (freeze scan)",
-                           allow_missing=True)
-    except StoreError as exc:
-        issues.append(
-            f"{exc.payload['detail']} — the FEAT-060 recovery leg must "
-            "resolve the ledger before a decision-store freeze")
-    else:
-        if guard is not None and guard.get("pending_txn") is not None:
-            issues.append(
-                "guard violations ledger carries a pending transaction "
-                "(FEAT-060) — resume or resolve it before freezing")
-    return issues
+_LOCK_DISPOSITION_FIELDS = {
+    "operation_id", "operation_sha256", "release_operation_id", "release_sha256",
+    "approved_by", "reason",
+}
+_OPERATION_ID = re.compile(r"op-[0-9a-f]{32}")
+_SHA256 = re.compile(r"[0-9a-f]{64}")
 
+
+def _operation_digest(entry):
+    return _sha256_hex(json.dumps(entry, ensure_ascii=False, sort_keys=True,
+                                  separators=(",", ":")).encode("utf-8"))
+
+
+def _lock_disposition_request(path, migration_id):
+    if path is None:
+        return None
+    raw = _read_input_bytes(Path(path))
+    try:
+        doc = json.loads(raw.decode("utf-8"))
+    except ValueError as exc:
+        _fail({"code": "schema_violation", "detail": f"unreadable lock disposition receipt: {exc}"})
+    if (not isinstance(doc, dict) or set(doc) != {"schema_version", "migration_id", "entries"}
+            or type(doc["schema_version"]) is not int or doc["schema_version"] != 1
+            or doc["migration_id"] != migration_id or not isinstance(doc["entries"], list)
+            or not doc["entries"]):
+        _fail({"code": "schema_violation",
+               "detail": "lock disposition receipt requires schema_version 1, this migration_id and entries"})
+    return {"receipt_sha256": _sha256_hex(raw), "entries": doc["entries"]}
+
+
+def _is_effect_path(path):
+    if not isinstance(path, str) or not path or any(ch in path for ch in "\\:\0"):
+        return False
+    portable = PurePosixPath(path)
+    return bool(portable.parts) and not portable.is_absolute() and ".." not in portable.parts and portable.as_posix() == path
+
+
+def _staged_added_paths(entry, task_id):
+    """Recognize only a lock amend that added paths, with all preimages."""
+    pre, post = entry.get("baseline_effects"), entry.get("pending_effects")
+    if (not isinstance(pre, dict) or not isinstance(post, dict)
+            or set(pre) != {"file_locks", "active_tasks"} or set(post) != set(pre)):
+        return set()
+    previous_files, added_files = pre.get("file_locks"), post.get("file_locks")
+    if not isinstance(previous_files, dict) or not isinstance(added_files, dict):
+        return set()
+    paths = set(added_files)
+    if (not paths or paths != previous_files.keys() or any(
+            not _is_effect_path(path) or previous_files[path] != {}
+            or not isinstance(effect, dict) or effect.get("locked_by") != task_id
+            or effect.get("locked_at") != entry.get("recorded_at")
+            for path, effect in added_files.items())):
+        return set()
+    for snapshot in (pre, post):
+        tasks = snapshot.get("active_tasks")
+        if not isinstance(tasks, dict) or set(tasks) != {task_id} or not isinstance(tasks[task_id], dict):
+            return set()
+    previous_task, added_task = pre["active_tasks"][task_id], post["active_tasks"][task_id]
+    paths_fields = {"target_files", "files"}
+    if ({key: value for key, value in previous_task.items() if key not in paths_fields}
+            != {key: value for key, value in added_task.items() if key not in paths_fields}):
+        return set()
+    for field in paths_fields:
+        before, after = previous_task.get(field), added_task.get(field)
+        if (not isinstance(before, list) or not isinstance(after, list)
+                or not all(_is_effect_path(path) for path in before + after)
+                or set(before) & paths or set(before) | paths != set(after)):
+            return set()
+    return paths
+
+
+def _ordered_release(staged, release):
+    try:
+        staged_at = datetime.fromisoformat(staged["updated_at"])
+        released_at = datetime.fromisoformat(release["recorded_at"])
+        return (datetime.fromisoformat(staged["recorded_at"]) <= staged_at < released_at
+                <= datetime.fromisoformat(release["updated_at"]))
+    except (TypeError, ValueError, KeyError):
+        return False
+
+
+def _intervening_dispatch_boundary(operations, selected_release, pending, release):
+    for key, item in operations.items():
+        if (key == selected_release or not isinstance(item, dict)
+                or item.get("task_id") != pending["task_id"] or item.get("status") != "ok"
+                or item.get("command") not in ("locks-release", "locks-acquire", "agent-locks-acquire")):
+            continue
+        try:
+            staged = datetime.fromisoformat(pending["updated_at"])
+            terminal = datetime.fromisoformat(release["recorded_at"])
+            boundary = datetime.fromisoformat(item["recorded_at"])
+        except (TypeError, ValueError, KeyError):
+            return True
+        if staged <= boundary <= terminal:
+            return True
+    return False
+
+
+def _verify_lock_dispositions(governance_dir, witness):
+    """Check explicit per-operation approval against real terminal records.
+
+    The caller holds the dispatch and ops locks. This certifies historical
+    supersession for this migration, with no edits to the writer's ledger.
+    """
+    ledger = _load_ledger(governance_dir)
+    locks_file = governance_dir / "agent-locks.json"
+    locks = _read_json(locks_file, what="lock disposition live dispatch state")
+    operations = ledger.get("operations")
+    active, file_locks = locks.get("active_tasks"), locks.get("file_locks")
+    if (not all(isinstance(value, dict) for value in (operations, active, file_locks))
+            or _validate_locks_schema(locks)):
+        _fail({"code": "manual_intervention", "detail": "malformed lock disposition source state"})
+    seen = set()
+    for entry in witness["entries"]:
+        if (not isinstance(entry, dict) or set(entry) != _LOCK_DISPOSITION_FIELDS
+                or any(not isinstance(value, str) or not value.strip() for value in entry.values())
+                or not all(_OPERATION_ID.fullmatch(entry[key]) for key in ("operation_id", "release_operation_id"))
+                or not all(_SHA256.fullmatch(entry[key]) for key in ("operation_sha256", "release_sha256"))):
+            _fail({"code": "schema_violation", "detail": "invalid lock disposition entry"})
+        op_id, release_id = entry["operation_id"], entry["release_operation_id"]
+
+        def refuse(detail):
+            _fail({"code": "manual_intervention", "detail": f"lock disposition {op_id}: {detail}"})
+
+        pending, release = operations.get(op_id), operations.get(release_id)
+        if op_id in seen or not isinstance(pending, dict) or _operation_digest(pending) != entry["operation_sha256"]:
+            refuse("duplicate approval or pending entry digest mismatch")
+        if not isinstance(release, dict) or _operation_digest(release) != entry["release_sha256"]:
+            refuse("release entry digest mismatch")
+        task_id = pending.get("task_id")
+        staged_result, finished_result = pending.get("result"), release.get("result")
+        if (pending.get("schema_version") != 1 or pending.get("command") != "locks-amend"
+                or pending.get("status") != "pending" or not isinstance(task_id, str) or not task_id
+                or not isinstance(staged_result, dict) or staged_result.get("operation_id") != op_id
+                or staged_result.get("code") != "ok" or staged_result.get("execution") is not None
+                or staged_result.get("new_revision") is not None):
+            refuse("approval requires a pending lock amend")
+        paths = _staged_added_paths(pending, task_id)
+        if not paths:
+            refuse("approval requires exact preimages of added locks and task membership")
+        if (release.get("schema_version") != 1 or release.get("command") != "locks-release"
+                or release.get("status") != "ok" or release.get("task_id") != task_id
+                or not isinstance(finished_result, dict) or finished_result.get("operation_id") != release_id
+                or finished_result.get("code") != "ok" or finished_result.get("execution") != "succeeded"
+                or not _ordered_release(pending, release)):
+            refuse("same-task release must be successful and later than the staged transaction")
+        if _intervening_dispatch_boundary(operations, release_id, pending, release):
+            refuse("another dispatch acquire or release intervened before the designated release")
+        released = release.get("released_files")
+        if (not isinstance(released, list) or not all(_is_effect_path(path) for path in released)
+                or not paths.issubset(released)):
+            refuse("released paths do not cover the staged additions")
+        if task_id in active or paths & file_locks.keys() or any(
+                lock.get("locked_by") == task_id for lock in file_locks.values()):
+            refuse("live dispatch state contradicts the completed release")
+        seen.add(op_id)
+    return seen, _sha256_hex(_read_input_bytes(locks_file))
+
+
+def _hold_transaction_sources(stack, governance_dir, witness, timeout_seconds):
+    """Use the native writer lock domains until the authority transition completes."""
+    if witness is not None:
+        stack.enter_context(_TargetLock(governance_dir / "agent-locks.json", timeout_seconds))
+    for name in (OPS_LEDGER_FILE, guard_state.LEDGER_FILE_NAME):
+        stack.enter_context(_TargetLock(governance_dir / name, timeout_seconds))
+    if witness is None:
+        return set(), None
+    return _verify_lock_dispositions(governance_dir, witness)
+
+
+def _require_ledger_file_if_present(path):
+    # Native first-run readers return an empty ledger when is_file() is
+    # false. Only a genuinely absent entry qualifies during migration.
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    except OSError as exc:
+        _fail({"code": "manual_intervention", "detail": f"cannot inspect {path}: {exc}"})
+    if not path.is_file():
+        _fail({"code": "manual_intervention", "detail": f"{path} must be a readable regular JSON file"})
+
+
+def _scan_pending_transactions(governance_dir, disposed=()) -> list:
+    """ARCH-02 closure input, using the same ledger validation as the native writers."""
+    ops_path = governance_dir / OPS_LEDGER_FILE
+    guard_path = governance_dir / guard_state.LEDGER_FILE_NAME
+    for path in (ops_path, guard_path):
+        _require_ledger_file_if_present(path)
+    ops = _load_ledger(governance_dir)
+    # Older readers tolerate missing top-level metadata. An explicitly
+    # incompatible version must never be interpreted against this schema.
+    if "schema_version" in ops and (type(ops["schema_version"]) is not int
+                                    or ops["schema_version"] != 1):
+        _fail({"code": "manual_intervention",
+               "detail": f"{ops_path} carries an unsupported schema_version"})
+    issues = [
+        f"ops ledger: operation {op_id} ({entry.get('command')}) is still pending — "
+        "classify or resolve it before freezing decision writes"
+        for op_id, entry in ops["operations"].items()
+        if entry["status"] == "pending" and op_id not in disposed
+    ]
+    guard, issue = guard_state.load_ledger(governance_dir)
+    if issue is not None:
+        issues.append(f"{guard_path}: guard violations ledger unreadable — {issue['detail']}")
+    elif guard.get("pending_txn") is not None:
+        issues.append("guard violations ledger carries a pending transaction "
+                      "(FEAT-060) — resume or resolve it before freezing")
+    return issues
 
 def _frozen_md_digest(authority) -> str:
     frozen = authority.get("frozen") or {}
@@ -287,7 +464,7 @@ def _run_verifier(args, *, timeout_seconds=120.0) -> dict:
 # ── freeze (C1-ARCH-02) ──────────────────────────────────────────────────────
 
 
-def freeze(*, governance_dir, migration_id, timeout_seconds=10.0):
+def freeze(*, governance_dir, migration_id, lock_dispositions=None, timeout_seconds=10.0):
     """MD_ACTIVE → CUTOVER_FROZEN with the four closure conditions checked
     and RECORDED (not assumed)."""
     governance_dir = Path(governance_dir)
@@ -314,6 +491,7 @@ def freeze(*, governance_dir, migration_id, timeout_seconds=10.0):
                           "(produce it with decision_migration_verify.py "
                           "sample — the controller never writes it, "
                           "ARCH-03)")
+    origin_digest = _sha256_hex(_read_input_bytes(manifest_path))
     if manifest.get("migration_id") != migration_id:
         _fail({
             "code": "revision_conflict",
@@ -339,17 +517,20 @@ def freeze(*, governance_dir, migration_id, timeout_seconds=10.0):
                       "manifest→current)",
         })
 
-    # Closure ②∧③ — in-flight converged and ops classified.
-    pending = _scan_pending_transactions(governance_dir)
-    if pending:
-        _fail({
-            "code": "manual_intervention",
-            "detail": "freeze refused — unresolved transactions: "
-                      + "; ".join(pending),
-        })
-
+    witness = _lock_disposition_request(lock_dispositions, migration_id)
+    if witness is None:
+        pending = _scan_pending_transactions(governance_dir)
+        if pending:
+            _fail({"code": "manual_intervention",
+                   "detail": "freeze refused — unresolved transactions: " + "; ".join(pending)})
     owner_token = uuid.uuid4().hex
-    with _TargetLock(md_target, timeout_seconds):
+    with _TargetLock(md_target, timeout_seconds), ExitStack() as locks:
+        disposed, locks_digest = _hold_transaction_sources(
+            locks, governance_dir, witness, timeout_seconds)
+        pending = _scan_pending_transactions(governance_dir, disposed)
+        if pending:
+            _fail({"code": "manual_intervention",
+                   "detail": "freeze refused — unresolved transactions: " + "; ".join(pending)})
         # Holding the md target lock IS the convergence proof for md
         # appends: an in-flight writer holds the same lock, so acquiring
         # it means none is mid-write.  Re-check the digest INSIDE the lock.
@@ -361,9 +542,12 @@ def freeze(*, governance_dir, migration_id, timeout_seconds=10.0):
                           "freeze lock — retry the freeze",
             })
 
+        if _sha256_hex(_read_input_bytes(manifest_path)) != origin_digest:
+            _fail({"code": "revision_conflict", "detail": "origin manifest changed while acquiring the freeze lock"})
+
         def mutate(doc):
             doc["migration_id"] = migration_id
-            doc["manifest_digest"] = _sha256_hex(_read_input_bytes(manifest_path))
+            doc["manifest_digest"] = origin_digest
             doc["frozen"] = {
                 "input_digest": inside_digest,
                 "manifest_file": str(manifest_path),
@@ -387,6 +571,11 @@ def freeze(*, governance_dir, migration_id, timeout_seconds=10.0):
                 },
                 "frozen_at": _now_iso(),
             }
+            if witness is not None:
+                doc["frozen"]["lock_dispositions"] = {**witness, "dispatch_sha256": locks_digest}
+                doc["frozen"]["closure"]["ops_classified_mechanism"] = (
+                    "all pending entries checked; the recorded approvals bind exact superseded "
+                    "lock amendments and terminal releases without rewriting the ops ledger")
             return doc
 
         doc = drepo.write_authority_transition(
@@ -413,7 +602,7 @@ def freeze(*, governance_dir, migration_id, timeout_seconds=10.0):
 
 
 def shadow(*, governance_dir, migration_id, accept_variants=None,
-           accept_duplicates=None, timeout_seconds=10.0):
+           accept_duplicates=None, accept_errata=None, timeout_seconds=10.0):
     """Convert the frozen md world into the candidate JSON store WITHOUT
     activating anything (pure format conversion — no content judgment)."""
     governance_dir = Path(governance_dir)
@@ -454,9 +643,23 @@ def shadow(*, governance_dir, migration_id, accept_variants=None,
                           f"{raw!r}",
             })
         duplicate_acceptances[dec_id] = note
+    erratum_acceptances = {}
+    for raw in (accept_errata or []):
+        erratum_id, sep, note = raw.partition(":")
+        if not sep or not note.strip() or erratum_id in erratum_acceptances:
+            _fail({"code": "schema_violation",
+                   "detail": f"--accept-erratum requires one nonempty note per erratum ID: {raw!r}"})
+        erratum_acceptances[erratum_id] = note
     store = drepo.build_store_from_document(
-        items, variant_acceptances=acceptances,
-        duplicate_acceptances=duplicate_acceptances)
+        items, variant_acceptances=acceptances, duplicate_acceptances=duplicate_acceptances,
+        erratum_acceptances=erratum_acceptances)
+    if erratum_acceptances:
+        ending = _line_ending_of(md_bytes)
+        rendered = drepo.render_markdown(store).replace("\n", ending).encode("utf-8")
+        if rendered != md_bytes:
+            _fail({"code": "schema_violation",
+                   "detail": "historical errata migration cannot reproduce the exact input bytes "
+                             "(including line endings and final newline)"})
     coverage = {}
     for item in items:
         coverage[item["kind"]] = coverage.get(item["kind"], 0) + 1
@@ -474,6 +677,7 @@ def shadow(*, governance_dir, migration_id, accept_variants=None,
         "record_count": len(store["records"]),
         "variant_acceptances": acceptances,
         "duplicate_acceptances": duplicate_acceptances,
+        **({"erratum_acceptances": erratum_acceptances} if erratum_acceptances else {}),
         "shadow_digest": _sha256_hex(shadow_path.read_bytes()),
         "note": "历史勘正不混入格式转换 — cells/row_raw 逐字保留; 内容差异"
                 "由独立校验器按旧解析器裁决 (independence rule ①)",
@@ -511,6 +715,26 @@ def verify(*, governance_dir, migration_id):
 
 
 # ── activate (the single linearization point) ────────────────────────────────
+
+
+def _require_sampled_archive(governance_dir, manifest):
+    """Refuse an archive or index that changed after the independent sample."""
+    sampled = {rel: entry for rel, entry in manifest["files"].items() if rel.startswith("archive/")}
+    observed = {path.relative_to(governance_dir).as_posix()
+                for path in (governance_dir / "archive/decisions").glob("*.md")}
+    index = governance_dir / "archive/index.md"
+    if index.exists() or index.is_symlink():
+        observed.add("archive/index.md")
+    if observed != sampled.keys():
+        _fail({"code": "revision_conflict",
+               "detail": "sampled decision archive file set changed before activation"})
+    for relative, entry in sampled.items():
+        path = governance_dir / relative
+        if (not _is_effect_path(relative)
+                or path.resolve() != governance_dir.resolve() / relative
+                or _sha256_hex(_read_input_bytes(path)) != entry.get("sha256")):
+            _fail({"code": "revision_conflict",
+                   "detail": f"sampled decision archive input changed before activation: {relative}"})
 
 
 def activate(*, governance_dir, migration_id, owner_token,
@@ -576,13 +800,19 @@ def activate(*, governance_dir, migration_id, owner_token,
             "detail": "verify verdict belongs to a different migration_id",
         })
     manifest_path = migration_dir / "input-manifest.json"
-    manifest_digest = _sha256_hex(_read_input_bytes(manifest_path))
+    manifest_bytes = _read_input_bytes(manifest_path)
+    manifest_digest = _sha256_hex(manifest_bytes)
+    if manifest_digest != authority.get("manifest_digest"):
+        _fail({"code": "revision_conflict",
+               "detail": "origin manifest digest differs from the frozen evidence"})
     if verdict.get("manifest_digest") != manifest_digest:
         _fail({
             "code": "revision_conflict",
             "detail": "verify verdict was produced against a different "
                       "manifest (stale evidence — case ⑩)",
         })
+
+    _require_sampled_archive(governance_dir, json.loads(manifest_bytes.decode("utf-8")))
 
     # Completeness gate (双向摘要复核, 方向 frozen→current): the md world
     # must still be exactly the frozen input.
@@ -603,6 +833,9 @@ def activate(*, governance_dir, migration_id, owner_token,
     shadow_report = _read_json(migration_dir / "shadow-report.json",
                                what="shadow report")
     store_bytes = _read_input_bytes(shadow_path)
+    if _sha256_hex(store_bytes) != verdict.get("shadow_digest"):
+        _fail({"code": "revision_conflict",
+               "detail": "shadow store does not match the independently verified digest"})
     if _sha256_hex(store_bytes) != shadow_report.get("shadow_digest"):
         _fail({
             "code": "manual_intervention",
@@ -615,16 +848,24 @@ def activate(*, governance_dir, migration_id, owner_token,
     expected_store_bytes = (json.dumps(
         json.loads(store_bytes.decode("utf-8")),
         ensure_ascii=False, indent=2) + "\n").encode("utf-8")
-    _write_journal(journal_path, {
-        "phase": _JOURNAL_INTENT,
-        "migration_id": migration_id,
-        "store_digest": _sha256_hex(expected_store_bytes),
-        "frozen_input_digest": frozen_digest,
-        "manifest_digest": manifest_digest,
-        "started_at": _now_iso(),
-    })
-
-    with _TargetLock(json_target, timeout_seconds):
+    witness = authority["frozen"].get("lock_dispositions")
+    if verdict.get("lock_dispositions") != witness:
+        _fail({"code": "revision_conflict",
+               "detail": "frozen lock dispositions do not match the independent verification"})
+    with _TargetLock(json_target, timeout_seconds), ExitStack() as locks:
+        disposed, _ = _hold_transaction_sources(locks, governance_dir, witness, timeout_seconds)
+        pending = _scan_pending_transactions(governance_dir, disposed)
+        if pending:
+            _fail({"code": "manual_intervention",
+                   "detail": "activation refused — unresolved transactions: " + "; ".join(pending)})
+        _write_journal(journal_path, {
+            "phase": _JOURNAL_INTENT,
+            "migration_id": migration_id,
+            "store_digest": _sha256_hex(expected_store_bytes),
+            "frozen_input_digest": frozen_digest,
+            "manifest_digest": manifest_digest,
+            "started_at": _now_iso(),
+        })
         if json_target.is_file():
             existing = _read_input_bytes(json_target)
             if _sha256_hex(existing) != _sha256_hex(expected_store_bytes):
@@ -725,9 +966,9 @@ def rollback_begin(*, governance_dir, reason, owner_token,
     appends use) so rollback-activate can run the SYMMETRIC bidirectional
     completeness check to activation's frozen→current gate."""
     governance_dir = Path(governance_dir)
-    if not reason:
+    if not reason or not owner_token:
         _fail({"code": "schema_violation",
-               "detail": "--reason is required (audited rollback entry)"})
+               "detail": "--reason and --owner-token are required for an audited rollback"})
     authority = _require_authority(
         governance_dir, state=drepo.STATE_JSON_ACTIVE,
         owner_token=owner_token)
@@ -753,130 +994,153 @@ def rollback_begin(*, governance_dir, reason, owner_token,
             "frozen_store_digest": frozen_store_digest}
 
 
-def rollback_export(*, governance_dir, timeout_seconds=10.0):
-    """Full export from the FROZEN CURRENT JSON authority (never from the
-    existing projection as the sole source) + independent reverse check
-    (ARCH-07 + independence rule ①)."""
-    governance_dir = Path(governance_dir)
-    authority = _require_authority(
-        governance_dir, state=drepo.STATE_ROLLBACK_FROZEN)
-    migration_id = authority.get("migration_id") or "rollback"
-    migration_dir = _migration_dir(governance_dir, migration_id)
-    migration_dir.mkdir(parents=True, exist_ok=True)
-    json_target = governance_dir / drepo.JSON_STORE_FILE
-    md_target = governance_dir / drepo.MD_FILE_NAME
-    with _TargetLock(json_target, timeout_seconds):
-        store_raw = _read_input_bytes(json_target)
-        store = drepo.load_json_store(json_target)
-        rendered = drepo.render_markdown(store)
-        md_ending = _line_ending_of(_read_input_bytes(md_target)) \
-            if md_target.is_file() else "\n"
-        body = rendered.replace("\n", md_ending) if md_ending != "\n" \
-            else rendered
-        if not body.endswith(md_ending):
-            body += md_ending
-        export_path = migration_dir / "rollback-export.md"
-        _atomic_write_bytes(export_path, body.encode("utf-8"))
+def _rollback_artifact(governance_dir, migration_id, filename):
+    if not _is_effect_path(migration_id):
+        _fail({"code": "revision_conflict", "detail": "rollback has no valid migration directory"})
+    path = _migration_dir(governance_dir, migration_id) / filename
+    if path.resolve() != governance_dir.resolve() / path.relative_to(governance_dir):
+        _fail({"code": "revision_conflict", "detail": f"rollback artifact path traverses a link: {path}"})
+    return path
 
-    # Reverse-representability: the OLD parser (independent verifier
-    # subprocess) must re-parse the export into the SAME records.
-    reverse = _run_verifier([
-        "reverse-check", "--gov-dir", str(governance_dir),
+
+def _rollback_store_digest(authority, store_path):
+    current = _sha256_hex(_read_input_bytes(store_path))
+    frozen = (authority.get("frozen") or {}).get("frozen_store_digest")
+    if current != frozen:
+        _fail({"code": "manual_intervention",
+               "detail": "decision-store.json differs from the rollback-frozen digest — writes stay frozen"})
+    return current
+
+
+def _check_rollback_proof(proof, identity):
+    if (not isinstance(proof, dict) or proof.get("verdict") != "PASS"
+            or any(proof.get(field) != expected for field, expected in identity.items())):
+        _fail({"code": "manual_intervention",
+               "detail": "independent reverse proof does not match the frozen store and exact rollback export; "
+                         "run rollback-export again (writes stay frozen)"})
+
+
+def _read_current_reverse_proof(governance_dir, migration_id):
+    return _run_verifier([
+        "reverse-check", "--require-frozen", "--gov-dir", str(governance_dir),
         "--migration-id", migration_id,
         "--migration-root", str(drepo.migration_root(governance_dir)),
     ])
-    _atomic_write_bytes(
-        migration_dir / "reverse-check-verdict.json",
-        (json.dumps(reverse, ensure_ascii=False, indent=2)
-         + "\n").encode("utf-8"))
-    store_doc = json.loads(store_raw.decode("utf-8"))
-    records = store_doc["records"]
-    numbering_state = max(
-        (int(r["id"][len(drepo.DEC_PREFIX):]) for r in records
-         if r["id"][len(drepo.DEC_PREFIX):].isdigit()),
-        default=0)
-    marker_records = [r for r in records if r.get("provenance")]
-    report = {
-        "migration_id": migration_id,
-        "store_digest": _sha256_hex(store_raw),
+
+
+def _rollback_identity(authority, export_path, store_path, store_digest, export_bytes):
+    return {
+        "tool": "decision_migration_verify.reverse-check",
+        "migration_id": authority["migration_id"],
+        "rollback_epoch": authority["epoch"],
+        "store_backend": "json",
+        "store_source": str(store_path),
+        "store_digest": store_digest,
         "export_path": str(export_path),
-        "record_count": len(records),
-        "numbering_state_max_dec": numbering_state,
-        "idempotency_identity_preserved": len(marker_records),
-        "reverse_check_verdict": reverse.get("verdict"),
-        "guard_state_note": "guard/基线/其他表文件零触碰 — 仅承诺存储格式"
-                            "回退，不承诺旧二进制回退 (ARCH-07)",
+        "export_digest": _sha256_hex(export_bytes),
     }
-    _atomic_write_bytes(
-        migration_dir / "rollback-report.json",
-        (json.dumps(report, ensure_ascii=False, indent=2)
-         + "\n").encode("utf-8"))
-    if reverse.get("verdict") != "PASS":
-        _fail({
-            "code": "manual_intervention",
-            "detail": "reverse check FAILED — the export is not "
-                      "losslessly re-parseable by the old md parser; "
-                      "rollback-activate will refuse (writes stay frozen)",
-        })
-    return {"code": "ok", "error": False, "operation": "rollback-export",
-            **report}
 
 
-def rollback_activate(*, governance_dir, owner_token,
-                      timeout_seconds=10.0):
-    """ROLLBACK_FROZEN → MD_ACTIVE (cases ⑦⑧)."""
-    governance_dir = Path(governance_dir)
-    authority = _require_authority(
-        governance_dir, state=drepo.STATE_ROLLBACK_FROZEN,
-        owner_token=owner_token)
-    migration_id = authority.get("migration_id") or "rollback"
-    migration_dir = _migration_dir(governance_dir, migration_id)
-    report = _read_json(migration_dir / "rollback-report.json",
-                        what="rollback report (run rollback-export first)")
-    if report.get("reverse_check_verdict") != "PASS":
-        _fail({
-            "code": "manual_intervention",
-            "detail": "rollback report does not carry a PASSing reverse "
-                      "check — md reactivation refused (case ⑩ gate)",
-        })
-    export_path = Path(report["export_path"])
-    export_bytes = _read_input_bytes(export_path)
-    journal_path = migration_dir / "rollback-journal.json"
-    md_target = governance_dir / drepo.MD_FILE_NAME
+def rollback_export(*, governance_dir, timeout_seconds=10.0):
+    """Export the frozen JSON bytes and retain an independent proof of this exact export."""
+    governance_dir = Path(governance_dir).resolve()
     json_target = governance_dir / drepo.JSON_STORE_FILE
+    md_target = governance_dir / drepo.MD_FILE_NAME
     with _TargetLock(json_target, timeout_seconds):
-        # REVIEW-FEAT-061-CODE-R0 P1-F3: SYMMETRIC bidirectional digest
-        # check (the rollback counterpart of activate's frozen→current
-        # gate): the store under the json lock must still be EXACTLY the
-        # world pinned at rollback-begin — any divergence during the
-        # frozen window is a completeness failure and keeps the world
-        # frozen (no md reactivation, no automatic anything).
-        frozen_store_digest = (authority.get("frozen") or {}).get(
-            "frozen_store_digest")
-        if not frozen_store_digest:
-            _fail({
-                "code": "manual_intervention",
-                "detail": "rollback freeze record carries no "
-                          "frozen_store_digest — the freeze predates the "
-                          "P1-F3 gate or is incomplete; re-run "
-                          "rollback-begin",
-            })
-        current_store_digest = _sha256_hex(_read_input_bytes(json_target))
-        if current_store_digest != frozen_store_digest:
-            _fail({
-                "code": "manual_intervention",
-                "detail": "decision-store.json diverged from the "
-                          "rollback-frozen digest — rollback-window "
-                          "completeness FAILED; the world stays frozen "
-                          "(restart the rollback: rollback-begin → "
-                          "rollback-export under a fresh report)",
-            })
-        _write_journal(journal_path, {
-            "phase": _JOURNAL_INTENT,
+        authority = _require_authority(governance_dir, state=drepo.STATE_ROLLBACK_FROZEN)
+        migration_id = authority.get("migration_id")
+        export_path = _rollback_artifact(governance_dir, migration_id, "rollback-export.md")
+        proof_path = _rollback_artifact(governance_dir, migration_id, "reverse-check-verdict.json")
+        report_path = _rollback_artifact(governance_dir, migration_id, "rollback-report.json")
+        journal_path = _rollback_artifact(governance_dir, migration_id, "rollback-journal.json")
+        store_digest = _rollback_store_digest(authority, json_target)
+        store = drepo.load_json_store(json_target, expected_digest=store_digest)
+        ending = _line_ending_of(_read_input_bytes(md_target)) if md_target.is_file() else "\n"
+        body = drepo.render_markdown(store).replace("\n", ending)
+        export_bytes = (body if body.endswith(ending) else body + ending).encode("utf-8")
+        _atomic_write_bytes(export_path, export_bytes)
+        identity = _rollback_identity(authority, export_path, json_target, store_digest, export_bytes)
+        reverse = _read_current_reverse_proof(governance_dir, migration_id)
+        proof_bytes = (json.dumps(reverse, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        _atomic_write_bytes(proof_path, proof_bytes)
+        _check_rollback_proof(reverse, identity)
+        records = store["records"]
+        report = {
             "migration_id": migration_id,
-            "export_digest": _sha256_hex(export_bytes),
-            "started_at": _now_iso(),
+            "rollback_epoch": authority["epoch"],
+            "store_digest": store_digest,
+            "export_path": str(export_path),
+            "export_digest": identity["export_digest"],
+            "record_count": len(records),
+            "numbering_state_max_dec": max(
+                (int(record["id"][len(drepo.DEC_PREFIX):]) for record in records
+                 if record["id"][len(drepo.DEC_PREFIX):].isdigit()), default=0),
+            "idempotency_identity_preserved": sum(bool(record.get("provenance")) for record in records),
+            "reverse_check_verdict": reverse["verdict"],
+            "reverse_check_digest": _sha256_hex(proof_bytes),
+            "guard_state_note": "guard/基线/其他表文件零触碰 — 仅承诺存储格式回退 (ARCH-07)",
+        }
+        report_bytes = (json.dumps(report, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+        _atomic_write_bytes(report_path, report_bytes)
+        _write_journal(journal_path, {
+            "phase": _JOURNAL_ROLLBACK_VERIFIED,
+            "migration_id": migration_id,
+            "rollback_epoch": authority["epoch"],
+            "report_digest": _sha256_hex(report_bytes),
         })
+    return {"code": "ok", "error": False, "operation": "rollback-export", **report}
+
+
+def _read_rollback_proof(path, *, what):
+    raw = _read_input_bytes(path)
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+    except ValueError as exc:
+        _fail({"code": "manual_intervention", "detail": f"{path} has unreadable {what}: {exc}"})
+    if not isinstance(payload, dict):
+        _fail({"code": "manual_intervention", "detail": f"{path} has invalid {what}"})
+    return payload, _sha256_hex(raw)
+
+
+def rollback_activate(*, governance_dir, owner_token, timeout_seconds=10.0):
+    """Publish only the report-bound bytes independently verified for this frozen epoch."""
+    if not owner_token:
+        _fail({"code": "schema_violation", "detail": "--owner-token is required for rollback activation"})
+    governance_dir = Path(governance_dir).resolve()
+    json_target = governance_dir / drepo.JSON_STORE_FILE
+    md_target = governance_dir / drepo.MD_FILE_NAME
+    with _TargetLock(json_target, timeout_seconds):
+        authority = _require_authority(governance_dir, state=drepo.STATE_ROLLBACK_FROZEN,
+                                       owner_token=owner_token)
+        migration_id = authority.get("migration_id")
+        export_path = _rollback_artifact(governance_dir, migration_id, "rollback-export.md")
+        proof_path = _rollback_artifact(governance_dir, migration_id, "reverse-check-verdict.json")
+        report_path = _rollback_artifact(governance_dir, migration_id, "rollback-report.json")
+        journal_path = _rollback_artifact(governance_dir, migration_id, "rollback-journal.json")
+        store_digest = _rollback_store_digest(authority, json_target)
+        export_bytes = _read_input_bytes(export_path)
+        identity = _rollback_identity(authority, export_path, json_target, store_digest, export_bytes)
+        report, report_digest = _read_rollback_proof(report_path, what="rollback report")
+        proof, proof_digest = _read_rollback_proof(proof_path, what="independent reverse proof")
+        journal = _read_json(journal_path, what="verified rollback export journal (run rollback-export first)")
+        if (journal.get("phase") not in (_JOURNAL_ROLLBACK_VERIFIED, _JOURNAL_INTENT)
+                or journal.get("migration_id") != migration_id
+                or journal.get("rollback_epoch") != authority["epoch"]
+                or journal.get("report_digest") != report_digest
+                or report.get("reverse_check_verdict") != "PASS"
+                or report.get("reverse_check_digest") != proof_digest
+                or any(report.get(field) != identity[field] for field in (
+                    "migration_id", "rollback_epoch", "store_digest", "export_path", "export_digest"))):
+            _fail({"code": "revision_conflict",
+                   "detail": "rollback export or reports changed after verification; "
+                             "run rollback-export again (writes stay frozen)"})
+        _check_rollback_proof(proof, identity)
+        # Reverify through the independent process under the same JSON lock.
+        # The bytes written below are the already captured bytes, never a
+        # second read of the mutable export path.
+        _check_rollback_proof(_read_current_reverse_proof(governance_dir, migration_id), identity)
+        _write_journal(journal_path, {**journal, "phase": _JOURNAL_INTENT,
+                                     "export_digest": identity["export_digest"], "started_at": _now_iso()})
         with _TargetLock(md_target, timeout_seconds):
             _atomic_write_bytes(md_target, export_bytes)
             doc = drepo.write_authority_transition(
@@ -884,23 +1148,12 @@ def rollback_activate(*, governance_dir, owner_token,
                 from_state=drepo.STATE_ROLLBACK_FROZEN,
                 to_state=drepo.STATE_MD_ACTIVE,
                 expected_epoch=authority["epoch"],
-                mutate=lambda d: {**d,
-                                  "content_digest":
-                                      _sha256_hex(export_bytes)},
-                owner_token=owner_token,
-                timeout_seconds=timeout_seconds)
-            # ── LINEARIZATION: md is authoritative again. ──
-        _write_journal(journal_path, {
-            "phase": _JOURNAL_FINALIZED,
-            "migration_id": migration_id,
-            "finalized_at": _now_iso(),
-        })
+                mutate=lambda current: {**current, "content_digest": identity["export_digest"]},
+                owner_token=owner_token, timeout_seconds=timeout_seconds)
+        _write_journal(journal_path, {**journal, "phase": _JOURNAL_FINALIZED, "finalized_at": _now_iso()})
     return {"code": "ok", "error": False, "operation": "rollback-activate",
-            "state": doc["state"], "epoch": doc["epoch"],
-            "md_digest": _sha256_hex(export_bytes),
-            "note": "JSON store retained on disk as a non-authoritative "
-                    "artifact; md world resumed (case ⑧: decision_append "
-                    "replay finds markers via world recovery)"}
+            "state": doc["state"], "epoch": doc["epoch"], "md_digest": identity["export_digest"],
+            "note": "JSON store retained on disk as a non-authoritative artifact; md world resumed"}
 
 
 # ── cancel / status / repair (ARCH-09 / ARCH-06) ────────────────────────────
@@ -1074,6 +1327,8 @@ def build_parser():
 
     p = sub.add_parser("freeze", help="MD_ACTIVE → CUTOVER_FROZEN")
     p.add_argument("--migration-id", required=True)
+    p.add_argument("--lock-dispositions", type=Path,
+                   help="per-operation approvals with the exact pending and completed release digests")
 
     p = sub.add_parser("shadow", help="convert frozen md → candidate JSON")
     p.add_argument("--migration-id", required=True)
@@ -1084,6 +1339,9 @@ def build_parser():
                    help="explicit per-ID acceptance for a duplicated id "
                         "(DEC-n:note) — BOTH rows are carried verbatim, "
                         "never aggregated")
+
+    p.add_argument("--accept-erratum", action="append", default=[],
+                   help="explicit acceptance per historical row (DEC-n①:note), keeping bytes and position")
 
     p = sub.add_parser("verify", help="run the independent verifier")
     p.add_argument("--migration-id", required=True)
@@ -1150,9 +1408,12 @@ def main(argv=None) -> int:
     if args.command in ("activate", "rollback-begin", "rollback-activate",
                         "cancel"):
         kwargs["owner_token"] = args.owner_token
+    if args.command == "freeze":
+        kwargs["lock_dispositions"] = args.lock_dispositions
     if args.command == "shadow":
         kwargs["accept_variants"] = list(args.accept_variant or [])
         kwargs["accept_duplicates"] = list(args.accept_duplicate or [])
+        kwargs["accept_errata"] = list(args.accept_erratum or [])
     if args.command == "rollback-begin":
         kwargs["reason"] = args.reason
     if args.command == "project-repair":

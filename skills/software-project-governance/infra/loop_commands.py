@@ -86,6 +86,10 @@ def cmd_loop(args, *, host_root, write_json):
 
         sys.stdout.write(format_budget_json(result))
     else:
+        if args.action == "start" and args.task:
+            from task_row_mutations import start_task_row_hints
+
+            result = start_task_row_hints(host_root, result, args.task)
         write_json(result, indent=2)
     if result.get("state") == "invalid" or (args.action in ("verify", "accept") and result["decision"] in ("iterate", "escalate")):
         sys.exit(2)

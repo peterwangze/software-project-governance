@@ -1271,7 +1271,8 @@ def _dry_run_append(target, row_builder, *, validator, op_id,
 
 
 def _parse_refs(raw) -> list:
-    """Parse ``kind:value`` pairs (CLI aliases normalized to contract kinds)."""
+    """Parse typed references (CLI aliases normalized to contract kinds)."""
+    from cli_diagnostics import split_ref_argument
     if raw in (None, ""):
         return []
     if not isinstance(raw, (list, tuple)):
@@ -1282,8 +1283,8 @@ def _parse_refs(raw) -> list:
     refs = []
     for index, item in enumerate(raw):
         text = _require_text(f"--refs[{index}]", item)
-        kind, separator, value = text.partition(":")
-        if not separator or not value.strip():
+        kind, value = split_ref_argument(text)
+        if not value:
             _refuse({
                 "code": "schema_violation",
                 "detail": f"--refs[{index}]: expected kind:value, got "
@@ -3133,8 +3134,8 @@ def add_locks_extend_arguments(parser: argparse.ArgumentParser) -> None:
     definition shared by ``build_parser`` and the engine subparser —
     batch-2.0 wiring FEAT-055, FEAT-047 P2-1 caliber)."""
     parser.add_argument("--task", required=True)
-    parser.add_argument("--files", required=True,
-                        help="semicolon/comma-separated locked paths to extend")
+    from cli_diagnostics import FILES_ARGUMENT_HELP
+    parser.add_argument("--files", required=True, help=FILES_ARGUMENT_HELP)
     parser.add_argument("--ttl-seconds", type=int, default=None,
                         help="absolute new TTL value")
     parser.add_argument("--extend-by", type=int, default=None,
@@ -3194,10 +3195,10 @@ def add_evidence_append_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--date", default="")
     parser.add_argument("--gate", default="G11")
     parser.add_argument("--conclusion", default="✅ 完成")
-    parser.add_argument("--refs", default="",
-                        help="semicolon-separated kind:value refs "
-                             "(repo_file|git_object|governance_id|url|"
-                             "human_observation; aliases url_syntax/human_note)")
+    from cli_diagnostics import REF_ARGUMENT_METAVAR
+    parser.add_argument("--refs", default="", metavar=REF_ARGUMENT_METAVAR,
+                        help="Semicolon-separated typed evidence references "
+                             "(e.g. repo_file:path/to/file; accepts KIND=VALUE too)")
     parser.add_argument("--operation-id", default="")
     parser.add_argument("--expected-revision", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
@@ -3389,4 +3390,7 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    # decision_repository imports this module's StoreError. Keep that
+    # exception identical to the class caught by the standalone writer.
+    sys.modules.setdefault("governance_store", sys.modules[__name__])
     sys.exit(main())

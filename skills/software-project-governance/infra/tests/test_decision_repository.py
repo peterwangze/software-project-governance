@@ -382,5 +382,20 @@ class TestProjectionFace(unittest.TestCase):
         self.assertEqual(freshness["status"], "missing")
 
 
+class TestHistoricalErratumAdmission(unittest.TestCase):
+    def test_erratum_requires_an_exact_unambiguous_parent_and_known_shape(self):
+        parent = "| DEC-001 | 2026-12-04 | Owner | Original | Source |\n"
+        erratum = "| DEC-001①（勘误） | 2026-12-04 | Owner | Fact corrected | Source |\n"
+        notes = {"DEC-001①": "Original historical corrigendum"}
+        for text in (erratum, parent + parent + erratum):
+            with self.subTest(text=text), self.assertRaisesRegex(StoreError, "unambiguous parent"):
+                drepo.build_store_from_document(
+                    drepo.classify_md_document(text), duplicate_acceptances={"DEC-001": "Keep both"},
+                    erratum_acceptances=notes)
+        unknown = erratum.replace("（勘误）", "（任意标记）")
+        with self.assertRaisesRegex(StoreError, "unresolved"):
+            drepo.build_store_from_document(drepo.classify_md_document(parent + unknown),
+                                            erratum_acceptances=notes)
+
 if __name__ == "__main__":
     unittest.main()

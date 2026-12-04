@@ -1104,7 +1104,12 @@ def parse_archive_index_completed_ids(archive_index_text) -> frozenset:
             continue
         first = _strip_markdown(cells[0])
         if not _ID_CELL_RE.match(first):
-            continue
+            if not _TASK_ID_SHAPE_RE.fullmatch(first) or len(cells) < 4:
+                continue
+            from archive_indexing import _is_single_task_archive
+            location = Path(cells[3])
+            if location.parent.as_posix() != "archive/tasks" or not _is_single_task_archive(location):
+                continue
         if _archive_index_status_is_completed(cells[1]):
             completed.add(first)
     return frozenset(completed)

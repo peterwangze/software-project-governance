@@ -24,12 +24,14 @@ def _emit_diagnostics(details, limit, indent):
 
 def emit_health_result(result):
     """Print Check 28u and return the number of health issues it contributed."""
+    from governance_check_cli import emit_health_issue
+
     print("\n┌─ Check 28u: DSH Preset Session Smoke (FEAT-015) ────┐")
     print("│  " + _isolation_summary(result, show_home=False))
     verdict = result["verdict"]
     if verdict not in ("PASS", "NOT_RUN"):
         verdict = "FAIL"
-    print(f"│  [{verdict}] {result['reason']}")
+    emit_health_issue("28u", verdict, result["reason"])
     if verdict == "FAIL":
         _emit_diagnostics(result["details"], 12, "│    ")
         return 1

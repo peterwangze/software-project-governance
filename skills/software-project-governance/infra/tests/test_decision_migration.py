@@ -445,8 +445,12 @@ class TestCrashConcurrencyCollection(unittest.TestCase, PostconditionsMixin):
         self.assertEqual(world.authority()["state"],
                          drepo.STATE_MD_ACTIVE)
         # Pending guard transaction interlocks the freeze too.
-        _write_bytes(world.gov / ".write-guard-violations.json",
-                     json.dumps({"pending_txn": {"id": "t1"}}))
+        import write_guard_state
+        ledger, issue = write_guard_state.load_ledger(world.gov / "fresh")
+        self.assertIsNone(issue)
+        ledger["pending_txn"] = dict.fromkeys(write_guard_state._TXN_REQUIRED_KEYS)
+        ledger["pending_txn"]["operation"] = "consume"
+        _write_bytes(world.gov / ".write-guard-violations.json", json.dumps(ledger))
         with self.assertRaises(StoreError) as ctx:
             world.freeze()
         self.assertIn("pending transaction", ctx.exception.payload["detail"])
@@ -462,7 +466,7 @@ class TestCrashConcurrencyCollection(unittest.TestCase, PostconditionsMixin):
             "schema_version": 1,
             "operations": {"op-pending": {
                 "schema_version": 1, "command": "decision-append",
-                "task_id": "", "input_fingerprint": "x",
+                "task_id": "", "input_fingerprint": "a" * 64,
                 "status": "pending",
                 "result": {"operation_id": "op-pending", "code": "ok",
                            "new_revision": 1, "observed_revision": None,
@@ -1200,6 +1204,299 @@ class EmitEnvelopeTests(unittest.TestCase):
         self.assertEqual(stdout, expected)
         self.assertNotIn("cause", stdout)
 
+
+class TestFix654MigrationPrerequisites(unittest.TestCase):
+    def test_history_errata_keep_their_position_and_original_bytes_on_both_legs(self):
+        import tempfile
+        world = MigrationWorld(Path(tempfile.mkdtemp(prefix="fix654-erratum-")))
+        md = world.gov / "decision-log.md"
+        rows = (
+            "| DEC-237①（勘误） | 2026-09-25 | Coordinator | 修正原文的事实 | 原件 A |\n"
+            "| DEC-215 | 2026-09-19 | Coordinator | 内容 | 旧列 | 保留 |\n"
+            "| DEC-237②（补记，接续 R1） | 2026-09-25 | Coordinator | 另有补记 | 原件 B |\n"
+        )
+        seed = (_seed_md() + rows).replace("\n", "\r\n")
+        md.write_bytes(seed.encode("utf8"))
+        world.sample()
+        frozen = world.freeze()
+        with self.assertRaisesRegex(StoreError, "accept-erratum"):
+            dmig.shadow(governance_dir=world.gov, migration_id=world.migration_id,
+                        accept_variants=["DEC-215:Keep legacy cells"])
+        shadow = dmig.shadow(
+            governance_dir=world.gov, migration_id=world.migration_id,
+            accept_variants=["DEC-215:Keep legacy cells"],
+            accept_errata=["DEC-237①:Keep corrigendum", "DEC-237②:Keep addendum"],
+        )
+        self.assertEqual(shadow["record_count"], 3)
+        self.assertEqual(shadow["line_coverage"]["erratum"], 2)
+        self.assertEqual(world.verify()["verdict"], "PASS")
+        self.assertEqual(world.activate(frozen["owner_token"])["state"], "JSON_ACTIVE")
+        self.assertEqual(md.read_bytes(), seed.encode("utf8"))
+        store = drepo.load_json_store(world.gov / drepo.JSON_STORE_FILE)
+        self.assertEqual(
+            [(item["id"], item["parent_id"]) for item in store["items"]
+             if item["kind"] == "erratum"], [("DEC-237①", "DEC-237"), ("DEC-237②", "DEC-237")])
+        applied = world.append("Appended after activation", operation_id=_op())
+        self.assertEqual(applied["code"], "ok")
+        self.assertEqual(applied["row_id"], "DEC-238")
+        before = md.read_bytes()
+        self.assertTrue(before.startswith(seed.encode("utf8")))
+        dmig.rollback_begin(governance_dir=world.gov, owner_token=frozen["owner_token"],
+                            reason="Independent rollback of fixture")
+        self.assertEqual(dmig.rollback_export(governance_dir=world.gov)[
+            "reverse_check_verdict"], "PASS")
+        dmig.rollback_activate(governance_dir=world.gov, owner_token=frozen["owner_token"])
+        self.assertEqual(md.read_bytes(), before)
+
+    def test_independently_rechecked_manifest_cannot_replace_the_frozen_archive_sample(self):
+        import hashlib
+        import tempfile
+        world = MigrationWorld(Path(tempfile.mkdtemp(prefix="fix654-frozen-manifest-")))
+        first = world.sample()
+        frozen = world.freeze()
+        world.shadow()
+        archive_index = world.gov / "archive/index.md"
+        archive_index.parent.mkdir()
+        archive_index.write_bytes(b"## Decision archive\n")
+        manifest_path = Path(first["manifest_path"])
+        manifest = json.loads(manifest_path.read_bytes())
+        content = archive_index.read_bytes()
+        manifest["files"]["archive/index.md"] = {
+            "sha256": hashlib.sha256(content).hexdigest(), "size_bytes": len(content),
+        }
+        manifest_path.write_text(json.dumps(manifest), encoding="utf8")
+        self.assertEqual(world.verify()["verdict"], "PASS")
+        with self.assertRaisesRegex(StoreError, "digest differs from the frozen evidence"):
+            world.activate(frozen["owner_token"])
+        self.assertFalse((world.gov / drepo.JSON_STORE_FILE).exists())
+
+    def test_explicit_superseded_lock_disposition_retains_evidence_and_sources(self):
+        import hashlib
+        import tempfile
+        world = MigrationWorld(Path(tempfile.mkdtemp(prefix="fix654-lock-disposition-")))
+        old, release = _op(), _op()
+        path_name = "materials/original.txt"
+        holder = "FIX-607"
+        original_time = "2026-11-30T01:55:58"
+        release_time = "2026-11-30T08:09:06"
+        future_lock = {"locked_by": holder, "locked_at": original_time,
+                       "ttl_seconds": 43200, "ttl_reason": "Original scope addition"}
+        entry = {
+            "schema_version": 1, "command": "locks-amend", "task_id": holder, "status": "pending",
+            "input_fingerprint": "a" * 64,
+            "recorded_at": original_time, "updated_at": original_time,
+            "result": {"operation_id": old, "code": "ok", "new_revision": None, "execution": None},
+            "baseline_effects": {"file_locks": {path_name: {}},
+                                 "active_tasks": {holder: {"target_files": [], "files": []}}},
+            "pending_effects": {"file_locks": {path_name: future_lock},
+                                "active_tasks": {holder: {"target_files": [path_name], "files": [path_name]}}},
+        }
+        terminal = {
+            "schema_version": 1, "command": "locks-release", "task_id": holder, "status": "ok",
+            "input_fingerprint": "b" * 64,
+            "recorded_at": release_time, "updated_at": release_time,
+            "result": {"operation_id": release, "code": "ok", "new_revision": 880, "execution": "succeeded"},
+            "released_files": [path_name],
+        }
+        ops = world.gov / "governance-store-ops.json"
+        ops_data = {"schema_version": 1, "operations": {old: entry, release: terminal}}
+        ops.write_bytes(json.dumps(ops_data).encode("utf8"))
+        locks = world.gov / "agent-locks.json"
+        locks.write_bytes(b'{"active_tasks":{},"file_locks":{}}\n')
+        receipt = world.gov.parent / "authorized-dispositions.json"
+
+        def digest(value):
+            data = json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+            return hashlib.sha256(data.encode("utf8")).hexdigest()
+
+        approved = {"operation_id": old, "operation_sha256": digest(entry),
+                    "release_operation_id": release, "release_sha256": digest(terminal),
+                    "approved_by": "Authorized Maintainer", "reason": "Refers to the exact later deletion"}
+        receipt.write_bytes(json.dumps({"schema_version": 1, "migration_id": world.migration_id, "entries": [approved]}).encode("utf8"))
+        before = (ops.read_bytes(), locks.read_bytes())
+        world.sample()
+        with self.assertRaisesRegex(StoreError, "still pending"):
+            world.freeze()
+        with self.subTest("unrelated release cannot cover the staged lock"):
+            terminal["released_files"] = ["other.txt"]
+            ops.write_bytes(json.dumps(ops_data).encode("utf8"))
+            wrong = {**approved, "release_sha256": digest(terminal)}
+            receipt.write_bytes(json.dumps({"schema_version": 1, "migration_id": world.migration_id, "entries": [wrong]}).encode("utf8"))
+            with self.assertRaisesRegex(StoreError, "released paths"):
+                dmig.freeze(governance_dir=world.gov, migration_id=world.migration_id,
+                            lock_dispositions=receipt)
+        with self.subTest("approval cannot bridge an earlier committed dispatch release"):
+            crossed = json.loads(before[0])
+            other_id = _op()
+            other_release = {**crossed["operations"][release],
+                             "recorded_at": "2026-11-30T02:00:00",
+                             "result": {"operation_id": other_id, "code": "ok", "execution": "succeeded"}}
+            crossed["operations"][other_id] = other_release
+            ops.write_bytes(json.dumps(crossed).encode("utf8"))
+            receipt.write_bytes(json.dumps({"schema_version": 1, "migration_id": world.migration_id,
+                                            "entries": [approved]}).encode("utf8"))
+            with self.assertRaisesRegex(StoreError, "another dispatch"):
+                dmig.freeze(governance_dir=world.gov, migration_id=world.migration_id,
+                            lock_dispositions=receipt)
+
+        ops_data = json.loads(before[0])
+        terminal = ops_data["operations"][release]
+        ops.write_bytes(before[0])
+        receipt.write_bytes(json.dumps({"schema_version": 1, "migration_id": world.migration_id, "entries": [approved]}).encode("utf8"))
+        result = dmig.freeze(governance_dir=world.gov, migration_id=world.migration_id,
+                             lock_dispositions=receipt)
+        self.assertEqual(result["state"], "CUTOVER_FROZEN")
+        evidence = world.authority()["frozen"]["lock_dispositions"]
+        self.assertEqual(evidence["entries"][0]["operation_sha256"], digest(entry))
+        self.assertEqual(evidence["entries"][0]["release_sha256"], digest(terminal))
+        self.assertEqual((ops.read_bytes(), locks.read_bytes()), before)
+        world.shadow()
+        self.assertEqual(world.verify()["verdict"], "PASS")
+        terminal["recorded_at"] = original_time
+        ops.write_bytes(json.dumps(ops_data).encode("utf8"))
+        with self.assertRaisesRegex(StoreError, "release.*digest"):
+            world.activate(result["owner_token"])
+        self.assertEqual(world.authority()["state"], "CUTOVER_FROZEN")
+        self.assertFalse((world.gov / drepo.JSON_STORE_FILE).exists())
+
+class TestFix654R1RollbackAndLedgerAdmission(unittest.TestCase):
+    def test_changed_export_refuses_without_writing_and_can_be_reexported(self):
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="fix654-r1-export-") as temp:
+            world = MigrationWorld(Path(temp))
+            md = world.gov / drepo.MD_FILE_NAME
+            md.write_bytes((_seed_md() +
+                            "| DEC-237①（勘误） | 2026-09-25 | Owner | 原文保持 | 依据 |\n").encode("utf8"))
+            world.sample()
+            frozen = world.freeze()
+            dmig.shadow(governance_dir=world.gov, migration_id=world.migration_id,
+                        accept_errata=["DEC-237①:Preserve exact historical line"])
+            self.assertEqual(world.verify()["verdict"], "PASS")
+            world.activate(frozen["owner_token"])
+            self.assertEqual(world.append("Only committed under JSON authority")["code"], "ok")
+            before = md.read_bytes()
+            store = world.gov / drepo.JSON_STORE_FILE
+            stored = store.read_bytes()
+            token = frozen["owner_token"]
+            dmig.rollback_begin(governance_dir=world.gov, owner_token=token, reason="rehearse")
+            export = dmig.rollback_export(governance_dir=world.gov)
+            path = Path(export["export_path"])
+            self.assertEqual(path.read_bytes(), before)
+            path.write_bytes(b"".join(line for line in before.splitlines(keepends=True)
+                                       if "DEC-237①".encode("utf8") not in line
+                                       and b"Only committed under JSON" not in line))
+            with self.assertRaises(StoreError):
+                dmig.rollback_activate(governance_dir=world.gov, owner_token=token)
+            self.assertEqual(world.authority()["state"], drepo.STATE_ROLLBACK_FROZEN)
+            self.assertEqual(md.read_bytes(), before)
+            self.assertEqual(store.read_bytes(), stored)
+            store.write_bytes(stored + b" ")
+            with self.assertRaisesRegex(StoreError, "rollback-frozen digest"):
+                dmig.rollback_export(governance_dir=world.gov)
+            self.assertEqual(md.read_bytes(), before)
+            store.write_bytes(stored)
+            dmig.rollback_export(governance_dir=world.gov)
+            self.assertEqual(dmig.rollback_activate(governance_dir=world.gov, owner_token=token)["state"],
+                             drepo.STATE_MD_ACTIVE)
+            self.assertEqual(md.read_bytes(), before)
+
+    def test_rollback_activation_needs_both_fixed_reports_and_a_fixed_export(self):
+        import tempfile
+        with tempfile.TemporaryDirectory(prefix="fix654-r1-reports-") as temp:
+            world = MigrationWorld(Path(temp))
+            frozen, _ = world.cutover()
+            md = world.gov / drepo.MD_FILE_NAME
+            before = md.read_bytes()
+            token = frozen["owner_token"]
+            dmig.rollback_begin(governance_dir=world.gov, owner_token=token, reason="rehearse")
+            for name in ("reverse-check-verdict.json", "rollback-report.json", "rollback-export.md",
+                         "rollback-journal.json"):
+                with self.subTest(name=name):
+                    export = dmig.rollback_export(governance_dir=world.gov)
+                    Path(export["export_path"]).with_name(name).unlink()
+                    with self.assertRaises(StoreError):
+                        dmig.rollback_activate(governance_dir=world.gov, owner_token=token)
+                    self.assertEqual(world.authority()["state"], drepo.STATE_ROLLBACK_FROZEN)
+                    self.assertEqual(md.read_bytes(), before)
+            export = dmig.rollback_export(governance_dir=world.gov)
+            export_path = Path(export["export_path"])
+            external = Path(temp) / "forged-export.md"
+            external.write_bytes(before + b"foreign bytes\n")
+            report = export_path.with_name("rollback-report.json")
+            contents = json.loads(report.read_bytes())
+            contents["export_path"] = str(external)
+            report.write_text(json.dumps(contents), encoding="utf8")
+            with self.assertRaises(StoreError):
+                dmig.rollback_activate(governance_dir=world.gov, owner_token=token)
+            self.assertEqual(md.read_bytes(), before)
+
+    def test_manually_consistent_report_edits_cannot_certify_dropped_store_rows(self):
+        import hashlib
+        import tempfile
+
+        def rewrite(path, doc):
+            data = json.dumps(doc).encode("utf8")
+            path.write_bytes(data)
+            return hashlib.sha256(data).hexdigest()
+
+        with tempfile.TemporaryDirectory(prefix="fix654-r1-reverified-") as temp:
+            world = MigrationWorld(Path(temp))
+            frozen, _ = world.cutover()
+            token = frozen["owner_token"]
+            original = world.md_text()
+            dmig.rollback_begin(governance_dir=world.gov, owner_token=token, reason="rehearse")
+            export = dmig.rollback_export(governance_dir=world.gov)
+            path = Path(export["export_path"])
+            changed = "".join(line for line in original.splitlines(keepends=True)
+                              if not line.startswith("| DEC-237 |")).encode("utf8")
+            path.write_bytes(changed)
+            digest = hashlib.sha256(changed).hexdigest()
+            proof = path.with_name("reverse-check-verdict.json")
+            proof_digest = rewrite(proof, {**json.loads(proof.read_bytes()), "export_digest": digest})
+            report = path.with_name("rollback-report.json")
+            report_digest = rewrite(report, {**json.loads(report.read_bytes()), "export_digest": digest,
+                                              "reverse_check_digest": proof_digest})
+            journal = path.with_name("rollback-journal.json")
+            rewrite(journal, {**json.loads(journal.read_bytes()), "report_digest": report_digest})
+            with self.assertRaisesRegex(StoreError, "independent reverse proof"):
+                dmig.rollback_activate(governance_dir=world.gov, owner_token=token)
+            self.assertEqual(world.authority()["state"], drepo.STATE_ROLLBACK_FROZEN)
+            self.assertEqual(world.md_text(), original)
+
+    def test_native_rejections_also_block_migration_at_both_transitions(self):
+        import tempfile
+        from write_guard_state import LEDGER_FILE_NAME, load_ledger
+
+        guard = {"schema_version": 999, "tool": "governance-write-guard/violation-state-machine",
+                 "violations": {}, "grants": {}, "pending_txn": None}
+        invalid_ops = {"schema_version": 1, "operations": {
+            _op(): {"command": "locks-amend", "status": "ok", "input_fingerprint": "truncated"}}}
+        for name, ledger in ((LEDGER_FILE_NAME, guard), ("governance-store-ops.json", invalid_ops)):
+            with (self.subTest(name=name),
+                  tempfile.TemporaryDirectory(prefix="fix654-r1-ledger-") as temp):
+                world = MigrationWorld(Path(temp))
+                world.sample()
+                path = world.gov / name
+                path.write_text(json.dumps(ledger), encoding="utf8")
+                if ledger is guard:
+                    self.assertIsNotNone(load_ledger(world.gov)[1])
+                else:
+                    with self.assertRaises(StoreError):
+                        gs._load_ledger(world.gov)
+                initial_md = world.md_text()
+                with self.assertRaises(StoreError):
+                    world.freeze()
+                self.assertEqual(world.authority()["state"], drepo.STATE_MD_ACTIVE)
+                path.unlink()
+                frozen = world.freeze()
+                world.shadow()
+                self.assertEqual(world.verify()["verdict"], "PASS")
+                path.write_text(json.dumps(ledger), encoding="utf8")
+                with self.assertRaises(StoreError):
+                    world.activate(frozen["owner_token"])
+                self.assertEqual(world.authority()["state"], drepo.STATE_CUTOVER_FROZEN)
+                self.assertEqual(world.md_text(), initial_md)
+                self.assertFalse((world.gov / drepo.JSON_STORE_FILE).exists())
 
 if __name__ == "__main__":
     unittest.main()

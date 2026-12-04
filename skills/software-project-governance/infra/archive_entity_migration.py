@@ -69,8 +69,9 @@ def _migrate_decisions_impl(version_start, version_end, task_versions,
     is a PROJECTION — rewriting it here would corrupt the storage
     architecture. This raises DecisionStoreAuthorityConflict (loud, fail-
     closed); the calling surfaces record the deferral and keep migrating
-    the other categories. The store-backed DEC archive read route belongs
-    to the cutover ticket.
+    the other categories. Decision archive writes stay frozen throughout
+    CUTOVER_FROZEN, JSON_ACTIVE and ROLLBACK_FROZEN. Any real cutover must
+    separately authorize the freeze window and the decision archive policy.
 
     FIX-170 note: unlike _migrate_risks, decisions have NO status column — the
     decision-log is an append-only historical record (columns: 编号/日期/主题/
@@ -104,10 +105,8 @@ def _migrate_decisions_impl(version_start, version_end, task_versions,
             "authority_state": authority_state,
             "detail": (
                 "decision migration refused: decision-store authority state "
-                f"is {authority_state!r}, not MD_ACTIVE — decision-log.md is "
-                "a projection under the FEAT-061 store architecture and is "
-                "never rewritten as authority; the store-backed archive read "
-                "route is the cutover ticket's obligation"),
+                f"is {authority_state!r}, not MD_ACTIVE — decision archive writes "
+                "are frozen. Real cutover requires a separately approved archive policy"),
         })
 
     dlog = host["_decision_log"]()

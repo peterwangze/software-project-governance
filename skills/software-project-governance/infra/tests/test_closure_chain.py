@@ -2404,6 +2404,88 @@ class CancellationNormalTests(_CancellationFixture):
         self.assertTrue(payload["reconciliation"]["decision_row_in_world"])
         self.assertTrue(payload["reconciliation"]["locks_world_clear"])
 
+    def _activate_decision_fixture(self):
+        import decision_repository as repository
+
+        md = self.gov / repository.MD_FILE_NAME
+        raw_before = md.read_bytes()
+        store = repository.build_store_from_document(
+            repository.classify_md_document(raw_before.decode("utf-8")),
+        )
+        store_path = self.gov / repository.JSON_STORE_FILE
+        repository.write_authority_transition(
+            self.gov, from_state=repository.STATE_MD_ACTIVE,
+            to_state=repository.STATE_CUTOVER_FROZEN, expected_epoch=0,
+        )
+        store_path.write_text(json.dumps(store), encoding="utf-8")
+        repository.write_authority_transition(
+            self.gov, from_state=repository.STATE_CUTOVER_FROZEN,
+            to_state=repository.STATE_JSON_ACTIVE, expected_epoch=1,
+        )
+        return md, raw_before, store_path, store
+
+    def test_writer_process_failure_without_stdout_is_a_refusal(self):
+        from unittest.mock import patch
+
+        failed = subprocess.CompletedProcess(["writer"], 1, stdout="", stderr="authority unavailable")
+        with patch.object(cc, "_run_subprocess", return_value=failed):
+            result = cc._run_writer_cli(["writer"], 1.0)
+        self.assertTrue(result["error"])
+        self.assertEqual(result["code"], "manual_intervention")
+        self.assertIn("authority unavailable", result["detail"])
+
+    def test_cancellation_refuses_decision_writes_when_the_authority_marker_is_lost(self):
+        import decision_repository as repository
+
+        self._make_blocked_closure()
+        md, before, store_path, _ = self._activate_decision_fixture()
+        store_before = store_path.read_bytes()
+        (self.gov / repository.AUTHORITY_STATE_FILE).unlink()
+
+        code, result = self._cancel("--authorized-by", "test-coordinator", "--reason", "lost authority fixture")
+        self.assertEqual(code, 3, result)
+        decision = result["legs"]["decision"]
+        self.assertEqual(decision["state"], "pending", decision)
+        self.assertIn("cannot safely default to Markdown authority", decision["detail"])
+        self.assertFalse(result["reconciliation"]["decision_row_in_world"])
+        self.assertFalse(result["reconciliation"]["consistent"])
+        self.assertEqual(md.read_bytes(), before)
+        self.assertEqual(store_path.read_bytes(), store_before)
+        self.assertNotIn(decision["operation_id"], self._ops_ledger())
+
+    def test_cancellation_reads_real_json_decision_when_projection_is_stale(self):
+        self._make_blocked_closure()
+        md, raw_before, store_path, store = self._activate_decision_fixture()
+        args = ("--authorized-by", "test-coordinator", "--reason", "authority fixture")
+        code, cancelled = self._cancel(*args)
+        self.assertEqual(code, 0, cancelled)
+        op = cancelled["operation_ids"]["decision"]
+        authoritative = store_path.read_bytes()
+        self.assertIn(op.encode(), authoritative)
+        fresh_projection = md.read_bytes()
+
+        md.write_bytes(raw_before)
+        code, retry = self._cancel(*args)
+        result = retry["reconciliation"]
+        self.assertEqual(code, 0, retry)
+        self.assertTrue(result["decision_row_in_world"])
+        self.assertTrue(result["consistent"])
+        self.assertEqual(result["ops_ledger"][op], "ok")
+        self.assertEqual(store_path.read_bytes(), authoritative)
+        self.assertEqual(md.read_bytes(), raw_before)
+
+        # A surviving ops entry and a plausible projection marker do not
+        # substitute for the decision record in the authority.
+        store_path.write_text(json.dumps(store), encoding="utf-8")
+        md.write_bytes(fresh_projection)
+        code, retry = self._cancel(*args)
+        result = retry["reconciliation"]
+        self.assertEqual(code, 3, retry)
+        self.assertFalse(result["decision_row_in_world"])
+        self.assertFalse(result["consistent"])
+        self.assertEqual(result["ops_ledger"][op], "ok")
+        self.assertEqual(md.read_bytes(), fresh_projection)
+
     def test_terminal_semantics_after_cancel(self):
         """DEC/EVD/任务终态语义 (ticket point 4): cancelled = terminal —
         resume refuses, finalize refuses, status reports the terminal."""

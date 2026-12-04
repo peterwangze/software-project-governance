@@ -206,6 +206,40 @@ class TestIndependentVerifier(unittest.TestCase):
             migration_id, "--migration-root", str(migration_root)])
         self.assertEqual(code, 0, report)
         self.assertEqual(report["verdict"], "PASS")
+        self.assertEqual(report["store_backend"], "shadow")
+
+    def test_reverse_verifier_reports_exact_bytes_and_frozen_epoch(self):
+        import hashlib
+        import tempfile
+        from decision_repository import render_markdown
+
+        with tempfile.TemporaryDirectory(prefix="fix654-r1-reverse-proof-") as temp:
+            gov, migration_id, migration_root = _make_world(Path(temp))
+            folder = migration_root / migration_id
+            raw = (folder / "shadow" / "decision-store.json").read_bytes()
+            actual_store = gov / "decision-store.json"
+            actual_store.write_bytes(raw)
+            export = render_markdown(json.loads(raw)).replace("\n", "\r\n").encode("utf8")
+            (folder / "rollback-export.md").write_bytes(export)
+            store_digest, export_digest = [hashlib.sha256(data).hexdigest() for data in (raw, export)]
+            marker = gov / ".decision-store-state.json"
+            state = {"state": "ROLLBACK_FROZEN", "backend": "json", "epoch": 17,
+                     "migration_id": migration_id, "frozen": {"frozen_store_digest": store_digest}}
+            marker.write_text(json.dumps(state), encoding="utf8")
+            args = ["reverse-check", "--require-frozen", "--gov-dir", str(gov),
+                    "--migration-id", migration_id, "--migration-root", str(migration_root)]
+            code, report = _verifier(args)
+            self.assertEqual(code, 0, report)
+            self.assertEqual(report["verdict"], "PASS")
+            self.assertEqual(report["store_backend"], "json")
+            self.assertEqual(report["store_digest"], store_digest)
+            self.assertEqual(report["export_digest"], export_digest)
+            self.assertEqual(report["rollback_epoch"], 17)
+            actual_store.unlink()
+            # Shadow fixtures remain valid for independent rehearsal only.
+            code, report = _verifier(args)
+            self.assertEqual(code, 1, report)
+            self.assertEqual(report["verdict"], "FAIL")
 
     def test_environment_gate_fires_on_forbidden_import(self):
         import tempfile
@@ -223,6 +257,69 @@ class TestIndependentVerifier(unittest.TestCase):
         self.assertTrue(issues)
         self.assertIn("self-signed", issues[0])
 
+
+class TestFix654ArchivedOperations(unittest.TestCase):
+    def test_archived_machine_marker_requires_indexed_matching_record_and_no_duplicates(self):
+        import tempfile
+        import decision_migration_verify as verifier
+
+        with tempfile.TemporaryDirectory(prefix="fix654-cold-op-") as tmp:
+            gov = Path(tmp)
+            index = gov / "archive/index.md"
+            volume = gov / "archive/decisions/recorded.md"
+            volume.parent.mkdir(parents=True)
+            op = "op-" + "b" * 32
+            ledger = {"operations": {op: {"command": "decision-append", "status": "ok"}}}
+            (gov / verifier.OPS_LEDGER_NAME).write_text(json.dumps(ledger), encoding="utf8")
+            valid_index = (
+                "## Decision 索引\n\n| Decision ID | 标题 | 归档文件 |\n"
+                "|---|---|---|\n| DEC-150 | 原标题 | archive/decisions/recorded.md |\n"
+            )
+            index.write_text(valid_index, encoding="utf8")
+            row = (f"| DEC-150 | 2026-09-01 | Coordinator | 合法内容 | 原件 "
+                   f"（机器写入：governance-store decision-append {op}；schema v1） |\n")
+            section = f"## DEC-150: 原标题\n\n> 原始决策记录（完整字段）：\n> {row}"
+            volume.write_text(section, encoding="utf8")
+            report = verifier.check_ops_integrity(gov, [])
+            self.assertEqual(report["verdict"], "PASS", report)
+            self.assertEqual(report["ops_reconciled_cold"], 1)
+            report = verifier.check_ops_integrity(gov, verifier.classify_lines_legacy(row))
+            self.assertEqual(report["verdict"], "FAIL", report)
+            self.assertEqual(report["ops_duplicate_in_world"], [op])
+            for bad in ("../outside.md", "archive/decisions/missing.md"):
+                with self.subTest(path=bad):
+                    index.write_text(valid_index.replace("archive/decisions/recorded.md",bad),
+                                     encoding="utf8")
+                    report = verifier.check_ops_integrity(gov, [])
+                    self.assertEqual(report["verdict"], "FAIL", report)
+                    self.assertTrue(report["archive_issues"])
+            index.write_text(valid_index, encoding="utf8")
+            volume.write_text(section.replace("## DEC-150", "## DEC-151"), encoding="utf8")
+            self.assertEqual(verifier.check_ops_integrity(gov, [])["verdict"], "FAIL")
+            # Quoted references later under the valid heading cannot present
+            # themselves as the original decision row.
+            quote_only = section.replace(f"> {row}", "> | DEC-150 | original row without receipt |\n"
+                                         f"\n> {row}")
+            volume.write_text(quote_only, encoding="utf8")
+            self.assertEqual(verifier.check_ops_integrity(gov, [])["verdict"], "FAIL")
+
+    def test_reverse_check_refuses_erratum_reorder_and_raw_byte_loss(self):
+        import decision_migration_verify as verifier
+        original = (_seed_md()
+                    + "| DEC-237①（勘误） | 2026-09-25 | Coordinator | 文字 | 原件 |\n"
+                    + "| DEC-237②（补记） | 2026-09-25 | Coordinator | 原顺序 | 原件 |\n")
+        items = verifier.classify_lines_legacy(original)
+        store = verifier._shadow_from(original)
+        for item in store["items"]:
+            if item["kind"] == "erratum":
+                item["acceptance"] = "Preserve historical original"
+        self.assertEqual(verifier.check_logical_equivalence(items, store)["verdict"], "PASS")
+        first, last = store["items"][-2:]
+        for changed in ([last, first], [first, {**last, "text": last["text"] + " "}],
+                        [first, {**last, "parent_id": "DEC-999"}], [first, {**last, "acceptance": ""}]):
+            store["items"][-2:] = changed
+            report = verifier.check_logical_equivalence(items, store)
+            self.assertEqual(report["verdict"], "FAIL", report)
 
 if __name__ == "__main__":
     unittest.main()

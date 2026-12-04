@@ -151,21 +151,23 @@ def check_risk_escalation(*, risk_path=_DEFAULT_INPUT):
 
 def emit_risk_staleness(result):
     """Print Check 2's registration findings and return their issue count."""
+    from governance_check_cli import emit_health_issue
+
     print(f"│  Total open risks: {result['total_open']}")
     stale = result["stale"]
     fresh = result["fresh"]
     unknown_dates = result["unknown_registration"]
     unknown_statuses = result["unknown_status_ids"]
     if stale:
-        print(f"│  [WARN] {len(stale)} risk(s) registered more than 7 days ago:")
+        emit_health_issue("2", "WARN", f"{len(stale)} risk(s) registered more than 7 days ago:")
         for risk_id, date_str, age in stale:
             print(f"│    - {risk_id} (registered {date_str}, {age}d ago)")
     elif not unknown_dates:
         print("│  [PASS] No risks registered more than 7 days ago.")
     for risk_id, raw_date in unknown_dates:
-        print(f"│  [WARN] {risk_id}: registration date unavailable ({raw_date or 'empty'})")
+        emit_health_issue("2", "WARN", f"{risk_id}: registration date unavailable ({raw_date or 'empty'})")
     for risk_id in unknown_statuses:
-        print(f"│  [WARN] {risk_id}: unrecognized status, counted as active")
+        emit_health_issue("2", "WARN", f"{risk_id}: unrecognized status, counted as active")
     if fresh:
         print(f"│  Fresh open risks ({len(fresh)}):")
         for risk_id, date_str, age in fresh:
@@ -175,16 +177,18 @@ def emit_risk_staleness(result):
 
 def emit_risk_escalation(result):
     """Print Check 8's deadline findings and return their issue count."""
+    from governance_check_cli import emit_health_issue
+
     escalated = result["escalated"]
     invalid_deadlines = result["invalid_deadline_ids"]
     if escalated:
-        print(f"│  [WARN] {len(escalated)} open risk(s) with escalation deadline passed:")
+        emit_health_issue("8", "WARN", f"{len(escalated)} open risk(s) with escalation deadline passed:")
         for risk in escalated:
             print(f"│    - {risk['risk_id']}: deadline {risk['deadline']} ({risk['days_overdue']}d overdue)")
     elif not invalid_deadlines:
         print("│  [PASS] No dated open risks with passed escalation deadlines.")
     for risk_id in invalid_deadlines:
-        print(f"│  [WARN] {risk_id}: escalation deadline is not a valid ISO date")
+        emit_health_issue("8", "WARN", f"{risk_id}: escalation deadline is not a valid ISO date")
     if result["no_deadline_ids"]:
         print("│  Open risks without a deadline: " + ", ".join(result["no_deadline_ids"]))
     print(f"│  Total open risks: {result['total_open']}")
@@ -702,6 +706,8 @@ def check_risk_mitigation_closure_with_archive(
 
 def emit_risk_mitigation_closure(result):
     """Print Check 36 findings and count violations and warnings."""
+    from governance_check_cli import emit_health_issue
+
     stats = result["stats"]
     print(f"│  Risks scanned: {stats['risks_scanned']} "
           f"(closed: {stats['closed_skipped']}, exempted: {stats['exempted_skipped']}, "
@@ -709,11 +715,11 @@ def emit_risk_mitigation_closure(result):
           f"pass: {stats['pass']})")
     print(f"│  Verdict: {result['verdict']}")
     if result["violations"]:
-        print(f"│  [FAIL] {len(result['violations'])} violation(s):")
+        emit_health_issue("36", "FAIL", f"{len(result['violations'])} violation(s):")
         for v in result["violations"][:8]:
             print(f"│    - [{v['rule']}] {v['risk_id']}: {v['reason']}")
     if result["warnings"]:
-        print(f"│  [WARN] {len(result['warnings'])} warning(s):")
+        emit_health_issue("36", "WARN", f"{len(result['warnings'])} warning(s):")
         for w in result["warnings"][:8]:
             print(f"│    - [{w['rule']}] {w['risk_id']}: {w['reason']}")
     if not result["violations"] and not result["warnings"]:

@@ -414,18 +414,20 @@ def check_evidence_quality():
 
 def emit_evidence_completeness(result):
     """Print Check 1 findings and count current gaps and parse warnings."""
+    from governance_check_cli import emit_health_issue
+
     issue_count = 0
     print(f"│  Completed tasks: {result['completed_count']}")
     # FIX-480 fail-closed: an unrecognized task-table shape makes the
     # completed-count face NOT_RUN — WARN, never a silent 0-completed PASS.
     for _shape_warn in result.get("parse_warnings", []):
         issue_count += 1
-        print(f"│  [WARN] {_shape_warn}")
+        emit_health_issue("1", "WARN", f"{_shape_warn}")
     print(f"│  Tasks with evidence: {result['evidenced_count']}")
     missing = result["missing_evidence"]
     if missing:
         issue_count += len(missing)
-        print(f"│  [WARN] {len(missing)} completed task(s) without evidence:")
+        emit_health_issue("1", "WARN", f"{len(missing)} completed task(s) without evidence:")
         for tid in missing:
             print(f"│    - {tid}")
     else:
@@ -443,24 +445,26 @@ def emit_evidence_completeness(result):
 
 def emit_evidence_quality(result):
     """Print Check 4 reference findings and return their issue count."""
+    from governance_check_cli import emit_health_issue
+
     issue_count = 0
     if result["session_context"]:
         issue_count += len(result["session_context"])
-        print(f"│  [WARN] {len(result['session_context'])} evidence with '会话上下文' reference:")
+        emit_health_issue("4", "WARN", f"{len(result['session_context'])} evidence with '会话上下文' reference:")
         for item in result["session_context"]:
             print(f"│    - {item}")
     else:
         print(f"│  [PASS] No '会话上下文' references found.")
     if result["circular_refs"]:
         issue_count += len(result["circular_refs"])
-        print(f"│  [WARN] {len(result['circular_refs'])} circular reference(s):")
+        emit_health_issue("4", "WARN", f"{len(result['circular_refs'])} circular reference(s):")
         for item in result["circular_refs"]:
             print(f"│    - {item}")
     else:
         print(f"│  [PASS] No circular references found.")
     if result["empty_output"]:
         issue_count += len(result["empty_output"])
-        print(f"│  [WARN] {len(result['empty_output'])} empty/incomplete evidence location(s):")
+        emit_health_issue("4", "WARN", f"{len(result['empty_output'])} empty/incomplete evidence location(s):")
         for item in result["empty_output"]:
             print(f"│    - {item}")
     else:
@@ -955,6 +959,8 @@ def render_rb2_goal_contract_block():
     context. Prints only — never counts into check-governance issues
     (factory form; the authorization ticket owns the enforcement flip).
     """
+    from governance_check_cli import emit_health_issue
+
     readiness = check_goal_layer_contract_readiness()
     print("\n┌─ Check 18d-RB2: Goal-Layer Contract Gate (ADR-RB-2/FEAT-069) ─┐")
     if readiness["precondition_met"]:
@@ -964,7 +970,7 @@ def render_rb2_goal_contract_block():
         print("│  Activation precondition: [N/A] 发布间隙态——无活跃 P0/P1 "
               "unit，goal-contract 无判定对象（FIX-431；不发 WARN）")
     for reason in readiness["warn"]:
-        print("│  Activation precondition: [WARN] {0}".format(reason))
+        emit_health_issue("18d-RB2", "WARN", reason, prefix="│  Activation precondition: ")
     demo_judges = (
         ("sensitive demo action {0!r}".format(_RB2_DEMO_SENSITIVE_ACTION),
          judge_rb2_contract_gate(_RB2_DEMO_SENSITIVE_ACTION, readiness)),
@@ -976,14 +982,15 @@ def render_rb2_goal_contract_block():
         demo_judges[0][1]["enforcement"]))
     for label, judge in demo_judges:
         if judge["raw_verdict"] == "BLOCK":
-            print("│    [WARN] (judge=BLOCK) {0}: contract missing → BLOCK "
-                  "verdict; enforcement off（授权票翻转前不拦截）".format(label))
+            emit_health_issue("18d-RB2", "WARN",
+                              f"(judge=BLOCK) {label}: contract missing → BLOCK "
+                              "verdict; enforcement off（授权票翻转前不拦截）", prefix="│    ")
         elif judge["raw_verdict"] == "N/A":
             print("│    [N/A] {0}: 间隙态无活跃 unit——无判定语境（FIX-431；"
                   "不发 WARN）".format(label))
         elif judge["verdict"] == "WARN":
-            print("│    [WARN] {0}: contract missing → WARN（非敏感，不阻断"
-                  "）".format(label))
+            emit_health_issue("18d-RB2", "WARN",
+                              f"{label}: contract missing → WARN（非敏感，不阻断）", prefix="│    ")
         else:
             print("│    [PASS] {0}: contract ready → gate open".format(label))
     print("└──────────────────────────────────────────────────────────┘")

@@ -1538,6 +1538,8 @@ def _pinned_source_text(source, text):
             if len(matches) != 1:
                 raise ValueError(f"expected one {edge} marker {marker!r}, found {len(matches)}")
             bounds.append(matches[0])
+        if bounds[0] > bounds[1]:
+            raise ValueError("start marker appears after end marker")
         return "\n".join(lines[bounds[0]:bounds[1] + 1])
     if "heading" not in source:
         start, end = source["line_span"]
@@ -1595,15 +1597,24 @@ class M0FixtureManifestTests(unittest.TestCase):
         pin = self.manifest["pin_revision"]
         self.assertIn("批 2.0", pin["purpose"])
         for source in pin["sources"]:
-            path = _REPO_ROOT / source["path"]
-            self.assertTrue(
-                path.is_file(),
-                f"pinned contract source missing: {source['path']}")
-            start, end = source["line_span"]
-            self.assertTrue(1 <= start <= end)
-            for key in ("content_sha256", "file_sha256"):
-                self.assertRegex(source[key], r"^[0-9a-f]{64}$",
-                                 f"{source['path']} {key} must be sha256 hex")
+            self._assert_pin_source_wellformed(source)
+
+    def _assert_pin_source_wellformed(self, source):
+        path = _REPO_ROOT / source["path"]
+        self.assertTrue(path.is_file(), f"pinned contract source missing: {source['path']}")
+        start, end = source["line_span"]
+        self.assertTrue(1 <= start <= end)
+        for key in ("content_sha256", "file_sha256"):
+            self.assertRegex(source[key], r"^[0-9a-f]{64}$",
+                             f"{source['path']} {key} must be sha256 hex")
+        if "markers" in source:
+            self.assertNotIn("heading", source, "markers and heading are mutually exclusive")
+            markers = source["markers"]
+            self.assertIsInstance(markers, dict)
+            for edge in ("start", "end"):
+                marker = markers.get(edge)
+                self.assertIsInstance(marker, str, f"{edge} marker must be a string")
+                self.assertTrue(marker.strip(), f"{edge} marker must be nonempty")
 
     def test_pin_revision_hashes_still_resolve(self):
         for source in self.manifest["pin_revision"]["sources"]:
@@ -1621,6 +1632,28 @@ class M0FixtureManifestTests(unittest.TestCase):
             self.assertEqual(record["batch"], 1, task_id)
             self.assertEqual(record["access"], "read-only", task_id)
             self.assertTrue(record["consumes"], task_id)
+
+    def test_marker_pin_rejects_reversed_bounds(self):
+        pin = {"markers": {"start": "BEGIN", "end": "END"}}
+        self.assertEqual(_pinned_source_text(pin, "BEGIN\nrule\nEND"), "BEGIN\nrule\nEND")
+        with self.assertRaisesRegex(ValueError, "start marker.*after.*end marker"):
+            _pinned_source_text(pin, "END\nrule\nBEGIN")
+
+    def test_pin_wellformedness_rejects_invalid_marker_declarations(self):
+        base = {key: value for key, value in self.manifest["pin_revision"]["sources"][0].items()
+                if key not in {"heading", "markers"}}
+        valid = {"start": "BEGIN", "end": "END"}
+        self._assert_pin_source_wellformed({**base, "markers": valid})
+        for extra in (
+            {"markers": {"start": "", "end": "END"}},
+            {"markers": {"start": "BEGIN", "end": " "}},
+            {"markers": {"start": "BEGIN", "end": 123}},
+            {"markers": {"start": "BEGIN"}},
+            {"markers": valid, "heading": "### Contract"},
+        ):
+            with self.subTest(extra=extra):
+                with self.assertRaises(AssertionError):
+                    self._assert_pin_source_wellformed({**base, **extra})
 
     def test_heading_pin_moves_but_still_covers_added_or_removed_clauses(self):
         heading = "### Contract"

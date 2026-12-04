@@ -2487,20 +2487,19 @@ def _run_writer_cli(argv: List[str], timeout: float) -> Dict[str, Any]:
                           "result unknown (hard-kill crash window); the "
                           "deterministic operation id makes the retry a "
                           "writer replay".format(timeout)}
+    output = (proc.stdout or "").strip()
     try:
-        payload = json.loads((proc.stdout or "").strip() or "{}")
+        payload = json.loads(output)
     except ValueError:
-        return {"error": True, "code": "manual_intervention",
-                "disposition": "manual",
-                "detail": "writer exit {0} with non-JSON output: {1!r}"
-                          .format(proc.returncode,
-                                  (proc.stdout or "")[-200:])}
-    if isinstance(payload, dict):
+        payload = None
+    if (isinstance(payload, dict) and isinstance(payload.get("error"), bool)
+            and (proc.returncode == 0 or payload["error"])):
         payload.setdefault("exit_code", proc.returncode)
         return payload
+    diagnostic = output or (proc.stderr or "").strip()
     return {"error": True, "code": "manual_intervention",
             "disposition": "manual",
-            "detail": "writer returned a non-dict payload"}
+            "detail": f"writer exit {proc.returncode} without a valid result: {diagnostic[-500:]}"}
 
 
 _CANCEL_DEC_CONTENT = (
@@ -2615,6 +2614,23 @@ def _cancel_locks_leg(root: Path, closure_id: str, task: str,
     return leg
 
 
+def _decision_operation_committed(governance_dir: Path, operation_id: str) -> bool:
+    from decision_repository import read_snapshot
+    from governance_store import StoreError
+
+    try:
+        snapshot = read_snapshot(governance_dir)
+    except (StoreError, OSError, ValueError):
+        return False
+
+    marker = f"governance-store decision-append {operation_id}"
+    return any(
+        provenance.get("op_id") == operation_id and provenance.get("marker") == marker
+        for record in snapshot["records"]
+        if isinstance(provenance := record.get("provenance"), dict)
+    )
+
+
 def _cancel_reconciliation(root: Path, task: str, dec_leg: Dict[str, Any],
                            locks_leg: Dict[str, Any],
                            events: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -2639,14 +2655,7 @@ def _cancel_reconciliation(root: Path, task: str, dec_leg: Dict[str, Any],
         except (OSError, ValueError) as exc:
             ledger_ops["_error"] = "ops ledger unreadable: {0}".format(exc)
     dec_op = dec_leg.get("operation_id")
-    dec_path = gov / "decision-log.md"
-    dec_in_world = False
-    if dec_op and dec_path.is_file():
-        try:
-            dec_in_world = ("decision-append " + dec_op) \
-                in dec_path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError):
-            dec_in_world = False
+    dec_in_world = bool(dec_op and _decision_operation_committed(gov, dec_op))
     world = _read_locks_world(gov, task)
     locks_world_clear = (
         locks_leg.get("state") in ("skipped_no_locks", "skipped_fenced")

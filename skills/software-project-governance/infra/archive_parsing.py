@@ -1332,7 +1332,7 @@ def collect_archivable_task_rows(content, sections, version_start,
     return archived_task_lines, archive_body_lines, tasks_remaining, notes
 
 
-def compose_task_archive_lines(sections, archive_body_lines):
+def compose_task_archive_lines(sections, archive_body_lines, *, table_header=None):
     """FIX-417 (moved verbatim from migrate_by_version): group archived
     tasks by version and compose the archive file body lines.
 
@@ -1391,9 +1391,12 @@ def compose_task_archive_lines(sections, archive_body_lines):
             title = "### 未版本化归档任务"
         archive_lines.append("")
         archive_lines.append(title)
-        # Use a standard table header
-        archive_lines.append("| 任务ID | 描述 | 优先级 | 依赖 | 目标版本 | 负责人 | 审查人 | 审查类型 | 闭环路径 | 状态 |")
-        archive_lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        # A single-row volume can preserve the source header with its row.
+        if table_header is None:
+            archive_lines.append("| 任务ID | 描述 | 优先级 | 依赖 | 目标版本 | 负责人 | 审查人 | 审查类型 | 闭环路径 | 状态 |")
+            archive_lines.append("| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |")
+        else:
+            archive_lines.extend(table_header)
         for line in tasks_by_version[version]:
             archive_lines.append(line)
         archive_lines.append("")
@@ -1401,7 +1404,7 @@ def compose_task_archive_lines(sections, archive_body_lines):
 
 
 def rewrite_hot_tracker_lines(lines, archived_task_lines, sections,
-                              version_start, version_end):
+                              version_start, version_end, *, mark_version_headers=True):
     """FIX-417 (moved verbatim from migrate_by_version): remove the archived
     task lines from the hot plan-tracker text and mark in-range version
     section headers as [已归档].
@@ -1425,6 +1428,9 @@ def rewrite_hot_tracker_lines(lines, archived_task_lines, sections,
         if i in lines_to_remove:
             continue
         new_lines.append(line)
+
+    if not mark_version_headers:
+        return new_lines
 
     # Update version section headers to mark as archived
     final_lines = []

@@ -15,7 +15,7 @@ import loop_event_log
 import loop_paro_engine
 import loop_revalidation
 from checks.flow_unit_runtime_v2 import missing_runtime_issue, validate_native_loop_payload
-from loop_gate_processor import process_gate_result
+from loop_gate_processor import _MAPPED_PASSED, _map_result, process_gate_result
 
 
 UNIT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}\Z")
@@ -85,6 +85,11 @@ def _assert_open(unit):
 
 def _pending_recheck(unit):
     return unit["runtime_status"] == "dormant" and bool(unit.get("recheck"))
+
+
+def _pending_release_review(unit):
+    return (_pending_recheck(unit) and unit["gate_state"]["gate_id"] == "G9"
+            and bool(unit["recheck"].get("release_review_sha256")))
 
 
 def _require_dependencies(root, state, unit):
@@ -702,6 +707,7 @@ def _commit_start_locked(path, candidate, unit):
 def release_issues(root, unit_id, version):
     from checks.loop_receipts import PublishedReceiptScan
     from governance_readers import read_health_snapshot
+    from loop_alignment import validate_release_recheck_review
 
     try:
         state = read_health_snapshot(_payload, runtime_path(root))
@@ -730,6 +736,7 @@ def release_issues(root, unit_id, version):
             return ["release needs its designated reviewer and exact candidate version"]
         if receipt["verdict"] not in ("APPROVED", "APPROVED_WITH_NOTES"):
             return ["release review did not approve this version"]
+        validate_release_recheck_review(root, unit, "G9", binding, receipt, consumed_ref=ref)
         return []
     except (ValueError, OSError, TypeError, KeyError) as exc:
         return [str(exc)]
@@ -1241,12 +1248,15 @@ def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None
     return name, binding, receipt
 
 
-def _validate_review_inputs(root, state, unit, gate, binding, verdict, bindings):
+def _validate_review_inputs(root, state, unit, gate, binding, verdict, bindings, *, review_snapshot=None):
     """The same eligibility and candidate proof is required before registration and consumption."""
     if (unit.get("delivery_goal") and gate == "G9") or unit.get("acceptance_command"):
         raise ValueError("this unit requires its declared acceptance evidence")
     result = verdict
     if result in ("APPROVED", "APPROVED_WITH_NOTES"):
+        from loop_alignment import validate_release_recheck_review
+
+        validate_release_recheck_review(root, unit, gate, binding, review_snapshot)
         if waiting := _unfinished(root, state, unit, children=loop_engine.gate_requires_children(gate)):
             raise ValueError(f"unresolved child work or dependency: {', '.join(waiting)}")
         if gate in ("G6", "G7", "G9", "G11") and (not unit.get("product_goal") or gate == "G9"):
@@ -1267,7 +1277,9 @@ def _validate_review_inputs(root, state, unit, gate, binding, verdict, bindings)
         raise ValueError(f"{result} does not certify a gate decision")
 
 
-def start_review_work(root, task, binding, verdict, pins, confirm_review):
+def start_review_work(root, task, binding, verdict, pins, confirm_review, *, review_snapshot=None,
+                      registration_only=False):
+    """Validate review work; deferred release registration runs under the caller's CAS lock."""
     path = runtime_path(root)
     state = _payload(path)
     unit = _unit(state, binding["unit"])
@@ -1278,8 +1290,17 @@ def start_review_work(root, task, binding, verdict, pins, confirm_review):
             raise ValueError("the review no longer matches the selected gate or attempt")
         _require_dependencies(root, current, actual)
         confirm_review()
-        _validate_review_inputs(root, current, actual, binding["gate"], binding, verdict, pins)
+        _validate_review_inputs(root, current, actual, binding["gate"], binding, verdict, pins,
+                                review_snapshot=review_snapshot)
         return binding
+    if registration_only:
+        if not _pending_release_review(unit):
+            raise ValueError("the release recheck changed before review registration; retry")
+        validate(state, unit)
+        budget = _reopening_budget(path, state, unit, actor="contract-recheck")
+        if budget.event is None or not budget.admitted:
+            raise ValueError(budget.reason)
+        return unit
     actual, _, _ = _start_acceptance(path, state, unit, "review_record", validate)
     return actual
 
@@ -1316,12 +1337,54 @@ def _gate_review_locked(root, unit_id, gate, review_id):
                       details={"cause_key": "gate_iteration_mismatch", "review_id": review_id, "unit": unit_id, "gate": gate, "attempt": attempt,
                                "current_attempt": len(history), "cas_version": unit["loop_state"]["cas_version"],
                                "consumed_by": competing})
-    _assert_open(unit)
-    _validate_review_inputs(root, state, unit, gate, binding, receipt["verdict"], receipt.get("bindings", []))
-    return _apply_receipt(path, unit, receipt["verdict"], name, receipt["reviewer"], acceptance=True)
+    def validate(current, actual):
+        _validate_review_inputs(root, current, actual, gate, binding, receipt["verdict"],
+                                receipt.get("bindings", []), review_snapshot=receipt)
+
+    if _pending_release_review(unit):
+        # Registration is already durable; only a live, consumable receipt can activate this unit.
+        reopening = {}
+
+        def confirm(current, actual):
+            if (loop_paro_engine._json_value_text(actual) != loop_paro_engine._json_value_text(unit)
+                    or _review_receipt(root, actual, gate, review_id) != (name, binding, receipt)):
+                raise ValueError("the release recheck or its original registration changed before consumption")
+            validate(current, actual)
+            return reopening
+
+        unit = _admit(path, unit, reopening=confirm)
+        if not reopening:
+            raise ValueError("another writer reopened the historical attempt; repeat the check")
+    else:
+        _assert_open(unit)
+        validate(state, unit)
+    guard = _release_candidate_guard(root, unit_id, gate, binding, receipt, name, unit)
+    return _apply_receipt(path, unit, receipt["verdict"], name, receipt["reviewer"], acceptance=True,
+                          commit_guard=guard)
 
 
-def _apply_receipt(path, unit, result, name, actor, *, acceptance=False):
+def _release_candidate_guard(root, unit_id, gate, binding, receipt, name, unit):
+    """FIX-656 v6 (C1): bind the final-pass commit guard to THIS verified receipt.
+
+    Every parameter comes from the same in-memory receipt/binding this call
+    already verified — the guard never re-reads the receipt from disk. Returns
+    None unless this is exactly the protected write: a G9 verdict that maps to
+    passed on a unit carrying a versioned release-recheck marker. The guard
+    binding (unit/gate/iteration/attempt) is re-checked against the disk unit
+    inside the PARO commit critical section.
+    """
+    if gate != "G9" or _map_result(receipt.get("verdict")) != _MAPPED_PASSED:
+        return None
+    if not (unit.get("recheck") or {}).get("release_review_sha256"):
+        return None
+    from loop_alignment import release_candidate_guard
+
+    return release_candidate_guard(root, unit_id=unit_id, gate=gate, iteration=binding.get("iteration"),
+                                   attempt=binding.get("attempt"), tree=receipt.get("tree"),
+                                   evidence_ref=name)
+
+
+def _apply_receipt(path, unit, result, name, actor, *, acceptance=False, commit_guard=None):
     unit_id = unit["flow_unit_id"]
     gate = unit["gate_state"]["gate_id"]
     phases = ("plan", "act", "observe", "reflect")
@@ -1338,7 +1401,8 @@ def _apply_receipt(path, unit, result, name, actor, *, acceptance=False):
     outcome = process_gate_result(unit_id, gate, result, actor=actor, evidence_ref=name,
                                   runtime_file=path, event_log=True, verified_native_review=True,
                                   collect_diagnostics=acceptance,
-                                  expected_cas_version=unit["loop_state"]["cas_version"] if acceptance else None)
+                                  expected_cas_version=unit["loop_state"]["cas_version"] if acceptance else None,
+                                  commit_guard=commit_guard)
     if acceptance:
         _require_acceptance_transition(outcome)
     elif not outcome.success:
@@ -1347,19 +1411,28 @@ def _apply_receipt(path, unit, result, name, actor, *, acceptance=False):
             "status": outcome.status, "reason": outcome.reason, "loop_count": outcome.new_loop_count}
 
 
+def _reopening_budget(path, state, unit, *, actor):
+    from loop_wip_budget import budget_for_runtime
+
+    return loop_admission.evaluate_wip_budget(
+        state, unit["loop_state"]["active_loop_tier"], unit_id=unit["flow_unit_id"], actor=actor,
+        project_budget=budget_for_runtime(path))
+
+
 def _commit_reopening(path, state, source, candidate, *, actor, evidence, payload=None, reopening=None):
     """Commit under the caller's CAS lock; a composite caller may validate here and supply its receipt mapping."""
     from cli_diagnostics import Refusal
-    from loop_wip_budget import budget_for_runtime
 
     unit_id = source["flow_unit_id"]
     previous = source["loop_state"]["cas_version"]
-    tier = source["loop_state"]["active_loop_tier"]
-    if callable(reopening):
+    validate_after_admission = callable(reopening) and _pending_release_review(source)
+    if callable(reopening) and not validate_after_admission:
         # A composite acceptance validates eligibility here and collects its confirmed receipt.
         reopening = reopening(state, source)
-    budget = loop_admission.evaluate_wip_budget(state, tier, unit_id=unit_id, actor=actor,
-                                               project_budget=budget_for_runtime(path))
+    budget = _reopening_budget(path, state, source, actor=actor)
+    if validate_after_admission:
+        # Once the pure WIP evaluation is done, recheck the receipt before any runtime or event write.
+        reopening = reopening(state, source)
     if budget.event is None:
         raise ValueError(budget.reason)
     sink, log = loop_paro_engine._resolve_event_log_sink(True, None, path)
@@ -1480,8 +1553,14 @@ def _start_acceptance(path, state, unit, actor, inspect):
 def _require_acceptance_transition(transition):
     from cli_diagnostics import Refusal
     if transition.diagnostics:
-        message = ("acceptance work committed with a runtime or event write error"
-                   if transition.success else transition.reason)
+        if transition.success and transition.diagnostics.get("cleanup_warning"):
+            # FIX-656 v6 (C3): the consumption committed; only the guard's index
+            # lock cleanup failed. The refusal must disclose the committed state
+            # (details.state_committed) plus the cleanup warning and lock path.
+            message = "acceptance work committed; releasing the candidate guard's index lock reported a warning"
+        else:
+            message = ("acceptance work committed with a runtime or event write error"
+                       if transition.success else transition.reason)
         raise Refusal("command_refused", message, details=transition.diagnostics)
     if not transition.success:
         raise ValueError(transition.reason)

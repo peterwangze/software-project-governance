@@ -414,6 +414,7 @@ def process_gate_result(
     verified_native_review=False,
     collect_diagnostics=False,
     expected_cas_version=None,
+    commit_guard=None,
 ):
     """Process a flow-unit gate result and drive the PARO state machine (§4.1).
 
@@ -460,6 +461,10 @@ def process_gate_result(
             tests; takes precedence over ``root``).
         expected_cas_version: optional reflect CAS that qualified this acceptance evidence.
             An intervening transition invalidates this submission, including on engine retry.
+        commit_guard: FIX-656 v6 optional protected-commit guard, forwarded to
+            apply_transition (None = behavior unchanged; the engine maps a
+            refusal to a non-success transition with zero writes and zero
+            events, and the guard diagnostics are preserved on this outcome).
         max_retries: CAS retry budget on CONFLICT (forwarded to
             :func:`apply_transition`). Default 0 = fail-closed on first
             conflict.
@@ -788,6 +793,30 @@ def process_gate_result(
     else:
         reason += "; work unit requires an escalation decision"
 
+    # ── FIX-656 v6 (C1/V4.5): the enforced protected-write rule. ─────────────
+    # Judged on THIS call's loaded snapshot: a versioned release recheck's
+    # passing G9 write must carry the commit guard that re-checks the staged
+    # candidate under the worktree index lock right before the final CAS
+    # replacement. Without the guard the R3 window reopens (a candidate staged
+    # after admission, before the final gate commit, would be consumed);
+    # therefore the write is refused here, zero writes and zero events.
+    if (gate_id == "G9" and mapped == _MAPPED_PASSED
+            and (unit.get("recheck") or {}).get("release_review_sha256")
+            and commit_guard is None):
+        return GateOutcome(
+            unit_id=unit_id, decision=DECISION_ESCALATE,
+            status=loop_paro_engine.STATUS_ILLEGAL,
+            reason=(f"{unit_id}: a versioned release recheck G9 pass requires the release candidate guard; "
+                    "rerun loop gate with the registered review"),
+            events=events, mapped_status=mapped,
+            diagnostics={"unit": unit_id, "state_committed": False, "new_cas_version": None,
+                         "events": [], "cause_key": "guard_required",
+                         "guard_refusal": "the protected final pass has no commit guard",
+                         "recovery": "The reviewed candidate was not consumed. Rerun loop gate with the "
+                                     "same review registration; if this caller is new, wire the guard "
+                                     "from loop_workflow._gate_review_locked."},
+        )
+
     def _side_effects(new_unit, ev):
         # The engine has not bumped its source CAS yet. It checks that source again
         # under the commit lock, so the qualified gate cannot be applied to a later round.
@@ -863,6 +892,7 @@ def process_gate_result(
         runtime_file=runtime_path,
         side_effects=_side_effects,
         max_retries=max_retries,
+        commit_guard=commit_guard,
     )
 
     # ── Step 7: build + return GateOutcome. ──────────────────────────────────
@@ -887,9 +917,19 @@ def process_gate_result(
         )
         diagnostics = None
         if collect_diagnostics:
+            # FIX-656 v6 (C3/D1): the rebuild reads receipts + write_error only,
+            # which would drop the commit guard's fields. Forward the guard's
+            # cleanup warning into the same base detail and merge any remaining
+            # guard fields so they survive the second diagnostic layer.
+            transition_detail = transition.diagnostics or {}
             diagnostics = loop_paro_engine._transition_diagnostics(
                 unit_id, transition.from_cas_version, True, receipts,
-                (transition.diagnostics or {}).get("write_error"))
+                transition_detail.get("write_error"),
+                cleanup_warning=transition_detail.get("cleanup_warning"))
+            guard_fields = {key: value for key, value in transition_detail.items()
+                            if key in ("cause_key", "guard_refusal", "guard_details")}
+            if guard_fields:
+                diagnostics = {**(diagnostics or {}), **guard_fields}
         # new_agent_phase / new_loop_count from the committed unit (authoritative).
         final_phase = _loop_state_of(committed_unit).get("agent_phase") if committed_unit else target_phase
         final_count = _loop_state_of(committed_unit).get("loop_count") if committed_unit else None

@@ -62,6 +62,7 @@ from checks import flow_unit_runtime_v2  # noqa: E402
 from tests.test_loop_paro_engine import (  # noqa: E402
     _VALID_PLAN_HASH,
     _TEST_MAX_ROUNDS,
+    _RecordingSession,
     _dormant_loop_state,
     _active_loop_state,
     _valid_gate_state,
@@ -1027,6 +1028,105 @@ class LoopFuseFailClosedBoundaryTests(unittest.TestCase):
             payload = _activated_payload(unit_id="shitu.story.Skeleton")
             runtime = _write_payload(td, payload)
             self.assertEqual(gp.loop_fuse_check(runtime_file=runtime), [])
+
+
+class CommitGuardPassthroughTests(unittest.TestCase):
+    """FIX-656 v6: process_gate_result forwards the guard and keeps its facts (C3)."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="gp_guard_")
+        self.unit_id = "shitu.story.Skeleton"
+
+    def _guard_journal(self, *, bind_raises=None, session=None):
+        journal = {}
+
+        def factory(on_disk_unit):
+            journal["bound_unit"] = on_disk_unit["flow_unit_id"]
+            if bind_raises is not None:
+                raise bind_raises
+            journal["entered"] = True
+            return session if session is not None else _RecordingSession(journal)
+
+        return factory, journal
+
+    def test_default_none_keeps_behavior_identical(self):
+        runtime_path, _ = _new_reflect_unit(self.tmpdir, self.unit_id)
+        o = _apply_verified(self.unit_id, "G6", "APPROVED",
+                            evidence_ref="r", actor="cr", runtime_file=runtime_path)
+        self.assertTrue(o.success, o.reason)
+        self.assertIsNone(o.diagnostics)
+
+    def test_passed_context_reaches_apply_transition(self):
+        runtime_path, _ = _new_reflect_unit(self.tmpdir, self.unit_id)
+        factory, journal = self._guard_journal()
+        o = _apply_verified(self.unit_id, "G6", "APPROVED",
+                            evidence_ref="r", actor="cr", runtime_file=runtime_path,
+                            commit_guard=factory)
+        self.assertTrue(o.success, o.reason)
+        self.assertEqual(journal["bound_unit"], self.unit_id)
+        self.assertTrue(journal["entered"])
+        self.assertTrue(journal["session"].closed)
+
+    def test_guard_refusal_keeps_engine_diagnostics_and_zero_events(self):
+        from loop_alignment import GuardRefusal
+
+        runtime_path, _ = _new_reflect_unit(self.tmpdir, self.unit_id)
+        before = runtime_path.read_bytes()
+        factory, _ = self._guard_journal(bind_raises=GuardRefusal("candidate_mismatch", "candidate drifted"))
+        events = []
+        o = _apply_verified(self.unit_id, "G6", "APPROVED",
+                            evidence_ref="r", actor="cr", runtime_file=runtime_path,
+                            commit_guard=factory, event_log=events.append,
+                            collect_diagnostics=True)
+        self.assertEqual(o.status, paro.STATUS_ILLEGAL, o.reason)
+        self.assertIn("candidate drifted", o.reason)
+        self.assertEqual(o.diagnostics["cause_key"], "candidate_mismatch")
+        self.assertFalse(o.diagnostics["state_committed"])
+        self.assertEqual(runtime_path.read_bytes(), before)
+        self.assertEqual(events, [], "a refused gate must append no audit event")
+
+    def test_cleanup_warning_survives_the_second_diagnostic_layer(self):
+        class _BrokenCleanup(_RecordingSession):
+            def close(self):
+                super().close()
+                self.cleanup_error = "index lock cleanup failed at <index>.lock"
+
+        runtime_path, _ = _new_reflect_unit(self.tmpdir, self.unit_id)
+        factory, _ = self._guard_journal(session=_BrokenCleanup({}))
+        o = _apply_verified(self.unit_id, "G6", "APPROVED",
+                            evidence_ref="r", actor="cr", runtime_file=runtime_path,
+                            commit_guard=factory, collect_diagnostics=True)
+        self.assertTrue(o.success, o.reason)
+        self.assertTrue(o.diagnostics["state_committed"])
+        self.assertIn("cleanup failed", o.diagnostics["cleanup_warning"])
+
+    def test_protected_g9_pass_without_guard_is_refused_with_zero_writes(self):
+        runtime_path, _ = _new_reflect_unit(self.tmpdir, self.unit_id, gate="G9")
+        payload = json.loads(runtime_path.read_text(encoding="utf-8"))
+        payload["flow_units"][0]["recheck"] = {"attempt": 1, "evidence": "governance/REVIEW-U-R0.md",
+                                               "release_review_sha256": "a" * 64}
+        runtime_path.write_text(json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2),
+                                encoding="utf-8")
+        before = runtime_path.read_bytes()
+        events = []
+        o = _apply_verified(self.unit_id, "G9", "APPROVED", evidence_ref="r", actor="release-reviewer",
+                            runtime_file=runtime_path, event_log=events.append, collect_diagnostics=True)
+        self.assertEqual(o.status, paro.STATUS_ILLEGAL, o.reason)
+        self.assertIn("requires the release candidate guard", o.reason)
+        self.assertEqual(o.diagnostics["cause_key"], "guard_required")
+        self.assertFalse(o.diagnostics["state_committed"])
+        self.assertEqual(runtime_path.read_bytes(), before, "a refused protected pass must not write")
+        self.assertEqual(events, [], "a refused protected pass must append no event")
+
+    def test_unmarked_g9_pass_needs_no_guard(self):
+        runtime_path, _ = _new_reflect_unit(self.tmpdir, self.unit_id, gate="G9")
+        factory, journal = self._guard_journal()
+        o = _apply_verified(self.unit_id, "G9", "APPROVED", evidence_ref="r", actor="release-reviewer",
+                            runtime_file=runtime_path)
+        self.assertTrue(o.success, o.reason)
+        self.assertNotIn("entered", journal)
+        u = _unit_on_disk(self.unit_id, runtime_path)
+        self.assertEqual(u["gate_state"]["status"], "passed")
 
 
 if __name__ == "__main__":

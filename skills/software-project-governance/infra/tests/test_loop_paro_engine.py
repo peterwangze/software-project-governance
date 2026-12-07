@@ -1650,5 +1650,201 @@ class SideEffectsHookTests(unittest.TestCase):
         self.assertEqual(runtime_path.read_bytes(), before)
 
 
+# ═══════════════════════════════════════════════════════════════════════════
+# 11. FIX-656 v6 commit-guard seam (the protected final-pass commit)
+# ═══════════════════════════════════════════════════════════════════════════
+
+
+def _cas_probe_free(runtime_path):
+    """Non-blocking probe: True when nobody holds the .cas cross-process lock."""
+    lock_path = Path(str(runtime_path.with_suffix(".cas")) + ".lock")
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o644)
+    locked = False
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            locked = True
+            return True
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        locked = True
+        return True
+    except OSError:
+        return False
+    finally:
+        if locked:
+            try:
+                if os.name == "nt":
+                    import msvcrt
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
+
+
+class _RecordingSession:
+    """A guard session recording its own release for the seam assertions."""
+
+    def __init__(self, journal):
+        self.journal = journal
+        self.closed = False
+        self.cleanup_error = None
+        journal["session"] = self
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_exc):
+        self.close()
+        return False
+
+    def close(self):
+        self.closed = True
+
+
+class CommitGuardSeamTests(unittest.TestCase):
+    """apply_transition's commit_guard: single entry, zero-write refusals (C2/C3)."""
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="paro_test_")
+        self.runtime_path = _write_payload(self.tmpdir, _activated_payload())
+        self.unit_id = "shitu.story.Skeleton"
+
+    def _guard_factory(self, journal, session=None, bind_raises=None):
+        def factory(on_disk_unit):
+            journal["bound_unit"] = on_disk_unit["flow_unit_id"]
+            journal["bound_cas"] = on_disk_unit["loop_state"]["cas_version"]
+            thread_lock = paro._file_lock(str(Path(self.runtime_path).resolve()))
+            acquired = thread_lock.acquire(blocking=False)
+            journal["thread_lock_held"] = not acquired
+            if acquired:
+                thread_lock.release()
+            journal["cas_lock_held"] = not _cas_probe_free(self.runtime_path)
+            if bind_raises is not None:
+                raise bind_raises
+            journal["entered"] = True
+            return session if session is not None else _RecordingSession(journal)
+        return factory
+
+    def test_default_none_keeps_behavior_identical(self):
+        r = paro.apply_transition(self.unit_id, "act", {"reason": "x"},
+                                  runtime_file=self.runtime_path)
+        self.assertTrue(r.success, r.reason)
+        self.assertIsNone(r.diagnostics)
+
+    def test_guard_runs_inside_the_commit_critical_section(self):
+        journal = {}
+        r = paro.apply_transition(self.unit_id, "act", {"reason": "x"},
+                                  runtime_file=self.runtime_path,
+                                  commit_guard=self._guard_factory(journal))
+        self.assertTrue(r.success, r.reason)
+        self.assertEqual(journal["bound_unit"], self.unit_id)
+        self.assertEqual(journal["bound_cas"], 0)
+        self.assertTrue(journal["thread_lock_held"], journal)
+        self.assertTrue(journal["cas_lock_held"], journal)
+        self.assertTrue(journal["session"].closed)
+
+    def test_bind_refusal_is_a_zero_write_zero_event_illegal_result(self):
+        from loop_alignment import GuardRefusal
+
+        journal = {}
+        before = self.runtime_path.read_bytes()
+        events = []
+        r = paro.apply_transition(self.unit_id, "act", {"reason": "x"},
+                                  runtime_file=self.runtime_path,
+                                  commit_guard=self._guard_factory(journal, bind_raises=GuardRefusal(
+                                      "candidate_mismatch", "the staged candidate drifted")),
+                                  event_log=events.append)
+        self.assertEqual(r.status, paro.STATUS_ILLEGAL, r.reason)
+        self.assertIn("drifted", r.reason)
+        self.assertEqual(self.runtime_path.read_bytes(), before)
+        self.assertEqual(events, [])
+        self.assertEqual(r.diagnostics["cause_key"], "candidate_mismatch")
+        self.assertFalse(r.diagnostics["state_committed"])
+        self.assertIsNone(r.diagnostics["new_cas_version"])
+        self.assertEqual(r.diagnostics["events"], [])
+
+    def test_event_sink_observes_the_session_already_released(self):
+        journal = {}
+        events = []
+
+        def sink(ev):
+            events.append(ev)
+            if ev["event_type"] == "phase_transition":
+                journal["closed_at_phase_event"] = journal["session"].closed
+
+        r = paro.apply_transition(self.unit_id, "act", {"reason": "x"},
+                                  runtime_file=self.runtime_path,
+                                  commit_guard=self._guard_factory(journal),
+                                  event_log=sink)
+        self.assertTrue(r.success, r.reason)
+        self.assertTrue(journal["closed_at_phase_event"],
+                        "the guard session must be released before events append")
+        self.assertTrue(journal["session"].closed)
+        self.assertIsNone(r.diagnostics)
+
+    def test_cas_conflict_never_enters_the_guard(self):
+        journal = {}
+        runtime_path = self.runtime_path
+        payload = json.loads(runtime_path.read_text(encoding="utf-8"))
+        for u in payload["flow_units"]:
+            if u["flow_unit_id"] == self.unit_id:
+                u["loop_state"]["cas_version"] = 1
+        runtime_path.write_text(
+            json.dumps(payload, ensure_ascii=False, sort_keys=True, indent=2), encoding="utf-8")
+
+        def rival_writer(new_unit, event):
+            rival = json.loads(runtime_path.read_text(encoding="utf-8"))
+            for ru in rival["flow_units"]:
+                if ru["flow_unit_id"] == self.unit_id:
+                    ru["loop_state"]["cas_version"] += 1
+            runtime_path.write_text(
+                json.dumps(rival, ensure_ascii=False, sort_keys=True, indent=2), encoding="utf-8")
+            return new_unit
+
+        r = paro.apply_transition(self.unit_id, "act", {"reason": "B"},
+                                  runtime_file=runtime_path,
+                                  side_effects=rival_writer,
+                                  commit_guard=self._guard_factory(journal))
+        self.assertEqual(r.status, paro.STATUS_CONFLICT, r.reason)
+        self.assertNotIn("entered", journal)
+        self.assertNotIn("bound_unit", journal)
+
+    def test_replace_oserror_releases_the_session_and_reports_state(self):
+        journal = {}
+        before = self.runtime_path.read_bytes()
+        original = paro._atomic_replace_bytes
+
+        def failing_replace(path, content):
+            raise OSError("disk full")
+
+        with patch.object(paro, "_atomic_replace_bytes", side_effect=failing_replace):
+            r = paro.apply_transition(self.unit_id, "act", {"reason": "x"},
+                                      runtime_file=self.runtime_path,
+                                      commit_guard=self._guard_factory(journal))
+        self.assertEqual(r.status, paro.STATUS_ERROR, r.reason)
+        self.assertEqual(self.runtime_path.read_bytes(), before)
+        self.assertTrue(journal["session"].closed, "the session must be released on the error path too")
+        self.assertFalse(r.diagnostics["state_committed"])
+        self.assertIn("disk full", r.diagnostics["write_error"])
+
+    def test_cleanup_failure_surfaces_on_the_committed_result(self):
+        class _BrokenCleanup(_RecordingSession):
+            def close(self):
+                super().close()
+                self.cleanup_error = "index lock cleanup failed at <index>.lock"
+
+        r = paro.apply_transition(self.unit_id, "act", {"reason": "x"},
+                                  runtime_file=self.runtime_path,
+                                  commit_guard=self._guard_factory({}, session=_BrokenCleanup({})))
+        self.assertTrue(r.success, r.reason)
+        self.assertTrue(r.diagnostics["state_committed"])
+        self.assertIn("cleanup failed", r.diagnostics["cleanup_warning"])
+
+
 if __name__ == "__main__":
     unittest.main()

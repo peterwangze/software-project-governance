@@ -43,6 +43,7 @@ if str(_HERE) not in sys.path:
 import verify_workflow as vw
 import cleanup as cleanup_mod
 import archive as archive_mod
+from checks import review_fuse
 from test_projection_legacy_snapshots import isolated_projection_root
 
 
@@ -16419,13 +16420,22 @@ unresolved_blockers=0
             {"id": "REVIEW-FIX-208-R3", "conclusion": "NEEDS_CHANGE"},
             {"id": "REVIEW-FIX-208-R4", "conclusion": "NEEDS_CHANGE"},
         ]
-        r = vw.check_review_closure(
-            review_sequence=seq,
-            plan_tracker_completed={"FIX-208": True},
-        )
+        # Ruling R1 case 6: the bare rows (no task_ref — the task is derived
+        # from the receipt id) get the fixed evidence date and the fuse face
+        # is pinned pre-FIX-657-effective so the segment is judged.
+        for row in seq:
+            row["date"] = "2026-11-20"
+        with mock.patch.object(
+                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                date(2026, 1, 1)):
+            r = vw.check_review_closure(
+                review_sequence=seq,
+                plan_tracker_completed={"FIX-208": True},
+            )
         self.assertEqual(r["verdict"], "FAIL")
         rules = {v["rule"] for v in r["violations"]}
         self.assertIn("V3", rules)
+        self.assertEqual(r["stats"]["skipped_judgments"], 0, r["stats"])
 
     def test_fix30_compat_legacy_warns_not_fails(self):
         """FIX30-COMPAT-LEGACY: bare REVIEW + legacy v2 file → WARN (UNKNOWN), not FAIL."""
@@ -17145,8 +17155,9 @@ class CheckReviewClosureV6Tests(unittest.TestCase):
 
     V6a trigger: NEEDS_CHANGE terminal round with evidence date at/after
     FIX174_NORMALIZATION_DATE (2026-07-18) — the DEC-138 historical boundary.
-    V6b fuse exemption: chains at/above REVIEW_MAX_ROUNDS(3) are the V3 fuse
-    domain — no R+1 revisit expected (escalation is), so V6 does not apply.
+    V6b fuse exemption: by the in-segment rework count (judgment table row
+    11) — past the fuse no R+1 revisit is expected (escalation is); the
+    terminal of an at-limit segment belongs to V3, not to V6.
     V6c window: SPG_REVIEW_REVISIT_WINDOW (default 24h); no git context in
     fixture mode → duration-only (no false positives).
     V6d: rows without a 复审必达 structured marker are judged by row date +
@@ -17212,20 +17223,33 @@ class CheckReviewClosureV6Tests(unittest.TestCase):
         self.assertEqual(
             [v["rule"] for v in r["violations"] if v["rule"] == "V6"], [])
 
-    def test_v6_negative_fuse_round3_exempt(self):
-        # R3 NEEDS_CHANGE is the fuse boundary (V3 domain) — no R4 expected;
-        # a mid-flight task gets only the V1 WARN, never a V6 FAIL.
+    def test_v6_at_limit_nc_terminal_reports_v3_not_v6(self):
+        # R3 NEEDS_CHANGE is the 4th rework of its segment: the fuse (V3
+        # domain) owns that terminal — no R4 revisit is expected past the
+        # fuse, so no V6; the terminal itself is the V3 "fuse reached"
+        # violation. The V6b exemption is judged by the in-segment rework
+        # count on every date side (row 11), so the effective date is pinned
+        # here and the fixture day is a fixed literal.
         seq, completed = self._seq(task="FIX-801", completed=False, rounds=(
-            (0, "NEEDS_CHANGE", date.today() - timedelta(days=2)),
-            (1, "NEEDS_CHANGE", date.today() - timedelta(days=2)),
-            (2, "NEEDS_CHANGE", date.today() - timedelta(days=2)),
-            (3, "NEEDS_CHANGE", date.today() - timedelta(days=2)),
+            (0, "NEEDS_CHANGE", date(2026, 11, 20)),
+            (1, "NEEDS_CHANGE", date(2026, 11, 20)),
+            (2, "NEEDS_CHANGE", date(2026, 11, 20)),
+            (3, "NEEDS_CHANGE", date(2026, 11, 20)),
         ))
-        r = vw.check_review_closure(
-            review_sequence=seq, plan_tracker_completed=completed)
+        with mock.patch.object(
+                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                date(2026, 1, 1)):
+            r = vw.check_review_closure(
+                review_sequence=seq, plan_tracker_completed=completed)
+        self.assertEqual(r["verdict"], "FAIL", r["reason"])
+        v3 = [v for v in r["violations"] if v["rule"] == "V3"]
+        self.assertEqual(len(v3), 1, r["violations"])
+        self.assertIn("R3 is the 4th NEEDS_CHANGE of its segment",
+                      v3[0]["reason"])
+        self.assertIn("fuse reached", v3[0]["reason"])
         self.assertEqual(
-            [v["rule"] for v in r["violations"] if v["rule"] == "V6"], [])
-        self.assertNotEqual(r["verdict"], "FAIL")
+            [v for v in r["violations"] if v["rule"] == "V6"], [])
+        self.assertEqual(r["stats"]["limit_hits"], 1, r["stats"])
 
     def test_v6_negative_fuse_escalation_blocked(self):
         # R3 NEEDS_CHANGE escalated to BLOCKED (T2 fuse) → not a V6 breach.
@@ -17292,10 +17316,11 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
     rounds 0/1/2 sit inside the fuse).
 
     The composite key is (task, chain, round) with a read-side chain
-    attribution field. ``BLOCKED`` is a chain-closing terminal (M7.4 step
-    4.6), so rounds recorded after a BLOCKED round start a new
-    post-escalation segment (REL-080 shape: escalation happened at R3, the
-    approved re-review must not re-report the honored fuse). The write side
+    attribution field. ``BLOCKED`` ends a segment only when its escalation
+    chain is complete (N-5; Check 30's V3E verifies it), so rounds recorded
+    after a chain-complete BLOCKED round start a new post-escalation segment
+    (REL-080 shape: escalation happened at R3, the approved re-review must
+    not re-report the honored fuse). The write side
     (review-record CLI, REVIEW-{task}-R{n} rows, 9-cell row contract) is
     untouched — the chain is derived on the read side only.
     """
@@ -17365,13 +17390,24 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
             self._entry(self.TASK, "REVIEW-{0}-R4".format(self.TASK),
                         "NEEDS_CHANGE", "RELEASE", 4),
         ]
-        r = vw.check_review_closure(
-            review_sequence=seq,
-            plan_tracker_completed={self.TASK: True})
+        # Ruling R1 case 4: dated fixture + pre-effective pin so the segment
+        # is judged; the fuse text is the §7.4 final wording (the old "must
+        # escalate to BLOCKED" phrasing is retired per addendum-2 §9 N7).
+        for row in seq:
+            row["date"] = "2026-11-20"
+        with mock.patch.object(
+                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                date(2026, 1, 1)):
+            r = vw.check_review_closure(
+                review_sequence=seq,
+                plan_tracker_completed={self.TASK: True})
         self.assertEqual(r["verdict"], "FAIL")
         v3_violations, _ = self._v3_findings(r)
         self.assertEqual(len(v3_violations), 1)
-        self.assertIn("must escalate to BLOCKED", v3_violations[0]["reason"])
+        self.assertIn("R3", v3_violations[0]["reason"])
+        self.assertIn("R4", v3_violations[0]["reason"])
+        self.assertIn("no BLOCKED escalation", v3_violations[0]["reason"])
+        self.assertIn("[line RELEASE]", v3_violations[0]["reason"])
 
     # ── 负例（伪像回归）：全局键控伪像形态不再触发 V3（REL-086③ 形态） ──
 
@@ -17414,14 +17450,17 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
 
     # ── BLOCKED 升级边界：升级后重开的复审轮按新段计数（REL-080 形态） ──
 
-    def test_blocked_escalation_boundary_starts_new_segment(self):
+    def test_blocked_escalation_boundary_without_chain_reports_one_v3e(self):
         # REL-080 shape: R0-R2 NEEDS_CHANGE → R3 BLOCKED (the T2 fuse DID
         # fire and escalated) → post-escalation re-review R4/R5 NEEDS_CHANGE
-        # → R6 APPROVED. Judging the continuation on the closed chain's
-        # numbering re-reported the already-honored fuse ("round 6 > fuse 3
-        # but R6=APPROVED"). The recorded BLOCKED closes the engagement;
-        # rounds after it restart the count: segment 1 max 3 (terminal
-        # BLOCKED, escalation domain), segment 2 locals 0/1/2 — no V3.
+        # → R6 APPROVED. The recorded BLOCKED closes the segment ONLY when
+        # its escalation chain is complete (N-5; Check 30's V3E verifies the
+        # chain — ruling R1 case 3): with no F-02 sheet naming R3 the
+        # segment does not split, and exactly one V3E names R3 with the
+        # missing sheet; the segment has reported, so nothing else fires.
+        # The BLOCKED rows carry no effective-date gate (judged on every
+        # date side), so the effective date is pinned here and the fixture
+        # day is a fixed literal.
         seq = [
             self._entry(self.TASK, "REVIEW-{0}".format(self.TASK),
                         "NEEDS_CHANGE"),
@@ -17438,19 +17477,35 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
             self._entry(self.TASK, "REVIEW-{0}-R6".format(self.TASK),
                         "APPROVED"),
         ]
-        r = vw.check_review_closure(
-            review_sequence=seq,
-            plan_tracker_completed={self.TASK: True})
+        for row in seq:
+            row["date"] = "2026-11-20"
+        with mock.patch.object(
+                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                date(2026, 1, 1)):
+            r = vw.check_review_closure(
+                review_sequence=seq,
+                plan_tracker_completed={self.TASK: True})
+        self.assertEqual(r["verdict"], "FAIL", r["reason"])
+        v3e = [v for v in r["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, r["violations"])
+        self.assertIn("R3", v3e[0]["reason"])
+        self.assertIn("F-02 sheet", v3e[0]["reason"])
         v3_violations, v3_warnings = self._v3_findings(r)
         self.assertEqual(v3_violations, [])
         self.assertEqual(v3_warnings, [])
-        self.assertEqual(r["verdict"], "PASS", r["reason"])
+        self.assertEqual(r["stats"]["limit_hits"], 1, r["stats"])
+        self.assertEqual(r["stats"]["judged_segments"], 1, r["stats"])
+        self.assertEqual(r["stats"]["skipped_judgments"], 0, r["stats"])
+        self.assertEqual(r["disclosures"], [], r["disclosures"])
 
     def test_post_escalation_segment_blowing_fuse_still_fails(self):
-        # The escalation boundary is not an exemption: if the POST-escalation
-        # engagement itself burns past the fuse with a NEEDS_CHANGE terminal
-        # (locals 0..4 after the BLOCKED), V3 fires for that segment — the
-        # split cannot hide an un-escalated loop.
+        # The escalation boundary is not an exemption: the at-limit R3
+        # BLOCKED closes nothing unless its escalation chain is COMPLETE
+        # (ruling R1 case 3, N-5 / rows 8-9). With no F-02 sheet naming R3
+        # the segment does NOT split — exactly one V3E names R3 and the
+        # missing sheet, and no V3 fires (the post-BLOCKED rounds R4..R8
+        # stay inside the un-split segment; the chain-complete counterpart
+        # lives in test_review_fuse.RulingR1RegressionTests).
         seq = [
             self._entry(self.TASK, "REVIEW-{0}".format(self.TASK),
                         "NEEDS_CHANGE"),
@@ -17471,16 +17526,33 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
             self._entry(self.TASK, "REVIEW-{0}-R8".format(self.TASK),
                         "NEEDS_CHANGE"),
         ]
-        r = vw.check_review_closure(
-            review_sequence=seq,
-            plan_tracker_completed={self.TASK: True})
+        # Ruling R1 case 3: this V3E face is judged on every date side (no
+        # effective-date gate on the BLOCKED rows); the effective date is
+        # pinned so the reading holds wherever the factory constant sits.
+        # The fixture keeps its own dates.
+        for row in seq:
+            row["date"] = "2026-12-11"
+        with mock.patch.object(
+                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                date(2026, 1, 1)):
+            r = vw.check_review_closure(
+                review_sequence=seq,
+                plan_tracker_completed={self.TASK: True})
         self.assertEqual(r["verdict"], "FAIL")
-        v3_violations, _ = self._v3_findings(r)
-        self.assertEqual(len(v3_violations), 1)
+        v3e = [v for v in r["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, r["violations"])
+        self.assertIn("R3", v3e[0]["reason"])
+        self.assertIn("F-02 sheet", v3e[0]["reason"])
+        v3_findings = ([v for v in r["violations"] if v["rule"] == "V3"] +
+                       [w for w in r["warnings"] if w["rule"] == "V3"])
+        self.assertEqual(v3_findings, [], r)
 
     # ── C5 可见性保留：无升级证据的超 fuse APPROVED 仍 WARN（含链归属面） ──
 
-    def test_c5_marginal_pass_warn_preserved_without_escalation(self):
+    def test_c5_marginal_pass_v3e_without_escalation(self):
+        # Ruling R1 case 2 (same shape as case 1, unbound line): the pass
+        # past the fuse with no escalation record at all is a V3E violation
+        # — a bare WARN would let an un-escalated loop pass (C5, T3).
         seq = [
             self._entry(self.TASK, "REVIEW-{0}".format(self.TASK),
                         "NEEDS_CHANGE"),
@@ -17493,20 +17565,31 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
             self._entry(self.TASK, "REVIEW-{0}-R4".format(self.TASK),
                         "APPROVED"),
         ]
-        r = vw.check_review_closure(
-            review_sequence=seq,
-            plan_tracker_completed={self.TASK: True})
-        self.assertEqual(r["verdict"], "WARN")
-        v3_violations, v3_warnings = self._v3_findings(r)
-        self.assertEqual(v3_violations, [])
-        self.assertEqual(len(v3_warnings), 1)
-        self.assertIn("marginal pass", v3_warnings[0]["reason"])
+        for row in seq:
+            row["date"] = "2026-11-20"
+        with mock.patch.object(
+                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                date(2026, 1, 1)):
+            r = vw.check_review_closure(
+                review_sequence=seq,
+                plan_tracker_completed={self.TASK: True})
+        self.assertEqual(r["verdict"], "FAIL")
+        v3e = [v for v in r["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, r["violations"])
+        self.assertIn("R4 APPROVED follows 4 NEEDS_CHANGE rounds",
+                      v3e[0]["reason"])
+        self.assertIn("[line unbound]", v3e[0]["reason"])
+        v3_findings = ([v for v in r["violations"] if v["rule"] == "V3"] +
+                       [w for w in r["warnings"] if w["rule"] == "V3"])
+        self.assertEqual(v3_findings, [], r)
+        self.assertEqual(r["stats"]["skipped_judgments"], 0, r["stats"])
 
-    def test_c5_marginal_pass_warn_preserved_with_chain_attribution(self):
-        # Same shape as the artifact regression, but the chain genuinely
-        # leaves the fuse chain-locally (local R4 APPROVED, no BLOCKED
-        # escalation anywhere): the C5 marginal-pass WARN stays, now with
-        # the chain named for auditability.
+    def test_c5_marginal_pass_v3e_with_chain_attribution(self):
+        # Ruling R1 case 1 (judgment table row 2, addendum-2 §7.3 / addendum-3
+        # §1.2): the marginal pass past the fuse without a user acceptance
+        # record fails as V3E — the chain is named in the diagnosis
+        # (`[line RELEASE]`, N-2) so the audit sees which review line
+        # breached. The old C5 WARN face is retired.
         seq = [
             self._entry(self.TASK, "REVIEW-{0}".format(self.TASK),
                         "NEEDS_CHANGE", "RELEASE", 0),
@@ -17519,15 +17602,24 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
             self._entry(self.TASK, "REVIEW-{0}-R4".format(self.TASK),
                         "APPROVED", "RELEASE", 4),
         ]
-        r = vw.check_review_closure(
-            review_sequence=seq,
-            plan_tracker_completed={self.TASK: True})
-        self.assertEqual(r["verdict"], "WARN")
-        v3_violations, v3_warnings = self._v3_findings(r)
-        self.assertEqual(v3_violations, [])
-        self.assertEqual(len(v3_warnings), 1)
-        self.assertIn("[chain RELEASE]", v3_warnings[0]["reason"])
-        self.assertIn("marginal pass", v3_warnings[0]["reason"])
+        for row in seq:
+            row["date"] = "2026-11-20"
+        with mock.patch.object(
+                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                date(2026, 1, 1)):
+            r = vw.check_review_closure(
+                review_sequence=seq,
+                plan_tracker_completed={self.TASK: True})
+        self.assertEqual(r["verdict"], "FAIL")
+        v3e = [v for v in r["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, r["violations"])
+        self.assertIn("R4 APPROVED follows 4 NEEDS_CHANGE rounds",
+                      v3e[0]["reason"])
+        self.assertIn("[line RELEASE]", v3e[0]["reason"])
+        v3_findings = ([v for v in r["violations"] if v["rule"] == "V3"] +
+                       [w for w in r["warnings"] if w["rule"] == "V3"])
+        self.assertEqual(v3_findings, [], r)
+        self.assertEqual(r["stats"]["skipped_judgments"], 0, r["stats"])
 
     # ── 链归属解析器（读取侧推导——写入面零改动的依据） ──
 

@@ -49,11 +49,11 @@
         },
         "line_span": [
           560,
-          617
+          637
         ],
-        "content_sha256": "ecc89a1e1a573cfe1b46545597693a11e20c039d8609d9cb095b0b8952055441",
-        "file_sha256": "55e5c389be9601dec13b1b8c53c41d54ed1acdcc82fe690eedd924767ccb6f99",
-        "source_blob": "c14fb6f0970231eb236d8f2bd6d16cb9158ecd5a"
+        "content_sha256": "d387f207b80c547ee3cfe140950d0c71c59bcc211555378dc216dc921bef2cd7",
+        "file_sha256": "c1b69610b52933f5d276a747f03b6e242fd5b2ea2f2a12b46b594b629bb94616",
+        "source_blob": "6bd7bde3f79304a8b87068dafa71c27e4f4cead4"
       },
       {
         "path": "skills/software-project-governance/SKILL.md",
@@ -63,17 +63,17 @@
           155,
           169
         ],
-        "content_sha256": "21e2e9f1588c38f8e3bdd719116f2aa6d58d4093dde37f5aec302479e6098448",
-        "file_sha256": "7d0e8e81da1f0126ba2ee8ed185f2fd3f656bebd483ed986f009e5b344dc8e76",
-        "source_blob": "b4ef186553b34a1792c6d253d12eadda6aa5806d"
+        "content_sha256": "626789888c2a9d1b7c18ff4df088e63d6e63963c810cd23321650a545dcf94e6",
+        "file_sha256": "71fa11bcfac690978f9a8160ac2084c3cd838db7a9b286513dd03e10723f2bdd",
+        "source_blob": "4fd9680bb19f180c94b3d4d4a485a92a79df5c37"
       }
     ],
     "rebaseline": {
       "last": {
-        "at": "2026-12-01",
-        "task": "DOC-017",
-        "authorization": "DEC-440、DEC-457，设计补遗 06 R3（SHA-256 9c7d9b1378c22b7b0bb9891695bc41ee537fd2658101f6829307a99bf3458987），S38 定点授权 R3（SHA-256 38206a73753affbec8de5b85bc2c208d5f4813a1d6f4ad6bbe46afcf46e44534）。",
-        "scope": "M7.4 第 4.6 步复审熔断的提问出口改为固定形状 F-02 的两问。",
+        "at": "2026-12-08",
+        "task": "FIX-657",
+        "authorization": "DEC-547、DEC-540、DEC-541、DEC-545、DEC-549、DEC-550、DEC-551，中层 G5 第 3 轮审查记录 g5-review-R3.md（SHA-256 7b264adaeb3cb60def79197af6d770e2c35fdb1ca520f99f0dde9d1ec2a2ac93）、第 4 轮 g5-review-R4.md（SHA-256 9fb95f5cfcc5fa3825239508235598eca8340a0b04b524db12af543e68e8a5d1）、第 5 轮 g5-review-R5.md（SHA-256 b5ef8689e8e074c204e18c42a33c87e74415a416b2afee1d6e26bbb9a7e0131b，带备注通过）；依据版本：第 3 版设计、补充件 1、补充件 2 加补充件 3，经中层 G5 第 5 轮复审带备注通过；回执要求的文字更正以回执为准。",
+        "scope": "行为协议第 4.6 步 Review 闭环状态机（C3、C5、C6、T1 至 T4、违反检测、升级出口与新增小节「轮次计数与归属」），以及主技能关键行为契约第 1 条和方案甲涉及的第 10 条尾句。",
         "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
         "prior": [
           {
@@ -84,12 +84,12 @@
               "end": "     不得自行\"拍板通过\"。"
             },
             "line_span": [
-              558,
+              560,
               617
             ],
-            "content_sha256": "b1c6dc336fd5a81bd704458caf62184138254a7cfefe73777737fbb93503a8f0",
-            "file_sha256": "2f43ba5c148af0eff7c2a780c82aa7e4881041f514f7d2337f804de87f2bb709",
-            "source_blob": "094cf81a1882c442c98d5b5cc59d63c41094ccc3"
+            "content_sha256": "ecc89a1e1a573cfe1b46545597693a11e20c039d8609d9cb095b0b8952055441",
+            "file_sha256": "55e5c389be9601dec13b1b8c53c41d54ed1acdcc82fe690eedd924767ccb6f99",
+            "source_blob": "c14fb6f0970231eb236d8f2bd6d16cb9158ecd5a"
           },
           {
             "path": "skills/software-project-governance/SKILL.md",
@@ -105,8 +105,8 @@
           }
         ],
         "source_blobs": {
-          "skills/software-project-governance/references/behavior-protocol.md": "c14fb6f0970231eb236d8f2bd6d16cb9158ecd5a",
-          "skills/software-project-governance/SKILL.md": "b4ef186553b34a1792c6d253d12eadda6aa5806d"
+          "skills/software-project-governance/references/behavior-protocol.md": "6bd7bde3f79304a8b87068dafa71c27e4f4cead4",
+          "skills/software-project-governance/SKILL.md": "4fd9680bb19f180c94b3d4d4a485a92a79df5c37"
         }
       },
       "history": [
@@ -345,6 +345,46 @@
             }
           ],
           "source_blobs": {
+            "skills/software-project-governance/SKILL.md": "b4ef186553b34a1792c6d253d12eadda6aa5806d"
+          }
+        },
+        {
+          "at": "2026-12-01",
+          "task": "DOC-017",
+          "authorization": "DEC-440、DEC-457，设计补遗 06 R3（SHA-256 9c7d9b1378c22b7b0bb9891695bc41ee537fd2658101f6829307a99bf3458987），S38 定点授权 R3（SHA-256 38206a73753affbec8de5b85bc2c208d5f4813a1d6f4ad6bbe46afcf46e44534）。",
+          "scope": "M7.4 第 4.6 步复审熔断的提问出口改为固定形状 F-02 的两问。",
+          "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
+          "prior": [
+            {
+              "path": "skills/software-project-governance/references/behavior-protocol.md",
+              "section": "M7.4 step 4.6 Review 闭环状态机（MANDATORY）——含转移表 + 强制条款 C1~C8（C8 含 FEAT-091 --scope/--delta-base 记录）+ FIX-253/REQ-112 最小契约投影 + FIX-224 确定性触发器 T1~T4（T1 含 FEAT-091 R2 复审注入面 delta 语义）",
+              "markers": {
+                "start": "4.6 **Review 闭环状态机（MANDATORY）** ——",
+                "end": "     不得自行\"拍板通过\"。"
+              },
+              "line_span": [
+                558,
+                617
+              ],
+              "content_sha256": "b1c6dc336fd5a81bd704458caf62184138254a7cfefe73777737fbb93503a8f0",
+              "file_sha256": "2f43ba5c148af0eff7c2a780c82aa7e4881041f514f7d2337f804de87f2bb709",
+              "source_blob": "094cf81a1882c442c98d5b5cc59d63c41094ccc3"
+            },
+            {
+              "path": "skills/software-project-governance/SKILL.md",
+              "section": "关键行为契约完整注入节（C1–C11）——含完整细则必读与不可读停止边界；FIX-450 已审正文迁移",
+              "heading": "### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）",
+              "line_span": [
+                155,
+                169
+              ],
+              "content_sha256": "21e2e9f1588c38f8e3bdd719116f2aa6d58d4093dde37f5aec302479e6098448",
+              "file_sha256": "7d0e8e81da1f0126ba2ee8ed185f2fd3f656bebd483ed986f009e5b344dc8e76",
+              "source_blob": "b4ef186553b34a1792c6d253d12eadda6aa5806d"
+            }
+          ],
+          "source_blobs": {
+            "skills/software-project-governance/references/behavior-protocol.md": "c14fb6f0970231eb236d8f2bd6d16cb9158ecd5a",
             "skills/software-project-governance/SKILL.md": "b4ef186553b34a1792c6d253d12eadda6aa5806d"
           }
         }

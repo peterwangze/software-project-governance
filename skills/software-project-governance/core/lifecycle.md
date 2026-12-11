@@ -25,7 +25,7 @@
    轻量修复不传 `--criteria` 或 `--product-goal`，根契约自动以 `acceptance` 为判据 ID。已有实际导出检查脚本时，可用 `loop start --unit export-fix --intent "修复导出总额" --goal "导出全部行" --acceptance "重新打开导出文件并核对总额" --tier inner --check-command '["python","tests/check_export.py"]' --expect-output "totals match"`，修复后运行 `loop verify --unit export-fix` 保存退出码与实际输出。退出码为零且完整 UTF-8 标准输出与预期相符时收口，LF、CRLF 等价，末尾可有一个换行。
    具名多判据走成品路径：根单元用 `--criteria '{"reopen-total":"重新打开导出文件，逐行加总与账单 19.99 一致"}'`，默认成品目标 ID 为单元 ID。当前运行时允许契约尚未创建时先登记判据，但后续须准备匹配的 `.governance/delivery-contract.json`，运行 `loop bind-product --unit <id>`，再凭独立成品实测回执运行 `loop accept --unit <id>`。已有契约时用 `--product-goal <目标ID>`，显式 `--criteria` 须与契约一致。单独添加 `--criteria` 不能省略成品绑定和验收。选择支持授权修订的路径时，从创建根单元起提供 `--authority <项目指定的自然人>`，不能由执行者在修订时补指定裁决者。子单元用 `--parent invoice --criterion reopen-total` 指明覆盖范围。根验收不能被更容易的局部检查替换；需要局部检查时创建子单元。
 3. 保留实际输入和产出。用 `loop step --unit <id> --phase act` 开始尝试，观察后记录 `observe`，形成判断后记录 `reflect`。
-4. 独立审查者用 `review-record --task <任务或单元ID> --reviewer <角色> --round <轮次> --result <裁决> --report <报告文件> --bind-file <本轮工件>` 记录裁决。R0 是首审，后续轮次只计返工复审。读取返回的回执 ID 与本单元状态。需要显式挂接已有回执时用 `loop gate --unit <id> --gate <Gx> --review <REVIEW-TASK-Rn>` 消费本次回执。回执绑定登记时单元所在的门及尝试，只消费一次；同参重试返回原决定。单元推进后使用新尝试的回执。以 `loop status` 给出的局部动作继续。内层 G7 退回 G6 修改后重审，中层 G5、外层 G10 等过程门允许该单元继续取证。需返工时把原失败样本交还执行者；达到轮次上限或触及风险接受、范围或发布边界时交用户裁决。
+4. 独立审查者用 `review-record --task <任务或单元ID> --reviewer <角色> --round <轮次> --result <裁决> --report <报告文件> --bind-file <本轮工件>` 记录裁决。R0 是首审，后续轮次只计返工复审。读取返回的回执 ID 与本单元状态。需要显式挂接已有回执时用 `loop gate --unit <id> --gate <Gx> --review <REVIEW-TASK-Rn>` 消费本次回执。回执绑定登记时单元所在的门及尝试，只消费一次；同参重试返回原决定。单元推进后使用新尝试的回执。以 `loop status` 给出的局部动作继续。内层 G7 退回 G6 修改后重审，中层 G5、外层 G10 等过程门允许该单元继续取证。需返工时把原失败样本交还执行者；审查段内第 3 次复审仍退改（段内退改计数达到 4 份或更多，上限见循环登记表 `review_segment_fuse`）时按 M7.4 登记阻断升级交用户裁决，或触及风险接受、范围或发布边界时交用户裁决。
 5. `loop status --unit <id> --json` 读取该单元的真实状态。新会话重新读取运行记录，沿最近证据、依赖及阻塞继续。`root_contract` 显示根单元、原意、来源、验收、当前判据和修订历史；`unit.acceptance` 是本单元验收。根原意可能为字符串或带来源的对象。0.100.0 记录可能没有根契约或候选复验字段，保留原记录并核对原始委托，不能由缺字段推断已通过。缺数据时显示尚未开始或数据错误。Web 控制台按同一状态区分根与局部范围、观察证据和验收回执。
 
 ## 试用方案与交付后的反馈
@@ -56,4 +56,12 @@ loop learn --unit invoice --id export-rows --kind decision --observation "首版
 
 工作流自身沿同一入口演进。比如真实交付曾在导出界面通过、重开时失败，可以保留该失败任务和一次正常交付作为对照，固定用户输入、权限、预算和成品标准。下一单元用原任务验证新工作流能发现失败并引导修复，同时让合格成品通过。多次采用后再比较首次验收通过率、误放、返工次数及从受理至成品验收的耗时，保留失败和未完成的样本。
 
-Gate 的适用层与返工规则以 [循环登记表](loop-engineering-registry.json) 为准；材料要核实的内容见[检查目录](stage-gates.md)。[审查映射](../references/loop-role-mapping.md)说明由谁签收。
+Gate 的适用层与返工规则以 [循环登记表](loop-engineering-registry.json) 为准；登记表同时载明审查段复审熔断（`review_segment_fuse`）与单元返工回边阈值（`loop_fuses`），二者计数对象不同。材料要核实的内容见[检查目录](stage-gates.md)。[审查映射](../references/loop-role-mapping.md)说明由谁签收。
+
+
+## 0.103.1 迁移说明（审查段复审熔断）
+
+- 0.103.1 不写任何新的治理数据：检查只读；F-02 的 refs 本就是自由对象；决定行是文本。0.103.0 的代码读取 0.103.1 期间产生的 `.governance` 数据不受影响。
+- 从 0.103.0 升级：同一份账本上，Check 30 只多出披露行与生效日之后的新判定；升级前先在 0.103.0 下留一份全量严格检查输出作基线，升级后比对。
+- 回退到 0.103.0：登记表随插件整体回退；Check 30 回到现行行为；已登记的提问单 refs 与决定行对 0.103.0 无害。回退前后对 `.governance` 做文件摘要比对，确认检查没有写入。
+- 既有审查回执与任务行不改写；存量只披露。

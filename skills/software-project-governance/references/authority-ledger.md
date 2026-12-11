@@ -82,7 +82,7 @@ evidence 行 artifacts 单元格携带短钉扎 `report_sha256=<12hex>; commit=<
 
 **② R2 义务自动生成且唯一可消解**：NEEDS_CHANGE 机录 ⇒ 同批自动登记 `recheck_obligation_registered`（`obligation_id=RECHECK-{task}-R{n+1}`，携带 `prev_report`/`created_by`/报告哈希/commit）。义务键单源：`authority_ledger.obligation_key`（fold 与写入器共用）。写入器义务契约（`_check_batch_obligations`，整批模拟折叠口径，与身份契约同款姿势）：已 OPEN 键的重复登记 ⇒ 整批拒绝（唯一）；无 OPEN 键的清除 ⇒ 整批拒绝（幻影清除）。**唯一消解路径**=该轮自身的审查事务（APPROVED/APPROVED_WITH_NOTES/NEEDS_CHANGE/BLOCKED 落地即同批清除本轮义务；NEEDS_CHANGE 同时滚动登记下一轮）或 Coordinator 显式 `recheck_obligation_cleared` 事件（人工逃生口，留痕）。追加式事件日志=义务**结构性不可蒸发**；`authority-ledger status` 的 `open_recheck_obligation_keys` 可 grep 未决义务清单。
 
-**③ CONFLICT 判定**：报告清晰携带裁决 token（`**APPROVED|APPROVED_WITH_NOTES|NEEDS_CHANGE|BLOCKED**` 粗体段或「审查结论：」行）而机录 claim 不在其中 ⇒ 拒绝（`code=conflict_report_vs_record`，零写入），处置路径=人工对齐两侧后重跑（禁自动取优）。豁免集 `{BLOCKED, ABORTED, UNKNOWN}`：BLOCKED 是 T2 round≥3 升级裁决（复审必达触发器语义不变——升级记录比报告更严是设计语义而非不一致）；ABORTED/UNKNOWN 是关于代理存活状态的 supervisor 事实，非对被审对象的裁决。无 token 的自由格式报告不参与判定（字节哈希钉扎仍生效）。
+**③ CONFLICT 判定**：报告清晰携带裁决 token（`**APPROVED|APPROVED_WITH_NOTES|NEEDS_CHANGE|BLOCKED**` 粗体段或「审查结论：」行）而机录 claim 不在其中 ⇒ 拒绝（`code=conflict_report_vs_record`，零写入），处置路径=人工对齐两侧后重跑（禁自动取优）。豁免集 `{BLOCKED, ABORTED, UNKNOWN}`：BLOCKED 是熔断升级或阻断升级的裁决（T2、T4；复审必达触发器语义不变——升级记录比报告更严是设计语义而非不一致）；ABORTED/UNKNOWN 是关于代理存活状态的 supervisor 事实，非对被审对象的裁决。无 token 的自由格式报告不参与判定（字节哈希钉扎仍生效）。
 
 **④/⑤ 死亡代理终态**：supervisor 以 `--result ABORTED|UNKNOWN [--abort-reason <文本>]` 记录代理死亡终态（record 内 `- abort_reason:` additive 字段）；终态不触发复审（非 NEEDS_CHANGE）且**不解除未决复审义务**——死亡不豁免该轮仍欠一个真实裁决；补审轮（通常另一位 reviewer，FIX-314 命名空间文件）落真实裁决时同批解除。Check 30 词表已含死亡终态（`_REVIEW_DEATH_TERMINALS`——可解析识别但非合法闭环态：未完成任务 → WARN re-spawn expected；标完成任务 → FAIL fail-closed；死亡终态 R+1 不解除复审必达期望，与账本义务语义一致）。
 

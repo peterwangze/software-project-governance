@@ -1857,8 +1857,12 @@ def write_review_record(
         return _REQUIRE_RUNTIME_LOCK
     gate_action = bool(native_binding and result_norm not in ("ABORTED", "UNKNOWN"))
     if gate_action:
-        from loop_workflow import start_review_work, _require_dependencies, _unit, _validate_review_inputs
+        from loop_workflow import (
+            _pending_release_review, _require_dependencies, _unit, _validate_review_inputs, start_review_work,
+        )
         import loop_paro_engine
+
+        review_snapshot = dict(binding, scope=scope_norm)
 
         def confirm_review():
             face = _resolve_report_face(report_path, repo_root)
@@ -1872,16 +1876,25 @@ def write_review_record(
             from checks.loop_receipts import _formal_rows
             if prior_events or _formal_rows(repo_root).get(review_id):
                 raise ValueError(f"{review_id} already has an original ledger or evidence entry; preserve it")
-            started = start_review_work(repo_root, task_id, native_binding, result_norm, binding["bindings"], confirm_review)
-            _registration.enter_context(loop_paro_engine._commit_lock(runtime_path))
+            deferred = _pending_release_review(_unit(_payload(runtime_path), native_binding["unit"]))
+            if deferred:
+                # On a release recheck, keep registration read-only until the final candidate check.
+                # Gate consumption, including recovery, owns the eventual activation.
+                _registration.enter_context(loop_paro_engine._commit_lock(runtime_path))
+            prepared = start_review_work(repo_root, task_id, native_binding, result_norm, binding["bindings"],
+                                         confirm_review, review_snapshot=review_snapshot, registration_only=deferred)
+            if not deferred:
+                started = prepared
+                _registration.enter_context(loop_paro_engine._commit_lock(runtime_path))
             current_state = _payload(runtime_path)
             current = _unit(current_state, native_binding["unit"])
-            if loop_paro_engine._json_value_text(current) != loop_paro_engine._json_value_text(started):
+            if loop_paro_engine._json_value_text(current) != loop_paro_engine._json_value_text(prepared):
                 raise ValueError("unit changed after admitting the review; inspect its current attempt and CAS")
             confirm_review()
             _require_dependencies(repo_root, current_state, current)
             _validate_review_inputs(repo_root, current_state, current, native_binding["gate"], native_binding,
-                                    result_norm, binding["bindings"])
+                                    result_norm, binding["bindings"], review_snapshot=review_snapshot)
+            started = current
         except (ValueError, OSError) as exc:
             if started:
                 return _interrupted_gate_review(repo_root, started, review_id, native_binding, exc)

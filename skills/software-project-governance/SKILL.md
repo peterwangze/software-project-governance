@@ -1,7 +1,7 @@
 ---
 name: software-project-governance
 metadata:
-  version: "0.103.0"
+  version: "0.103.1"
 description: 软件项目治理工作流——加载后主 agent 即 Coordinator。用户入口：/governance（一条命令覆盖全部场景）
 ---
 
@@ -150,13 +150,13 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 以本次聚合的 `behavior.profile` 和 `source` 确定生效配置。`GOVERNANCE_LEGACY_BEHAVIOR=1` 优先于项目的 `behavior_profile: legacy`，默认 modern。非法值按 `behavior.invalid` 提示。legacy 按 `reverted` 回退热面读取、首次交互时序、快照视图、场景加载和会话摘要。推进类动作仍须 full 深检。
 
-`behavior.invariants` 在两种模式均生效：升级确认门要求确认前零写入。异常不隐藏，根定位失败即停（fail-closed）。真实环境防护须隔离、备份校验或逐项授权。独立审查返回 NEEDS_CHANGE 且轮次小于 3 时，按 M7.4 复审必达。
+`behavior.invariants` 在两种模式均生效：升级确认门要求确认前零写入。异常不隐藏，根定位失败即停（fail-closed）。真实环境防护须隔离、备份校验或逐项授权。独立审查返回 NEEDS_CHANGE 且段内退改未到上限时，按 M7.4 复审必达。
 
 ### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）
 
 以下十一条均为强制契约。触发时须先读[对应 C1–C11 完整细则](references/behavior-contract-details.md)，细则不可读即停止。
 
-1. **复审必达**：NEEDS_CHANGE 且 round<3 → 立即同一 Reviewer 复审，不跳过、不询问；round≥3/BLOCKED → escalation AskUserQuestion。仅 APPROVED 或 APPROVED_WITH_NOTES 且 unresolved_blockers=0 通过。R2+ 默认 delta，结构变更可全量（C1）。
+1. **复审必达**：NEEDS_CHANGE 且段内退改≤3 → 立即同一 Reviewer 复审，不跳过、不询问；退改 4 份或更多/BLOCKED → escalation AskUserQuestion。仅 APPROVED 或 APPROVED_WITH_NOTES 且 unresolved_blockers=0 通过。R2+ 默认 delta，结构变更可全量（C1）。
 2. **完成必推荐与下一步导航**：每次任务收口写机器快照（`task-priority-analysis --evidence-task`，fail-closed）。本会话受理过事务且均收尾或受阻时按 M5.8 导航：推进、演进候选，建议续做或收工换会话，default-confirm 下用 AskUserQuestion 确认下一步，maximum-autonomy 下有真选择才问。三要素推荐卡列服务目标、解决问题、方案要点及依赖理由（C2）。
 3. **选项必带依据**：下一步选项 MUST 追溯依赖分析的排序及逐项状态理由，禁止机械枚举（C3）。
 4. **真实环境必防护**：涉及 HOME/DSH_HOME/仓库外测试验收安装，执行前三选一留痕：隔离/完整备份+操作后校验/用户逐项授权；皆缺禁止。每条命令 MUST 逐条上报，Coordinator 收到当下机写证据（仅预授权 incidents log 追加例外）。验收用「隔离环境安装冒烟（环境变量重定向至临时目录）通过」，禁止无限定真实安装措辞（C4）。
@@ -165,7 +165,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 7. **并行优先派发**：独立无依赖任务 MUST 单步批量 spawn；等待期间 Start-Sleep/轮询违规，有就绪任务 MUST 继续派发（C7）。
 8. **健康检查事件化**：全量仅会话首检/推进前/异常信号触发，禁止逐轮例行全量（C8）。
 9. **热路径单源**：热数据唯一读取路径 `governance-bootstrap --format json`，禁止直读 plan-tracker/execution-packets/evidence-log（C9）。
-10. **goal 预算必收口**：续跑每轮 MUST `goal-bridge --action record`；四维任一危险即 DRAINING→CHECKPOINTED（warning 仅披露）；DRAINING 仅 `--in-flight` 收尾，检查点 MUST AskUserQuestion 范围裁决，禁止静默续跑。BLOCKED 未授权禁止恢复；checkpoint 跨会话幂等、规则变更披露；阈值/映射及 off 回退见 C10。
+10. **goal 预算必收口**：续跑每轮 MUST `goal-bridge --action record`；四维任一危险即 DRAINING→CHECKPOINTED（warning 仅披露）；DRAINING 仅 `--in-flight` 收尾，检查点 MUST AskUserQuestion 范围裁决，禁止静默续跑。BLOCKED 未授权禁止恢复；checkpoint 跨会话幂等、规则变更披露。
 11. **六边界动作级执法**：六边界动作前 MUST `enforcement-check --facts <JSON>`；非0按 remedy 处理重试，禁止造假绕行（C11）。
 
 ### 动作级执法（FEAT-095）——六边界分层阻断

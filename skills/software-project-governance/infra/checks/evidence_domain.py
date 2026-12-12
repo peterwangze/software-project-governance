@@ -579,6 +579,59 @@ def requires_impact_evidence(task_id, evd_type, file_location, *, active=True):
     return active and product and not _is_review_evidence(task_id, evd_type) and not _is_audit_or_review_type(evd_type)
 
 
+# FIX-665 / DEC-558: the governed evidence writer's machine marker. The
+# `；corrects=EVD-<n>` segment is the ONLY carrier of the correction
+# relation; `schema v1` stays unchanged (an optional additive tail segment,
+# not a new row family — FIX-463's `；premise={...}` precedent). The
+# operation-id shape mirrors contracts.OPERATION_ID_PATTERN.
+EVIDENCE_ID_PATTERN = r"EVD-\d+"
+EVIDENCE_ID_RE = re.compile(rf"^{EVIDENCE_ID_PATTERN}$")
+_EVIDENCE_OPERATION_ID_PATTERN = r"op-[0-9a-f]{32}"
+EVIDENCE_WRITER_MARKER_RE = re.compile(
+    r"（机器写入：governance-store evidence-append "
+    rf"(?P<op_id>{_EVIDENCE_OPERATION_ID_PATTERN})；schema v1"
+    rf"(?:；corrects=(?P<corrects>{EVIDENCE_ID_PATTERN}))?）"
+)
+
+
+def evidence_writer_marker(op_id, *, schema_version=1, corrects=None):
+    """Render the evidence writer marker — the writer-side single source."""
+    tail = f"；corrects={corrects}" if corrects else ""
+    return (f"（机器写入：governance-store evidence-append {op_id}；"
+            f"schema v{schema_version}{tail}）")
+
+
+def parse_evidence_writer_marker(basis_cell):
+    """Return the trailing writer-marker match, or None (fail-closed).
+
+    The marker must END the basis cell and appear exactly once; a partial
+    or mid-cell lookalike is free text, never a marker.
+    """
+    if not basis_cell:
+        return None
+    text = basis_cell.strip()
+    match = EVIDENCE_WRITER_MARKER_RE.search(text)
+    if match is None or match.end() != len(text):
+        return None
+    if EVIDENCE_WRITER_MARKER_RE.search(text[:match.start()]) is not None:
+        return None
+    return match
+
+
+def parse_evidence_correction_target(basis_cell):
+    """Return the EVD id this row explicitly corrects, or None.
+
+    Single source of the read-side correction recognition (Check 17's
+    latest-wins exclusion and the archive pinning predicate both consume
+    this function). Format-correct is enough here; C1–C5 validity is
+    resolved separately on the full entry set.
+    """
+    match = parse_evidence_writer_marker(basis_cell)
+    if match is None:
+        return None
+    return match.group("corrects")
+
+
 SECRET_FIELD_RE = re.compile(r"(?:api[_-]?key|token|secret|password|passwd)", re.IGNORECASE)
 SECRET_ASSIGNMENT_RE = re.compile(
     r"['\"]?(?:api[_-]?key|token|secret|password|passwd)['\"]?\s*[:=]\s*['\"]?[^\s,'\"}]+",

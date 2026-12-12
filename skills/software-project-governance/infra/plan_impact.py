@@ -207,6 +207,208 @@ def check_goal_alignment(*, parse_impact_analysis_entries_with_exemptions, parse
     return result
 
 
+USER_VISIBLE_PATTERNS = [
+    "CLAUDE.md", "README.md", "CHANGELOG.md",
+    "plugin.json", "marketplace.json",
+    "commands/", ".claude-plugin/", ".codex-plugin/",
+]
+
+_EVIDENCE_NUMBER_RE = re.compile(r"^EVD-(\d+)$")
+
+
+def judge_user_impact_row(description, file_location, product_root):
+    """Judge ONE row against Check 17 rules 1–6 (intrinsic verdict).
+
+    Extracted (FIX-665) so the writer's ``--corrects`` self-check and target
+    check consume the READ side's decision by identity: a correction row the
+    writer accepts must pass this exact function. "Intrinsic" means no
+    latest-wins filtering — the caller owns the judged-entry selection.
+    """
+    # FIX-406 F-2 predicate unification: the closed vocabulary is defined
+    # ONCE in the writer domain (governance_store.VALID_OBTAIN_VALUES —
+    # the intake mirror and this engine check consume the same constant;
+    # the pre-fix local copy is retired so the two faces can never drift).
+    from governance_store import VALID_OBTAIN_VALUES
+
+    # Extract 用户影响: field — captures text until next known field or end
+    user_impact_match = re.search(
+        r'用户影响[:：]\s*(.+?)(?:\s*(?:目标对齐[:：]|范围[:：]|依赖[:：]|架构影响[:：]|$))',
+        description
+    )
+    user_impact_text = user_impact_match.group(1).strip() if user_impact_match else ""
+
+    has_field = bool(user_impact_text)
+
+    # Parse sub-fields
+    obtain_match = re.search(r'获得=([^,]*?)(?:,|，|\s*(?:感知=|体验变化=|迁移指南=|$))', user_impact_text)
+    obtain = obtain_match.group(1).strip() if obtain_match else ""
+
+    perceive_match = re.search(r'感知=([^,]*?)(?:,|，|\s*(?:获得=|体验变化=|迁移指南=|$))', user_impact_text)
+    perceive = perceive_match.group(1).strip() if perceive_match else ""
+
+    exp_change_match = re.search(r'体验变化=([^,]*?)(?:,|，|\s*(?:获得=|感知=|迁移指南=|$))', user_impact_text)
+    exp_change = exp_change_match.group(1).strip() if exp_change_match else ""
+
+    migration_match = re.search(r'迁移指南=([^,]*?)(?:,|，|\s*(?:获得=|感知=|体验变化=|$))', user_impact_text)
+    migration = migration_match.group(1).strip() if migration_match else ""
+
+    status = "PASS"
+    issues = []
+
+    if not has_field:
+        status = "FAIL"
+        issues.append("缺少 用户影响: 字段")
+    else:
+        # Check sub-fields presence
+        missing_subs = []
+        if not obtain:
+            missing_subs.append("获得=")
+        if not perceive:
+            missing_subs.append("感知=")
+        if not exp_change:
+            missing_subs.append("体验变化=")
+        if not migration:
+            missing_subs.append("迁移指南=")
+        if missing_subs:
+            issues.append(f"缺少子字段: {', '.join(missing_subs)}")
+            status = "FAIL"
+
+        # Value validity for 获得=
+        if obtain:
+            # Check if obtain value matches any valid value (lenient — contains check)
+            found_valid = any(v in obtain for v in VALID_OBTAIN_VALUES)
+            if not found_valid:
+                issues.append(
+                    f"获得= 值 '{obtain}' 不在合法范围内"
+                    f" ({', '.join(VALID_OBTAIN_VALUES[:4])} 等)"
+                )
+                if status == "PASS":
+                    status = "WARN"
+
+        # Contradiction: 体验变化=否 but file_location contains user-visible patterns
+        if exp_change == "否":
+            for pattern in USER_VISIBLE_PATTERNS:
+                if pattern in file_location:
+                    issues.append(
+                        f"体验变化=否 但证据位置涉及用户可见文件 '{pattern}'"
+                    )
+                    if status == "PASS":
+                        status = "WARN"
+                    break
+
+        # Breaking change: 体验变化=是 + 迁移指南=不需要
+        if exp_change == "是" and migration == "不需要":
+            status = "BLOCKING"
+            issues.append("体验变化=是（Breaking Change）但 迁移指南=不需要")
+
+        # Breaking change: migration guide path validity
+        if exp_change == "是" and migration and migration not in ("不需要", ""):
+            # migration could be a relative file path from repo root
+            migration_path = product_root / migration.lstrip("/")
+            if not migration_path.is_file():
+                status = "BLOCKING"
+                issues.append(
+                    f"体验变化=是（Breaking Change）但迁移指南路径不存在: {migration}"
+                )
+
+    return {
+        "has_field": has_field,
+        "obtain": obtain,
+        "perceive": perceive,
+        "exp_change": exp_change,
+        "migration": migration,
+        "status": status,
+        "issues": issues,
+    }
+
+
+def _evidence_number(evd_id):
+    """EVD numeric ordering key (None when the id is not EVD-<digits>)."""
+    match = _EVIDENCE_NUMBER_RE.match(evd_id or "")
+    return int(match.group(1)) if match else None
+
+
+def _is_correction_entry(entry):
+    """True when the row carries a format-correct ``corrects=`` marker.
+
+    Format-correct is enough to keep the row OUT of latest-wins: an invalid
+    correction must not supersede (and thereby hide) its target either.
+    """
+    from checks.evidence_domain import parse_evidence_correction_target
+    return parse_evidence_correction_target(
+        entry.get("fact_basis", "")) is not None
+
+
+def _correction_issue(corrector, target, reason):
+    return {"corrector": corrector, "target": target, "reason": reason}
+
+
+def resolve_evidence_corrections(entries, product_root):
+    """Resolve explicit correction relations over ALL parsed entries.
+
+    Returns ``(valid, issues)``:
+      - ``valid[(target_evd_id, task_id)] = [corrector_evd_id, ...]`` — every
+        corrector satisfying C1–C5 for that (target, task) pair;
+      - ``issues`` — one {corrector,target,reason} dict per invalid relation
+        (target-not-found / different-task / not-earlier / target-ambiguous /
+        corrector-FAIL / corrector-BLOCKING). Diagnostics never change any
+        verdict. A duplicate target id inside the same task is ambiguous:
+        neither copy is suppressed.
+
+    C5 is the corrector's INTRINSIC verdict (rules 1–6, no latest-wins): a
+    correction row that itself fails can never validate a target, even when
+    the row is later disclosed as CORRECTED by another correction.
+    """
+    from checks.evidence_domain import parse_evidence_correction_target
+
+    by_id = {}
+    for entry in entries:
+        by_id.setdefault(entry["evd_id"], []).append(entry)
+
+    valid = {}
+    issues = []
+    for entry in entries:
+        target_id = parse_evidence_correction_target(
+            entry.get("fact_basis", ""))
+        if target_id is None:
+            continue
+        corrector_id = entry["evd_id"]
+        target_entries = by_id.get(target_id)
+        if not target_entries:
+            issues.append(_correction_issue(
+                corrector_id, target_id, "target-not-found"))
+            continue
+        same_task = [target for target in target_entries
+                     if target["task_id"] == entry["task_id"]]
+        if not same_task:
+            issues.append(_correction_issue(
+                corrector_id, target_id, "different-task"))
+            continue
+        if len(same_task) > 1:
+            # F-5 (G6 R0): a duplicate target id cannot identify ONE object.
+            # Fail closed — n/either copy may be suppressed (the archive
+            # classifier also refuses duplicate ids); disclose only.
+            issues.append(_correction_issue(
+                corrector_id, target_id, "target-ambiguous"))
+            continue
+        target_number = _evidence_number(target_id)
+        corrector_number = _evidence_number(corrector_id)
+        if (target_number is None or corrector_number is None
+                or target_number >= corrector_number):
+            issues.append(_correction_issue(
+                corrector_id, target_id, "not-earlier"))
+            continue
+        verdict = judge_user_impact_row(
+            entry["description"], entry["file_location"], product_root)
+        if verdict["status"] not in ("PASS", "WARN"):
+            issues.append(_correction_issue(
+                corrector_id, target_id, f"corrector-{verdict['status']}"))
+            continue
+        valid.setdefault((target_id, entry["task_id"]), []).append(
+            corrector_id)
+    return valid, issues
+
+
 def check_user_impact(*, product_root, parse_impact_analysis_entries_with_exemptions):
     """SYSGAP-024: Check that all impact analysis entries have user impact analysis.
 
@@ -218,23 +420,22 @@ def check_user_impact(*, product_root, parse_impact_analysis_entries_with_exempt
     5. Breaking change: 体验变化=是 but 迁移指南=不需要 (BLOCKING)
     6. Breaking change: migration guide path does not exist (BLOCKING — if path provided)
 
+    FIX-665 / DEC-558 explicit corrections (``corrects=EVD-<n>`` in the fact
+    basis cell):
+      - a correction row NEVER enters latest-wins (it neither supersedes a
+        row nor gets superseded) and is itself always judged;
+      - the named target stays judged through its own non-correction
+        membership; a FAIL target with a valid corrector becomes CORRECTED
+        (disclosed in ``corrected``), which suppresses ONLY that FAIL;
+      - WARN/BLOCKING/PASS targets keep their status; the ineffective
+        relation is disclosed as ``target-not-FAIL`` in ``correction_issues``;
+      - ``corrected`` / ``correction_issues`` appear only when non-empty.
+
     Returns dict with 'entries', 'blocking', 'pass' and 'historical_exempted'
     (FIX-371 ledger: terminal-complete hot-tracker rows exempted from the
     entry set — ✅ prefix, and writer-committed cells since FIX-390;
     disclosed, never silent).
     """
-    USER_VISIBLE_PATTERNS = [
-        "CLAUDE.md", "README.md", "CHANGELOG.md",
-        "plugin.json", "marketplace.json",
-        "commands/", ".claude-plugin/", ".codex-plugin/",
-    ]
-
-    # FIX-406 F-2 predicate unification: the closed vocabulary is defined
-    # ONCE in the writer domain (governance_store.VALID_OBTAIN_VALUES —
-    # the intake mirror and this engine check consume the same constant;
-    # the pre-fix local copy is retired so the two faces can never drift).
-    from governance_store import VALID_OBTAIN_VALUES
-
     result = {
         "entries": [],
         "blocking": [],
@@ -259,14 +460,26 @@ def check_user_impact(*, product_root, parse_impact_analysis_entries_with_exempt
     # append-only history and are disclosed via a counter, never silent.
     # A task with NO field-carrying row keeps the original per-entry
     # logic (missing-field FAIL stands — fail-closed).
+    #
+    # FIX-665 F1: a row carrying a format-correct corrects= marker is NOT
+    # part of the field-carrying competition at all (it neither supersedes
+    # nor is superseded) but is ALWAYS judged. Letting a correction row
+    # into this index would push a WARN/BLOCKING/malformed field target out
+    # of the judged set — a read-side weakening closed by DEC-558.
     _field_re = re.compile(r'用户影响[:：]\s*(.+?)')
+    _correction_flags = [_is_correction_entry(entry) for entry in entries]
     _latest_field_index = {}
     for _index, _entry in enumerate(entries):
+        if _correction_flags[_index]:
+            continue
         if _field_re.search(_entry["description"]):
             _latest_field_index[_entry["task_id"]] = _index
     _judged_entries = []
     _superseded = 0
     for _index, _entry in enumerate(entries):
+        if _correction_flags[_index]:
+            _judged_entries.append(_entry)
+            continue
         _latest = _latest_field_index.get(_entry["task_id"])
         # P1-1 (FIX-410 R0 review): supersede applies ONLY to field-carrying
         # rows — a LATER fieldless row keeps its original per-row judgment
@@ -278,103 +491,44 @@ def check_user_impact(*, product_root, parse_impact_analysis_entries_with_exempt
         else:
             _superseded += 1
     result["latest_wins_superseded"] = _superseded
-    entries = _judged_entries
 
-    for entry in entries:
-        desc = entry["description"]
-        file_location = entry["file_location"]
+    # Corrections are resolved over ALL parsed entries (the relation is a
+    # property of the ledger, not of the latest-wins window).
+    _valid, correction_issues = resolve_evidence_corrections(
+        entries, product_root)
+    # Distinguish "target row is exempted (completed task)" from "target row
+    # does not exist at all"; both stay harmless (no suppression).
+    _exempted_ids = {row.get("evd_id") for row in historical_exempted}
+    for issue in correction_issues:
+        if issue["reason"] == "target-not-found" \
+                and issue["target"] in _exempted_ids:
+            issue["reason"] = "target-not-selected"
 
-        # Extract 用户影响: field — captures text until next known field or end
-        user_impact_match = re.search(
-            r'用户影响[:：]\s*(.+?)(?:\s*(?:目标对齐[:：]|范围[:：]|依赖[:：]|架构影响[:：]|$))',
-            desc
-        )
-        user_impact_text = user_impact_match.group(1).strip() if user_impact_match else ""
+    _judged_status = {}
+    _corrected_records = []
+    for entry in _judged_entries:
+        key = (entry["evd_id"], entry["task_id"])
+        verdict = judge_user_impact_row(
+            entry["description"], entry["file_location"], product_root)
+        status = verdict["status"]
+        issues = verdict["issues"]
+        _judged_status[key] = status
 
-        has_field = bool(user_impact_text)
-
-        # Parse sub-fields
-        obtain_match = re.search(r'获得=([^,]*?)(?:,|，|\s*(?:感知=|体验变化=|迁移指南=|$))', user_impact_text)
-        obtain = obtain_match.group(1).strip() if obtain_match else ""
-
-        perceive_match = re.search(r'感知=([^,]*?)(?:,|，|\s*(?:获得=|体验变化=|迁移指南=|$))', user_impact_text)
-        perceive = perceive_match.group(1).strip() if perceive_match else ""
-
-        exp_change_match = re.search(r'体验变化=([^,]*?)(?:,|，|\s*(?:获得=|感知=|迁移指南=|$))', user_impact_text)
-        exp_change = exp_change_match.group(1).strip() if exp_change_match else ""
-
-        migration_match = re.search(r'迁移指南=([^,]*?)(?:,|，|\s*(?:获得=|感知=|体验变化=|$))', user_impact_text)
-        migration = migration_match.group(1).strip() if migration_match else ""
-
-        status = "PASS"
-        issues = []
-
-        if not has_field:
-            status = "FAIL"
-            issues.append("缺少 用户影响: 字段")
-            result["pass"] = False
-        else:
-            # Check sub-fields presence
-            missing_subs = []
-            if not obtain:
-                missing_subs.append("获得=")
-            if not perceive:
-                missing_subs.append("感知=")
-            if not exp_change:
-                missing_subs.append("体验变化=")
-            if not migration:
-                missing_subs.append("迁移指南=")
-            if missing_subs:
-                issues.append(f"缺少子字段: {', '.join(missing_subs)}")
-                status = "FAIL"
-                result["pass"] = False
-
-            # Value validity for 获得=
-            if obtain:
-                # Check if obtain value matches any valid value (lenient — contains check)
-                found_valid = any(v in obtain for v in VALID_OBTAIN_VALUES)
-                if not found_valid:
-                    issues.append(
-                        f"获得= 值 '{obtain}' 不在合法范围内"
-                        f" ({', '.join(VALID_OBTAIN_VALUES[:4])} 等)"
-                    )
-                    if status == "PASS":
-                        status = "WARN"
-
-            # Contradiction: 体验变化=否 but file_location contains user-visible patterns
-            if exp_change == "否":
-                for pattern in USER_VISIBLE_PATTERNS:
-                    if pattern in file_location:
-                        issues.append(
-                            f"体验变化=否 但证据位置涉及用户可见文件 '{pattern}'"
-                        )
-                        if status == "PASS":
-                            status = "WARN"
-                        break
-
-            # Breaking change: 体验变化=是 + 迁移指南=不需要
-            if exp_change == "是" and migration == "不需要":
-                status = "BLOCKING"
-                issues.append("体验变化=是（Breaking Change）但 迁移指南=不需要")
-
-            # Breaking change: migration guide path validity
-            if exp_change == "是" and migration and migration not in ("不需要", ""):
-                # migration could be a relative file path from repo root
-                migration_path = product_root / migration.lstrip("/")
-                if not migration_path.is_file():
-                    status = "BLOCKING"
-                    issues.append(
-                        f"体验变化=是（Breaking Change）但迁移指南路径不存在: {migration}"
-                    )
+        if status == "FAIL" and key in _valid:
+            corrected_by = sorted(set(_valid[key]), key=_evidence_number)
+            _corrected_records.append({
+                "task_id": entry["task_id"],
+                "evd_id": entry["evd_id"],
+                "corrected_by": corrected_by,
+                "reason": "；".join(issues),
+            })
+            status = "CORRECTED"
+            issues = []
 
         entry_result = {
             "task_id": entry["task_id"],
             "evd_id": entry["evd_id"],
-            "has_field": has_field,
-            "obtain": obtain,
-            "perceive": perceive,
-            "exp_change": exp_change,
-            "migration": migration,
+            **verdict,
             "status": status,
             "issues": issues,
         }
@@ -384,6 +538,24 @@ def check_user_impact(*, product_root, parse_impact_analysis_entries_with_exempt
             result["pass"] = False
         if status == "BLOCKING":
             result["blocking"].append(entry["task_id"])
+
+    # Disclosure for relations that did not suppress anything. Never a
+    # verdict change: only WARN-grade correction_issues + text lines.
+    for key, correctors in _valid.items():
+        sorted_correctors = sorted(set(correctors), key=_evidence_number)
+        if key not in _judged_status:
+            for corrector in sorted_correctors:
+                correction_issues.append(_correction_issue(
+                    corrector, key[0], "target-not-judged"))
+        elif _judged_status[key] != "FAIL":
+            for corrector in sorted_correctors:
+                correction_issues.append(_correction_issue(
+                    corrector, key[0], "target-not-FAIL"))
+
+    if _corrected_records:
+        result["corrected"] = _corrected_records
+    if correction_issues:
+        result["correction_issues"] = correction_issues
 
     return result
 

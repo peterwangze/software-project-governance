@@ -255,21 +255,47 @@ def section_29_runtime_triggers(check_m5_runtime_triggers):
 def section_30_review_closure(check_review_closure):
     issue_count = 0
     # Validates M7.4 step 4.6 closure: V1 terminal legality, V2 round
-    # continuity, V3 fuse (MAX_ROUNDS=3), V4 APPROVED traceability.
+    # continuity, V3/V3E review-segment fuse with escalation-record checks
+    # (FIX-657: C3/C5, N-1..N-12), V4 APPROVED traceability. FIX-657 makes
+    # the three output classes INDEPENDENT: violations (FAIL), warnings
+    # (WARN, incl. V3H stock disclosures) and disclosures (ADVISORY) no
+    # longer swallow each other; a stats line reports the fuse face.
     print("\n┌─ Check 30: Review Closure State Machine (FIX-174) ──┐")
     rc30 = check_review_closure()
+    # Ruling R1 item 3 / addendum-4 §3: the stats line is the FIRST content
+    # line of the section, right after the header.
+    _stats = rc30.get("stats") or {}
+    if _stats:
+        rendered = ", ".join(f"{key}={_stats[key]}" for key in sorted(_stats))
+        print(f"│  stats: {rendered}")
     print(f"│  Tasks with review sequences: {rc30['tasks_checked']}")
     print(f"│  Verdict: {rc30['verdict']}")
+    _disclosures = rc30.get("disclosures") or []
     if rc30["violations"]:
         issue_count += len(rc30["violations"])
         emit_health_issue("30", "FAIL", f"{len(rc30['violations'])} closure violation(s):")
         for v in rc30["violations"]:
             print(f"│    - [{v['rule']}] {v.get('task_id','')}: {v['reason']}")
-    elif rc30["warnings"]:
+    if rc30["warnings"]:
         emit_health_issue("30", "WARN", f"{len(rc30['warnings'])} closure WARN(s):")
         for w in rc30["warnings"]:
             print(f"│    - [{w['rule']}] {w.get('task_id','')}: {w['reason']}")
-    else:
+    # Ruling R1 item 3: WARN-level disclosures already appear in the WARN
+    # block above (rule V3H); the [ADVISORY] lines carry ADVISORY-level
+    # disclosures only.
+    _advisory_disclosures = [d for d in _disclosures
+                             if d.get("level") == "ADVISORY"]
+    for d in _advisory_disclosures:
+        print(f"│    [ADVISORY] {d.get('task','')} [line {d.get('line','')}] "
+              f"{d.get('category','')} — {', '.join(d.get('receipts') or []) or '-'}; "
+              f"{d.get('note','')}")
+    if _advisory_disclosures:
+        # Addendum-4 §3: the ADVISORY summary text is date-neutral now —
+        # undated stock segments are disclosed too (row 13).
+        emit_health_issue(
+            "30", "ADVISORY",
+            f"{len(_advisory_disclosures)} stock-segment disclosure(s) (not judged)")
+    if not rc30["violations"] and not rc30["warnings"] and not _disclosures:
         print(f"│  [{rc30['verdict']}] {rc30['reason']}")
     print("└──────────────────────────────────────────────────────┘")
     return issue_count

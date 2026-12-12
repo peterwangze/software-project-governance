@@ -154,7 +154,7 @@ SAFETY_INVARIANTS = (
     {
         "id": "mandatory-re-review",
         "feat": "M7.4",
-        "statement": "NEEDS_CHANGE 且 round<3 → MUST 立即复审，不得跳过",
+        "statement": "NEEDS_CHANGE 且段内退改未到上限 → MUST 立即复审，不得跳过",
         "marker": "复审必达",
     },
 )

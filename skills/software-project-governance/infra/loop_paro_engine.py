@@ -696,8 +696,8 @@ def _append_with_receipt(sink, path, ev):
     return receipt
 
 
-def _transition_diagnostics(unit_id, previous, committed, receipts, write_error=None):
-    if not write_error and not any(receipt and "error" in receipt for receipt in receipts):
+def _transition_diagnostics(unit_id, previous, committed, receipts, write_error=None, *, cleanup_warning=None):
+    if not write_error and not cleanup_warning and not any(receipt and "error" in receipt for receipt in receipts):
         return None
     candidate = 1 if previous is None else previous + 1
     detail = {"unit": unit_id, "from_cas_version": previous, "candidate_cas_version": candidate,
@@ -708,7 +708,44 @@ def _transition_diagnostics(unit_id, previous, committed, receipts, write_error=
                           "step; use recover_state for a missing phase, without resubmitting the admission."}
     if write_error:
         detail["write_error"] = write_error
+    if cleanup_warning:
+        detail["cleanup_warning"] = cleanup_warning
     return detail
+
+
+def _release_guard_session(guard_session):
+    """Release a commit-guard session (idempotent); return its cleanup warning.
+
+    Never raises (FIX-656 v6 C3): the replacement may already have committed, so
+    a release failure must surface as data, not as an exception over it.
+    """
+    if guard_session is None:
+        return None
+    guard_session.close()
+    return getattr(guard_session, "cleanup_error", None)
+
+
+def _guard_refusal_result(unit_id, to_phase, from_phase, stored_version, exc):
+    """Map a commit-guard refusal to a non-success TransitionResult (C2, C3).
+
+    Zero writes, zero events: the runtime replacement has not started and the
+    event appends live after the commit block. The categorized cause reaches
+    the caller through ``reason`` and ``diagnostics.cause_key``.
+    """
+    detail = {"unit": unit_id, "from_cas_version": stored_version,
+              "candidate_cas_version": (stored_version + 1) if isinstance(stored_version, int) else None,
+              "state_committed": False, "new_cas_version": None, "events": [],
+              "cause_key": getattr(exc, "cause_key", None) or "guard_failed",
+              "guard_refusal": str(exc),
+              "recovery": "The reviewed candidate was not consumed. Resolve the reported condition "
+                          "(restore the reviewed candidate, or clean up / authorize the index lock per "
+                          "loop_alignment's guard documentation), then rerun loop gate with the same "
+                          "review registration."}
+    if getattr(exc, "details", None):
+        detail["guard_details"] = dict(exc.details)
+    return TransitionResult(status=STATUS_ILLEGAL, unit_id=unit_id, to_phase=to_phase,
+                            from_phase=from_phase, from_cas_version=stored_version,
+                            reason=str(exc), diagnostics=detail)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -874,7 +911,8 @@ def _activated_unit(unit, tier, fuse_max_rounds):
 
 def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
                      side_effects=None, max_retries=0, event_log=None,
-                     event_log_path=None, actor=None, first_work_check=None):
+                     event_log_path=None, actor=None, first_work_check=None,
+                     commit_guard=None):
     """Apply a CAS-guarded PARO phase transition for ``unit_id``.
 
     Implements the §3.3 CAS protocol: READ → VALIDATE → COMPUTE → atomic WRITE
@@ -934,6 +972,18 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
             wins.
         actor: the actor string recorded on the appended event (default
             ``"loop_paro_engine"``).
+        commit_guard: FIX-656 v6 optional protected-commit guard (default None
+            = behavior unchanged). When supplied, ``commit_guard(on_disk_unit)``
+            is invoked inside the .cas critical section right after the
+            replacement bytes are frozen (``intended``) and before the atomic
+            replacement. It must return a context manager spanning the
+            replacement and its read-back (e.g.
+            ``loop_alignment.release_candidate_guard`` binding). A refusal
+            raises inside bind; this engine maps it to a non-success
+            TransitionResult (STATUS_ILLEGAL) with zero writes and zero events,
+            and never lets the exception escape. The guard context's exit only
+            releases the guard's lock and never raises over a committed state;
+            a cleanup failure is reported via the result's diagnostics.
 
     Returns:
         TransitionResult. Never raises on transition/CAS outcomes — unexpected
@@ -1052,6 +1102,7 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
         wip = None
         first_work_receipt = None
         write_error = None
+        guard_session = None
         with lock, _commit_lock(runtime_path):
             on_disk = _load_runtime(runtime_path)
             if not isinstance(on_disk, dict):
@@ -1123,30 +1174,50 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
                                           project_budget=budget_for_runtime(runtime_path))
             if wip is None or wip.admitted:
                 intended = _updated_runtime_bytes(on_disk, new_unit)
-                try:
-                    _atomic_replace_bytes(runtime_path, intended)
-                except OSError as exc:
-                    write_error = f"{type(exc).__name__}: {exc}"
-                    readback_error = None
-                    committed = None
+                if commit_guard is not None:
+                    # FIX-656 v6 (C2): the single guard entry point. Runs while the
+                    # .cas and thread locks are held and the on-disk unit is the
+                    # CAS-verified snapshot: bind resolves the worktree index
+                    # identity, takes the innermost index lock (single attempt)
+                    # and runs one categorized comparison before the replacement
+                    # below. A refusal maps to a non-success result with zero
+                    # writes and zero events; the exception never escapes.
                     try:
-                        observed_unit = _readback_unit(runtime_path, unit_id)
-                        observed_text = _json_value_text(observed_unit)
-                        intended_unit = _find_unit(json.loads(intended), unit_id)
-                        if observed_text == _json_value_text(intended_unit):
-                            committed = True
-                        elif observed_text == _json_value_text(on_disk_unit):
-                            committed = False
-                    except (OSError, ValueError, RecursionError) as read_error:
-                        readback_error = f"{type(read_error).__name__}: {read_error}"
-                    if committed is not True:
-                        detail = _transition_diagnostics(unit_id, stored_version, committed, [], write_error)
-                        if readback_error:
-                            detail["readback_error"] = readback_error
-                        return TransitionResult(status=STATUS_ERROR, unit_id=unit_id, to_phase=to_phase,
-                                                from_phase=from_phase, from_cas_version=stored_version,
-                                                reason=write_error, diagnostics=detail)
-                    new_unit = observed_unit
+                        guard_session = commit_guard(on_disk_unit)
+                    except Exception as exc:
+                        return _guard_refusal_result(unit_id, to_phase, from_phase, stored_version, exc)
+                try:
+                    try:
+                        _atomic_replace_bytes(runtime_path, intended)
+                    except OSError as exc:
+                        write_error = f"{type(exc).__name__}: {exc}"
+                        readback_error = None
+                        committed = None
+                        try:
+                            observed_unit = _readback_unit(runtime_path, unit_id)
+                            observed_text = _json_value_text(observed_unit)
+                            intended_unit = _find_unit(json.loads(intended), unit_id)
+                            if observed_text == _json_value_text(intended_unit):
+                                committed = True
+                            elif observed_text == _json_value_text(on_disk_unit):
+                                committed = False
+                        except (OSError, ValueError, RecursionError) as read_error:
+                            readback_error = f"{type(read_error).__name__}: {read_error}"
+                        if committed is not True:
+                            cleanup = _release_guard_session(guard_session)
+                            detail = _transition_diagnostics(unit_id, stored_version, committed, [], write_error,
+                                                             cleanup_warning=cleanup)
+                            if readback_error:
+                                detail["readback_error"] = readback_error
+                            return TransitionResult(status=STATUS_ERROR, unit_id=unit_id, to_phase=to_phase,
+                                                    from_phase=from_phase, from_cas_version=stored_version,
+                                                    reason=write_error, diagnostics=detail)
+                        new_unit = observed_unit
+                finally:
+                    # FIX-656 v6 (C3): release is close→unlink with bounded retry,
+                    # never raising over an already-committed state. Idempotent;
+                    # the failure surfaces via cleanup_warning in the diagnostics.
+                    _release_guard_session(guard_session)
 
         # ── FEAT-007: state-first/event-second (ADR-014 §5.2 point 3). ───────
         # The state file is committed (above) BEFORE the event is appended. A
@@ -1187,7 +1258,9 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
             from_phase=from_phase, from_cas_version=stored_version,
             new_cas_version=new_unit_cas, event_type=event_type,
             reason="transition committed", unit=new_unit,
-            diagnostics=_transition_diagnostics(unit_id, stored_version, True, receipts, write_error),
+            diagnostics=_transition_diagnostics(
+                unit_id, stored_version, True, receipts, write_error,
+                cleanup_warning=_release_guard_session(guard_session)),
         )
 
 

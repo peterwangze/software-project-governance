@@ -43,6 +43,7 @@ if str(_HERE) not in sys.path:
 import verify_workflow as vw
 import cleanup as cleanup_mod
 import archive as archive_mod
+from checks import review_fuse
 from test_projection_legacy_snapshots import isolated_projection_root
 
 
@@ -10678,6 +10679,510 @@ class FIX410UserImpactLatestWinsTests(unittest.TestCase):
             self.assertEqual(r["latest_wins_superseded"], 0)
 
 
+class FIX665CorrectionEntryTests(unittest.TestCase):
+    """FIX-665 / DEC-558: explicit correction entries (corrects=EVD-<n>).
+
+    Read-side contract (design v2 1.1, 4.1):
+      - a correction row never enters latest-wins (it neither supersedes nor
+        is superseded by a field-carrying row);
+      - every correction row is still judged on its own merits;
+      - a named target is judged through its own non-correction membership;
+      - CORRECTED appears ONLY when the target's own verdict is FAIL, and it
+        suppresses only that FAIL;
+      - WARN/BLOCKING/PASS targets keep their status and add target-not-FAIL.
+    """
+
+    _GOAL = ("目标对齐：该行说明更正入口的读侧行为与本任务目标一致，"
+             "描述长度超过三十个字符门槛。")
+    _COMPLIANT = ("用户影响：获得=不需要, 感知=无需感知, 体验变化=否, "
+                  "迁移指南=不需要")
+    _MALFORMED = "用户影响：获得=手动"
+    _BLOCKING = ("用户影响：获得=手动, 感知=需要手动迁移, 体验变化=是, "
+                 "迁移指南=不需要。")
+    _WARN = ("用户影响：获得=某种未知途径, 感知=可见, 体验变化=否, "
+             "迁移指南=不需要。")
+    _CORRECTION_DESC = ("更正记录：补正被更正行缺少的用户影响声明。"
+                        + _GOAL + " " + _COMPLIANT)
+
+    @staticmethod
+    def _marker(target_id, seed="a"):
+        return (f"（机器写入：governance-store evidence-append op-{seed * 32}；"
+                f"schema v1；corrects={target_id}）")
+
+    def _row(self, evd_id, task_id, description, *, marker=None, seed="a",
+             location="docs/fix665-fixture.md"):
+        basis = "事实依据：FIX-665 读侧夹具。"
+        if marker is not None:
+            basis = f"{basis} {self._marker(marker, seed=seed)}"
+        return _evidence_row_live(
+            evd_id, task_id, evd_type="影响分析", description=description,
+            fact_basis=basis, file_location=location)
+
+    def _setup(self, tmpdir, evidence_lines=None, *, project_goal=False):
+        root = Path(tmpdir)
+        gov = root / ".governance"; gov.mkdir(parents=True, exist_ok=True)
+        lines = ["# 计划跟踪", "", "## 项目配置", "- **Profile**: standard"]
+        if project_goal:
+            lines.append("- **项目目标**: 提供一套完整的软件项目治理工作流插件")
+        sp = gov / "plan-tracker.md"
+        sp.write_text("\n".join(lines), encoding="utf-8")
+        ep = gov / "evidence-log.md"
+        ep.write_text("\n".join(evidence_lines or []), encoding="utf-8")
+        return sp, ep
+
+    def _run(self, evidence_lines, *, project_goal=False):
+        with _governance_temp_dir(prefix="fix665-read-") as td:
+            sp, ep = self._setup(td, evidence_lines, project_goal=project_goal)
+            with patch.object(vw, "SAMPLE_PATH", sp), \
+                 patch.object(vw, "EVIDENCE_PATH", ep):
+                return vw.check_user_impact()
+
+    @staticmethod
+    def _status_map(result):
+        return {(e["task_id"], e["evd_id"]): e["status"]
+                for e in result["entries"]}
+
+    # ── positive cases ───────────────────────────────────────────
+
+    def test_valid_correction_clears_missing_field_row_and_discloses(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL),
+            self._row("EVD-002", "TASK-001", self._CORRECTION_DESC,
+                      marker="EVD-001", seed="b"),
+        ])
+        self.assertTrue(result["pass"], result["entries"])
+        self.assertEqual(self._status_map(result),
+                         {("TASK-001", "EVD-001"): "CORRECTED",
+                          ("TASK-001", "EVD-002"): "PASS"})
+        self.assertEqual(len(result["corrected"]), 1)
+        disclosure = result["corrected"][0]
+        self.assertEqual(disclosure["task_id"], "TASK-001")
+        self.assertEqual(disclosure["evd_id"], "EVD-001")
+        self.assertEqual(disclosure["corrected_by"], ["EVD-002"])
+        self.assertIn("缺少 用户影响", disclosure["reason"])
+        self.assertNotIn("correction_issues", result)
+
+    def test_valid_correction_clears_missing_subfield_row(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL + " " + self._MALFORMED),
+            self._row("EVD-002", "TASK-001", self._CORRECTION_DESC,
+                      marker="EVD-001", seed="b"),
+        ])
+        self.assertTrue(result["pass"], result["entries"])
+        statuses = self._status_map(result)
+        # The target IS field-carrying: the correction row must not displace it
+        # from the judged set (the F1 defect this fix closes).
+        self.assertEqual(statuses[("TASK-001", "EVD-001")], "CORRECTED")
+        self.assertEqual(statuses[("TASK-001", "EVD-002")], "PASS")
+        self.assertEqual(result["latest_wins_superseded"], 0)
+
+    def test_handwritten_compliant_correction_cannot_hide_blocking_target(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL + " " + self._BLOCKING),
+            self._row("EVD-002", "TASK-001", self._CORRECTION_DESC,
+                      marker="EVD-001", seed="b"),
+        ])
+        self.assertFalse(result["pass"])
+        statuses = self._status_map(result)
+        self.assertEqual(statuses[("TASK-001", "EVD-001")], "BLOCKING")
+        self.assertEqual(statuses[("TASK-001", "EVD-002")], "PASS")
+        self.assertIn("TASK-001", result["blocking"])
+        self.assertTrue(any(issue["target"] == "EVD-001"
+                            and issue["reason"] == "target-not-FAIL"
+                            for issue in result["correction_issues"]))
+        self.assertNotIn("corrected", result)
+
+    def test_warn_target_correction_reports_target_not_fail(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL + " " + self._WARN),
+            self._row("EVD-002", "TASK-001", self._CORRECTION_DESC,
+                      marker="EVD-001", seed="b"),
+        ])
+        self.assertTrue(result["pass"])
+        self.assertEqual(self._status_map(result)[("TASK-001", "EVD-001")],
+                         "WARN")
+        self.assertTrue(any(issue["target"] == "EVD-001"
+                            and issue["reason"] == "target-not-FAIL"
+                            for issue in result["correction_issues"]))
+        self.assertNotIn("corrected", result)
+
+    def test_valid_corrector_named_by_later_correction_keeps_target_cleared(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL),
+            self._row("EVD-002", "TASK-001", self._CORRECTION_DESC,
+                      marker="EVD-001", seed="b"),
+            self._row("EVD-003", "TASK-001", self._CORRECTION_DESC,
+                      marker="EVD-002", seed="c"),
+        ])
+        self.assertTrue(result["pass"], result["entries"])
+        statuses = self._status_map(result)
+        self.assertEqual(statuses[("TASK-001", "EVD-001")], "CORRECTED")
+        self.assertEqual(statuses[("TASK-001", "EVD-002")], "PASS")
+        self.assertEqual(statuses[("TASK-001", "EVD-003")], "PASS")
+        # Naming an already-PASS row is a WARN-only no-op (target-not-FAIL).
+        self.assertTrue(any(issue["target"] == "EVD-002"
+                            and issue["reason"] == "target-not-FAIL"
+                            for issue in result["correction_issues"]))
+
+    # ── negative cases: no row may become passing ────────────────
+
+    def test_correction_without_marker_does_not_clear(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL),
+            self._row("EVD-002", "TASK-001", self._CORRECTION_DESC),
+        ])
+        self.assertFalse(result["pass"])
+        self.assertEqual(self._status_map(result)[("TASK-001", "EVD-001")],
+                         "FAIL")
+        self.assertNotIn("corrected", result)
+
+    def test_correction_naming_missing_row_does_not_clear(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL),
+            self._row("EVD-002", "TASK-001", self._CORRECTION_DESC,
+                      marker="EVD-9999", seed="b"),
+        ])
+        self.assertFalse(result["pass"])
+        self.assertEqual(self._status_map(result)[("TASK-001", "EVD-001")],
+                         "FAIL")
+        self.assertTrue(any(issue["corrector"] == "EVD-002"
+                            and issue["target"] == "EVD-9999"
+                            and issue["reason"] == "target-not-found"
+                            for issue in result["correction_issues"]))
+
+    def test_correction_target_not_earlier_is_invalid(self):
+        result = self._run([
+            self._row("EVD-010", "TASK-001", self._GOAL),
+            self._row("EVD-009", "TASK-001", self._CORRECTION_DESC,
+                      marker="EVD-010", seed="b"),
+        ])
+        self.assertFalse(result["pass"])
+        self.assertEqual(self._status_map(result)[("TASK-001", "EVD-010")],
+                         "FAIL")
+        self.assertTrue(any(issue["reason"] == "not-earlier"
+                            for issue in result["correction_issues"]))
+
+    def test_correction_across_tasks_is_invalid(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL),
+            self._row("EVD-002", "TASK-002", self._CORRECTION_DESC,
+                      marker="EVD-001", seed="b"),
+        ])
+        self.assertFalse(result["pass"])
+        self.assertEqual(self._status_map(result)[("TASK-001", "EVD-001")],
+                         "FAIL")
+        self.assertTrue(any(issue["reason"] == "different-task"
+                            for issue in result["correction_issues"]))
+
+    def test_correction_row_failing_is_invalid(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL),
+            self._row("EVD-002", "TASK-001", self._GOAL + " " + self._MALFORMED,
+                      marker="EVD-001", seed="b"),
+        ])
+        self.assertFalse(result["pass"])
+        statuses = self._status_map(result)
+        self.assertEqual(statuses[("TASK-001", "EVD-001")], "FAIL")
+        self.assertEqual(statuses[("TASK-001", "EVD-002")], "FAIL")
+        self.assertTrue(any(issue["reason"] == "corrector-FAIL"
+                            for issue in result["correction_issues"]))
+
+    def test_correction_row_blocking_is_invalid(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL),
+            self._row("EVD-002", "TASK-001", self._GOAL + " " + self._BLOCKING,
+                      marker="EVD-001", seed="b"),
+        ])
+        self.assertFalse(result["pass"])
+        statuses = self._status_map(result)
+        self.assertEqual(statuses[("TASK-001", "EVD-001")], "FAIL")
+        self.assertEqual(statuses[("TASK-001", "EVD-002")], "BLOCKING")
+        self.assertTrue(any(issue["reason"] == "corrector-BLOCKING"
+                            for issue in result["correction_issues"]))
+
+    def test_invalid_corrector_corrected_by_valid_row_still_leaves_target_failing(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL),
+            self._row("EVD-002", "TASK-001", self._GOAL + " " + self._MALFORMED,
+                      marker="EVD-001", seed="b"),
+            self._row("EVD-003", "TASK-001", self._CORRECTION_DESC,
+                      marker="EVD-002", seed="c"),
+        ])
+        self.assertFalse(result["pass"])
+        statuses = self._status_map(result)
+        self.assertEqual(statuses[("TASK-001", "EVD-001")], "FAIL")
+        self.assertEqual(statuses[("TASK-001", "EVD-002")], "CORRECTED")
+        self.assertEqual(statuses[("TASK-001", "EVD-003")], "PASS")
+        self.assertTrue(any(issue["corrector"] == "EVD-002"
+                            and issue["reason"] == "corrector-FAIL"
+                            for issue in result["correction_issues"]))
+
+    # ── boundaries ───────────────────────────────────────────────
+
+    def test_new_fieldless_row_after_correction_still_fails(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL),
+            self._row("EVD-002", "TASK-001", self._CORRECTION_DESC,
+                      marker="EVD-001", seed="b"),
+            self._row("EVD-003", "TASK-001", "新写入且仍缺用户影响字段的行"),
+        ])
+        self.assertFalse(result["pass"])
+        statuses = self._status_map(result)
+        self.assertEqual(statuses[("TASK-001", "EVD-001")], "CORRECTED")
+        self.assertEqual(statuses[("TASK-001", "EVD-003")], "FAIL")
+
+    def test_only_named_row_of_two_fieldless_is_cleared(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL),
+            self._row("EVD-002", "TASK-001", "第二条同样缺字段的行"),
+            self._row("EVD-003", "TASK-001", self._CORRECTION_DESC,
+                      marker="EVD-001", seed="c"),
+        ])
+        self.assertFalse(result["pass"])
+        statuses = self._status_map(result)
+        self.assertEqual(statuses[("TASK-001", "EVD-001")], "CORRECTED")
+        self.assertEqual(statuses[("TASK-001", "EVD-002")], "FAIL")
+
+    def test_superseded_target_reports_not_judged(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL + " " + self._MALFORMED),
+            self._row("EVD-002", "TASK-001",
+                      self._GOAL + " " + self._COMPLIANT),
+            self._row("EVD-003", "TASK-001", self._CORRECTION_DESC,
+                      marker="EVD-001", seed="c"),
+        ])
+        self.assertTrue(result["pass"], result["entries"])
+        self.assertNotIn(("TASK-001", "EVD-001"), self._status_map(result))
+        self.assertEqual(result["latest_wins_superseded"], 1)
+        self.assertTrue(any(issue["target"] == "EVD-001"
+                            and issue["reason"] == "target-not-judged"
+                            for issue in result["correction_issues"]))
+        self.assertNotIn("corrected", result)
+
+    def test_one_valid_one_invalid_correction_still_clears(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL),
+            self._row("EVD-002", "TASK-001", self._GOAL + " " + self._MALFORMED,
+                      marker="EVD-001", seed="b"),
+            self._row("EVD-003", "TASK-001", self._CORRECTION_DESC,
+                      marker="EVD-001", seed="c"),
+        ])
+        self.assertFalse(result["pass"])
+        statuses = self._status_map(result)
+        self.assertEqual(statuses[("TASK-001", "EVD-001")], "CORRECTED")
+        self.assertEqual(statuses[("TASK-001", "EVD-002")], "FAIL")
+        self.assertEqual(statuses[("TASK-001", "EVD-003")], "PASS")
+        self.assertTrue(any(issue["corrector"] == "EVD-002"
+                            and issue["reason"] == "corrector-FAIL"
+                            for issue in result["correction_issues"]))
+
+    def test_warn_only_correction_is_valid(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL),
+            self._row("EVD-002", "TASK-001", self._GOAL + " " + self._WARN,
+                      marker="EVD-001", seed="b"),
+        ])
+        self.assertTrue(result["pass"], result["entries"])
+        statuses = self._status_map(result)
+        self.assertEqual(statuses[("TASK-001", "EVD-001")], "CORRECTED")
+        self.assertEqual(statuses[("TASK-001", "EVD-002")], "WARN")
+        self.assertNotIn("correction_issues", result)
+
+    def test_duplicate_target_ids_are_ambiguous_and_not_suppressed(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL),
+            self._row("EVD-001", "TASK-001", self._GOAL),
+            self._row("EVD-002", "TASK-001", self._CORRECTION_DESC,
+                      marker="EVD-001", seed="b"),
+        ])
+        self.assertFalse(result["pass"])
+        duplicate_statuses = [entry["status"]
+                              for entry in result["entries"]
+                              if entry["evd_id"] == "EVD-001"]
+        self.assertEqual(duplicate_statuses, ["FAIL", "FAIL"])
+        self.assertNotIn("corrected", result)
+        self.assertTrue(any(issue["target"] == "EVD-001"
+                            and issue["reason"] == "target-ambiguous"
+                            for issue in result["correction_issues"]))
+
+    # ── unchanged shapes / adjacent checks ──────────────────────
+
+    def test_existing_compliant_ledger_payload_unchanged(self):
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL + " " + self._COMPLIANT),
+            self._row("EVD-002", "TASK-002", self._GOAL + " " + self._COMPLIANT),
+        ])
+        expected = {
+            "pass": True,
+            "latest_wins_superseded": 0,
+            "blocking": [],
+            "historical_exempted": [],
+            "entries": [
+                {"task_id": "TASK-001", "evd_id": "EVD-001",
+                 "has_field": True, "obtain": "不需要", "perceive": "无需感知",
+                 "exp_change": "否", "migration": "不需要", "status": "PASS",
+                 "issues": []},
+                {"task_id": "TASK-002", "evd_id": "EVD-002",
+                 "has_field": True, "obtain": "不需要", "perceive": "无需感知",
+                 "exp_change": "否", "migration": "不需要", "status": "PASS",
+                 "issues": []},
+            ],
+        }
+        self.assertEqual(result, expected)
+
+    def test_correction_does_not_change_goal_alignment_entries(self):
+        with _governance_temp_dir(prefix="fix665-goal-") as td:
+            sp, ep = self._setup(td, [
+                self._row("EVD-001", "TASK-001", self._GOAL),
+                self._row("EVD-002", "TASK-001", self._CORRECTION_DESC,
+                          marker="EVD-001", seed="b"),
+            ], project_goal=True)
+            with patch.object(vw, "SAMPLE_PATH", sp), \
+                 patch.object(vw, "EVIDENCE_PATH", ep):
+                result = vw.check_goal_alignment()
+        self.assertTrue(result["pass"], result["entries"])
+        statuses = {(e["task_id"], e["evd_id"]): e["status"]
+                    for e in result["entries"]}
+        self.assertEqual(statuses[("TASK-001", "EVD-001")], "PASS")
+        self.assertEqual(statuses[("TASK-001", "EVD-002")], "PASS")
+        self.assertEqual(len(result["entries"]), 2)
+
+    def test_scope_evidence_rows_reads_type_column_with_correction_tail(self):
+        from checks.review_domain import _scope_evidence_rows
+        from governance_readers import split_governance_table_row
+        row = self._row("EVD-001", "TASK-001",
+                        self._GOAL + " " + self._COMPLIANT,
+                        marker="EVD-009", seed="d")
+        rows = list(_scope_evidence_rows(
+            ["# evidence", row], split_governance_table_row))
+        self.assertEqual(len(rows), 1)
+        parts, type_column = rows[0]
+        self.assertEqual(type_column, 3)
+        self.assertEqual(parts[3], "影响分析")
+        self.assertEqual(parts[1], "EVD-001")
+
+    def test_scope_evidence_rows_rejects_malformed_correction_tail(self):
+        from checks.review_domain import _scope_evidence_rows
+        from governance_readers import split_governance_table_row
+        header = ("| # | ID | 阶段 | 证据类型 | 证据说明 | 事实依据 "
+                  "| 证据位置 | 负责人 | 日期 | 结论 |")
+        malformed = (
+            "| EVD-001 | TASK-001 | 影响分析 | 说明 "
+            "| 事实依据：x （机器写入：governance-store evidence-append "
+            f"op-{'e' * 32}；schema v1；corrects=EVD-009 "
+            "| docs/x.md | Developer | 2026-12-12 | G11 | PASS |")
+        rows = list(_scope_evidence_rows(
+            [header, malformed], split_governance_table_row))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][1], 4)
+
+    def test_correction_impact_row_counts_as_analyst_involvement_with_role_marker(self):
+        from checks.review_domain import _scope_evidence_rows
+        from governance_archive_data import expand_task_ids
+        from governance_readers import split_governance_table_row
+        from team_activation import _count_analyst_involvement
+        header = ("| # | ID | 阶段 | 证据类型 | 证据说明 | 事实依据 "
+                  "| 证据位置 | 负责人 | 日期 | 结论 |")
+        plain = (
+            "| EVD-001 | FIX-700 | 影响分析 | 普通影响分析 | "
+            f"事实依据：x （机器写入：governance-store evidence-append "
+            f"op-{'a' * 32}；schema v1） | skills/a.py | Developer "
+            "| 2026-12-12 | G11 | PASS |")
+        correction = (
+            "| EVD-002 | FIX-700 | 影响分析 | 更正记录 Analyst: 影响分析补正 | "
+            f"事实依据：y {self._marker('EVD-001', seed='b')} | infra/b.py "
+            "| Developer | 2026-12-12 | G11 | PASS |")
+        rows = list(_scope_evidence_rows(
+            [header, plain, correction], split_governance_table_row))
+        stats = _count_analyst_involvement(
+            rows, {"FIX-700"}, set(), expand_task_ids)
+        self.assertEqual(stats["analyst_bypassed"], 0)
+        self.assertEqual(stats["analyst_activated"], 1)
+
+    def test_corrected_status_renders_in_both_faces(self):
+        import governance_fact_cli
+        import health_delivery_sections
+        result = self._run([
+            self._row("EVD-001", "TASK-001", self._GOAL),
+            self._row("EVD-002", "TASK-001", self._CORRECTION_DESC,
+                      marker="EVD-001", seed="b"),
+        ])
+        self.assertTrue(result["pass"])
+        section_out = io.StringIO()
+        with redirect_stdout(section_out):
+            health_delivery_sections.section_17_user_impact(lambda: result)
+        section_text = section_out.getvalue()
+        self.assertIn("[CORRECTED] TASK-001 (EVD-001)", section_text)
+        self.assertNotIn("[PASS] TASK-001 (EVD-001)", section_text)
+        cli_out = io.StringIO()
+        with redirect_stdout(cli_out):
+            governance_fact_cli.cmd_check_user_impact(
+                SimpleNamespace(), check_user_impact=lambda: result)
+        cli_text = cli_out.getvalue()
+        self.assertIn("[CORRECTED] TASK-001 (EVD-001)", cli_text)
+        self.assertNotIn("[PASS] TASK-001 (EVD-001)", cli_text)
+
+    # ── F21: writer output must be readable by the read side ────
+
+    def test_writer_correction_row_roundtrips_to_reader(self):
+        import governance_store as gs
+        from checks.review_domain import _scope_evidence_rows
+        from governance_readers import split_governance_table_row
+        correction = self._CORRECTION_DESC
+        with _governance_temp_dir(prefix="fix665-roundtrip-") as td:
+            root = Path(td)
+            gov = root / ".governance"; gov.mkdir(parents=True, exist_ok=True)
+            sp = gov / "plan-tracker.md"
+            sp.write_text("\n".join([
+                "# 计划跟踪", "", "## 项目配置", "- **Profile**: standard",
+            ]), encoding="utf-8")
+            target_row = _evidence_row_live(
+                "EVD-001", "FIX-700", evd_type="影响分析",
+                description=(self._GOAL + " 保留热：目标行由归档规则保留热账。"),
+                fact_basis="事实依据：FIX-665 往返夹具目标行。",
+                file_location="docs/target.md")
+            original = ("# 当前项目证据记录\n\n"
+                        "| 编号 | 关联Task | 类型 | 说明 | 事实依据 | 证据位置 "
+                        "| 负责人 | 日期 | 门 | 结论 |\n"
+                        "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+                        + target_row + "\n")
+            ep = gov / "evidence-log.md"
+            ep.write_bytes(original.encode("utf-8"))
+            result = gs.evidence_append(
+                task_id="FIX-700", evd_type="影响分析",
+                description=correction, basis="更正依据：FIX-665 往返夹具。",
+                artifacts="docs/correction.md", actor="governance-store",
+                date="2026-12-12", gate="G11", conclusion="✅ 完成",
+                refs=(), governance_dir=gov, repo_root=root,
+                corrects="EVD-001")
+            self.assertFalse(result.get("error"), result)
+            correction_id = result["row_id"]
+            written = ep.read_bytes()
+            self.assertTrue(written.startswith(original.encode("utf-8")))
+            with patch.object(vw, "SAMPLE_PATH", sp), \
+                 patch.object(vw, "EVIDENCE_PATH", ep):
+                read = vw.check_user_impact()
+        self.assertTrue(read["pass"], read["entries"])
+        statuses = self._status_map(read)
+        self.assertEqual(statuses[("FIX-700", "EVD-001")], "CORRECTED")
+        self.assertEqual(statuses[("FIX-700", correction_id)], "PASS")
+        self.assertEqual(read["latest_wins_superseded"], 0)
+        rows = list(_scope_evidence_rows(
+            written.decode("utf-8").split("\n"), split_governance_table_row))
+        correction_rows = [(parts, column) for parts, column in rows
+                           if parts[1] == correction_id]
+        self.assertEqual(len(correction_rows), 1)
+        self.assertEqual(correction_rows[0][1], 3)
+        records = archive_mod._classify_evidence_rows(
+            written.decode("utf-8"), {"FIX-700": "0.80.0"},
+            "0.1.0", "0.90.0",
+            context=archive_mod._build_classification_context(""))
+        by_id = {record["id"]: record for record in records}
+        self.assertFalse(by_id["EVD-001"]["migrate"])
+        self.assertEqual(by_id[correction_id]["reason"],
+                         "correction_target_stays_hot")
+
+
 class FactGroundingTests(unittest.TestCase):
     """FIX-080: current product-code evidence must carry fact grounding."""
 
@@ -16419,13 +16924,22 @@ unresolved_blockers=0
             {"id": "REVIEW-FIX-208-R3", "conclusion": "NEEDS_CHANGE"},
             {"id": "REVIEW-FIX-208-R4", "conclusion": "NEEDS_CHANGE"},
         ]
-        r = vw.check_review_closure(
-            review_sequence=seq,
-            plan_tracker_completed={"FIX-208": True},
-        )
+        # Ruling R1 case 6: the bare rows (no task_ref — the task is derived
+        # from the receipt id) get the fixed evidence date and the fuse face
+        # is pinned pre-FIX-657-effective so the segment is judged.
+        for row in seq:
+            row["date"] = "2026-11-20"
+        with mock.patch.object(
+                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                date(2026, 1, 1)):
+            r = vw.check_review_closure(
+                review_sequence=seq,
+                plan_tracker_completed={"FIX-208": True},
+            )
         self.assertEqual(r["verdict"], "FAIL")
         rules = {v["rule"] for v in r["violations"]}
         self.assertIn("V3", rules)
+        self.assertEqual(r["stats"]["skipped_judgments"], 0, r["stats"])
 
     def test_fix30_compat_legacy_warns_not_fails(self):
         """FIX30-COMPAT-LEGACY: bare REVIEW + legacy v2 file → WARN (UNKNOWN), not FAIL."""
@@ -17145,8 +17659,9 @@ class CheckReviewClosureV6Tests(unittest.TestCase):
 
     V6a trigger: NEEDS_CHANGE terminal round with evidence date at/after
     FIX174_NORMALIZATION_DATE (2026-07-18) — the DEC-138 historical boundary.
-    V6b fuse exemption: chains at/above REVIEW_MAX_ROUNDS(3) are the V3 fuse
-    domain — no R+1 revisit expected (escalation is), so V6 does not apply.
+    V6b fuse exemption: by the in-segment rework count (judgment table row
+    11) — past the fuse no R+1 revisit is expected (escalation is); the
+    terminal of an at-limit segment belongs to V3, not to V6.
     V6c window: SPG_REVIEW_REVISIT_WINDOW (default 24h); no git context in
     fixture mode → duration-only (no false positives).
     V6d: rows without a 复审必达 structured marker are judged by row date +
@@ -17212,20 +17727,33 @@ class CheckReviewClosureV6Tests(unittest.TestCase):
         self.assertEqual(
             [v["rule"] for v in r["violations"] if v["rule"] == "V6"], [])
 
-    def test_v6_negative_fuse_round3_exempt(self):
-        # R3 NEEDS_CHANGE is the fuse boundary (V3 domain) — no R4 expected;
-        # a mid-flight task gets only the V1 WARN, never a V6 FAIL.
+    def test_v6_at_limit_nc_terminal_reports_v3_not_v6(self):
+        # R3 NEEDS_CHANGE is the 4th rework of its segment: the fuse (V3
+        # domain) owns that terminal — no R4 revisit is expected past the
+        # fuse, so no V6; the terminal itself is the V3 "fuse reached"
+        # violation. The V6b exemption is judged by the in-segment rework
+        # count on every date side (row 11), so the effective date is pinned
+        # here and the fixture day is a fixed literal.
         seq, completed = self._seq(task="FIX-801", completed=False, rounds=(
-            (0, "NEEDS_CHANGE", date.today() - timedelta(days=2)),
-            (1, "NEEDS_CHANGE", date.today() - timedelta(days=2)),
-            (2, "NEEDS_CHANGE", date.today() - timedelta(days=2)),
-            (3, "NEEDS_CHANGE", date.today() - timedelta(days=2)),
+            (0, "NEEDS_CHANGE", date(2026, 11, 20)),
+            (1, "NEEDS_CHANGE", date(2026, 11, 20)),
+            (2, "NEEDS_CHANGE", date(2026, 11, 20)),
+            (3, "NEEDS_CHANGE", date(2026, 11, 20)),
         ))
-        r = vw.check_review_closure(
-            review_sequence=seq, plan_tracker_completed=completed)
+        with mock.patch.object(
+                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                date(2026, 1, 1)):
+            r = vw.check_review_closure(
+                review_sequence=seq, plan_tracker_completed=completed)
+        self.assertEqual(r["verdict"], "FAIL", r["reason"])
+        v3 = [v for v in r["violations"] if v["rule"] == "V3"]
+        self.assertEqual(len(v3), 1, r["violations"])
+        self.assertIn("R3 is the 4th NEEDS_CHANGE of its segment",
+                      v3[0]["reason"])
+        self.assertIn("fuse reached", v3[0]["reason"])
         self.assertEqual(
-            [v["rule"] for v in r["violations"] if v["rule"] == "V6"], [])
-        self.assertNotEqual(r["verdict"], "FAIL")
+            [v for v in r["violations"] if v["rule"] == "V6"], [])
+        self.assertEqual(r["stats"]["limit_hits"], 1, r["stats"])
 
     def test_v6_negative_fuse_escalation_blocked(self):
         # R3 NEEDS_CHANGE escalated to BLOCKED (T2 fuse) → not a V6 breach.
@@ -17292,10 +17820,11 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
     rounds 0/1/2 sit inside the fuse).
 
     The composite key is (task, chain, round) with a read-side chain
-    attribution field. ``BLOCKED`` is a chain-closing terminal (M7.4 step
-    4.6), so rounds recorded after a BLOCKED round start a new
-    post-escalation segment (REL-080 shape: escalation happened at R3, the
-    approved re-review must not re-report the honored fuse). The write side
+    attribution field. ``BLOCKED`` ends a segment only when its escalation
+    chain is complete (N-5; Check 30's V3E verifies it), so rounds recorded
+    after a chain-complete BLOCKED round start a new post-escalation segment
+    (REL-080 shape: escalation happened at R3, the approved re-review must
+    not re-report the honored fuse). The write side
     (review-record CLI, REVIEW-{task}-R{n} rows, 9-cell row contract) is
     untouched — the chain is derived on the read side only.
     """
@@ -17365,13 +17894,24 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
             self._entry(self.TASK, "REVIEW-{0}-R4".format(self.TASK),
                         "NEEDS_CHANGE", "RELEASE", 4),
         ]
-        r = vw.check_review_closure(
-            review_sequence=seq,
-            plan_tracker_completed={self.TASK: True})
+        # Ruling R1 case 4: dated fixture + pre-effective pin so the segment
+        # is judged; the fuse text is the §7.4 final wording (the old "must
+        # escalate to BLOCKED" phrasing is retired per addendum-2 §9 N7).
+        for row in seq:
+            row["date"] = "2026-11-20"
+        with mock.patch.object(
+                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                date(2026, 1, 1)):
+            r = vw.check_review_closure(
+                review_sequence=seq,
+                plan_tracker_completed={self.TASK: True})
         self.assertEqual(r["verdict"], "FAIL")
         v3_violations, _ = self._v3_findings(r)
         self.assertEqual(len(v3_violations), 1)
-        self.assertIn("must escalate to BLOCKED", v3_violations[0]["reason"])
+        self.assertIn("R3", v3_violations[0]["reason"])
+        self.assertIn("R4", v3_violations[0]["reason"])
+        self.assertIn("no BLOCKED escalation", v3_violations[0]["reason"])
+        self.assertIn("[line RELEASE]", v3_violations[0]["reason"])
 
     # ── 负例（伪像回归）：全局键控伪像形态不再触发 V3（REL-086③ 形态） ──
 
@@ -17414,14 +17954,17 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
 
     # ── BLOCKED 升级边界：升级后重开的复审轮按新段计数（REL-080 形态） ──
 
-    def test_blocked_escalation_boundary_starts_new_segment(self):
+    def test_blocked_escalation_boundary_without_chain_reports_one_v3e(self):
         # REL-080 shape: R0-R2 NEEDS_CHANGE → R3 BLOCKED (the T2 fuse DID
         # fire and escalated) → post-escalation re-review R4/R5 NEEDS_CHANGE
-        # → R6 APPROVED. Judging the continuation on the closed chain's
-        # numbering re-reported the already-honored fuse ("round 6 > fuse 3
-        # but R6=APPROVED"). The recorded BLOCKED closes the engagement;
-        # rounds after it restart the count: segment 1 max 3 (terminal
-        # BLOCKED, escalation domain), segment 2 locals 0/1/2 — no V3.
+        # → R6 APPROVED. The recorded BLOCKED closes the segment ONLY when
+        # its escalation chain is complete (N-5; Check 30's V3E verifies the
+        # chain — ruling R1 case 3): with no F-02 sheet naming R3 the
+        # segment does not split, and exactly one V3E names R3 with the
+        # missing sheet; the segment has reported, so nothing else fires.
+        # The BLOCKED rows carry no effective-date gate (judged on every
+        # date side), so the effective date is pinned here and the fixture
+        # day is a fixed literal.
         seq = [
             self._entry(self.TASK, "REVIEW-{0}".format(self.TASK),
                         "NEEDS_CHANGE"),
@@ -17438,19 +17981,35 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
             self._entry(self.TASK, "REVIEW-{0}-R6".format(self.TASK),
                         "APPROVED"),
         ]
-        r = vw.check_review_closure(
-            review_sequence=seq,
-            plan_tracker_completed={self.TASK: True})
+        for row in seq:
+            row["date"] = "2026-11-20"
+        with mock.patch.object(
+                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                date(2026, 1, 1)):
+            r = vw.check_review_closure(
+                review_sequence=seq,
+                plan_tracker_completed={self.TASK: True})
+        self.assertEqual(r["verdict"], "FAIL", r["reason"])
+        v3e = [v for v in r["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, r["violations"])
+        self.assertIn("R3", v3e[0]["reason"])
+        self.assertIn("F-02 sheet", v3e[0]["reason"])
         v3_violations, v3_warnings = self._v3_findings(r)
         self.assertEqual(v3_violations, [])
         self.assertEqual(v3_warnings, [])
-        self.assertEqual(r["verdict"], "PASS", r["reason"])
+        self.assertEqual(r["stats"]["limit_hits"], 1, r["stats"])
+        self.assertEqual(r["stats"]["judged_segments"], 1, r["stats"])
+        self.assertEqual(r["stats"]["skipped_judgments"], 0, r["stats"])
+        self.assertEqual(r["disclosures"], [], r["disclosures"])
 
     def test_post_escalation_segment_blowing_fuse_still_fails(self):
-        # The escalation boundary is not an exemption: if the POST-escalation
-        # engagement itself burns past the fuse with a NEEDS_CHANGE terminal
-        # (locals 0..4 after the BLOCKED), V3 fires for that segment — the
-        # split cannot hide an un-escalated loop.
+        # The escalation boundary is not an exemption: the at-limit R3
+        # BLOCKED closes nothing unless its escalation chain is COMPLETE
+        # (ruling R1 case 3, N-5 / rows 8-9). With no F-02 sheet naming R3
+        # the segment does NOT split — exactly one V3E names R3 and the
+        # missing sheet, and no V3 fires (the post-BLOCKED rounds R4..R8
+        # stay inside the un-split segment; the chain-complete counterpart
+        # lives in test_review_fuse.RulingR1RegressionTests).
         seq = [
             self._entry(self.TASK, "REVIEW-{0}".format(self.TASK),
                         "NEEDS_CHANGE"),
@@ -17471,16 +18030,33 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
             self._entry(self.TASK, "REVIEW-{0}-R8".format(self.TASK),
                         "NEEDS_CHANGE"),
         ]
-        r = vw.check_review_closure(
-            review_sequence=seq,
-            plan_tracker_completed={self.TASK: True})
+        # Ruling R1 case 3: this V3E face is judged on every date side (no
+        # effective-date gate on the BLOCKED rows); the effective date is
+        # pinned so the reading holds wherever the factory constant sits.
+        # The fixture keeps its own dates.
+        for row in seq:
+            row["date"] = "2026-12-11"
+        with mock.patch.object(
+                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                date(2026, 1, 1)):
+            r = vw.check_review_closure(
+                review_sequence=seq,
+                plan_tracker_completed={self.TASK: True})
         self.assertEqual(r["verdict"], "FAIL")
-        v3_violations, _ = self._v3_findings(r)
-        self.assertEqual(len(v3_violations), 1)
+        v3e = [v for v in r["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, r["violations"])
+        self.assertIn("R3", v3e[0]["reason"])
+        self.assertIn("F-02 sheet", v3e[0]["reason"])
+        v3_findings = ([v for v in r["violations"] if v["rule"] == "V3"] +
+                       [w for w in r["warnings"] if w["rule"] == "V3"])
+        self.assertEqual(v3_findings, [], r)
 
     # ── C5 可见性保留：无升级证据的超 fuse APPROVED 仍 WARN（含链归属面） ──
 
-    def test_c5_marginal_pass_warn_preserved_without_escalation(self):
+    def test_c5_marginal_pass_v3e_without_escalation(self):
+        # Ruling R1 case 2 (same shape as case 1, unbound line): the pass
+        # past the fuse with no escalation record at all is a V3E violation
+        # — a bare WARN would let an un-escalated loop pass (C5, T3).
         seq = [
             self._entry(self.TASK, "REVIEW-{0}".format(self.TASK),
                         "NEEDS_CHANGE"),
@@ -17493,20 +18069,31 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
             self._entry(self.TASK, "REVIEW-{0}-R4".format(self.TASK),
                         "APPROVED"),
         ]
-        r = vw.check_review_closure(
-            review_sequence=seq,
-            plan_tracker_completed={self.TASK: True})
-        self.assertEqual(r["verdict"], "WARN")
-        v3_violations, v3_warnings = self._v3_findings(r)
-        self.assertEqual(v3_violations, [])
-        self.assertEqual(len(v3_warnings), 1)
-        self.assertIn("marginal pass", v3_warnings[0]["reason"])
+        for row in seq:
+            row["date"] = "2026-11-20"
+        with mock.patch.object(
+                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                date(2026, 1, 1)):
+            r = vw.check_review_closure(
+                review_sequence=seq,
+                plan_tracker_completed={self.TASK: True})
+        self.assertEqual(r["verdict"], "FAIL")
+        v3e = [v for v in r["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, r["violations"])
+        self.assertIn("R4 APPROVED follows 4 NEEDS_CHANGE rounds",
+                      v3e[0]["reason"])
+        self.assertIn("[line unbound]", v3e[0]["reason"])
+        v3_findings = ([v for v in r["violations"] if v["rule"] == "V3"] +
+                       [w for w in r["warnings"] if w["rule"] == "V3"])
+        self.assertEqual(v3_findings, [], r)
+        self.assertEqual(r["stats"]["skipped_judgments"], 0, r["stats"])
 
-    def test_c5_marginal_pass_warn_preserved_with_chain_attribution(self):
-        # Same shape as the artifact regression, but the chain genuinely
-        # leaves the fuse chain-locally (local R4 APPROVED, no BLOCKED
-        # escalation anywhere): the C5 marginal-pass WARN stays, now with
-        # the chain named for auditability.
+    def test_c5_marginal_pass_v3e_with_chain_attribution(self):
+        # Ruling R1 case 1 (judgment table row 2, addendum-2 §7.3 / addendum-3
+        # §1.2): the marginal pass past the fuse without a user acceptance
+        # record fails as V3E — the chain is named in the diagnosis
+        # (`[line RELEASE]`, N-2) so the audit sees which review line
+        # breached. The old C5 WARN face is retired.
         seq = [
             self._entry(self.TASK, "REVIEW-{0}".format(self.TASK),
                         "NEEDS_CHANGE", "RELEASE", 0),
@@ -17519,15 +18106,24 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
             self._entry(self.TASK, "REVIEW-{0}-R4".format(self.TASK),
                         "APPROVED", "RELEASE", 4),
         ]
-        r = vw.check_review_closure(
-            review_sequence=seq,
-            plan_tracker_completed={self.TASK: True})
-        self.assertEqual(r["verdict"], "WARN")
-        v3_violations, v3_warnings = self._v3_findings(r)
-        self.assertEqual(v3_violations, [])
-        self.assertEqual(len(v3_warnings), 1)
-        self.assertIn("[chain RELEASE]", v3_warnings[0]["reason"])
-        self.assertIn("marginal pass", v3_warnings[0]["reason"])
+        for row in seq:
+            row["date"] = "2026-11-20"
+        with mock.patch.object(
+                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                date(2026, 1, 1)):
+            r = vw.check_review_closure(
+                review_sequence=seq,
+                plan_tracker_completed={self.TASK: True})
+        self.assertEqual(r["verdict"], "FAIL")
+        v3e = [v for v in r["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, r["violations"])
+        self.assertIn("R4 APPROVED follows 4 NEEDS_CHANGE rounds",
+                      v3e[0]["reason"])
+        self.assertIn("[line RELEASE]", v3e[0]["reason"])
+        v3_findings = ([v for v in r["violations"] if v["rule"] == "V3"] +
+                       [w for w in r["warnings"] if w["rule"] == "V3"])
+        self.assertEqual(v3_findings, [], r)
+        self.assertEqual(r["stats"]["skipped_judgments"], 0, r["stats"])
 
     # ── 链归属解析器（读取侧推导——写入面零改动的依据） ──
 

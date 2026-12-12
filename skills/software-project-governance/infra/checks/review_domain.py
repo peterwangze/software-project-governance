@@ -35,6 +35,20 @@ from datetime import date, timedelta
 
 from review_record import _BLOCKER_MARK_PATTERN
 
+
+def _review_fuse_module():
+    """FIX-657: the review-segment fuse module (M7.4 step 4.6「轮次计数与归
+    属」), imported on first use — Check 30 only runs in full checks, so the
+    module stays out of the cold-start import face (architect ruling R1 E).
+    ``sys.modules`` keeps the identity stable, so the tests'
+    ``mock.patch.object(review_fuse, ...)`` lands on the same object this
+    module reads; the bare fallback keeps direct-script contexts working."""
+    try:
+        from checks import review_fuse as module
+    except ImportError:  # pragma: no cover - direct-script contexts
+        import review_fuse as module
+    return module
+
 # Each check owns one parser for its current evidence text. Readers already
 # holding it can finish after scope exit. Copied contexts see the detached slot.
 _review_context = {}
@@ -973,9 +987,8 @@ def _scope_evidence_rows(lines, split):
     identify their schema in their basis cell even when appended under that
     older header. An archive's generic presentation header declares neither.
     """
-    from contracts import OPERATION_ID_PATTERN
+    from checks.evidence_domain import parse_evidence_writer_marker
 
-    writer_marker = rf"（机器写入：governance-store evidence-append {OPERATION_ID_PATTERN}；schema v1）$"
     type_column = None
     for line in lines:
         stripped = line.strip()
@@ -993,7 +1006,7 @@ def _scope_evidence_rows(lines, split):
         parts = [part.strip() for part in split(stripped)]
         if len(parts) <= 6:
             continue
-        if re.search(writer_marker, parts[5]):
+        if parse_evidence_writer_marker(parts[5]) is not None:
             yield parts, 3
         else:
             yield parts, type_column
@@ -2877,25 +2890,63 @@ def _terminal_exemption_cause_clause(task_id, closed, completed):
         _terminal_exemption_source(task_id, closed, completed)]
 
 
+def _group_fuse_entries(entries):
+    """Group raw review entries by task for the fuse face."""
+    grouped = {}
+    for entry in entries or []:
+        grouped.setdefault(str(entry.get("task_ref") or ""), []).append(entry)
+    return grouped
+
+
+def _run_review_fuse(entries_by_task, records):
+    """FIX-657: evaluate the review-segment fuse face (checks/review_fuse).
+
+    The limit comes from the registry ``review_segment_fuse.max_rework_rounds``
+    (fallback 3 with a warning, P9); ``loop_fuses`` is never consulted.
+    """
+    _review_fuse = _review_fuse_module()
+    limit, reg_warns = _review_fuse.load_segment_fuse_limit()
+    fuse = _review_fuse.evaluate_fuse(entries_by_task, records,
+                                      max_rounds=limit)
+    for text in reg_warns:
+        fuse.warnings.append({
+            "rule": "CFG", "task_id": "",
+            "reason": "[WARN] " + text})
+    return fuse
+
+
 @_task_type_scope()
 def check_review_closure(review_sequence=None, plan_tracker_completed=None,
-                         routing_table=None, legacy_files=None):
+                         routing_table=None, legacy_files=None,
+                         escalation_records=None):
     """FIX-174 (DEC-094): Check 30 — review closure state-machine validation.
 
     Implements behavior-protocol.md M7.4 step 4.6 (C1-C7) + DEC-090 degraded
     fuse. Validates V1-V4 over an explicit review_sequence (fixture path) or,
     when called with no args, scans the live evidence-log + plan-tracker.
 
+    FIX-657 (DEC-541 item 3, DEC-545..DEC-551): the review-segment fuse face
+    (M7.4 step 4.6「轮次计数与归属」) runs on every path via
+    ``checks/review_fuse.py`` — per-segment rework counting, escalation /
+    user-acceptance record checks, stock disclosures (row 13) and the
+    segment-count V6 gate. The old chain-reset V3 block is replaced by it.
+
     Args (fixture path — preferred for AUDIT-128 tests):
       review_sequence: list of dicts {"id", "task_ref", "conclusion", ...}
+        (may carry gate/unit/awaiting_user/ledger_ts/filename/chain).
       plan_tracker_completed: dict {task_id: True} marking tasks the plan
         tracker has marked "已完成" — needed for V1 broken-chain detection.
       routing_table: optional dict task_type -> post-review cell. When a task
         type is exempt (—) V1 NEEDS_CHANGE terminal is allowed.
       legacy_files: optional list of {"file","task_ref"} dicts for pre-R{n}
         review-{id}-v*.md files. Tagged UNKNOWN/WARN, no round inference.
+      escalation_records: explicit fixture for the fuse face
+        {"questions", "decisions", "units", "events", "resolution_files",
+        "unreadable", "roots_differ"}; when absent, the fixture path reads
+        no live originals at all (addendum-2 §3.2).
 
-    Returns dict: {verdict, reason, violations, warnings, tasks_checked}
+    Returns dict: {verdict, reason, violations, warnings, disclosures,
+    stats, tasks_checked}
       verdict ∈ {"FAIL", "PASS", "WARN", "no-verdict"}
     """
     result = {
@@ -2903,6 +2954,8 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
         "reason": "",
         "violations": [],
         "warnings": [],
+        "disclosures": [],
+        "stats": {},
         "tasks_checked": 0,
     }
 
@@ -2913,9 +2966,22 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
         # Fixture path: the completed set is the caller's explicit parameter —
         # never widened with live archive data (test isolation).
         closed = completed
+        _review_fuse = _review_fuse_module()
+        _fuse = _run_review_fuse(_group_fuse_entries(review_sequence),
+                                 _review_fuse._Records(
+                                     fixture=escalation_records or {}))
     else:
         # Live scan: gather REVIEW-{id}[-R{n}] evidence rows + review-*.md files.
-        sequences, completed = _collect_live_review_sequences()
+        sequences, completed, raw_entries, roots_differ = \
+            _collect_live_review_sequences_full()
+        _governance_dir = _sources.governance_dir()
+        _review_fuse = _review_fuse_module()
+        _fuse = _run_review_fuse(
+            _group_fuse_entries(raw_entries),
+            _review_fuse._Records(
+                governance_dir=_governance_dir,
+                project_root=_governance_dir.parent,
+                roots_differ=roots_differ))
         # FIX-355: the TERMINAL-STATE EXEMPTION gate set — the live tracker's
         # completed rows PLUS the archive Task index's closed rows. Archival is
         # itself closure evidence, so an archived task keeps its terminal state
@@ -2978,6 +3044,20 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
 
     if routing_table is None:
         routing_table = _parse_routing_post_review_table()
+
+    # FIX-657: attach the review-segment fuse face. Global outputs (V3U
+    # 「无法核对」) ride before the loop; per-task violations gate the task out
+    # of V1/V4/V5 exactly as the old chain-reset V3 violation did; warnings,
+    # disclosures (row 13) and stats ride along on every path.
+    result["violations"].extend(
+        v for v in _fuse.violations if not v.get("task_id"))
+    result["warnings"].extend(_fuse.warnings)
+    result["disclosures"] = _fuse.disclosures
+    result["stats"] = _fuse.stats
+    _fuse_task_violations = {}
+    for _fv in _fuse.violations:
+        if _fv.get("task_id"):
+            _fuse_task_violations.setdefault(_fv["task_id"], []).append(_fv)
 
     for task_id, seq in sorted(sequences.items()):
         result["tasks_checked"] += 1
@@ -3095,61 +3175,16 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
 
         terminal = rounds[max_round]["conclusion"]
 
-        # V3: fuse compliance (MAX_ROUNDS=3). Evaluated before V1 because a
-        # fuse breach past MAX_ROUNDS is a more specific / actionable verdict
-        # than the generic NEEDS_CHANGE-non-terminal signal (both apply, but
-        # the fix is escalation to BLOCKED, not just re-spawning).
-        #
-        # FIX-392 (DEC-242③): the fuse is judged per review CHAIN — composite
-        # key (task, chain, round) — not on the task-global round counter.
-        # Multiple chains of one task (design/release/code half-plane chains)
-        # share the global REVIEW-{task}-R{n} numbering, so a chain's rounds
-        # land on inflated global numbers and the task-global judgment
-        # reported keying artifacts (REL-086③: "global R4 > fuse 3" — the
-        # release half-plane chain's chain-local R0/R2; the chain's real NC
-        # rounds sat inside the fuse). A recorded BLOCKED closes the chain
-        # (M7.4 step 4.6); rounds after it restart the count
-        # (_chain_fuse_segments — REL-080 escalation shape). Unattributed
-        # rounds fall under the canonical chain, which reproduces the
-        # task-global judgment exactly (zero drift for every pre-FIX-392
-        # fixture and task).
-        v3_violations = []
-        v3_warnings = []
-        for chain_key in sorted(seq["chains"]):
-            chain_seq = seq["chains"][chain_key]
-            for seg_max, seg_terminal in _chain_fuse_segments(
-                    chain_seq["rounds"]):
-                if seg_max <= REVIEW_MAX_ROUNDS:
-                    continue
-                chain_ctx = ("" if chain_key == _CANONICAL_REVIEW_CHAIN
-                             else "[chain {0}] ".format(chain_key))
-                if seg_terminal == "NEEDS_CHANGE":
-                    v3_violations.append({
-                        "rule": "V3",
-                        "task_id": task_id,
-                        "reason": f"{chain_ctx}round {seg_max} > fuse "
-                                  f"{REVIEW_MAX_ROUNDS} and "
-                                  f"R{seg_max}=NEEDS_CHANGE — must escalate "
-                                  "to BLOCKED",
-                    })
-                elif seg_terminal in _REVIEW_APPROVAL_CONCLUSIONS:
-                    # C5: round>3 APPROVED only allowed with explicit "接受降级"
-                    # escalation decision. We cannot see escalation here, so
-                    # WARN.
-                    v3_warnings.append({
-                        "rule": "V3",
-                        "task_id": task_id,
-                        "reason": f"{chain_ctx}round {seg_max} > fuse "
-                                  f"{REVIEW_MAX_ROUNDS} but "
-                                  f"R{seg_max}=APPROVED — possible marginal "
-                                  "pass, confirm escalation accepted degraded",
-                    })
-        if v3_violations:
-            result["violations"].extend(v3_violations)
+        # FIX-657: the review-segment fuse face (checks/review_fuse.py,
+        # M7.4 step 4.6「轮次计数与归属」rows 1-13) replaces the old
+        # chain-reset V3 block: per-segment rework counting with escalation /
+        # user-acceptance record checks (C3/C5, N-1..N-12), late-escalation
+        # warnings, pre-limit BLOCKED hints, stock disclosures (row 13) and
+        # the escalation-record gate on over-limit passes. A task with fuse
+        # violations skips V1/V4/V5 exactly as the old V3 violation did.
+        if _fuse_task_violations.get(task_id):
+            result["violations"].extend(_fuse_task_violations[task_id])
             continue
-        result["warnings"].extend(v3_warnings)
-        # fall through to V4 traceability check (V3 APPROVED warnings never
-        # blocked V1/V4/V5/V6 — preserved)
 
         # V1: terminal state legality. The highest round's conclusion must be
         # an approved state or BLOCKED, UNLESS the task type is routing-exempt (—).
@@ -3170,29 +3205,32 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
         # pre-FIX-174 normalization — same predicate as the V1/V5 exemption
         # (DEC-138), and the exemption follows the chain (terminal-round date
         # decides, consistent with rounds[max_round].date). Fuse exemption
-        # (V6b): chains at/above REVIEW_MAX_ROUNDS are the V3 fuse domain —
-        # the correct action is escalation (T2 fuse → BLOCKED), NOT an R+1
-        # revisit, so V6 does not apply. Routing-exempt tasks (review-type
+        # (V6b): FIX-657 changes the fuse exemption from the old global
+        # ``max_round < REVIEW_MAX_ROUNDS`` gate to the SEGMENT rework count
+        # (row 11: 「改用段内计数；升级链成立后的新段重新适用 V6」) — the fuse
+        # face exposes it as ``v6_view``. Routing-exempt tasks (review-type
         # deliverables where NEEDS_CHANGE is the terminal artifact) are also
         # skipped. Window (V6c): SPG_REVIEW_REVISIT_WINDOW (default 24h),
         # duration-only in this fixture/duration path (no git context → no
         # false positives). Rows without a date are not judged (V6d: no
         # false positive on an unknown date).
+        _v6_info = _fuse.v6_view.get(task_id)
         if (terminal == "NEEDS_CHANGE" and not pre_normalization
-                and max_round < REVIEW_MAX_ROUNDS and not is_exempt):
+                and _v6_info is not None and not is_exempt):
             revisit_window = _review_revisit_window_hours()
             terminal_date = rounds[max_round].get("date")
             if terminal_date is not None and revisit_window is not None:
                 deadline = terminal_date + timedelta(hours=revisit_window)
                 if date.today() > deadline:
+                    _v6_round = _v6_info["latest_round"]
                     result["violations"].append({
                         "rule": "V6",
                         "task_id": task_id,
                         "reason": (
-                            f"R{max_round}=NEEDS_CHANGE not revisited within "
+                            f"R{_v6_round}=NEEDS_CHANGE not revisited within "
                             f"{revisit_window}h window (terminal {terminal_date}, "
-                            f"deadline {deadline}) — expected R{max_round+1} "
-                            f"(复审必达, next_round=REVIEW-{task_id}-R{max_round+1})"
+                            f"deadline {deadline}) — expected R{_v6_round+1} "
+                            f"(复审必达, next_round=REVIEW-{task_id}-R{_v6_round+1})"
                         ),
                     })
         if terminal == "BLOCKED":
@@ -3607,12 +3645,27 @@ def _archived_completed_task_ids():
 
 
 def _collect_live_review_sequences():
+    """Back-compat 2-tuple face of the live review scan (FIX-355 callers).
+
+    FIX-657 added raw entries + the B1 roots flag for the fuse face — those
+    ride on :func:`_collect_live_review_sequences_full`; existing callers
+    keep the (sequences, completed) contract unchanged.
+    """
+    sequences, completed, _raw_entries, _roots_differ = \
+        _collect_live_review_sequences_full()
+    return sequences, completed
+
+
+def _collect_live_review_sequences_full():
     """Scan evidence-log + .governance/review-*.md for review sequences.
 
-    Returns (sequences_dict, completed_set). The completed set stays the LIVE
-    plan-tracker terminal set — the archive Task index is merged separately, in
-    ``check_review_closure``, and only into the terminal-state EXEMPTION gate
-    (``closed``, FIX-355); the V1 breach arm keeps consuming this live-only set.
+    Returns (sequences_dict, completed_set, raw_entries, roots_differ). The
+    completed set stays the LIVE plan-tracker terminal set — the archive Task
+    index is merged separately, in ``check_review_closure``, and only into the
+    terminal-state EXEMPTION gate (``closed``, FIX-355); the V1 breach arm
+    keeps consuming this live-only set. ``raw_entries`` feeds the FIX-657
+    fuse face; ``roots_differ`` is the B1 same-origin rule (GOVERNANCE_DIR's
+    parent must resolve to EVIDENCE_PATH's grandparent).
     """
     GOVERNANCE_DIR = _sources.governance_dir()
     SAMPLE_PATH = _sources.plan_path()
@@ -3794,18 +3847,41 @@ def _collect_live_review_sequences():
     for record in current.current:
         identity = record.candidate.identity
         chain, chain_round = _review_chain_attribution(identity.task, record.file.text)
-        review_entries.append({
+        # FIX-657 (addendum-1 §10.3): carry the ledger timestamp, the receipt
+        # file name, the verified loop binding (gate/unit) and the
+        # awaiting_user flag so the fuse face can judge escalation and
+        # recovery records without re-reading the ledger.
+        _payload = record.candidate.payload or {}
+        _binding = _payload.get("loop_binding") or {}
+        _event = getattr(record.candidate, "event", None) or {}
+        _entry = {
             "id": record.candidate.payload["review_id"], "task_ref": identity.task,
             "registered_round": identity.round, "conclusion": record.file.verdict,
             "blocker_evidence": _parse_unresolved_blockers_fields(record.file.text.splitlines()),
             "source_format": "machine", "date": record.file.date, "channel": "file",
             "chain": chain, "chain_round": chain_round,
-        })
+            "filename": getattr(identity, "filename", None),
+        }
+        if isinstance(_binding, dict) and _binding.get("gate"):
+            _entry["gate"] = str(_binding["gate"])
+            if _binding.get("unit"):
+                _entry["unit"] = str(_binding["unit"])
+        if _payload.get("awaiting_user"):
+            _entry["awaiting_user"] = True
+        if isinstance(_event, dict) and _event.get("timestamp"):
+            _entry["ledger_ts"] = _event["timestamp"]
+        review_entries.append(_entry)
     sequences = _build_review_sequence(review_entries, legacy_files=legacy_files)
     for issue in current.issues:
         seq = sequences.setdefault(issue["task_ids"], {"rounds": {}, "max_round": -1})
         seq.setdefault("identity_issues", []).append(issue)
-    return sequences, completed
+    try:
+        roots_differ = (
+            os.path.realpath(str(GOVERNANCE_DIR.parent))
+            != os.path.realpath(str(EVIDENCE_PATH.parent.parent)))
+    except Exception:  # noqa: BLE001 - never fail the check on root compare
+        roots_differ = False
+    return sequences, completed, review_entries, roots_differ
 
 
 # FIX-260 / REQ-107 (ADR-017 R1 finding N1, realized): Check 30c — machine

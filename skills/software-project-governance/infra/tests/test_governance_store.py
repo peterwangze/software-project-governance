@@ -57,6 +57,13 @@ from contracts import (  # noqa: E402
     OPERATION_ID_PATTERN,
     REFERENCE_VALIDATION_STATES,
 )
+from resolve_entry import read_active_version  # noqa: E402
+
+# FIX-665 R1 (REL-112 CI fix): the correction-entry fixtures speak the ACTIVE
+# version by DERIVATION, never by literal pin (DEC-213③ / FIX-352/353 shape,
+# test_bootstrap_aggregate precedent). After the next bump the fixtures
+# self-adapt with zero re-anchoring and zero exemption-ledger rows.
+_ACTIVE_VERSION = read_active_version() or "0.0.0"
 
 GOAL = ("目标对齐：批 1 写入器族把确定性结构操作软件化，"
         "消灭手工追加 schema 事故类，与项目目标（过程自动、质量不低质）一致。")
@@ -246,22 +253,40 @@ class EvidenceAppendTests(StoreTestCase):
             "| date | gate | conclusion |\n" + before))
 
     def test_row_validation_and_postwrite_share_one_validator(self):
-        captured = {}
-        original = gs._post_write_append_check
+        """FIX-665 F19: one validator OBJECT per append (same active-task
+        judgment set) is shared by the pre-write check and the post-write
+        reread — a predicate passed by value per call could drift."""
+        seen = {}
+        calls = []
+        factory_calls = []
+        original_factory = gs._evidence_row_validator_for
+        original_post = gs._post_write_append_check
+
+        def factory(active_task_ids, completed_task_ids):
+            factory_calls.append((active_task_ids, completed_task_ids))
+            validator = original_factory(active_task_ids, completed_task_ids)
+
+            def recording(row_text, op_id):
+                calls.append((row_text, op_id))
+                return validator(row_text, op_id)
+
+            seen["validator"] = recording
+            return recording
 
         def spy(target, original_bytes, row_text, op_id, marker, validator):
-            captured["validator"] = validator
-            captured["row"] = row_text
-            captured["op_id"] = op_id
-            return original(target, original_bytes, row_text, op_id, marker,
-                            validator)
+            seen["post"] = validator
+            return original_post(target, original_bytes, row_text, op_id,
+                                 marker, validator)
 
-        with mock.patch.object(gs, "_post_write_append_check", spy):
+        with mock.patch.object(gs, "_evidence_row_validator_for", factory), \
+                mock.patch.object(gs, "_post_write_append_check", spy):
             _call_evidence(self.gov, operation_id=gs.new_operation_id())
-        self.assertIs(captured["validator"], gs._evidence_row_validator)
+        self.assertEqual(len(factory_calls), 1)
+        self.assertIs(seen["post"], seen["validator"])
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(calls[0], calls[1])
         # the SAME validator accepts the written row on a clean re-run
-        gs._evidence_row_validator(captured["row"].strip(),
-                                   captured["op_id"])
+        seen["validator"](calls[0][0].strip(), calls[0][1])
 
     def test_crlf_preserved_and_no_bom(self):
         target = self.gov / "evidence-log.md"
@@ -365,10 +390,12 @@ class EvidenceAppendTests(StoreTestCase):
         self.assertIn("获得", payload["detail"])
         self.assertEqual(self.evidence_bytes(), before)
 
-    def test_description_without_user_impact_passes_unchanged(self):
-        """The intake mirror triggers ONLY when the 用户影响： passage is
-        present — quick-lane / governance rows without it keep the
-        pre-existing skeleton contract (zero behavior change)."""
+    def test_non_active_product_row_without_passage_legacy_fixture_accepted(self):
+        """FIX-665 F8 rename: this fixture has NO plan-tracker, so FEAT-046 is
+        a non-active task and the write-side paragraph requirement does not
+        apply (read side treats product rows as inactive too). The active-row
+        refusal is covered by FIX665CorrectionWriteTests.
+        test_active_product_row_without_passage_refused."""
         result = _call_evidence(
             self.gov,
             overrides={"description":
@@ -1875,6 +1902,283 @@ class LocksReleaseTests(StoreTestCase):
         self.assertEqual(entry["status"], "ok")
         self.assertEqual(entry["released_files"],
                          ["docs/a.md", "docs/b.md"])
+
+
+class FIX665CorrectionWriteTests(StoreTestCase):
+    """FIX-665 / DEC-558: ``evidence-append --corrects EVD-<n>``.
+
+    The writer accepts a correction row only when the named target is a
+    10-column hot row of the same task, selected by Check 17, and currently
+    failing with a missing user-impact passage. Every refusal is zero-byte
+    and leaves the operation ledger untouched — on the REAL write path, not
+    only under --dry-run (F4). The row validator is one object per append
+    (F19) and the active-task predicate matches the read side hot-set minus
+    completed tasks (F6/F18).
+    """
+
+    TARGET_DESC = ("目标对齐：被更正行缺少用户影响段落，用于验证更正入口的"
+                   "写入侧拒绝表。")
+    OUTSIDE_DESC = ("目标对齐：该描述不承载任何用户影响内容但需要满足检查"
+                    "十六的三十字符骨架门槛。")
+    CORRECTION_DESC = DESCRIPTION
+    ACTIVE_PLAN = "\n".join([
+        "# 计划跟踪",
+        "",
+        "## 当前活跃事项",
+        "| 优先级 | ID | 事项 | 依赖 | 目标版本 | 闭环路径 | 状态 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+        f"| **P1** | FIX-912 | active row | — | {_ACTIVE_VERSION} | path | 🔄 进行中 |",
+        "",
+    ])
+    COMPLETED_PLAN = "\n".join([
+        "# 计划跟踪",
+        "",
+        "## 当前活跃事项",
+        "| 优先级 | ID | 事项 | 依赖 | 目标版本 | 闭环路径 | 状态 |",
+        "| --- | --- | --- | --- | --- | --- | --- |",
+        f"| **P1** | FIX-913 | finished row | — | {_ACTIVE_VERSION} | path | ✅ 已完成 |",
+        "",
+    ])
+
+    HEADER = ("# 当前项目证据记录\n\n"
+              "| 编号 | 关联Task | 类型 | 说明 | 事实依据 | 证据位置 "
+              "| 负责人 | 日期 | 门 | 结论 |\n"
+              "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
+
+    def _row(self, evd_id="EVD-910", task="FIX-910", desc=None, *,
+             evd_type="影响分析", location="docs/target.md",
+             basis="事实依据：FIX-665 写入侧夹具。"):
+        return (f"| {evd_id} | {task} | {evd_type} | {desc or self.TARGET_DESC} "
+                f"| {basis} | {location} | Developer | 2026-12-01 | G11 "
+                "| PASS |")
+
+    def _seed(self, rows, *, plan=None):
+        text = self.HEADER + "\n".join(rows) + "\n"
+        _write_bytes(self.gov / "evidence-log.md", text)
+        if plan is not None:
+            _write_bytes(self.gov / "plan-tracker.md", plan)
+        self._before_bytes = self.evidence_bytes()
+        self._before_ledger = self._ledger_bytes()
+        return self._before_bytes
+
+    def _ledger_bytes(self):
+        path = self.gov / gs.LEDGER_FILE_NAME
+        return path.read_bytes() if path.exists() else None
+
+    def _append(self, *, corrects=None, overrides=None, operation_id=None,
+                **kwargs):
+        payload = {"task_id": "FIX-910", "evd_type": "影响分析"}
+        payload.update(overrides or {})
+        return _call_evidence(self.gov, payload, corrects=corrects,
+                              operation_id=operation_id or gs.new_operation_id(),
+                              **kwargs)
+
+    def _assert_zero_byte_refusal(self, result, code, *fragments):
+        self.assertRefused(result, code)
+        for fragment in fragments:
+            self.assertIn(fragment, result["detail"])
+        self.assertEqual(self.evidence_bytes(), self._before_bytes)
+        self.assertEqual(self._ledger_bytes(), self._before_ledger)
+
+    def test_correction_append_writes_marker_and_keeps_target_bytes(self):
+        self._seed([self._row()])
+        result = self._append(corrects="EVD-910")
+        self.assertFalse(result.get("error"), result)
+        self.assertEqual(result["code"], "ok")
+        self.assertTrue(self.evidence_bytes().startswith(self._before_bytes))
+        new_row = self.evidence_rows()[-1]
+        cells = gs._split_row(new_row)
+        self.assertEqual(cells[0], "EVD-911")
+        self.assertIn("；corrects=EVD-910）", cells[4])
+        self.assertIn("schema v1", cells[4])
+        self.assertIn(result["operation_id"], new_row)
+        target_row = [row for row in self.evidence_rows()
+                      if row.strip().startswith("| EVD-910 |")][0]
+        self.assertIn(self.TARGET_DESC, target_row)
+
+    def test_correction_duplicate_target_rows_refused_real_write(self):
+        self._seed([self._row(), self._row()])
+        result = self._append(corrects="EVD-910")
+        self._assert_zero_byte_refusal(result, "cross_record_violation", "2 次")
+
+    def test_correction_unknown_target_refused_zero_bytes_real_write(self):
+        self._seed([self._row()])
+        result = self._append(corrects="EVD-9999")
+        self._assert_zero_byte_refusal(result, "cross_record_violation", "不存在")
+
+    def test_correction_cross_task_refused_zero_bytes_real_write(self):
+        self._seed([self._row(task="FIX-910")])
+        result = self._append(corrects="EVD-910",
+                              overrides={"task_id": "FIX-911"})
+        self._assert_zero_byte_refusal(result, "cross_record_violation", "同任务")
+
+    def test_correction_non_fail_target_refused_zero_bytes_real_write(self):
+        self._seed([self._row(
+            evd_id="EVD-920",
+            desc=DESCRIPTION)])
+        result = self._append(corrects="EVD-920")
+        self._assert_zero_byte_refusal(result, "cross_record_violation",
+                                       "FAIL", "PASS")
+        self._seed([self._row(
+            evd_id="EVD-921",
+            desc=(self.OUTSIDE_DESC + " "
+                  "用户影响：获得=手动, 感知=需要手动迁移, 体验变化=是, "
+                  "迁移指南=不需要。"))])
+        result = self._append(corrects="EVD-921")
+        self._assert_zero_byte_refusal(result, "cross_record_violation",
+                                       "BLOCKING")
+
+    def test_correction_archived_target_refused_zero_bytes_real_write(self):
+        arch = self.gov / "archive" / "evidence"
+        arch.mkdir(parents=True, exist_ok=True)
+        _write_bytes(arch / "evidence-old.md",
+                     self._row(evd_id="EVD-930") + "\n")
+        self._seed([])
+        result = self._append(corrects="EVD-930")
+        self._assert_zero_byte_refusal(result, "cross_record_violation", "已归档")
+
+    def test_correction_target_not_selected_refused(self):
+        self._seed([self._row(
+            evd_id="EVD-940", evd_type="过程偏差披露", location="docs/x.md")])
+        result = self._append(corrects="EVD-940")
+        self._assert_zero_byte_refusal(result, "cross_record_violation", "无需更正")
+
+    def test_correction_row_outside_selection_refused(self):
+        self._seed([self._row()])
+        result = self._append(corrects="EVD-910",
+                              overrides={"evd_type": "治理记录",
+                                         "artifacts": "docs/record.md"})
+        self._assert_zero_byte_refusal(result, "schema_violation",
+                                       "未被检查 17 选中", "--type 影响分析")
+
+    def test_correction_row_read_side_failure_refused(self):
+        self._seed([self._row()])
+        result = self._append(corrects="EVD-910",
+                              overrides={"description": self.OUTSIDE_DESC})
+        self._assert_zero_byte_refusal(result, "schema_violation",
+                                       "读侧判定", "FAIL")
+        self._seed([self._row()])
+        result = self._append(
+            corrects="EVD-910",
+            overrides={"description": (
+                self.OUTSIDE_DESC + " 用户影响：获得=自动生效, 感知=可见, "
+                "体验变化=是, 迁移指南=docs/missing-guide.md。")})
+        self._assert_zero_byte_refusal(result, "schema_violation",
+                                       "读侧判定", "BLOCKING")
+
+    def test_correction_with_review_record_refused(self):
+        self._seed([self._row()])
+        result = self._append(corrects="EVD-910",
+                              review_records=["REVIEW-FIX-910-R0"])
+        self._assert_zero_byte_refusal(result, "schema_violation", "不可同用")
+
+    def test_duplicate_corrects_refused(self):
+        self._seed([self._row(), self._row(evd_id="EVD-911")])
+        result = self._append(corrects=["EVD-910", "EVD-911"])
+        self._assert_zero_byte_refusal(result, "schema_violation",
+                                       "一次只接受一个")
+        blank = self._append(corrects=[""])
+        self._assert_zero_byte_refusal(blank, "schema_violation", "--corrects")
+
+    def test_correction_fingerprint_binds_target(self):
+        self._seed([self._row(), self._row(evd_id="EVD-911")])
+        op_id = gs.new_operation_id()
+        first = self._append(corrects="EVD-910", operation_id=op_id)
+        self.assertFalse(first.get("error"), first)
+        rows_after_first = len(self.evidence_rows())
+        conflict = self._append(corrects="EVD-911", operation_id=op_id)
+        self.assertRefused(conflict, "operation_id_conflict")
+        self.assertEqual(len(self.evidence_rows()), rows_after_first)
+        # A row WITHOUT --corrects keeps the pre-fix fingerprint shape:
+        # same op id + same payload replays instead of conflicting.
+        op_plain = gs.new_operation_id()
+        plain = self._append(operation_id=op_plain,
+                             overrides={"description": self.OUTSIDE_DESC + " "
+                                        + "用户影响：获得=不需要, 感知=无需, "
+                                          "体验变化=否, 迁移指南=不需要。"})
+        self.assertFalse(plain.get("error"), plain)
+        replay = self._append(operation_id=op_plain,
+                              overrides={"description": self.OUTSIDE_DESC + " "
+                                         + "用户影响：获得=不需要, 感知=无需, "
+                                           "体验变化=否, 迁移指南=不需要。"})
+        self.assertFalse(replay.get("error"), replay)
+
+    def test_correction_dry_run_reports_row_without_writing(self):
+        self._seed([self._row()])
+        result = self._append(corrects="EVD-910", dry_run=True)
+        self.assertFalse(result.get("error"), result)
+        self.assertEqual(result["bytes_written"], 0)
+        self.assertIn("；corrects=EVD-910）", result["row"])
+        self.assertEqual(self.evidence_bytes(), self._before_bytes)
+        self.assertIsNone(self._ledger_bytes())
+        refused = self._append(corrects="EVD-9999", dry_run=True)
+        self.assertEqual(refused.get("code"), "cross_record_violation")
+
+    def test_dry_run_and_real_path_refusal_parity(self):
+        self._seed([self._row()])
+        dry = self._append(corrects="EVD-9999", dry_run=True)
+        real = self._append(corrects="EVD-9999")
+        self.assertEqual((dry.get("code"), dry.get("detail")),
+                         (real.get("code"), real.get("detail")))
+
+    def test_fieldless_impact_row_refused_with_guidance(self):
+        self._seed([])
+        result = self._append(
+            overrides={"evd_type": "影响分析",
+                       "description": self.OUTSIDE_DESC,
+                       "artifacts": "docs/x.md"})
+        self._assert_zero_byte_refusal(result, "schema_violation",
+                                       "用户影响", "获得=", "感知=",
+                                       "体验变化=", "迁移指南=", "--corrects")
+
+    def test_active_product_row_without_passage_refused(self):
+        self._seed([], plan=self.ACTIVE_PLAN)
+        result = self._append(
+            overrides={"task_id": "FIX-912", "evd_type": "产品代码",
+                       "description": self.OUTSIDE_DESC,
+                       "artifacts": "docs/x.md"})
+        self._assert_zero_byte_refusal(result, "schema_violation", "--corrects")
+
+    def test_non_active_product_row_without_passage_still_accepted(self):
+        self._seed([])
+        result = self._append(
+            overrides={"task_id": "FIX-912", "evd_type": "产品代码",
+                       "description": self.OUTSIDE_DESC,
+                       "artifacts": "docs/x.md"})
+        self.assertFalse(result.get("error"), result)
+
+    def test_completed_task_product_row_without_passage_still_accepted(self):
+        self._seed([], plan=self.COMPLETED_PLAN)
+        result = self._append(
+            overrides={"task_id": "FIX-913", "evd_type": "产品代码",
+                       "description": self.OUTSIDE_DESC,
+                       "artifacts": "docs/x.md"})
+        self.assertFalse(result.get("error"), result)
+
+    def test_completed_task_impact_row_without_passage_still_accepted(self):
+        # The read side exempts a completed task's rows (historical_exempted);
+        # the writer must not demand a passage the judge never reads.
+        self._seed([], plan=self.COMPLETED_PLAN)
+        result = self._append(
+            overrides={"task_id": "FIX-913", "evd_type": "影响分析",
+                       "description": self.OUTSIDE_DESC,
+                       "artifacts": "docs/x.md"})
+        self.assertFalse(result.get("error"), result)
+
+    def test_correction_completed_target_refused(self):
+        self._seed([self._row(evd_id="EVD-950", task="FIX-913")],
+                   plan=self.COMPLETED_PLAN)
+        result = self._append(corrects="EVD-950",
+                              overrides={"task_id": "FIX-913"})
+        self._assert_zero_byte_refusal(result, "cross_record_violation", "完成态")
+
+    def test_fieldless_non_impact_row_still_accepted(self):
+        self._seed([], plan=self.ACTIVE_PLAN)
+        result = self._append(
+            overrides={"task_id": "FIX-912", "evd_type": "治理记录",
+                       "description": self.OUTSIDE_DESC,
+                       "artifacts": "docs/x.md"})
+        self.assertFalse(result.get("error"), result)
 
 
 class ContractFaceTests(unittest.TestCase):

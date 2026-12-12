@@ -426,7 +426,79 @@ def _classify_evidence_rows_impl(content, task_versions, version_start,
             _record("ref_version_out_of_range",
                     f"owning cycle v{owning} outside "
                     f"[{version_start}, {version_end}]")
+    _pin_corrections_to_hot_targets(records)
     return records
+
+
+def _pin_corrections_to_hot_targets(records):
+    """FIX-665 §7.2: a correction row never migrates alone.
+
+    A migration candidate whose fact-basis cell ends with the writer marker
+    carrying ``corrects=EVD-<n>`` stays hot whenever the named target is
+    present in this same scan and is not migrating.
+
+    Two invariants are load-bearing (G6 R0 F-2/F-6):
+
+      - the fact-basis cell is read with the READ side's code-span aware row
+        splitter (``split_governance_table_row``; index 5 = 事实依据). A
+        plain ``line.split("|")`` truncates the cell at a backtick-quoted
+        pipe (``事实依据：命令 `git log | head` 输出 ...``) and the read side
+        would recognize a correction the pin does not — exactly the
+        "correction migrates alone" hole;
+      - pinning is a BOUNDED FIXPOINT over the correction relation, not a
+        single file-order pass: a correction appearing before its target (or
+        a chain) must see a target that a later-pass pin keeps hot. Passes
+        are capped by the number of correction rows (+1), so handwritten
+        cycles terminate.
+
+    A target absent from this scan is already archived (or never existed):
+    the dangling correction is harmless and may migrate. Duplicate target
+    ids fail closed upstream; ANY non-migrating copy pins the correction.
+    """
+    from checks.evidence_domain import parse_evidence_correction_target
+    from governance_readers import split_governance_table_row
+
+    by_id = {}
+    for index, record in enumerate(records):
+        by_id.setdefault(record["id"], []).append(index)
+
+    correction_targets = {}
+    for index, record in enumerate(records):
+        if not record["migrate"]:
+            continue
+        parts = [part.strip()
+                 for part in split_governance_table_row(record["line"])]
+        if len(parts) <= 5:
+            continue
+        target_id = parse_evidence_correction_target(parts[5])
+        if target_id is not None:
+            correction_targets[index] = target_id
+
+    pinned = set()
+    for _ in range(len(correction_targets) + 1):
+        changed = False
+        for index, target_id in correction_targets.items():
+            if index in pinned:
+                continue
+            target_indexes = by_id.get(target_id)
+            if not target_indexes:
+                continue
+            if any(not records[target_index]["migrate"]
+                   or target_index in pinned
+                   for target_index in target_indexes):
+                pinned.add(index)
+                changed = True
+        if not changed:
+            break
+
+    for index in sorted(pinned):
+        record = records[index]
+        record["migrate"] = False
+        record["version"] = None
+        record["reason"] = "correction_target_stays_hot"
+        record["detail"] = (
+            f"target {correction_targets[index]} is not migrating")
+
 
 def _classify_family_rows_impl(family, lines, line_bytes, task_versions,
                                version_start, version_end, ref_verdict,

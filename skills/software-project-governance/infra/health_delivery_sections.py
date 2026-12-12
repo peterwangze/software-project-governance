@@ -79,6 +79,10 @@ def section_17_user_impact(check_user_impact):
     if len(ui_exempted) > 8:
         print(f"│    ... and {len(ui_exempted) - 8} more")
     if ui_result["entries"]:
+        corrected_map = {
+            (row.get("task_id"), row.get("evd_id")): row
+            for row in ui_result.get("corrected", [])
+        }
         for e in ui_result["entries"]:
             if e["status"] == "BLOCKING":
                 ui_issues += 1
@@ -93,12 +97,23 @@ def section_17_user_impact(check_user_impact):
             elif e["status"] == "WARN":
                 for issue in e["issues"]:
                     emit_health_issue("17", "WARN", f"{e['task_id']} ({e['evd_id']}): {issue}")
+            elif e["status"] == "CORRECTED":
+                disclosure = corrected_map.get((e["task_id"], e["evd_id"]), {})
+                corrected_by = ", ".join(disclosure.get("corrected_by", []))
+                print(f"│  [CORRECTED] {e['task_id']} ({e['evd_id']}): "
+                      f"更正于 {corrected_by}；原判 {disclosure.get('reason', '')}")
             else:
                 print(f"│  [PASS] {e['task_id']} ({e['evd_id']}): "
                       f"获得={e['obtain']}, 体验变化={e['exp_change']}, "
                       f"迁移指南={e['migration']}")
     else:
         print(f"│  [PASS] No impact analysis entries to check.")
+    for correction_issue in ui_result.get("correction_issues", []):
+        emit_health_issue(
+            "17", "WARN",
+            f"{correction_issue['corrector']}: 更正无效"
+            f"（{correction_issue['reason']}，目标 {correction_issue['target']}），"
+            f"未改变任何判定")
     if ui_issues == 0:
         print(f"│  [PASS] User impact check passed.")
     issue_count += ui_issues

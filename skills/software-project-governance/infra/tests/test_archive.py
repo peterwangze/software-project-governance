@@ -6093,6 +6093,270 @@ class FIX407DecisionNarrativeMigrationTests(unittest.TestCase):
                          self._reason_of(explain, "DEC-182"))
 
 
+# ── FIX-665 / DEC-558: correction rows must never migrate alone ──────
+
+
+class FIX665CorrectionArchiveTests(unittest.TestCase):
+    """FIX-665 design v2 §7.2: an archive pinning post-process keeps a
+    correction row hot whenever its named target is not migrating in the
+    same classification pass.
+
+    The pinning predicate is the READ side's own recognition
+    (``parse_evidence_correction_target(parts[5])``), not a column-count
+    gate: a handwritten 9-column row carrying the marker is pinned too
+    (F20). A target already archived / absent is a harmless dangling
+    correction and may migrate.
+    """
+
+    _GOAL = ("目标对齐：该行用于归档更正钉住测试，描述长度超过三十个字符门槛。")
+    _COMPLIANT = ("用户影响：获得=不需要, 感知=无需感知, 体验变化=否, "
+                  "迁移指南=不需要。")
+
+    def setUp(self):
+        import archive  # noqa: F401  (module-level sys.path injection applies)
+        self.archive = archive
+        self.tempdir = tempfile.TemporaryDirectory()
+        self.root = Path(self.tempdir.name)
+        self.gov_dir = self.root / ".governance"
+        self.gov_dir.mkdir(parents=True, exist_ok=True)
+
+    def tearDown(self):
+        self.tempdir.cleanup()
+
+    @staticmethod
+    def _marker(target_id, seed="a"):
+        return (f"（机器写入：governance-store evidence-append op-{seed * 32}；"
+                f"schema v1；corrects={target_id}）")
+
+    def _target(self, evd_id="EVD-1", task="FIX-700", *, keep_hot=False):
+        description = self._GOAL
+        if keep_hot:
+            description += " 保留热"
+        return ("| {} | {} | 影响分析 | {} | 事实依据：目标行夹具 | "
+                "docs/target.md | Developer | 2026-06-01 | G11 | PASS |"
+                ).format(evd_id, task, description)
+
+    def _correction(self, evd_id="EVD-2", task="FIX-700", target="EVD-1",
+                    *, seed="b", columns=10):
+        marker = self._marker(target, seed=seed)
+        row = ("| {} | {} | 影响分析 | {} {} | 事实依据：x {} | docs/correction.md "
+               "| Developer | 2026-06-01 | G11 | PASS |").format(
+                   evd_id, task, self._GOAL, self._COMPLIANT, marker)
+        if columns == 10:
+            return row
+        # 9-column handwritten row: same cell order minus the gate cell,
+        # basis still in parts[5].
+        cells = [cell for cell in row.split("|")]
+        return "|".join(cells[:-3] + cells[-2:])
+
+    def _classify(self, rows, *, task_versions=None):
+        content = "\n".join(["# 当前项目证据记录"] + list(rows))
+        return self.archive._classify_evidence_rows(
+            content, task_versions or {"FIX-700": "0.80.0"},
+            "0.1.0", "0.90.0",
+            context=self.archive._build_classification_context(""))
+
+    @staticmethod
+    def _by_id(records):
+        return {record["id"]: record for record in records}
+
+    # ── the four core directions ─────────────────────────────────
+
+    def test_correction_row_not_migrated_without_target(self):
+        records = self._by_id(self._classify([
+            self._target(keep_hot=True),
+            self._correction(),
+        ]))
+        self.assertFalse(records["EVD-1"]["migrate"])
+        self.assertEqual(records["EVD-1"]["reason"], "explicit_keep_marker")
+        self.assertFalse(records["EVD-2"]["migrate"])
+        self.assertEqual(records["EVD-2"]["reason"],
+                         "correction_target_stays_hot")
+        self.assertIn("EVD-1", records["EVD-2"]["detail"])
+
+    def test_correction_and_target_migrate_together(self):
+        records = self._by_id(self._classify([
+            self._target(),
+            self._correction(),
+        ]))
+        self.assertTrue(records["EVD-1"]["migrate"])
+        self.assertEqual(records["EVD-1"]["reason"], "would_archive")
+        self.assertTrue(records["EVD-2"]["migrate"])
+        self.assertEqual(records["EVD-2"]["reason"], "would_archive")
+        self.assertEqual(records["EVD-2"]["version"], "0.80.0")
+
+    def test_correction_row_with_archived_target_may_migrate(self):
+        records = self._by_id(self._classify([
+            self._correction(target="EVD-999"),
+        ]))
+        self.assertTrue(records["EVD-2"]["migrate"])
+        self.assertEqual(records["EVD-2"]["reason"], "would_archive")
+
+    def test_duplicate_target_id_pins_correction_hot(self):
+        records = self._by_id(self._classify([
+            self._target(),
+            self._target(),
+            self._correction(),
+        ]))
+        # Both copies fail closed (duplicate id) and the correction follows.
+        self.assertFalse(records["EVD-1"]["migrate"])
+        self.assertEqual(records["EVD-1"]["reason"], "duplicate_evd_id")
+        self.assertFalse(records["EVD-2"]["migrate"])
+        self.assertEqual(records["EVD-2"]["reason"],
+                         "correction_target_stays_hot")
+
+    def test_resumable_journal_interleaving_keeps_dangling_benign(self):
+        # Journal generated before the correction was written: the target has
+        # already left the hot table, so the correction is dangling. The
+        # dangerous direction (correction migrated, target hot) cannot exist
+        # in this interleaving because the correction is not in the journal.
+        records = self._by_id(self._classify([self._correction()]))
+        self.assertTrue(records["EVD-2"]["migrate"])
+        self.assertEqual(records["EVD-2"]["reason"], "would_archive")
+
+    def test_nine_column_handwritten_correction_row_is_pinned(self):
+        records = self._by_id(self._classify([
+            self._target(keep_hot=True),
+            self._correction(columns=9),
+        ]))
+        self.assertFalse(records["EVD-2"]["migrate"])
+        self.assertEqual(records["EVD-2"]["reason"],
+                         "correction_target_stays_hot")
+
+    def test_backtick_pipe_in_basis_does_not_escape_the_pin(self):
+        # G6 R0 F-2: the pin reads the basis cell with the SAME code-span
+        # aware splitter as the read side; a plain split("|") truncates at
+        # the quoted pipe and silently lets the correction migrate alone.
+        from checks.evidence_domain import parse_evidence_correction_target
+        from governance_readers import split_governance_table_row
+        row = ("| EVD-2 | FIX-700 | 影响分析 | {} {} | "
+               "事实依据：命令 `git log | head` 输出 {} | docs/c.md "
+               "| Developer | 2026-06-01 | G11 | PASS |").format(
+                   self._GOAL, self._COMPLIANT,
+                   self._marker("EVD-1", seed="d"))
+        parts = [part.strip()
+                 for part in split_governance_table_row(row)]
+        self.assertEqual(parse_evidence_correction_target(parts[5]), "EVD-1")
+        records = self._by_id(self._classify([
+            self._target(keep_hot=True),
+            row,
+        ]))
+        self.assertFalse(records["EVD-2"]["migrate"])
+        self.assertEqual(records["EVD-2"]["reason"],
+                         "correction_target_stays_hot")
+
+    def test_correction_before_its_target_still_pins(self):
+        # G6 R0 F-6: file order must not decide the pin. EVD-10 corrects
+        # EVD-1, which appears LATER and is itself a correction of the
+        # keep-hot EVD-0 — a single forward pass would let EVD-10 migrate.
+        records = self._by_id(self._classify([
+            self._correction(evd_id="EVD-10", target="EVD-1", seed="e"),
+            self._correction(evd_id="EVD-1", target="EVD-0", seed="f"),
+            "| EVD-0 | FIX-700 | 影响分析 | 保留热 的锚点行 | 事实依据：x "
+            "| docs/u.md | Developer | 2026-06-01 | G11 | PASS |",
+        ]))
+        self.assertEqual(records["EVD-0"]["reason"], "explicit_keep_marker")
+        self.assertEqual(records["EVD-1"]["reason"],
+                         "correction_target_stays_hot")
+        self.assertEqual(records["EVD-10"]["reason"],
+                         "correction_target_stays_hot")
+
+    def test_existing_reason_assertions_unchanged(self):
+        records = self._classify([
+            self._target(),
+            "| EVD-3 | FIX-700 | 影响分析 | 保留热 行 | 事实依据：x | "
+            "docs/x.md | Developer | 2026-06-01 | G11 | PASS |",
+            "| EVD-4 | FIX-700 | 影响分析 | 新周期行 | 事实依据：x | "
+            "docs/x.md | Developer | 2026-09-01 | G11 | PASS |",
+        ], task_versions={"FIX-700": "0.80.0"})
+        reasons = {record["id"]: record["reason"] for record in records}
+        self.assertEqual(reasons, {
+            "EVD-1": "would_archive",
+            "EVD-3": "explicit_keep_marker",
+            "EVD-4": "would_archive",
+        })
+
+    # ── rollback states (rows back hot) keep suppression correct ──
+
+    def _read_side(self, rows):
+        import plan_impact
+        from checks.evidence_domain import requires_impact_evidence
+        from governance_archive_data import expand_task_ids
+        from plan_status import (_status_clean_cell,
+                                 _status_is_writer_committed_cell)
+        from plan_task_selection import (_hot_status_completion_state,
+                                         _split_governance_table_row)
+        ep = self.gov_dir / "evidence-log.md"
+        ep.write_text("\n".join(rows), encoding="utf-8")
+
+        def parse():
+            return plan_impact.parse_impact_analysis_entries_with_exemptions(
+                evidence_path=ep,
+                current_release_task_ids=lambda: set(),
+                hot_status_completion_state=lambda status: _hot_status_completion_state(
+                    status, status_clean_cell=_status_clean_cell,
+                    status_is_writer_committed_cell=_status_is_writer_committed_cell),
+                plan_hot_tracker_task_statuses=lambda: {},
+                split_governance_table_row=_split_governance_table_row,
+                expand_task_ids=expand_task_ids,
+                requires_impact_evidence=requires_impact_evidence)
+
+        return plan_impact.check_user_impact(
+            product_root=self.root,
+            parse_impact_analysis_entries_with_exemptions=parse)
+
+    def test_rollback_restores_correction_pair_and_suppression(self):
+        # End-to-end: the pair migrates together, rollback appends both rows
+        # back to the hot ledger, and the read side restores CORRECTED.
+        for sub in ("tasks", "evidence", "decisions", "risks"):
+            (self.gov_dir / "archive" / sub).mkdir(parents=True, exist_ok=True)
+        _make_plan_tracker(self.gov_dir, [
+            ("v0.10.0 — Old", [("FIX-700", "✅ 已完成", "correction world", "—")]),
+        ])
+        ep = self.gov_dir / "evidence-log.md"
+        ep.write_text("\n".join([
+            "# 当前项目证据记录", "",
+            "| 编号 | 关联Task | 类型 | 说明 | 事实依据 | 证据位置 "
+            "| 负责人 | 日期 | 门 | 结论 |",
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |",
+            self._target(),
+            self._correction(),
+        ]) + "\n", encoding="utf-8")
+        with patch.object(self.archive, "ROOT", self.root), \
+                patch.object(self.archive, "PLUGIN_ROOT", self.root):
+            migrated = self.archive.migrate_by_version(
+                "0.10.0", "0.10.0", dry_run=False, migrate_evidence=True)
+            self.assertTrue(migrated["success"], migrated)
+            self.assertEqual(migrated["evidence_archived"], 2)
+            hot_after_migrate = ep.read_text(encoding="utf-8")
+            self.assertNotIn("| EVD-1 |", hot_after_migrate)
+            self.assertNotIn("| EVD-2 |", hot_after_migrate)
+            rolled_back = self.archive.rollback_last_migration()
+        self.assertTrue(rolled_back["success"], rolled_back)
+        restored = [line for line in ep.read_text(encoding="utf-8").split("\n")
+                    if line.strip().startswith("| EVD-")]
+        self.assertEqual([line.split("|")[1].strip() for line in restored],
+                         ["EVD-1", "EVD-2"])
+        result = self._read_side(restored)
+        self.assertTrue(result["pass"], result["entries"])
+        statuses = {(entry["task_id"], entry["evd_id"]): entry["status"]
+                    for entry in result["entries"]}
+        self.assertEqual(statuses[("FIX-700", "EVD-1")], "CORRECTED")
+        self.assertEqual(statuses[("FIX-700", "EVD-2")], "PASS")
+
+    def test_rollback_target_only_keeps_correction_valid(self):
+        result = self._read_side([self._target(), self._correction()])
+        self.assertTrue(result["pass"], result["entries"])
+        self.assertEqual(len(result["corrected"]), 1)
+
+    def test_rollback_correction_only_is_dangling_not_failing(self):
+        result = self._read_side([self._correction()])
+        self.assertTrue(result["pass"], result["entries"])
+        self.assertNotIn("corrected", result)
+        self.assertTrue(any(issue["reason"] == "target-not-found"
+                            for issue in result["correction_issues"]))
+
+
 # ── FIX-435: C2 split surface + seam-routing guards ──────────────────
 
 

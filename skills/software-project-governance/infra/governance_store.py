@@ -153,7 +153,13 @@ _INFRA_DIR = os.path.dirname(os.path.abspath(__file__))
 if _INFRA_DIR not in sys.path:
     sys.path.insert(0, _INFRA_DIR)
 
-from checks.evidence_domain import read_structured_fact, requires_impact_evidence, structured_fact_result  # noqa: E402
+from checks.evidence_domain import (  # noqa: E402
+    EVIDENCE_ID_RE,
+    evidence_writer_marker,
+    read_structured_fact,
+    requires_impact_evidence,
+    structured_fact_result,
+)
 from contracts import (  # L0 — consumed read-only, never redefined  # noqa: E402
     ERROR_CODE_DISPOSITIONS,
     EVIDENCE_REF_KINDS,
@@ -862,6 +868,68 @@ def _scan_archive_ids(governance_dir: Path, prefix: str):
     return numbers
 
 
+def _archive_evidence_row_exists(governance_dir: Path, evd_id: str):
+    """Row-anchored archive lookup (FIX-665 F15).
+
+    Body prose that merely mentions ``| EVD-<n> |`` must not masquerade as an
+    archived record; only a line whose KEY is the id counts. ``_scan_archive_ids``
+    keeps its looser collision caliber and is not replaced by this helper.
+    """
+    archive = Path(governance_dir) / ARCHIVE_DIR_NAME
+    if not archive.is_dir():
+        return False
+    pattern = re.compile(r"^\s*\|\s*" + re.escape(evd_id) + r"\s*\|", re.M)
+    for path in archive.rglob("*.md"):
+        try:
+            content = path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if pattern.search(content):
+            return True
+    return False
+
+
+def _impact_task_sets(governance_dir: Path):
+    """``(active, completed)`` hot-task sets — the read-side predicate source.
+
+    Same source as ``plan_impact.parse_impact_analysis_entries_with_exemptions``
+    (FIX-371/DEC-227): ``current_release_task_ids | hot tracker statuses``
+    split by the three-state completion read. A missing/unreadable plan
+    tracker degrades to two empty sets (the read side then treats product rows
+    as inactive and every task as non-exempt — never more strict than judge).
+    """
+    plan_path = Path(governance_dir) / "plan-tracker.md"
+    if not plan_path.is_file():
+        return frozenset(), frozenset()
+    try:
+        from governance_archive_data import expand_task_ids
+        from plan_status import (_status_clean_cell,
+                                 _status_is_writer_committed_cell)
+        from plan_task_selection import (_current_release_task_ids,
+                                         _hot_status_completion_state,
+                                         _plan_hot_tracker_task_statuses)
+
+        statuses = _plan_hot_tracker_task_statuses(plan_path=plan_path)
+        release_ids = _current_release_task_ids(
+            plan_path=plan_path, expand_task_ids=expand_task_ids)
+        completed = {
+            task_id for task_id, status in statuses.items()
+            if _hot_status_completion_state(
+                status, status_clean_cell=_status_clean_cell,
+                status_is_writer_committed_cell=_status_is_writer_committed_cell)
+        }
+    except (OSError, ValueError, ImportError):
+        return frozenset(), frozenset()
+    hot = release_ids | set(statuses)
+    return frozenset(hot - completed), frozenset(completed)
+
+
+def _task_intersects(task_id, task_ids):
+    """Read-side caliber: expand the cell's task ids and intersect."""
+    from governance_archive_data import expand_task_ids
+    return bool(expand_task_ids(task_id) & task_ids)
+
+
 def _hot_id_numbers(text: str, prefix: str):
     """Row-anchored hot-file ID scan (markdown rows start with ``| ``)."""
     pattern = re.compile(r"^\s*\|?\s*" + re.escape(prefix) + r"(\d+)\b",
@@ -1526,9 +1594,10 @@ def _evidence_artifacts(artifacts, refs):
 
 
 def _evidence_cells(*, evd_id, task_id, evd_type, description, basis,
-                    artifacts, actor, date_str, gate, conclusion, refs, op_id):
-    marker = (f"（机器写入：governance-store evidence-append {op_id}；"
-              f"schema v{SCHEMA_VERSION}）")
+                    artifacts, actor, date_str, gate, conclusion, refs, op_id,
+                    corrects=None):
+    marker = evidence_writer_marker(op_id, schema_version=SCHEMA_VERSION,
+                                    corrects=corrects)
     basis_cell = f"事实依据：{basis} {marker}".strip()
     refs_cell = _evidence_artifacts(artifacts, refs)
     return [evd_id, task_id, evd_type, description, basis_cell, refs_cell,
@@ -1544,10 +1613,11 @@ def _render_evidence_row(cells):
 
 def _build_evidence_row(*, evd_id, task_id, evd_type, description, basis,
                         artifacts, actor, date_str, gate, conclusion, refs,
-                        op_id):
+                        op_id, corrects=None):
     cells = _evidence_cells(evd_id=evd_id, task_id=task_id, evd_type=evd_type, description=description,
                             basis=basis, artifacts=artifacts, actor=actor, date_str=date_str, gate=gate,
-                            conclusion=conclusion, refs=refs, op_id=op_id)
+                            conclusion=conclusion, refs=refs, op_id=op_id,
+                            corrects=corrects)
     _cells_no_newline("evidence cell", cells)
     return _render_evidence_row(cells), cells
 
@@ -1717,16 +1787,127 @@ def _validate_declared_evidence(description, basis):
         _refuse({"code": "schema_violation", "detail": "；".join(issues)})
 
 
-def _evidence_row_validator(row_text, op_id):
+def _has_user_impact_passage(description):
+    """A non-empty 用户影响： passage (the Check 17 rule-1 selection face)."""
+    passage = _USER_IMPACT_PASSAGE_RE.search(description)
+    return passage is not None and bool(passage.group(1).strip())
+
+
+def _evidence_row_validator(row_text, op_id, *, active_task_ids=None,
+                            completed_task_ids=None):
     cells = _validate_row_shape(row_text, expected_columns=EVIDENCE_COLUMNS,
                                 mandatory=EVIDENCE_COLUMNS, ledger="evidence")
     _validate_evidence_content(cells)
-    if requires_impact_evidence(cells[1], cells[2], cells[5]):
+    # FIX-665 F6/F18: the write side uses the READ side's active predicate —
+    # hot task ids minus completed tasks. ``active_task_ids=None`` keeps the
+    # legacy active=True semantics for direct callers/tests.
+    active = True if active_task_ids is None \
+        else _task_intersects(cells[1], active_task_ids)
+    exempt = (False if completed_task_ids is None
+              else _task_intersects(cells[1], completed_task_ids))
+    if requires_impact_evidence(cells[1], cells[2], cells[5],
+                                active=active) and not exempt:
+        if not _has_user_impact_passage(cells[3]):
+            _refuse({
+                "code": "schema_violation",
+                "detail": "被检查 17 判定的证据行必须在 --description 携带 "
+                          "用户影响： 段落与四个子字段（获得=、感知=、"
+                          "体验变化=、迁移指南=）；若补正账本里已有的缺字段"
+                          "行，请另用 --corrects <EVD 编号> 追加更正记录，"
+                          "不要改写原行",
+            })
         _validate_declared_evidence(cells[3], cells[4])
     if f"evidence-append {op_id}" not in row_text:
         _refuse({
             "code": "manual_intervention",
             "detail": "row lost its machine provenance marker",
+        })
+
+
+def _evidence_row_validator_for(active_task_ids, completed_task_ids):
+    """One validator OBJECT per append (FIX-665 F19).
+
+    The pre-write check, the post-write reread and --dry-run all receive this
+    exact object, so the active/completed judgment sets cannot drift between
+    them.
+    """
+    def validate(row_text, op_id):
+        return _evidence_row_validator(
+            row_text, op_id, active_task_ids=active_task_ids,
+            completed_task_ids=completed_task_ids)
+    return validate
+
+
+def _validate_correction_target(text, corrects_id, task_id, root,
+                                active_task_ids, completed_task_ids,
+                                governance_dir):
+    """Refuse an invalid --corrects target BEFORE any byte is written.
+
+    Shared by the real write path and ``build(text)`` (dry-run). Rejection
+    table (design v2 1.4/6.4): target missing / archived / duplicated /
+    not a 10-column machine row / cross-task / not selected by Check 17 /
+    not currently FAILing a missing user-impact passage.
+    """
+    from plan_impact import judge_user_impact_row
+
+    pattern = re.compile(r"^\s*\|\s*" + re.escape(corrects_id) + r"\s*\|")
+    matches = [line.strip() for line in text.split("\n")
+               if pattern.match(line)]
+    if not matches:
+        if _archive_evidence_row_exists(governance_dir, corrects_id):
+            _refuse({
+                "code": "cross_record_violation",
+                "detail": f"目标 {corrects_id} 已归档；检查 17 只读主账热行，"
+                          f"归档行不需要也不接受更正",
+            })
+        _refuse({
+            "code": "cross_record_violation",
+            "detail": f"主账行 {corrects_id} 不存在；先用 check-user-impact "
+                      f"或账本核对编号",
+        })
+    if len(matches) > 1:
+        _refuse({
+            "code": "cross_record_violation",
+            "detail": f"目标 {corrects_id} 在主账出现 {len(matches)} 次，"
+                      f"无法确定更正对象；先核对并消除重复行",
+        })
+    target_cells = _split_row(matches[0])
+    if len(target_cells) != EVIDENCE_COLUMNS:
+        _refuse({
+            "code": "cross_record_violation",
+            "detail": f"目标行 {corrects_id} 不是当前 10 列机器布局"
+                      f"（{len(target_cells)} 列），无法按检查 17 的列位判断；"
+                      f"--corrects 只支持 10 列主账机器行",
+        })
+    target_task = target_cells[1].strip()
+    if target_task != task_id:
+        _refuse({
+            "code": "cross_record_violation",
+            "detail": f"更正行任务 {task_id} 与被更正行任务 {target_task} "
+                      f"不同；更正只能针对同任务",
+        })
+    if _task_intersects(target_task, completed_task_ids):
+        _refuse({
+            "code": "cross_record_violation",
+            "detail": f"目标 {corrects_id} 属于完成态任务，检查 17 对其历史"
+                      f"豁免、不再判定，无需更正",
+        })
+    if not requires_impact_evidence(
+            target_task, target_cells[2].strip(), target_cells[5],
+            active=_task_intersects(target_task, active_task_ids)):
+        _refuse({
+            "code": "cross_record_violation",
+            "detail": f"目标 {corrects_id} 未被检查 17 判定（任务非活跃或"
+                      f"类型不受判定），无需更正",
+        })
+    verdict = judge_user_impact_row(
+        target_cells[3], target_cells[5], root)
+    if verdict["status"] != "FAIL":
+        _refuse({
+            "code": "cross_record_violation",
+            "detail": f"目标 {corrects_id} 当前判定是 {verdict['status']}，"
+                      f"不是缺用户影响字段的 FAIL；破坏性变更须直接修正证据"
+                      f"内容，更正不能替代迁移指南",
         })
 
 
@@ -1736,13 +1917,21 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
                     conclusion="✅ 完成", refs=(), governance_dir,
                     repo_root=None, operation_id=None, dry_run=False,
                     now=None, expected_revision=None, timeout_seconds=10.0,
-                    review_records=(), review_base=None, review_commit=None):
+                    review_records=(), review_base=None, review_commit=None,
+                    corrects=None):
     """B-5: append one machine EVD row — skeleton hard-validated.
 
     Mechanical skeleton only: ID continuity (max hot + 1, archive collision
     refused), ISO date, 10-column shape with all cells non-empty, 目标对齐
     ≥ 30 chars, non-empty 事实依据 basis, typed ``--refs`` machine-checked
     per kind with the ``reference_validation`` state recorded IN the row.
+
+    FIX-665 / DEC-558: optional ``corrects=EVD-<n>`` appends an explicit
+    correction row. The relation rides the machine marker tail (``schema v1``
+    unchanged); the target must already be a 10-column hot row of the same
+    task, selected by Check 17, and currently FAILing a missing user-impact
+    passage. The corrector row itself must be selected and PASS/WARN under
+    the READ side's judge (``plan_impact.judge_user_impact_row``).
     """
     now = now if now is not None else datetime.now()
     op_id = require_operation_id("evidence_append", operation_id) \
@@ -1759,6 +1948,34 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
     actor = _require_text("--actor", actor)
     gate = _require_text("--gate", gate)
     conclusion = _require_text("--conclusion", conclusion)
+    # FIX-665 F16: --corrects is append-typed at the CLI; normalize here and
+    # refuse more than one relation per row (one auditable correction at a
+    # time). A bare string is accepted for library callers.
+    if corrects is None:
+        corrects_values = []
+    elif isinstance(corrects, str):
+        corrects_values = [corrects] if corrects.strip() else []
+    else:
+        corrects_values = [str(value) for value in corrects]
+    if len(corrects_values) > 1:
+        _refuse({
+            "code": "schema_violation",
+            "detail": f"一次只接受一个 --corrects，收到 "
+                      f"{len(corrects_values)} 个；更正关系一次一条可审计",
+        })
+    corrects_id = corrects_values[0].strip() if corrects_values else None
+    if corrects_id is not None and not EVIDENCE_ID_RE.match(corrects_id):
+        _refuse({
+            "code": "schema_violation",
+            "detail": f"--corrects 只接受 EVD-<数字> 形状，收到 "
+                      f"{corrects_id!r}",
+        })
+    if corrects_id is not None and review_records:
+        _refuse({
+            "code": "schema_violation",
+            "detail": "--corrects 与 --review-record 不可同用；更正记录用"
+                      "普通描述段落，审查事实另写一行",
+        })
     # B4-1 (FIX-405 batch): the Check 17 intake mirror runs BEFORE any
     # write — a malformed 用户影响 passage is refused with zero bytes
     # written (the post-write row validator re-runs the same predicate for
@@ -1773,6 +1990,32 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
     governance_dir, target, root = _append_context(
         governance_dir, repo_root, EVIDENCE_FILE_NAME)
     checked_refs = _validate_refs(typed_refs, root, governance_dir)
+    # FIX-665 F6/F18: ONE judgment-set computation per append — the paragraph
+    # requirement (validator), the correction self-check and the target check
+    # all read the same read-side active/completed predicate.
+    active_task_ids, completed_task_ids = _impact_task_sets(governance_dir)
+    validator = _evidence_row_validator_for(active_task_ids,
+                                            completed_task_ids)
+    if corrects_id is not None:
+        corrects_refs_cell = _evidence_artifacts(artifacts, checked_refs)
+        if not requires_impact_evidence(
+                task_id, evd_type, corrects_refs_cell,
+                active=_task_intersects(task_id, active_task_ids)):
+            _refuse({
+                "code": "schema_violation",
+                "detail": "更正行未被检查 17 选中；请用 --type 影响分析，"
+                          "或在 --artifacts/--refs 引用产品代码路径",
+            })
+        from plan_impact import judge_user_impact_row
+        corrector_verdict = judge_user_impact_row(
+            description, corrects_refs_cell, root)
+        if corrector_verdict["status"] not in ("PASS", "WARN"):
+            _refuse({
+                "code": "schema_violation",
+                "detail": "更正记录必须自身 PASS 或 WARN；当前读侧判定为 "
+                          f"{corrector_verdict['status']}"
+                          f"（{'；'.join(corrector_verdict['issues'])}）",
+            })
     request = {
         "command": "evidence-append", "task": task_id, "type": evd_type,
         "description": description, "basis": basis, "artifacts": artifacts,
@@ -1780,6 +2023,10 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
         "conclusion": conclusion,
         "refs": [{"kind": r.kind, "value": r.value} for r in typed_refs],
     }
+    if corrects_id is not None:
+        # Only the presence of a relation changes the operation fingerprint;
+        # rows without --corrects keep the pre-fix fingerprint shape.
+        request["corrects"] = corrects_id
     if not review_records and (review_base is not None or review_commit is not None):
         _refuse({"code": "schema_violation", "detail": "--review-base/--review-commit require --review-record"})
     if review_records:
@@ -1805,7 +2052,8 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
     def input_cells(description, basis):
         return _evidence_cells(evd_id="", task_id=task_id, evd_type=evd_type, description=description,
                                basis=basis, artifacts=artifacts, actor=actor, date_str=date_str,
-                               gate=gate, conclusion=conclusion, refs=checked_refs, op_id=op_id)
+                               gate=gate, conclusion=conclusion, refs=checked_refs, op_id=op_id,
+                               corrects=corrects_id)
 
     def prepare_cells():
         if review_records:
@@ -1829,13 +2077,19 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
     cells = _validate_before_append(target, op_id, expected_revision, prepare_cells, dry_run=dry_run)
 
     def build(text):
+        # FIX-665 F4: the SAME target validation as the real write path runs
+        # on the full decoded ledger before the row id is even assigned.
+        if corrects_id is not None:
+            _validate_correction_target(
+                text, corrects_id, task_id, root, active_task_ids,
+                completed_task_ids, governance_dir)
         cells[0] = _next_row_id(governance_dir, text, EVD_ROW_PREFIX)
         return _render_evidence_row(cells)
 
     if dry_run:
         return _dry_run_append(
             target, build,
-            validator=_evidence_row_validator, op_id=op_id,
+            validator=validator, op_id=op_id,
             fingerprint=fingerprint, checked_refs=checked_refs)
 
     with _TargetLock(target, timeout_seconds):
@@ -1882,6 +2136,13 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
             _refuse(_error_result(op_id, "revision_conflict",
                                   "review evidence disappeared before replay; re-read the target and retry",
                                   observed_revision=len(original)))
+        # FIX-665 F4: target validation lives on the REAL write path too —
+        # after replay/conflict/recovery (already persisted operations are
+        # never re-judged) and before the next id / any byte write.
+        if corrects_id is not None:
+            _validate_correction_target(
+                text, corrects_id, task_id, root, active_task_ids,
+                completed_task_ids, governance_dir)
         evd_id = _next_row_id(governance_dir, text, EVD_ROW_PREFIX)
         cells[0] = evd_id
         row_text = _render_evidence_row(cells)
@@ -1894,12 +2155,12 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
         # surviving in the evidence log (incident-20261006 §5). The post-write
         # reread below still re-runs the same validator, but only for
         # structural parity (DoD 4), never as the first line of defense.
-        _evidence_row_validator(row_text, op_id)
+        validator(row_text, op_id)
         new_bytes = _append_row_bytes(original, row_text)
         _atomic_write_bytes(target, new_bytes)
         _post_write_append_check(
             target, original, row_text, op_id, marker,
-            validator=_evidence_row_validator)
+            validator=validator)
         revision = len(_read_bytes(target))
 
         def record(operation_ledger):
@@ -3202,6 +3463,13 @@ def add_evidence_append_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--operation-id", default="")
     parser.add_argument("--expected-revision", type=int, default=None)
     parser.add_argument("--dry-run", action="store_true")
+    parser.add_argument("--corrects", action="append", default=[],
+                        help="one EVD-<n> id this row explicitly corrects "
+                             "(FIX-665): the target must be a 10-column hot "
+                             "row of the same task, selected by Check 17 and "
+                             "currently FAILing a missing 用户影响 passage. "
+                             "One --corrects per row; the relation rides the "
+                             "machine marker tail (；corrects=EVD-<n>）")
     parser.add_argument("--timeout", type=float, default=10.0)
 
 
@@ -3344,6 +3612,7 @@ def cmd_evidence_append(args) -> int:
         operation_id=args.operation_id or None,
         dry_run=args.dry_run,
         expected_revision=args.expected_revision,
+        corrects=getattr(args, "corrects", ()),
         timeout_seconds=args.timeout))
     return _emit(payload)
 

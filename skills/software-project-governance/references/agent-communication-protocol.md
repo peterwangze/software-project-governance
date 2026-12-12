@@ -322,7 +322,7 @@ Related Code / Rules: {相关文件、规则、测试}
 |--------------|----------------------|
 | APPROVED | 写 REVIEW-{task_id}-R{n} 证据（含 round 号）；任务可标记已完成 |
 | APPROVED_WITH_NOTES | 仅在审查输出与 REVIEW-{task_id}-R{n} 证据均含 `unresolved_blockers=0` 且无矛盾时（该字段为 0，或带注解但可证明为零——判定见 step 4.6 的 (C4)），写证据及非阻塞备注并标记完成；否则 fail-closed |
-| NEEDS_CHANGE | 写 REVIEW-{task_id}-R{n} 证据；退回 Developer 修复；修复后 MUST 重 spawn 同一 Reviewer 复审（round+1）；查 M7.4 step 4.6 熔断（最大 3 轮） |
+| NEEDS_CHANGE | 写 REVIEW-{task_id}-R{n} 证据；退回 Developer 修复；修复后 MUST 重 spawn 同一 Reviewer 复审（round+1）；段内退改计数到 4 份或更多时按 M7.4 step 4.6 熔断转阻断升级（审查段内最多复审 3 次） |
 | BLOCKED | 写证据；走 escalation（既有规则）；不得标记已完成 |
 
 ### 复审协议（re-review）
@@ -332,7 +332,7 @@ Reviewer 是无状态的——每次 spawn 都是新会话。Coordinator 在 NEE
 Reviewer 复审 MUST：
 1. 逐条比对前轮 findings，标注"已修复/未修复/新引入"
 2. 在审查报告头部声明 round 号（R1/R2/R3）和前轮引用
-3. round ≥ 3 时，若仍有 BLOCKING → 建议 Coordinator 转 BLOCKED
+3. 仍有 BLOCKING → 返回 NEEDS_CHANGE，由 Coordinator 按 M7.4 step 4.6 的段内退改计数决定复审还是转阻断升级
 4. 不得不看前轮直接 APPROVED——复审的本质是验证修复
 
 ### Escalation 行统一补充
@@ -340,13 +340,13 @@ Reviewer 复审 MUST：
 每个 Reviewer 的 Escalation 行（上文各角色定义中的 `**Escalation**`）均隐含以下两条，本节统一声明：
 
 - 原（既有）：BLOCKED → 升级给 Coordinator
-- 新增：NEEDS_CHANGE 经 ≥3 轮复审未收敛 → 视同 BLOCKED，升级给 Coordinator（对应 M7.4 step 4.6 C3 熔断）
+- 新增：NEEDS_CHANGE 审查段内第 3 次复审仍未收敛 → 视同 BLOCKED，升级给 Coordinator（对应 M7.4 step 4.6 C3 熔断）
 
 ### escalation 上下文区分（两种触发源）
 
 Coordinator 通过 AskUserQuestion 处理 escalation 时，MUST 根据触发源区分选项集：
 
-- **复审熔断 escalation**（round>3 NEEDS_CHANGE/BLOCKED）：题面以行为协议 M7.4 第 4.6 步的两问为准，不再另列选项
+- **复审熔断 escalation**（审查段退改 4 份或更多仍 NEEDS_CHANGE，或到限转 BLOCKED）：题面以行为协议 M7.4 第 4.6 步的两问为准，不再另列选项
 - **Agent 丢失 escalation**（degraded 超限/spawn 失败）：(1) 修复宿主能力 (2) 接受永久降级 (3) 放弃任务 (4) 重试一次
 
 ### 证据字段约定

@@ -806,9 +806,21 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
         self.assertIn("next_round", content)
 
     def test_check30_live_scan_passes_on_machine_row(self):
+        # FIX-657: the fixture row is a legal single-round machine pass —
+        # judgment table row 1 (legal, zero output) on EVERY date side, so
+        # the fuse face stays silent and this test keeps its intent (a clean
+        # machine row passes Check 30). The effective date is pinned to the
+        # past anyway so the judged path runs deterministically and the test
+        # never depends on where the real "today" sits relative to the
+        # effective-date constant.
+        from datetime import date as _date
+        from checks import review_fuse as _review_fuse
         self._write()
         gov = self.root / ".governance"
-        with mock.patch.object(vw, "SAMPLE_PATH", gov / "plan-tracker.md"), \
+        with mock.patch.object(_review_fuse,
+                               "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                               _date(2026, 1, 1)), \
+             mock.patch.object(vw, "SAMPLE_PATH", gov / "plan-tracker.md"), \
              mock.patch.object(vw, "EVIDENCE_PATH", gov / "evidence-log.md"), \
              mock.patch.object(vw, "GOVERNANCE_DIR", gov):
             result = vw.check_review_closure()
@@ -821,6 +833,12 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
         self.assertFalse((self.root / ".governance" / "review-FIX-236-R0.md").exists())
 
     def test_round_continuity_r0_then_r1_passes_check30(self):
+        # FIX-657: see test_check30_live_scan_passes_on_machine_row — the
+        # effective date is pinned to the past so the judged path runs
+        # deterministically (the R0→R1 chain itself is row-1/row-2 legal
+        # closure with zero fuse output on every date side).
+        from datetime import date as _date
+        from checks import review_fuse as _review_fuse
         self._write(result="NEEDS_CHANGE")
         self._write(task_id="FIX-236", round_n=1, result="APPROVED")
         gov = self.root / ".governance"
@@ -831,7 +849,10 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
             "| P1 | FIX-236 | review-record fixture | — | 0.73.0 | ✅ 完成 |\n",
             encoding="utf-8",
         )
-        with mock.patch.object(vw, "SAMPLE_PATH", gov / "plan-tracker.md"), \
+        with mock.patch.object(_review_fuse,
+                               "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+                               _date(2026, 1, 1)), \
+             mock.patch.object(vw, "SAMPLE_PATH", gov / "plan-tracker.md"), \
              mock.patch.object(vw, "EVIDENCE_PATH", gov / "evidence-log.md"), \
              mock.patch.object(vw, "GOVERNANCE_DIR", gov):
             result = vw.check_review_closure()

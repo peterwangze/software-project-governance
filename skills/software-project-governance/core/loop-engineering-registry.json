@@ -142,6 +142,11 @@
       "escalation_exit": "strategy-review"
     }
   },
+  "review_segment_fuse": {
+    "max_rework_rounds": 3,
+    "escalation_exit": "askuser-escalation",
+    "counts": "审查段复审熔断上限（C3：段内最多复审 3 次，段内第 4 份或更多 NEEDS_CHANGE 即登记阻断升级）。这是复审轮次上限，不是单元失败回边阈值——回边阈值见 loop_fuses，二者不可混用。"
+  },
   "pause_points": {
     "PP-Plan-Approve": {
       "location": "between plan and act phases",

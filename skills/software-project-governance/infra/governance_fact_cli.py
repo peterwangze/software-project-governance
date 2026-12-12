@@ -315,6 +315,10 @@ def cmd_check_user_impact(args, *, check_user_impact):
     for row in exempted:
         print(f"    - {row['task_id']} ({row['evd_id']}): {row['status']}")
     if result["entries"]:
+        corrected_map = {
+            (row.get("task_id"), row.get("evd_id")): row
+            for row in result.get("corrected", [])
+        }
         for e in result["entries"]:
             status_label = {
                 "BLOCKING": "BLOCK",
@@ -329,12 +333,21 @@ def cmd_check_user_impact(args, *, check_user_impact):
             elif e["status"] == "WARN":
                 for issue in e["issues"]:
                     print(f"  [WARN] {e['task_id']} ({e['evd_id']}): {issue}")
+            elif e["status"] == "CORRECTED":
+                disclosure = corrected_map.get((e["task_id"], e["evd_id"]), {})
+                corrected_by = ", ".join(disclosure.get("corrected_by", []))
+                print(f"  [CORRECTED] {e['task_id']} ({e['evd_id']}): "
+                      f"更正于 {corrected_by}；原判 {disclosure.get('reason', '')}")
             else:
                 print(f"  [PASS] {e['task_id']} ({e['evd_id']}): "
                       f"获得={e['obtain']}, 体验变化={e['exp_change']}, "
                       f"迁移指南={e['migration']}")
     else:
         print(f"  [PASS] No impact analysis entries to check.")
+    for correction_issue in result.get("correction_issues", []):
+        print(f"  [WARN] {correction_issue['corrector']}: 更正无效"
+              f"（{correction_issue['reason']}，目标 "
+              f"{correction_issue['target']}），未改变任何判定")
     if not fail and not result["blocking"]:
         print(f"  [PASS] All impact analysis entries have valid user impact analysis.")
     print()

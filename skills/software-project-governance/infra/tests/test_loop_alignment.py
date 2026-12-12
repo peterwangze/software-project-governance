@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 INFRA = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INFRA))
@@ -38,7 +39,7 @@ class OutcomeWorkflowTest(unittest.TestCase):
                                "--project-root", str(self.root), *args], cwd=self.root,
                               env={**os.environ, "GIT_CONFIG_COUNT": "0"},
                               capture_output=True, encoding="utf-8", timeout=30)
-        self.assertEqual(ok, proc.returncode == 0, proc.stdout + proc.stderr)
+        self.assertEqual(ok, proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout}{proc.stderr}")
         return json.loads(proc.stdout)
 
     def file(self, name, text):
@@ -152,19 +153,943 @@ class OutcomeWorkflowTest(unittest.TestCase):
         self.cli("loop", "accept", "--unit", "invoice")
         self.assertTrue(evaluate_delivery_acceptance(self.root, release_version="1.2.0")["pass"])
 
-    def test_release_still_requires_independent_release_reviewer(self):
-        self.start("--release-version", "1.2.0")
+    def _record_invoice_review(self, *, versioned):
+        self.start(*(("--release-version", "1.2.0") if versioned else ()))
         for key in self.labels:
             self.observation(key, "PASS", "Signed product trial " + key)
-        self.cli("loop", "accept", "--unit", "invoice", ok=False)
-        self.file("review.md", "Independent release inspection of candidate 1.2.0.\n**审查结论**: **APPROVED**\n")
-        record = write_review_record(task_id="invoice", round_n=0, result="APPROVED",
-                                     report_path="review.md", reviewer="Release Reviewer",
-                                     gate_id="G9", root=self.root, require_loop=True)
-        self.assertNotIn("error", record, record)
+        if versioned:
+            self.cli("loop", "accept", "--unit", "invoice", ok=False)
+        self.file("review.md", "Fixture product inspection of candidate 1.2.0.\n**审查结论**: **APPROVED**\n")
+        record = self.cli("review-record", "--task", "invoice", "--unit", "invoice", "--gate", "G9",
+                          "--round", "0", "--result", "APPROVED", "--report", "review.md",
+                          "--reviewer", "Release Reviewer")
+        self.assertTrue(record["wiring"]["wired"], record)
+
+    def test_release_still_requires_independent_release_reviewer(self):
+        self._record_invoice_review(versioned=True)
         self.assertEqual([], release_issues(self.root, "invoice", "1.2.0"))
         self.file("product.txt", "swapped after reviewer exit")
         self.assertTrue(release_issues(self.root, "invoice", "1.2.0"))
+        before = self._governance_files()
+        self.cli("loop", "recheck", "--unit", "invoice", ok=False)
+        self.assertEqual(self._governance_files(), before)
+
+    def test_recheck_refuses_missing_runtime_version_on_a_versioned_review(self):
+        self._record_invoice_review(versioned=True)
+        self.file("product.txt", "product acceptance is stale")
+        state = self.root / ".governance/flow-unit-runtime.json"
+        original = state.read_bytes()
+        for missing in (("release_version",), ("release_version", "release_reviewer")):
+            with self.subTest(missing=missing):
+                payload = json.loads(original)
+                for field in missing:
+                    del payload["flow_units"][0][field]
+                self.write_json(".governance/flow-unit-runtime.json", payload)
+                before = self._governance_files()
+                refused = self.cli("loop", "recheck", "--unit", "invoice", ok=False)
+                self.assertIn("release binding", refused["error"])
+                self.assertEqual(self._governance_files(), before)
+
+    def test_recheck_accepts_stale_ordinary_delivery_with_a_nonversioned_review(self):
+        self._record_invoice_review(versioned=False)
+        self.file("product.txt", "product acceptance is stale")
+        historical = self._pinned_unit()["gate_history"]
+        reopened = self.cli("loop", "recheck", "--unit", "invoice")
+        self.assertEqual(reopened["runtime_status"], "dormant")
+        self.assertEqual(reopened["gate_history"], historical)
+        self.assertNotIn("release_review_sha256", reopened["recheck"])
+
+    def _governance_files(self):
+        return {path.relative_to(self.root): path.read_bytes()
+                for path in (self.root / ".governance").rglob("*") if path.is_file()}
+
+    def _git(self, *args):
+        return subprocess.run(["git", *args], cwd=self.root, check=True,
+                              env={**os.environ, "GIT_CONFIG_COUNT": "0"},
+                              capture_output=True, encoding="utf-8", timeout=30).stdout
+
+    def _start_pin_review(self, *, release=True, git_snapshot=True, **review):
+        self.file("manifest.json", '{"state":"candidate"}')
+        self.file("retained.txt", "Pinned unchanged fixture")
+        if git_snapshot:
+            self._git("init", "--quiet")
+            self._git("config", "user.name", "Fixture Developer")
+            self._git("config", "user.email", "developer@example.invalid")
+            self._git("config", "core.filemode", "false")
+            self._git("add", "manifest.json", "retained.txt")
+            self._git("commit", "--quiet", "-m", "Candidate")
+        args = ["loop", "start", "--unit", "REL-656", "--tier", "middle", "--gate", "G9",
+                "--goal", "Check the delivery tree", "--acceptance", "Verify exact file bindings"]
+        if release:
+            args += ["--release-version", "1.2.0"]
+        self.cli(*args)
+        return self._review_pin(0, git_snapshot=git_snapshot, **review)
+
+    def _pin_review_args(self, round_n, *, bind_files=("manifest.json", "retained.txt"),
+                         git_snapshot=True, tree=None, delta=False):
+        report = f"pin-review-{round_n}.md"
+        if tree is None and git_snapshot:
+            tree = self._git("rev-parse", "HEAD^{tree}").strip()
+        self.file(report, f"Fixture review of candidate 1.2.0.\nTree: {tree}\n**审查结论**: **APPROVED**\n")
+        args = ["review-record", "--task", "REL-656", "--unit", "REL-656", "--gate", "G9",
+                "--round", str(round_n), "--result", "APPROVED", "--report", report,
+                "--reviewer", "Release Reviewer"]
+        if tree:
+            args += ["--bind-tree", tree]
+        if delta:
+            args += ["--scope", "delta", "--delta-base", "pin-review-0.md"]
+        for name in bind_files:
+            args += ["--bind-file", name]
+        return args
+
+    def _review_pin(self, round_n, **review):
+        return Path(self.cli(*self._pin_review_args(round_n, **review))["review_file"])
+
+    def _prepare_release_recheck(self):
+        self._start_pin_review()
+        self.file("manifest.json", '{"state":"formal"}')
+        self._git("add", "manifest.json")
+        self._git("commit", "--quiet", "-m", "Formal edition")
+        self.cli("loop", "recheck", "--unit", "REL-656")
+
+    def _assert_bad_release_review_refused(self, error, **review):
+        args = self._pin_review_args(1, **review)
+        before = self._governance_files()
+        refused = self.cli(*args, ok=False)
+        self.assertIn(error, refused["error"])
+        self.assertEqual(self._governance_files(), before)
+        self.assertEqual(self._pinned_unit()["gate_state"]["status"], "pending")
+
+    def _rereview_request(self):
+        tree = self._git("rev-parse", "HEAD^{tree}").strip()
+        self._pin_review_args(1, tree=tree)
+        return dict(task_id="REL-656", unit_id="REL-656", gate_id="G9", round_n=1, result="APPROVED",
+                    reviewer="Release Reviewer", report_path="pin-review-1.md", root=self.root,
+                    require_loop=True, bind_tree=tree, bind_files=("manifest.json", "retained.txt"))
+
+    def test_recheck_review_candidate_refusal_at_admission_has_no_writes_and_retries(self):
+        from unittest.mock import patch
+        from loop_workflow import loop_admission
+
+        self._prepare_release_recheck()
+        request = self._rereview_request()
+        before = self._governance_files()
+        evaluate = loop_admission.evaluate_wip_budget
+        evaluated = []
+
+        def candidate_changes_at_admission(*args, **kwargs):
+            result = evaluate(*args, **kwargs)
+            if kwargs.get("unit_id") == "REL-656" and not evaluated:
+                self.assertTrue(result.admitted)
+                evaluated.append(result.admitted)
+                self.file("candidate-extra.txt", "Another staged fixture outside the original pins")
+                self._git("add", "candidate-extra.txt")
+            return result
+
+        with patch.object(loop_admission, "evaluate_wip_budget", side_effect=candidate_changes_at_admission):
+            refusal = write_review_record(**request)
+        self.assertEqual(evaluated, [True])
+        self.assertEqual(refusal.get("code"), "loop_gate_pending", refusal)
+        self.assertIn("current Git candidate tree", refusal["error"])
+        self.assertEqual(self._governance_files(), before)
+        self.assertEqual(self._pinned_unit()["runtime_status"], "dormant")
+        self.assertEqual(self._pinned_unit()["gate_state"]["status"], "pending")
+
+        self._git("rm", "--cached", "--", "candidate-extra.txt")
+        repaired = write_review_record(**request)
+        self.assertTrue(repaired.get("wiring", {}).get("wired"), repaired)
+        self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"))
+        after = self._governance_files()
+        self.assertTrue(write_review_record(**request)["wiring"]["replayed"])
+        self.assertEqual(self._governance_files(), after)
+
+    def test_recheck_review_recovers_a_durable_registration_before_consumption(self):
+        from unittest.mock import patch
+        import loop_workflow
+
+        self._prepare_release_recheck()
+        request = self._rereview_request()
+        pending = self._pinned_unit()
+        with patch.object(loop_workflow, "_gate_review_locked", side_effect=OSError("interrupt after registration")):
+            interrupted = write_review_record(**request)
+        self.assertEqual(interrupted.get("code"), "loop_gate_pending", interrupted)
+        self.assertTrue(interrupted["transactions"], interrupted)
+        self.assertEqual(self._pinned_unit(), pending)
+        registered = self._governance_files()
+        self.assertFalse(write_review_record(**request)["wiring"]["wired"])
+        self.assertEqual(self._governance_files(), registered)
+        args = ("loop", "gate", "--unit", "REL-656", "--gate", "G9", "--review", "REVIEW-REL-656-R1")
+        self.file("candidate-extra.txt", "Staged after the durable review")
+        self._git("add", "candidate-extra.txt")
+        refused = self.cli(*args, ok=False)
+        self.assertIn("current Git candidate tree", refused["error"])
+        self.assertEqual(self._governance_files(), registered)
+        self._git("rm", "--cached", "--", "candidate-extra.txt")
+        self.assertEqual(self.cli(*args)["decision"], "exit")
+        completed = self._governance_files()
+        self.assertTrue(self.cli(*args)["replayed"])
+        self.assertEqual(self._governance_files(), completed)
+        self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"))
+
+    def _stage_extra_candidate_before_final_gate(self):
+        """Stage an extra file after admission, before the final gate CAS (the R3 window).
+
+        ``loop_workflow.process_gate_result`` runs only as the final gate commit of a
+        native review, so patching it is the exact window the third review blocked on:
+        the candidate may drift after the durable admission and before the final CAS.
+        """
+        return self._stage_shape_before_final_gate(
+            lambda: (self.file("candidate-extra.txt", "Staged after admission, before the final gate CAS"),
+                     self._git("add", "candidate-extra.txt")))
+
+    def _stage_shape_before_final_gate(self, apply_shape):
+        """Apply an index shape mid-flight, right before the final gate commit."""
+        import loop_workflow
+        from unittest.mock import patch
+
+        original = loop_workflow.process_gate_result
+        staged = []
+
+        def apply_and_delegate(*args, **kwargs):
+            if not staged:
+                staged.append(True)
+                apply_shape()
+            return original(*args, **kwargs)
+
+        return patch.object(loop_workflow, "process_gate_result", side_effect=apply_and_delegate)
+
+    def _events(self):
+        log = self.root / ".governance" / "loop-event-log.jsonl"
+        if not log.is_file():
+            return []
+        return [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def _assert_no_consumption_events(self, events_before):
+        new_events = self._events()[len(events_before):]
+        self.assertEqual(1, sum(e["event_type"] == "wip_admit" for e in new_events), new_events)
+        self.assertEqual([], [e for e in new_events if e["event_type"] in ("gate_result", "loop_exit")], new_events)
+
+    def _assert_refusal_left_no_lock(self):
+        self.assertFalse((self.root / ".git" / "index.lock").exists())
+
+    def test_release_recheck_candidate_staged_after_admission_cannot_be_consumed(self):
+        self._prepare_release_recheck()
+        request = self._rereview_request()
+        pending = self._pinned_unit()
+        events_before = self._events()
+        with self._stage_extra_candidate_before_final_gate():
+            refusal = write_review_record(**request)
+        self.assertEqual(refusal.get("code"), "loop_gate_pending", refusal)
+        self.assertEqual(refusal["details"].get("cause_key"), "candidate_mismatch", refusal)
+        unit = self._pinned_unit()
+        self.assertEqual((unit["runtime_status"], unit["loop_state"]["agent_phase"],
+                          unit["gate_state"]["status"], unit["gate_state"]["gate_id"]),
+                         ("active", "reflect", "pending", "G9"), unit["loop_state"])
+        self.assertEqual(unit["gate_history"], pending["gate_history"])
+        self.assertEqual(unit["gate_state"]["evidence_refs"], pending["gate_state"]["evidence_refs"])
+        self._assert_no_consumption_events(events_before)
+        self.assertTrue(release_issues(self.root, "REL-656", "1.2.0"))
+        self._assert_refusal_left_no_lock()
+        replayed = write_review_record(**request)
+        self.assertFalse(replayed["wiring"]["wired"], replayed)
+
+    def test_release_recheck_gate_consumption_rechecks_the_candidate_and_recovers_once(self):
+        import loop_workflow
+        from unittest.mock import patch
+
+        self._prepare_release_recheck()
+        request = self._rereview_request()
+        with patch.object(loop_workflow, "_gate_review_locked", side_effect=OSError("interrupt after registration")):
+            interrupted = write_review_record(**request)
+        self.assertEqual(interrupted.get("code"), "loop_gate_pending", interrupted)
+        pending = self._pinned_unit()
+        registered = self._governance_files()
+        self.assertFalse(write_review_record(**request)["wiring"]["wired"])
+        self.assertEqual(self._governance_files(), registered)
+
+        events_before = self._events()
+        with self._stage_extra_candidate_before_final_gate():
+            with self.assertRaises(ValueError) as raised:
+                loop_workflow.gate_review(self.root, "REL-656", "G9", "REVIEW-REL-656-R1")
+        self.assertIn("candidate", str(raised.exception))
+        self.assertEqual(raised.exception.details.get("cause_key"), "candidate_mismatch")
+        unit = self._pinned_unit()
+        self.assertEqual((unit["runtime_status"], unit["gate_state"]["status"]), ("active", "pending"))
+        self.assertEqual(unit["gate_history"], pending["gate_history"])
+        self._assert_no_consumption_events(events_before)
+        self.assertTrue(release_issues(self.root, "REL-656", "1.2.0"))
+        self._assert_refusal_left_no_lock()
+        wip_admits_after_refusal = sum(e["event_type"] == "wip_admit" for e in self._events())
+
+        self._git("rm", "--cached", "--", "candidate-extra.txt")
+        consumed = self.cli("loop", "gate", "--unit", "REL-656", "--gate", "G9", "--review", "REVIEW-REL-656-R1")
+        self.assertEqual(consumed["decision"], "exit", consumed)
+        completed = self._pinned_unit()
+        self.assertEqual(len(completed["gate_history"]), len(pending["gate_history"]) + 1)
+        self.assertEqual(wip_admits_after_refusal, sum(e["event_type"] == "wip_admit" for e in self._events()),
+                         "the retry consumes the same attempt without a second admission")
+        self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"))
+        files = self._governance_files()
+        replay = self.cli("loop", "gate", "--unit", "REL-656", "--gate", "G9", "--review", "REVIEW-REL-656-R1")
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(self._governance_files(), files)
+
+    def test_competing_registration_consumes_the_attempt_once(self):
+        self._prepare_release_recheck()
+        request = self._rereview_request()
+        self._interrupted_registration(request)
+
+        # The drifted tree wins the attempt: register R2 against the current
+        # (drifted) candidate and consume it.
+        self.file("candidate-extra.txt", "Staged after admission, before the final gate CAS")
+        self._git("add", "candidate-extra.txt")
+        drifted_tree = self._git("write-tree").strip()
+        self._review_pin(2, tree=drifted_tree)
+        unit = self._pinned_unit()
+        self.assertEqual(len(unit["gate_history"]), 2)
+        self.assertEqual(unit["gate_history"][-1]["evidence_ref"], "review-REL-656-R2.md")
+        self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"))
+        self._assert_refusal_left_no_lock()
+
+        # Restoring the reviewed candidate cannot resurrect the superseded R1:
+        # the attempt is consumed and consumed_by points at R2.
+        self._git("rm", "--cached", "--", "candidate-extra.txt")
+        before = self._governance_files()
+        refused = self.cli("loop", "gate", "--unit", "REL-656", "--gate", "G9",
+                           "--review", "REVIEW-REL-656-R1", ok=False)
+        self.assertEqual(refused.get("code"), "loop_gate_pending", refused)
+        self.assertEqual(refused["details"].get("consumed_by"), "review-REL-656-R2.md", refused)
+        self.assertEqual(self._governance_files(), before)
+        self._assert_refusal_left_no_lock()
+
+    def test_guard_stays_out_of_ordinary_unversioned_g9(self):
+        import loop_alignment
+
+        calls = []
+        real = loop_alignment.release_candidate_guard
+
+        def recorded(*args, **kwargs):
+            calls.append(args)
+            return real(*args, **kwargs)
+
+        with patch.object(loop_alignment, "release_candidate_guard", side_effect=recorded):
+            self._start_pin_review(release=False)
+        self.assertEqual(calls, [], "an ordinary unversioned G9 must not build the guard")
+        self._assert_refusal_left_no_lock()
+
+    def test_refused_registration_never_reaches_the_guard_or_the_index(self):
+        import loop_alignment
+
+        calls = []
+        real = loop_alignment.release_candidate_guard
+
+        def recorded(*args, **kwargs):
+            calls.append(args)
+            return real(*args, **kwargs)
+
+        self._prepare_release_recheck()
+        with patch.object(loop_alignment, "release_candidate_guard", side_effect=recorded):
+            self._assert_bad_release_review_refused("current Git candidate tree", git_snapshot=False)
+        self.assertEqual(calls, [], "a refused registration never reaches the guard")
+        self._assert_refusal_left_no_lock()
+
+    def test_consumed_review_replays_without_touching_a_foreign_lock(self):
+        import loop_alignment
+
+        calls = []
+        real = loop_alignment.release_candidate_guard
+
+        def recorded(*args, **kwargs):
+            calls.append(args)
+            return real(*args, **kwargs)
+
+        self._start_pin_review()
+        foreign = self.root / ".git" / "index.lock"
+        foreign.write_bytes(b"some other git process lock")
+        try:
+            with patch.object(loop_alignment, "release_candidate_guard", side_effect=recorded):
+                replay = self.cli("loop", "gate", "--unit", "REL-656", "--gate", "G9",
+                                  "--review", "REVIEW-REL-656-R0")
+            self.assertTrue(replay["replayed"], replay)
+        finally:
+            foreign.unlink()
+        self.assertEqual(calls, [], "a consumed-review replay must not touch the index")
+        self.assertEqual(self._pinned_unit()["gate_history"][-1]["decision"], "exit")
+
+    # ── FIX-656 v6 S5: platform conflicts, exit semantics, real layouts ──
+
+    def _interrupted_registration(self, request):
+        import loop_workflow
+        from review_record import write_review_record
+
+        with patch.object(loop_workflow, "_gate_review_locked", side_effect=OSError("interrupt after registration")):
+            interrupted = write_review_record(**request)
+        self.assertEqual(interrupted.get("code"), "loop_gate_pending", interrupted)
+        return interrupted
+
+    def _gate_cli_refusal(self, cause_key, *, expect_no_lock=True):
+        args = ("loop", "gate", "--unit", "REL-656", "--gate", "G9", "--review", "REVIEW-REL-656-R1")
+        refused = self.cli(*args, ok=False)
+        self.assertEqual(refused.get("details", {}).get("cause_key"), cause_key, refused)
+        if expect_no_lock:
+            self._assert_refusal_left_no_lock()
+        return refused
+
+    def _stdin_git(self, *args, stdin_text=None):
+        return subprocess.run(["git", *args], cwd=self.root, check=True, input=stdin_text,
+                              capture_output=True, encoding="utf-8", timeout=30,
+                              env={**os.environ, "GIT_CONFIG_COUNT": "0"}).stdout.strip()
+
+    def _use_root(self, new_root):
+        original = self.root
+        self.root = Path(new_root)
+        self.addCleanup(lambda: setattr(self, "root", original))
+
+    def _isolated_clone_with_linked_worktree(self):
+        """An isolated clone hosting a main worktree and a linked worktree (V5.3/V5.9)."""
+        seed = Path(tempfile.mkdtemp(prefix="v6-seed-")) / "seed"
+        env = {**os.environ, "GIT_CONFIG_COUNT": "0"}
+
+        def sgit(*args, cwd):
+            subprocess.run(["git", *args], cwd=cwd, check=True, env=env,
+                           capture_output=True, encoding="utf-8", timeout=30)
+
+        seed.mkdir(parents=True)
+        sgit("init", "--quiet", ".", cwd=seed)
+        sgit("config", "user.name", "Fixture Developer", cwd=seed)
+        sgit("config", "user.email", "developer@example.invalid", cwd=seed)
+        (seed / "manifest.json").write_text('{"state":"candidate"}', encoding="utf-8")
+        (seed / "retained.txt").write_text("Pinned unchanged fixture", encoding="utf-8")
+        sgit("add", "manifest.json", "retained.txt", cwd=seed)
+        sgit("commit", "--quiet", "-m", "seed candidate", cwd=seed)
+        clone = Path(tempfile.mkdtemp(prefix="v6-clone-main-")) / "main"
+        sgit("clone", "--quiet", str(seed), str(clone), cwd=seed)
+        sgit("config", "user.name", "Fixture Developer", cwd=clone)
+        sgit("config", "user.email", "developer@example.invalid", cwd=clone)
+        linked = Path(tempfile.mkdtemp(prefix="v6-clone-wt-")) / "wt"
+        sgit("worktree", "add", "--quiet", str(linked), "HEAD", cwd=clone)
+        return clone, linked
+
+    def _orphan_index_lock(self):
+        """Create the index lock in a child process, then hard-kill it (V5.1)."""
+        lock = self.root / ".git" / "index.lock"
+        holder = subprocess.Popen(
+            [sys.executable, "-c",
+             "import os, sys, time\n"
+             "fd = os.open(sys.argv[1], os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n"
+             "os.write(fd, b'killed while holding\\n')\n"
+             "print('locked', flush=True)\n"
+             "time.sleep(60)\n",
+             str(lock)], stdout=subprocess.PIPE, cwd=self.root)
+        self.addCleanup(holder.wait)
+        self.assertIn("locked", holder.stdout.readline().decode())
+        holder.kill()
+        holder.wait()
+        return lock
+
+    def test_orphan_index_lock_refuses_consumption_until_authorized_cleanup(self):
+        self._prepare_release_recheck()
+        self._interrupted_registration(self._rereview_request())
+        pending = self._pinned_unit()
+        lock = self._orphan_index_lock()
+        self.assertTrue(lock.exists())
+        blocked = subprocess.run(["git", "add", "manifest.json"], cwd=self.root, capture_output=True,
+                                 encoding="utf-8", timeout=30)
+        self.assertNotEqual(0, blocked.returncode)
+        self.assertIn("index.lock", blocked.stderr)
+        refused = self._gate_cli_refusal("index_busy", expect_no_lock=False)
+        self.assertIn("locked at", refused["error"])
+        unit = self._pinned_unit()
+        self.assertEqual((unit["runtime_status"], unit["gate_state"]["status"]), ("active", "pending"))
+        self.assertEqual(unit["gate_history"], pending["gate_history"])
+        # Authorized cleanup steps 4-5: the operator deletes the orphan, one rerun consumes.
+        lock.unlink()
+        self.assertEqual(self.cli("loop", "gate", "--unit", "REL-656", "--gate", "G9",
+                                  "--review", "REVIEW-REL-656-R1")["decision"], "exit")
+        self.assertEqual(len(self._pinned_unit()["gate_history"]), len(pending["gate_history"]) + 1)
+
+    def test_git_hook_temporary_index_context_is_refused(self):
+        self._prepare_release_recheck()
+        self._interrupted_registration(self._rereview_request())
+        pending = self._pinned_unit()
+        temp_index = Path(tempfile.mkdtemp(prefix="v6-hook-index-")) / "index"
+        temp_index.write_bytes(b"")
+        env = {**os.environ, "GIT_INDEX_FILE": str(temp_index)}
+        # A hook-style temporary index whose CONTENT equals the reviewed tree, so
+        # only the guard's identity criterion (not the pre-check tree comparison)
+        # can catch the redirect.
+        tree = self._git("rev-parse", "HEAD^{tree}").strip()
+        read_tree = subprocess.run(["git", "read-tree", tree], cwd=self.root, env=env,
+                                   capture_output=True, encoding="utf-8", timeout=30)
+        self.assertEqual(0, read_tree.returncode, read_tree.stderr)
+        args = [sys.executable, "-X", "utf8", str(INFRA / "verify_workflow.py"),
+                "--project-root", str(self.root),
+                "loop", "gate", "--unit", "REL-656", "--gate", "G9", "--review", "REVIEW-REL-656-R1"]
+        proc = subprocess.run(args, cwd=self.root, env=env, capture_output=True, encoding="utf-8", timeout=60)
+        self.assertNotEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["details"]["cause_key"], "identity_unknown", payload)
+        self.assertEqual(sorted(p.name for p in temp_index.parent.glob("*.lock")), [],
+                         "the temporary hook index must gain no lock file")
+        unit = self._pinned_unit()
+        self.assertEqual((unit["runtime_status"], unit["gate_state"]["status"]), ("active", "pending"))
+        self.assertEqual(unit["gate_history"], pending["gate_history"])
+        self._assert_refusal_left_no_lock()
+
+    def test_linked_worktree_governance_root_locks_only_its_own_index(self):
+        import loop_alignment
+        from loop_alignment import INDEX_LOCK_MAGIC
+        from loop_workflow import release_issues
+        from review_record import write_review_record
+
+        clone, linked = self._isolated_clone_with_linked_worktree()
+        self._use_root(linked)
+        (self.root / ".governance").mkdir()
+        self.file("manifest.json", '{"state":"candidate"}')
+        self.file("retained.txt", "Pinned unchanged fixture")
+        self.write_json(CONTRACT, self.contract)
+        self.cli("loop", "start", "--unit", "REL-656", "--tier", "middle", "--gate", "G9",
+                 "--goal", "Check the delivery tree", "--acceptance", "Verify exact file bindings",
+                 "--release-version", "1.2.0")
+        self._review_pin(0)
+        self.file("manifest.json", '{"state":"formal"}')
+        self._git("add", "manifest.json")
+        self._git("commit", "--quiet", "-m", "Formal edition")
+        self.cli("loop", "recheck", "--unit", "REL-656")
+        request = self._rereview_request()
+        self._interrupted_registration(request)
+
+        held = {}
+        original_acquire = loop_alignment._GuardIndexLock.acquire
+        original_close = loop_alignment._GuardIndexLock.close
+
+        def acquire_recorder(lock_self):
+            result = original_acquire(lock_self)
+            held["lock_path"] = str(lock_self.lock_path)
+            held["marker"] = lock_self.lock_path.read_text(encoding="utf-8")
+            # While the guard holds the linked worktree's index, the main worktree stays writable.
+            (clone / "probe.txt").write_text("main worktree write", encoding="utf-8")
+            add = subprocess.run(["git", "add", "probe.txt"], cwd=clone, capture_output=True,
+                                 encoding="utf-8", timeout=30)
+            held["main_add_exit"] = add.returncode
+            return result
+
+        def close_recorder(lock_self):
+            held["lock_gone_after_close"] = not lock_self.lock_path.exists()
+            return original_close(lock_self)
+
+        with patch.object(loop_alignment._GuardIndexLock, "acquire", acquire_recorder), \
+                patch.object(loop_alignment._GuardIndexLock, "close", close_recorder):
+            replayed = write_review_record(**request)
+            self.assertFalse(replayed["wiring"]["wired"], replayed)
+            import loop_workflow
+            wired = loop_workflow.gate_review(self.root, "REL-656", "G9", "REVIEW-REL-656-R1")
+        self.assertEqual(wired["decision"], "exit", wired)
+        lock_parts = Path(held["lock_path"]).parts
+        self.assertIn("worktrees", lock_parts, held)
+        self.assertEqual("index.lock", lock_parts[-1], held)
+        self.assertIn(INDEX_LOCK_MAGIC, held["marker"])
+        self.assertEqual(0, held["main_add_exit"],
+                         "the main worktree's git add must succeed while the guard holds the linked index")
+        self.assertTrue(held["lock_gone_after_close"])
+        self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"))
+
+    def test_reviewing_a_linked_worktree_tree_from_the_main_root_is_refused(self):
+        from loop_workflow import release_issues
+        from review_record import write_review_record
+
+        clone, linked = self._isolated_clone_with_linked_worktree()
+        self._use_root(clone)
+        (self.root / ".governance").mkdir()
+        self.write_json(CONTRACT, self.contract)
+        self.cli("loop", "start", "--unit", "REL-656", "--tier", "middle", "--gate", "G9",
+                 "--goal", "Check the delivery tree", "--acceptance", "Verify exact file bindings",
+                 "--release-version", "1.2.0")
+        self._review_pin(0)
+        self.file("manifest.json", '{"state":"formal"}')
+        self._git("add", "manifest.json")
+        self._git("commit", "--quiet", "-m", "Formal edition")
+        self.cli("loop", "recheck", "--unit", "REL-656")
+
+        # The linked worktree stages its own candidate; signing that tree from
+        # the main root must be refused (the main index is the candidate).
+        branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=clone, check=True,
+                                capture_output=True, encoding="utf-8", timeout=30).stdout.strip()
+        subprocess.run(["git", "checkout", "--detach", branch], cwd=linked, check=True,
+                       capture_output=True, encoding="utf-8", timeout=30)
+        (linked / "linked-extra.txt").write_text("staged only in the linked worktree", encoding="utf-8")
+        subprocess.run(["git", "add", "linked-extra.txt"], cwd=linked, check=True,
+                       capture_output=True, encoding="utf-8", timeout=30)
+        linked_tree = subprocess.run(["git", "write-tree"], cwd=linked, check=True, capture_output=True,
+                                     encoding="utf-8", timeout=30).stdout.strip()
+        report = "pin-review-1.md"
+        self.file(report, f"Fixture review of candidate 1.2.0.\nTree: {linked_tree}\n**审查结论**: **APPROVED**\n")
+        args = ["review-record", "--task", "REL-656", "--unit", "REL-656", "--gate", "G9",
+                "--round", "1", "--result", "APPROVED", "--report", report,
+                "--reviewer", "Release Reviewer", "--bind-tree", linked_tree,
+                "--bind-file", "manifest.json", "--bind-file", "retained.txt"]
+        before = self._governance_files()
+        refused = self.cli(*args, ok=False)
+        self.assertIn("current Git candidate tree", refused["error"])
+        self.assertEqual(self._governance_files(), before)
+        self._assert_refusal_left_no_lock()
+
+        # The correct tree (the main root's own index) registers and consumes.
+        request = self._rereview_request()
+        self._interrupted_registration(request)
+        self.assertEqual(self.cli("loop", "gate", "--unit", "REL-656", "--gate", "G9",
+                                  "--review", "REVIEW-REL-656-R1")["decision"], "exit")
+        self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"))
+
+    def test_cleanup_retry_recovers_a_transient_unlink_failure(self):
+        import loop_alignment
+        import loop_workflow
+
+        self._prepare_release_recheck()
+        self._interrupted_registration(self._rereview_request())
+        lock_path = self.root / ".git" / "index.lock"
+        real_unlink = os.unlink
+
+        def flaky_unlink(path, *args, **kwargs):
+            if str(path) == str(lock_path):
+                flaky_unlink.calls += 1
+                if flaky_unlink.calls == 1:
+                    raise PermissionError(5, "access denied", str(path))
+            return real_unlink(path, *args, **kwargs)
+
+        flaky_unlink.calls = 0
+        with patch.object(loop_alignment.os, "unlink", flaky_unlink):
+            wired = loop_workflow.gate_review(self.root, "REL-656", "G9", "REVIEW-REL-656-R1")
+        self.assertEqual(wired["decision"], "exit", wired)
+        self.assertGreaterEqual(flaky_unlink.calls, 2, "the release retries the unlink with backoff")
+        self.assertFalse(lock_path.exists())
+        self.assertEqual(len(self._pinned_unit()["gate_history"]), 2)
+
+    def test_permanent_cleanup_failure_discloses_the_committed_state(self):
+        import loop_alignment
+        import loop_workflow
+
+        self._prepare_release_recheck()
+        self._interrupted_registration(self._rereview_request())
+        lock_path = self.root / ".git" / "index.lock"
+        real_unlink = os.unlink
+
+        def denying_unlink(path, *args, **kwargs):
+            if str(path) == str(lock_path):
+                raise PermissionError(5, "access denied", str(path))
+            return real_unlink(path, *args, **kwargs)
+
+        with patch.object(loop_alignment.os, "unlink", denying_unlink):
+            with self.assertRaises(ValueError) as raised:
+                loop_workflow.gate_review(self.root, "REL-656", "G9", "REVIEW-REL-656-R1")
+        details = raised.exception.details
+        self.assertTrue(details["state_committed"], details)
+        self.assertIn("cleanup", details["cleanup_warning"])
+        self.assertIn("index.lock", details["cleanup_warning"])
+        self.assertEqual(len(self._pinned_unit()["gate_history"]), 2,
+                         "the consumption stays committed when only the lock cleanup failed")
+        lock_path.unlink()  # authorized cleanup leaves the fixture clean
+        self.assertTrue(self.cli("loop", "gate", "--unit", "REL-656", "--gate", "G9",
+                                 "--review", "REVIEW-REL-656-R1")["replayed"])
+
+    def _marker_count(self, marker):
+        return len(marker.read_text(encoding="utf-8").splitlines()) if marker.exists() else 0
+
+    def test_lock_hold_triggers_no_filters_hooks_or_fsmonitor(self):
+        import loop_alignment
+
+        self._start_pin_review()
+        marker = self.root / "marker.log"
+        script = self.root / "marker_hook.py"
+        script.write_text(
+            "import sys\n"
+            "mode = sys.argv[2] if len(sys.argv) > 2 else ''\n"
+            "data = sys.stdin.buffer.read() if mode in ('clean', 'smudge', 'reference-transaction') else b''\n"
+            "with open(sys.argv[1], 'a', encoding='utf-8') as fh:\n"
+            "    fh.write('invoked ' + ' '.join(sys.argv[2:]) + '\\n')\n"
+            "sys.stdout.buffer.write(data)\n",
+            encoding="utf-8")
+        python = f'"{sys.executable}"'
+        self.file("filtered.txt", "filter me")
+        self._git("config", "filter.marker.clean", f'{python} "{script}" "{marker}" clean')
+        self._git("config", "filter.marker.smudge", f'{python} "{script}" "{marker}" smudge')
+        self.file(".gitattributes", "*.txt filter=marker")
+        self._git("add", "filtered.txt", ".gitattributes")
+        self._git("commit", "--quiet", "-m", "marker filter")
+        self._git("config", "core.fsmonitor", f'{python} "{script}" "{marker}" fsmonitor')
+        hook = self.root / ".git" / "hooks" / "reference-transaction"
+        hook.write_text(f'#!/bin/sh\n{python} "{script}" "{marker}" reference-transaction "$@"\n',
+                        encoding="utf-8")
+        os.chmod(hook, 0o755)
+
+        self.file("manifest.json", '{"state":"formal"}')
+        self._git("add", "manifest.json")
+        self._git("commit", "--quiet", "-m", "Formal edition")
+        self.cli("loop", "recheck", "--unit", "REL-656")
+        self._interrupted_registration(self._rereview_request())
+        counts = {}
+        original_acquire = loop_alignment._GuardIndexLock.acquire
+        original_close = loop_alignment._GuardIndexLock.close
+
+        def counted_acquire(lock_self):
+            counts["before"] = self._marker_count(marker)
+            result = original_acquire(lock_self)
+            counts["at_acquire"] = self._marker_count(marker)
+            return result
+
+        def counted_close(lock_self):
+            result = original_close(lock_self)
+            counts["after"] = self._marker_count(marker)
+            return result
+
+        with patch.object(loop_alignment._GuardIndexLock, "acquire", counted_acquire), \
+                patch.object(loop_alignment._GuardIndexLock, "close", counted_close):
+            import loop_workflow
+            wired = loop_workflow.gate_review(self.root, "REL-656", "G9", "REVIEW-REL-656-R1")
+        self.assertEqual(wired["decision"], "exit", wired)
+        self.assertEqual(counts["at_acquire"], counts["before"], counts)
+        added_lines = []
+        if marker.exists():
+            added_lines = marker.read_text(encoding="utf-8").splitlines()[counts["before"]:counts["after"]]
+        self.assertEqual(counts["after"], counts["before"],
+                         f"the held segment must not invoke clean filters, fsmonitor or reference hooks; "
+                         f"marker delta: {added_lines}; counts: {counts}")
+        self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"))
+
+    def test_split_index_still_matches(self):
+        import loop_workflow
+
+        self._prepare_release_recheck()
+        self._interrupted_registration(self._rereview_request())
+        self._git("update-index", "--split-index")
+        wired = loop_workflow.gate_review(self.root, "REL-656", "G9", "REVIEW-REL-656-R1")
+        self.assertEqual(wired["decision"], "exit", wired)
+        self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"))
+        self._git("update-index", "--no-split-index")
+
+    def test_sparse_index_still_matches(self):
+        import loop_workflow
+
+        self._prepare_release_recheck()
+        self._interrupted_registration(self._rereview_request())
+        self._git("sparse-checkout", "init", "--cone")
+        self._git("config", "index.sparse", "true")
+        self.assertEqual("true", self._git("config", "--get", "index.sparse").strip())
+        wired = loop_workflow.gate_review(self.root, "REL-656", "G9", "REVIEW-REL-656-R1")
+        self.assertEqual(wired["decision"], "exit", wired)
+        self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"))
+        self._git("config", "index.sparse", "false")
+
+    def _assert_shape_case(self, name, prepare, undo):
+        import loop_workflow
+
+        self._prepare_release_recheck()
+        self._interrupted_registration(self._rereview_request())
+        with self._stage_shape_before_final_gate(prepare):
+            with self.assertRaises(ValueError) as raised:
+                loop_workflow.gate_review(self.root, "REL-656", "G9", "REVIEW-REL-656-R1")
+        self.assertEqual(raised.exception.details.get("cause_key"), "candidate_mismatch",
+                         f"{name}: {raised.exception}")
+        self.assertTrue(release_issues(self.root, "REL-656", "1.2.0"), name)
+        self._assert_refusal_left_no_lock()
+        undo()
+        wired = loop_workflow.gate_review(self.root, "REL-656", "G9", "REVIEW-REL-656-R1")
+        self.assertEqual(wired["decision"], "exit", f"{name}: {wired}")
+        self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"), name)
+
+    def test_intent_to_add_refuses_consistently(self):
+        self._assert_shape_case(
+            "intent-to-add",
+            lambda: (self.file("intended.txt", "recorded intent only"),
+                     self._git("add", "--intent-to-add", "intended.txt")),
+            lambda: self._git("reset", "--quiet", "--", "intended.txt"))
+
+    def _stage_unmerged(self):
+        blob_a = self._stdin_git("hash-object", "-w", "--stdin", stdin_text="conflict side a")
+        blob_b = self._stdin_git("hash-object", "-w", "--stdin", stdin_text="conflict side b")
+        self._git("update-index", "--force-remove", "manifest.json")
+        info = f"100644 {blob_a} 1\tmanifest.json\n100644 {blob_b} 2\tmanifest.json\n"
+        self._stdin_git("update-index", "--index-info", stdin_text=info)
+
+    def test_unmerged_entries_refuse_consistently(self):
+        self._assert_shape_case("unmerged", self._stage_unmerged, lambda: self._git("reset", "--quiet"))
+
+    def test_gitlink_entry_refuses_consistently(self):
+        self._assert_shape_case(
+            "gitlink",
+            lambda: self._git("update-index", "--add", "--cacheinfo",
+                              f"160000,{self._git('rev-parse', 'HEAD').strip()},linked-sub"),
+            lambda: self._git("update-index", "--force-remove", "linked-sub"))
+
+    def test_file_mode_drift_refuses_consistently(self):
+        self._assert_shape_case(
+            "filemode",
+            lambda: self._git("update-index", "--chmod=+x", "manifest.json"),
+            lambda: self._git("update-index", "--chmod=-x", "manifest.json"))
+
+    def _pinned_unit(self):
+        state = self.root / ".governance/flow-unit-runtime.json"
+        return json.loads(state.read_bytes())["flow_units"][0]
+
+    def _release_check(self, *, ok):
+        result = self.cli("check-release", "--json", "--lineage-mode", "candidate",
+                          "--skip-execution-gates", "--version", "1.2.0", "--unit", "REL-656", ok=ok)
+        check = result["details"]["release_loop"]
+        self.assertEqual(check["pass"], ok, result)
+        return check["issues"]
+
+    def test_release_recheck_preserves_published_receipt_until_new_review(self):
+        from checks.loop_receipts import checked_review_ledger, review_events, verify_attempt
+
+        for key in self.labels:
+            self.observation(key, "PASS", "Verified fixture invoice: " + self.labels[key])
+        self.write_json(RECEIPT, self.receipt)
+        old = self._start_pin_review()
+        history = self._pinned_unit()["gate_history"]
+        report = self.root / "pin-review-0.md"
+
+        def r0_originals():
+            event, = review_events(checked_review_ledger(self.root), "REVIEW-REL-656-R0")
+            row, = [line for line in (self.root / ".governance/evidence-log.md").read_bytes().splitlines()
+                    if b"| REVIEW-REL-656-R0 |" in line]
+            proof = event["payload"]
+            tree = self._git("rev-parse", proof["commit"] + "^{tree}").strip()
+            self.assertEqual(tree, proof["tree"])
+            return event, row, old.read_bytes(), report.read_bytes()
+
+        originals = r0_originals()
+        self.assertEqual(self._release_check(ok=True), [])
+        current = self.cli("loop", "recheck", "--unit", "REL-656", ok=False)
+        self.assertIn("still current", current["error"])
+
+        self.file("manifest.json", '{"state":"formal"}')
+        self._git("add", "manifest.json")
+        self._git("commit", "--quiet", "-m", "Formal edition")
+        self.assertIn("CONFLICT", " ".join(self._release_check(ok=False)))
+        self.cli("loop", "recheck", "--unit", "REL-656")
+        reopened = self._pinned_unit()
+        self.assertEqual(reopened["runtime_status"], "dormant")
+        self.assertEqual(reopened["gate_state"]["status"], "pending")
+        self.assertEqual(reopened["gate_history"], history)
+        self.assertEqual(r0_originals(), originals)
+        self.assertIn("release review for 1.2.0 is pending", " ".join(self._release_check(ok=False)))
+
+        self.file("manifest.json", '{"state":"candidate"}')
+        before_replay = self._governance_files()
+        replay = self.cli("loop", "gate", "--unit", "REL-656", "--gate", "G9", "--review", "REVIEW-REL-656-R0")
+        self.assertTrue(replay["replayed"])
+        self.assertEqual(replay["gate_status"], "pending")
+        self.assertEqual(self._governance_files(), before_replay)
+        self.file("manifest.json", '{"state":"formal"}')
+
+        new = self._review_pin(1)
+        certified = self._pinned_unit()
+        self.assertNotEqual(new, old)
+        self.assertEqual(certified["gate_history"][:-1], history)
+        self.assertEqual(r0_originals(), originals)
+        verify_attempt(self.root, certified, history[0], 0)
+        self.assertEqual(self._release_check(ok=True), [])
+        before_drift = self._governance_files()
+        self.file("package.txt", "A new candidate outside the old pins")
+        self._git("add", "package.txt")
+        self.assertIn("current Git candidate tree", " ".join(self._release_check(ok=False)))
+        self.assertEqual(self._governance_files(), before_drift)
+
+    def test_release_recheck_rejects_delta_signoff(self):
+        self._prepare_release_recheck()
+        self._assert_bad_release_review_refused("full review", delta=True)
+
+    def test_release_recheck_rejects_incomplete_signoff(self):
+        self._prepare_release_recheck()
+        self._assert_bad_release_review_refused("all original file bindings", bind_files=("manifest.json",))
+
+    def test_release_recheck_rejects_signoff_without_a_candidate_tree(self):
+        self._prepare_release_recheck()
+        self._assert_bad_release_review_refused("current Git candidate tree", git_snapshot=False)
+
+    def test_release_recheck_rejects_signoff_for_another_tree(self):
+        self._prepare_release_recheck()
+        old_tree = self._git("rev-parse", "HEAD^{tree}").strip()
+        self.file("package.txt", "A new staged file outside the old pins")
+        self._git("add", "package.txt")
+        self._assert_bad_release_review_refused("current Git candidate tree", tree=old_tree)
+        self._review_pin(1, tree=self._git("write-tree").strip())
+        self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"))
+
+    def test_release_recheck_accepts_a_verified_file_mode_change(self):
+        from review_record import verify_review_trust
+
+        old = self._start_pin_review()
+        self._git("update-index", "--chmod=+x", "manifest.json")
+        self._git("commit", "--quiet", "-m", "Change file mode")
+        trust = verify_review_trust(old, repo_root=self.root)
+        self.assertEqual([(check["check"], check["state"]) for check in trust["checks"] if check["state"] != "match"],
+                         [("snapshot_mode", "mismatch")])
+        self.cli("loop", "recheck", "--unit", "REL-656")
+        self.assertEqual(self._pinned_unit()["gate_state"]["status"], "pending")
+
+    def test_release_recheck_rejects_corrupt_original_and_mixed_unverifiable_binding(self):
+        from review_record import verify_review_trust
+
+        old = self._start_pin_review()
+        history = self._pinned_unit()["gate_history"]
+        self.file("manifest.json", '{"state":"formal"}')
+        report = self.root / "pin-review-0.md"
+        original = report.read_bytes()
+        self.file("pin-review-0.md", "Replaced original testimony")
+        refused = self.cli("loop", "recheck", "--unit", "REL-656", ok=False)
+        self.assertIn("CONFLICT", refused["error"])
+        self.assertEqual(self._pinned_unit()["gate_history"], history)
+
+        report.write_bytes(original)
+        (self.root / "retained.txt").unlink()
+        trust = verify_review_trust(old, repo_root=self.root)
+        checks = {(check.get("path"), check["check"], check["state"]) for check in trust["checks"]}
+        self.assertIn(("manifest.json", "snapshot_bind", "mismatch"), checks)
+        self.assertIn(("retained.txt", "snapshot_bind", "unverified"), checks)
+        refused = self.cli("loop", "recheck", "--unit", "REL-656", ok=False)
+        self.assertIn("still current", refused["error"])
+        unit = self._pinned_unit()
+        self.assertEqual(unit["runtime_status"], "completed")
+        self.assertEqual(unit["gate_history"], history)
+        self.assertTrue(old.is_file())
+
+    def test_unversioned_g9_review_binding_does_not_authorize_recheck(self):
+        self._start_pin_review(release=False)
+        self._assert_release_recheck_refused_after_file_change()
+
+    def test_release_recheck_rejects_review_without_live_file_bindings(self):
+        self._start_pin_review(bind_files=())
+        self._assert_release_recheck_refused_after_file_change()
+
+    def test_release_recheck_rejects_originally_unavailable_file_binding(self):
+        record = self._start_pin_review(bind_files=("manifest.json", "retained.txt", "unavailable.txt"))
+        self.assertIn(b"snapshot_bind: unavailable.txt=unavailable", record.read_bytes())
+        before = self._governance_files()
+        self._assert_release_recheck_refused_after_file_change()
+        self.assertEqual(self._governance_files(), before)
+
+    def test_release_recheck_rejects_review_without_verified_git_snapshot(self):
+        self._start_pin_review(git_snapshot=False)
+        self._assert_release_recheck_refused_after_file_change()
+
+    def _assert_release_recheck_refused_after_file_change(self, diagnostic="still current"):
+        before = self._pinned_unit()
+        self.file("manifest.json", '{"state":"changed"}')
+        refused = self.cli("loop", "recheck", "--unit", "REL-656", ok=False)
+        self.assertIn(diagnostic, refused["error"])
+        self.assertEqual(self._pinned_unit(), before)
+
+    def test_release_recheck_rejects_review_for_a_different_version_or_reviewer(self):
+        self._start_pin_review()
+        state = self.root / ".governance/flow-unit-runtime.json"
+        original = state.read_bytes()
+        for key, value in (("release_version", "1.3.0"), ("release_reviewer", "Other Reviewer")):
+            with self.subTest(field=key):
+                payload = json.loads(original)
+                payload["flow_units"][0][key] = value
+                self.write_json(".governance/flow-unit-runtime.json", payload)
+                self._assert_release_recheck_refused_after_file_change("release binding disagrees")
 
     def test_ordinary_successor_retains_root_and_product_criteria(self):
         self.start()
@@ -540,3 +1465,255 @@ class OutcomeWorkflowTest(unittest.TestCase):
         self.cli(*params, "--intent", "I need every exported row to reconcile")
         self.assertEqual(self.status("new")["root_contract"]["adopted_from"], "historic")
         self.assertEqual(json.loads(path.read_bytes())["flow_units"][0], historic)
+
+
+class ReleaseCandidateGuardTest(unittest.TestCase):
+    """FIX-656 v6 guard primitives against temporary git repositories (C4/C5/C6)."""
+
+    def setUp(self):
+        from loop_alignment import INDEX_LOCK_MAGIC
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.git("init", "--quiet")
+        self.git("config", "user.name", "Fixture Developer")
+        self.git("config", "user.email", "developer@example.invalid")
+        (self.root / "a.txt").write_text("a", encoding="utf-8")
+        self.git("add", "a.txt")
+        self.git("commit", "--quiet", "-m", "base")
+        self.magic = INDEX_LOCK_MAGIC
+
+    def git(self, *args, cwd=None):
+        return subprocess.run(["git", *args], cwd=cwd or self.root, check=True,
+                              env={**os.environ, "GIT_CONFIG_COUNT": "0"},
+                              capture_output=True, encoding="utf-8", timeout=30).stdout
+
+    def bind(self, **overrides):
+        from loop_alignment import release_candidate_guard
+
+        params = dict(unit_id="U", gate="G9", iteration=0, attempt=1,
+                      tree=self.git("rev-parse", "HEAD^{tree}").strip(), evidence_ref="governance/REVIEW-U-R0.md")
+        params.update(overrides)
+        disk_unit = {"flow_unit_id": "U", "gate_state": {"gate_id": "G9"},
+                     "loop_state": {"loop_count": 0}, "gate_history": [{}]}
+        return release_candidate_guard(self.root, **params)(disk_unit)
+
+    def _no_lock_files(self):
+        git_dir = self.root / ".git"
+        return sorted(p.name for p in git_dir.glob("*.lock"))
+
+    def test_identity_resolves_the_main_worktree_index(self):
+        from loop_alignment import _guard_norm_path, _resolve_guard_index
+
+        resolved = _resolve_guard_index(self.root)
+        expected = _guard_norm_path(self.root / ".git" / "index")
+        self.assertEqual(_guard_norm_path(resolved), expected)
+        gitdir = self.git("rev-parse", "--absolute-git-dir").strip()
+        self.assertEqual(_guard_norm_path(resolved), _guard_norm_path(Path(gitdir) / "index"))
+
+    def test_linked_worktree_resolves_its_own_index_and_leaves_main_alone(self):
+        from loop_alignment import _guard_norm_path, _resolve_guard_index
+
+        linked = Path(tempfile.mkdtemp(prefix="v6-linked-")) / "wt"
+        self.addCleanup(lambda: subprocess.run(["git", "worktree", "remove", "--force", str(linked)],
+                                               cwd=self.root, capture_output=True))
+        self.git("worktree", "add", "--quiet", str(linked), "HEAD")
+        self.assertEqual(_guard_norm_path(_resolve_guard_index(linked)),
+                         _guard_norm_path(self.root / ".git" / "worktrees" / linked.name / "index"))
+        self.assertEqual(_guard_norm_path(_resolve_guard_index(self.root)),
+                         _guard_norm_path(self.root / ".git" / "index"))
+
+    def file(self, name, text):
+        (self.root / name).write_text(text, encoding="utf-8")
+
+    def test_index_redirect_is_identity_unknown_without_creating_a_lock(self):
+        import loop_alignment
+
+        external = Path(tempfile.mkdtemp(prefix="v6-index-")) / "external-index"
+        external.write_bytes(b"")
+        resolved = {}
+        with patch.dict(os.environ, {"GIT_INDEX_FILE": str(external)}):
+            with self.assertRaises(loop_alignment.GuardRefusal) as raised:
+                resolved["index"] = loop_alignment._resolve_guard_index(self.root)
+        self.assertEqual(raised.exception.cause_key, "identity_unknown")
+        self.assertEqual([], self._no_lock_files())
+        self.assertNotIn("index", resolved)
+
+    def test_bare_missing_index_and_unavailable_git_are_refused_before_any_lock(self):
+        import loop_alignment
+
+        bare = Path(tempfile.mkdtemp(prefix="v6-bare-")) / "bare.git"
+        self.git("init", "--quiet", "--bare", str(bare))
+        with self.assertRaises(loop_alignment.GuardRefusal) as bare_refusal:
+            loop_alignment._resolve_guard_index(bare)
+        self.assertEqual(bare_refusal.exception.cause_key, "identity_unknown")
+
+        (self.root / ".git" / "index").unlink()
+        with self.assertRaises(loop_alignment.GuardRefusal) as missing:
+            loop_alignment._resolve_guard_index(self.root)
+        self.assertEqual(missing.exception.cause_key, "identity_unknown")
+        self.git("reset", "--quiet")
+
+        original = loop_alignment.subprocess.run
+
+        def unavailable(*args, **kwargs):
+            raise OSError("git disappeared")
+
+        loop_alignment.subprocess.run = unavailable
+        try:
+            with self.assertRaises(loop_alignment.GuardRefusal) as broken:
+                loop_alignment._resolve_guard_index(self.root)
+        finally:
+            loop_alignment.subprocess.run = original
+        self.assertEqual(broken.exception.cause_key, "identity_unknown")
+        self.assertEqual([], self._no_lock_files())
+
+    def test_foreign_lock_is_busy_and_kept_intact_while_holders_block_git_add(self):
+        import loop_alignment
+        from loop_alignment import _GuardIndexLock, _resolve_guard_index
+
+        foreign = self.root / ".git" / "index.lock"
+        original_bytes = b"some other git process lock"
+        foreign.write_bytes(original_bytes)
+        with self.assertRaises(loop_alignment.GuardRefusal) as busy:
+            self.bind()
+        self.assertEqual(busy.exception.cause_key, "index_busy")
+        self.assertEqual(busy.exception.details.get("lock_path"), str(foreign))
+        self.assertEqual(foreign.read_bytes(), original_bytes)
+
+        foreign.unlink()
+        lock = _GuardIndexLock(_resolve_guard_index(self.root), self.magic + "\nprobe\n").acquire()
+        try:
+            blocked = subprocess.run(["git", "add", "a.txt"], cwd=self.root, capture_output=True,
+                                     encoding="utf-8", timeout=30, env={**os.environ, "GIT_CONFIG_COUNT": "0"})
+            self.assertNotEqual(0, blocked.returncode)
+            self.assertIn("index.lock", blocked.stderr)
+        finally:
+            lock.close()
+        self.assertEqual(0, subprocess.run(["git", "add", "a.txt"], cwd=self.root, capture_output=True,
+                                           encoding="utf-8", timeout=30,
+                                           env={**os.environ, "GIT_CONFIG_COUNT": "0"}).returncode)
+
+    def test_lock_carries_ownership_marker_and_all_four_verdicts_clean_up(self):
+        import loop_alignment
+
+        tree = self.git("rev-parse", "HEAD^{tree}").strip()
+        lock = self.bind(tree=tree)
+        try:
+            content = lock.lock_path.read_text(encoding="utf-8")
+            self.assertIn(self.magic, content)
+            self.assertIn("unit: U", content)
+            self.assertTrue(lock.lock_path.exists())
+        finally:
+            lock.close()
+        self.assertEqual([], self._no_lock_files())
+
+        self.file("b.txt", "staged drift")
+        self.git("add", "b.txt")
+        with self.assertRaises(loop_alignment.GuardRefusal) as mismatch:
+            self.bind(tree=tree)
+        self.assertEqual(mismatch.exception.cause_key, "candidate_mismatch")
+        self.assertEqual([], self._no_lock_files())
+
+        with self.assertRaises(loop_alignment.GuardRefusal) as failed:
+            self.bind(tree="0" * 40)
+        self.assertEqual(failed.exception.cause_key, "candidate_failed")
+        self.assertEqual([], self._no_lock_files())
+
+        original = loop_alignment.subprocess.run
+
+        def timeout_only(*args, **kwargs):
+            if "diff-index" in args[0]:
+                raise subprocess.TimeoutExpired(cmd=args[0], timeout=1)
+            return original(*args, **kwargs)
+
+        loop_alignment.subprocess.run = timeout_only
+        try:
+            with self.assertRaises(loop_alignment.GuardRefusal) as timed_out:
+                self.bind(tree=tree)
+        finally:
+            loop_alignment.subprocess.run = original
+        self.assertEqual(timed_out.exception.cause_key, "candidate_timeout")
+        self.assertEqual([], self._no_lock_files())
+
+        self.git("rm", "--cached", "--quiet", "--", "b.txt")
+        lock = self.bind(tree=tree)
+        lock.close()
+        self.assertEqual([], self._no_lock_files())
+
+    def test_binding_mismatch_refuses_before_identity_and_lock(self):
+        import loop_alignment
+
+        with self.assertRaises(loop_alignment.GuardRefusal) as mismatch:
+            self.bind(iteration=3)
+        self.assertEqual(mismatch.exception.cause_key, "guard_binding_mismatch")
+        self.assertEqual([], self._no_lock_files())
+
+    def test_cleanup_failure_is_reported_and_never_raised(self):
+        import loop_alignment
+
+        lock = self.bind()
+        locked_path = lock.lock_path
+        original_unlink = os.unlink
+
+        def failing_unlink(path, *args, **kwargs):
+            if str(path) == str(locked_path):
+                raise PermissionError(5, "access denied", str(path))
+            return original_unlink(path, *args, **kwargs)
+
+        os.unlink = failing_unlink
+        try:
+            lock.close()  # must not raise (C3)
+        finally:
+            os.unlink = original_unlink
+        self.assertIn("cleanup failed", lock.cleanup_error)
+        self.assertIn(str(locked_path), lock.cleanup_error)
+        self.assertTrue(locked_path.exists())
+        locked_path.unlink()  # leave the temp repo clean
+
+    def test_root_path_spellings_resolve_to_the_same_index(self):
+        from loop_alignment import _guard_norm_path, _resolve_guard_index
+
+        expected = _guard_norm_path(_resolve_guard_index(self.root))
+        variants = [str(self.root).replace(os.sep, "/"), str(self.root) + os.sep]
+        if os.name == "nt":
+            flipped = self.root.name.swapcase()
+            variants.append(str(self.root).replace(self.root.name, flipped))
+            try:
+                import ctypes
+
+                buffer = ctypes.create_unicode_buffer(1024)
+                if ctypes.windll.kernel32.GetShortPathNameW(str(self.root), buffer, 1024) and buffer.value != str(self.root):
+                    variants.append(buffer.value)
+            except (OSError, AttributeError):  # pragma: no cover - short names can be disabled
+                pass
+        for variant in variants:
+            with self.subTest(variant=variant):
+                self.assertEqual(_guard_norm_path(_resolve_guard_index(variant)), expected)
+        self.assertEqual([], self._no_lock_files())
+
+    def test_case_variant_root_is_refused_on_case_sensitive_filesystems(self):
+        import loop_alignment
+        from loop_alignment import _resolve_guard_index
+
+        flipped = str(self.root.parent / self.root.name.swapcase())
+        if os.name == "nt":
+            from loop_alignment import _guard_norm_path
+            self.assertEqual(_guard_norm_path(_resolve_guard_index(flipped)),
+                             _guard_norm_path(_resolve_guard_index(self.root)))
+        elif (self.root.parent / self.root.name.swapcase()).exists():
+            self.skipTest("case-colliding sibling exists")
+        else:
+            with self.assertRaises(loop_alignment.GuardRefusal):
+                _resolve_guard_index(flipped)
+
+    def test_partial_clone_is_refused_without_a_lock(self):
+        import loop_alignment
+
+        self.git("config", "extensions.partialClone", "origin")
+        with self.assertRaises(loop_alignment.GuardRefusal) as partial:
+            self.bind()
+        self.assertEqual(partial.exception.cause_key, "identity_unknown")
+        self.assertIn("partial clone", str(partial.exception))
+        self.assertEqual([], self._no_lock_files())

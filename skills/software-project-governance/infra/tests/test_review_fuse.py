@@ -165,6 +165,27 @@ def _patch_effective(day):
                              "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE", day)
 
 
+def _frozen_today(day=LATE):
+    """Freeze Check 30's ``date.today()`` at ``day`` for one test body.
+
+    REL-113 B5 (B2 receipt): V6's 24h window compares ``date.today()`` with
+    the terminal round date + the window. The fixed-date fixtures below
+    (``LATE = 2026-12-11``) went red once the wall clock passed their
+    deadline; the product judgment is untouched — the test pins the clock
+    instead of widening the window or setting ``SPG_REVIEW_REVISIT_WINDOW``.
+    Scoped to the calling ``with`` block only.
+    """
+    from checks import review_domain
+    year, month, dom = (int(part) for part in str(day).split("-"))
+
+    class _FrozenDate(date):
+        @classmethod
+        def today(cls):
+            return cls(year, month, dom)
+
+    return mock.patch.object(review_domain, "date", _FrozenDate)
+
+
 class _EffectiveDatePinnedMixin:
     """Class-level default pin of the fuse effective date (v3 decoupling).
 
@@ -381,7 +402,8 @@ class FuseRecordsTests(_EffectiveDatePinnedMixin, unittest.TestCase):
             "id": "DEC-604", "date": LATE, "decider": "用户",
             "content": "R5 的续审按用户决定收尾；引用 Q-0102；涉及 REVIEW-FIX-902-R5。",
             "cells": []})
-        res = self.check(entries, records)
+        with _frozen_today():
+            res = self.check(entries, records)
         self.assertEqual(res["violations"], [], res["violations"])
         released = [w for w in res["warnings"]
                     if "released by DEC-604" in w["reason"]]
@@ -1360,7 +1382,8 @@ class FuseRecordsTests(_EffectiveDatePinnedMixin, unittest.TestCase):
                     _entry("FIX-902", 5, "NEEDS_CHANGE", gate="G7", ledger_min=20)]
         records = _accept_records("FIX-902", 4)
         with _patch_effective(date(2026, 12, 20)):
-            res = self.check(entries, records)
+            with _frozen_today():
+                res = self.check(entries, records)
         self.assertEqual(res["violations"], [], res["violations"])
         disc = [d for d in res.get("disclosures", [])
                 if d.get("category") == "degraded_then_continued"]
@@ -1637,7 +1660,8 @@ class RulingR1RegressionTests(_EffectiveDatePinnedMixin, unittest.TestCase):
         tail = base + [_entry(task, 5, "NEEDS_CHANGE", gate="G7",
                               ledger_min=20)]
         with self.subTest(case="b-released-by-decision"):
-            res = self.check(tail, records)
+            with _frozen_today():
+                res = self.check(tail, records)
             released = [w for w in res["warnings"]
                         if "released by DEC-604" in w["reason"]]
             self.assertEqual(len(released), 1, res["warnings"])
@@ -2501,7 +2525,10 @@ class SupplementAddendum4Tests(_EffectiveDatePinnedMixin, unittest.TestCase):
         proto = (plugin_root / "references" /
                  "behavior-protocol.md").read_text(encoding="utf-8")
         self.assertIn("最多复审 3 次", proto)
-        self.assertIn("4 份或更多", proto)
+        # REL-113 B5 docs sync: C3/T2 now say "段内第 4 次 NEEDS_CHANGE
+        # （本审查段内退改计数达到上限+1）"; the threshold values stay 3/4.
+        self.assertIn("退改计数达到上限+1", proto)
+        self.assertIn("第 4 次 NEEDS_CHANGE", proto)
 
 
 class K1CoverageTests(_EffectiveDatePinnedMixin, unittest.TestCase):
@@ -2575,7 +2602,8 @@ class K1CoverageTests(_EffectiveDatePinnedMixin, unittest.TestCase):
                                         gate="G8", task="FIX-904")],
                    "decisions": [], "units": {}, "events": [],
                    "resolution_files": {}}
-        res = self.check(entries, records)
+        with _frozen_today():
+            res = self.check(entries, records)
         self.assertEqual(res["violations"], [], res["violations"])
         hints = [w for w in res["warnings"]
                  if w["rule"] == "V3E" and "Q-0203" in w["reason"]]
@@ -2821,6 +2849,683 @@ class K1CoverageTests(_EffectiveDatePinnedMixin, unittest.TestCase):
                           if w["rule"] in ("V3", "V3E", "V3H")], [],
                          res["warnings"])
         self.assertEqual(res["disclosures"], [], res["disclosures"])
+
+
+class SegmentInstrumentationTests(_EffectiveDatePinnedMixin, unittest.TestCase):
+    """FIX-664 B02 — read-only segment counters the write side consumes."""
+
+    def _records(self):
+        from checks import review_fuse
+        return review_fuse._Records(fixture=_readable_records())
+
+    def test_walk_line_records_entering_counts_and_open_segment_final(self):
+        from checks import review_fuse
+        task = "FIX-970"
+        entries = [_entry(task, 0, "NEEDS_CHANGE", gate="G6"),
+                   _entry(task, 1, "NEEDS_CHANGE", gate="G6")]
+        out = review_fuse.evaluate_fuse({task: entries}, self._records(),
+                                        max_rounds=3)
+        self.assertEqual(out.segment_nc["G6"], {0: 0, 1: 1})
+        self.assertEqual(out.segment_final["G6"], 2)
+
+    def test_pass_terminal_closes_the_segment_instrumentation(self):
+        from checks import review_fuse
+        task = "FIX-971"
+        entries = [_entry(task, 0, "NEEDS_CHANGE", gate="G6"),
+                   _entry(task, 1, "NEEDS_CHANGE", gate="G6"),
+                   _entry(task, 2, "APPROVED", gate="G6"),
+                   _entry(task, 3, "NEEDS_CHANGE", gate="G6")]
+        out = review_fuse.evaluate_fuse({task: entries}, self._records(),
+                                        max_rounds=3)
+        self.assertEqual(out.segment_nc["G6"], {0: 0, 1: 1, 2: 2, 3: 0})
+        self.assertEqual(out.segment_final["G6"], 1)
+
+    def test_segment_rework_state_reads_the_gate_line_from_the_ledger(self):
+        import tempfile
+        from authority_ledger import LedgerWriter
+        from checks import review_fuse
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gov = root / ".governance"
+            gov.mkdir()
+            writer = LedgerWriter(gov, actor="review_record")
+            for round_n, verdict in enumerate(("NEEDS_CHANGE", "NEEDS_CHANGE")):
+                writer.transact([("review_recorded", {
+                    "review_id": f"REVIEW-FIX-972-R{round_n}",
+                    "task_id": "FIX-972", "round": round_n,
+                    "verdict": verdict, "reviewer": "Code Reviewer",
+                    "report_path": "report.md", "report_sha256": "0" * 64,
+                    "commit": "git:unavailable", "worktree": "clean",
+                    "bindings": [], "scope": "full",
+                    "loop_binding": {"unit": "FIX-972", "gate": "G6",
+                                     "iteration": 0, "attempt": round_n}})])
+            self.assertEqual(review_fuse.segment_rework_state(
+                gov, "FIX-972", "G6", 0), 0)
+            self.assertEqual(review_fuse.segment_rework_state(
+                gov, "FIX-972", "G6", 1), 1)
+            self.assertEqual(review_fuse.segment_rework_state(
+                gov, "FIX-972", "G6", 2), 2)
+
+
+class Rel113B5FuseTests(_EffectiveDatePinnedMixin, unittest.TestCase):
+    """REL-113 B5 — FIX-671 first shape and FIX-678 ``refs.unit`` recovery."""
+
+    def check(self, entries, records):
+        return vw.check_review_closure(review_sequence=entries,
+                                       escalation_records=records)
+
+    # ── shared FIX-671 fixtures ──────────────────────────────────────────
+
+    @staticmethod
+    def _post_limit_entries(task="FIX-930", gate="G7", unit=None):
+        entries = [_entry(task, n, "NEEDS_CHANGE", gate=gate)
+                   for n in range(4)]
+        entries.append(_entry(task, 4, "BLOCKED", gate=gate, unit=unit,
+                              ledger_min=40))
+        return entries
+
+    @staticmethod
+    def _release(did="DEC-910", *, content=None, day=LATE, decider="用户"):
+        return {
+            "id": did, "date": day, "decider": decider,
+            "content": content if content is not None else
+                       "解除 REVIEW-FIX-930-R4 的缺口；引用 Q-0130。",
+            "cells": []}
+
+    @staticmethod
+    def _release_records(task="FIX-930", gate="G7", release=None,
+                         sheet_unit="U1", events=None, questions=None,
+                         decisions=None):
+        sheet = _sheet("Q-0130", trigger=f"REVIEW-{task}-R4", gate=gate,
+                       unit=sheet_unit, task=task)
+        chain = _decision("DEC-900", "Q-0130")
+        decisions = list(decisions) if decisions is not None else [chain]
+        if release is not None:
+            decisions.append(release)
+        return {"questions": list(questions) if questions is not None
+                else [sheet],
+                "decisions": decisions, "units": {},
+                "events": list(events or []), "resolution_files": {}}
+
+    @staticmethod
+    def _fuse_violations(res):
+        return [v for v in res["violations"] if v["rule"] in ("V3", "V3E", "V3U")]
+
+    @staticmethod
+    def _fuse_warnings(res):
+        return [w for w in res["warnings"] if w["rule"] in ("V3", "V3E", "V3H")]
+
+    # ── FIX-671 first shape: a user decision releases the V3E ───────────
+
+    def test_fix671_first_shape_released_by_user_decision(self):
+        res = self.check(self._post_limit_entries(unit="U1"),
+                         self._release_records(release=self._release()))
+        self.assertEqual(self._fuse_violations(res), [], res["violations"])
+        released = [w for w in res["warnings"]
+                    if "released by DEC-910" in w["reason"]]
+        self.assertEqual(len(released), 1, res["warnings"])
+        self.assertEqual(released[0]["rule"], "V3E")
+        self.assertIn("R4", released[0]["reason"])
+        self.assertIn("missing: unit resolution", released[0]["reason"])
+        self.assertIn("user decision naming this receipt and a related sheet",
+                      released[0]["reason"])
+
+    def test_fix671_without_a_release_decision_the_v3e_stays(self):
+        # 无记录仍通过（不得变绿）：同一形状没有决定行时 V3E 保持。
+        res = self.check(self._post_limit_entries(unit="U1"),
+                         self._release_records())
+        v3e = [v for v in res["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, res["violations"])
+        self.assertIn("missing: unit resolution", v3e[0]["reason"])
+
+    def test_fix671_release_keeps_segment_counters_unchanged(self):
+        baseline = self.check(self._post_limit_entries(unit="U1"),
+                              self._release_records())
+        released = self.check(self._post_limit_entries(unit="U1"),
+                              self._release_records(release=self._release()))
+        for key in ("valid_chains", "judged_segments", "limit_hits",
+                    "date_exempt_segments", "disclosure_warn",
+                    "disclosure_advisory"):
+            self.assertEqual(baseline["stats"].get(key),
+                             released["stats"].get(key), key)
+        self.assertEqual(released["stats"]["limit_hits"], 1, released["stats"])
+        self.assertEqual(released["stats"]["judged_segments"], 1,
+                         released["stats"])
+
+    def test_fix671_non_user_decision_does_not_release(self):
+        res = self.check(self._post_limit_entries(unit="U1"),
+                         self._release_records(
+                             release=self._release(decider="Coordinator")))
+        v3e = [v for v in res["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, res["violations"])
+        self.assertEqual([w for w in res["warnings"]
+                          if "released by DEC-910" in w["reason"]], [])
+
+    def test_fix671_decision_dated_before_the_blocked_does_not_release(self):
+        res = self.check(self._post_limit_entries(unit="U1"),
+                         self._release_records(
+                             release=self._release(day="2026-12-10")))
+        v3e = [v for v in res["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, res["violations"])
+        self.assertEqual([w for w in res["warnings"]
+                          if "released by DEC-910" in w["reason"]], [])
+
+    def test_fix671_decision_not_naming_the_blocked_does_not_release(self):
+        res = self.check(self._post_limit_entries(unit="U1"),
+                         self._release_records(
+                             release=self._release(content="解除缺口；引用 Q-0130。")))
+        v3e = [v for v in res["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, res["violations"])
+
+    def test_fix671_decision_naming_extra_receipts_does_not_release(self):
+        # 一份决定最多解除一个 BLOCKED：正文 REVIEW id 集合必须恰为 {B.id}。
+        release = self._release(
+            content="解除 REVIEW-FIX-930-R4 与 REVIEW-FIX-930-R5；引用 Q-0130。")
+        res = self.check(self._post_limit_entries(unit="U1"),
+                         self._release_records(release=release))
+        v3e = [v for v in res["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, res["violations"])
+        self.assertEqual([w for w in res["warnings"]
+                          if "released by DEC-910" in w["reason"]], [])
+
+    def test_fix671_other_line_decision_does_not_release(self):
+        # 他线的决定：引用的是另一条任务/线的提问单，不是指名 B 的提问单。
+        task = "FIX-930"
+        entries = self._post_limit_entries(task=task, unit="U1")
+        entries.append(_entry("FIX-931", 0, "APPROVED", gate="G7"))
+        question = _sheet("Q-0130", trigger=f"REVIEW-{task}-R4", gate="G7",
+                          unit="U1", task=task)
+        other = _sheet("Q-0139", trigger="REVIEW-FIX-931-R0", gate="G7",
+                       unit=None, task="FIX-931")
+        release = self._release(
+            content="解除 REVIEW-FIX-930-R4 的缺口；引用 Q-0139。")
+        records = self._release_records(
+            task=task, release=release, questions=[question, other],
+            decisions=[_decision("DEC-900", "Q-0130")])
+        res = self.check(entries, records)
+        v3e = [v for v in res["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, res["violations"])
+        self.assertEqual([w for w in res["warnings"]
+                          if "released by DEC-910" in w["reason"]], [])
+
+    def test_fix671_used_chain_decision_cannot_also_release(self):
+        # 条件 5：已被用作链决定的同一行不能再承担解除。
+        used = self._release(did="DEC-911")
+        records = self._release_records(decisions=[used])
+        res = self.check(self._post_limit_entries(unit="U1"), records)
+        v3e = [v for v in res["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, res["violations"])
+        self.assertEqual([w for w in res["warnings"]
+                          if "released by DEC-911" in w["reason"]], [])
+
+    def test_fix671_pre_limit_ordering_v3e_is_not_released(self):
+        task = "FIX-934"
+        entries = [_entry(task, 0, "NEEDS_CHANGE", gate="G7"),
+                   _entry(task, 1, "BLOCKED", gate="G7", unit="U1",
+                          ledger_min=10),
+                   _entry(task, 2, "APPROVED", gate="G7", ledger_min=40)]
+        question = _sheet("Q-0135", trigger=f"REVIEW-{task}-R1", gate="G7",
+                          unit="U1", task=task,
+                          registered_at="2026-12-11T08:02:00+00:00")
+        release = self._release(
+            content=f"解除 REVIEW-{task}-R1 的缺口；引用 Q-0135。")
+        records = {"questions": [question],
+                   "decisions": [_decision("DEC-905", "Q-0135"), release],
+                   "units": {}, "events": [], "resolution_files": {}}
+        res = self.check(entries, records)
+        v3e = [v for v in res["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, res["violations"])
+        self.assertIn("ordering", v3e[0]["reason"])
+        self.assertEqual([w for w in res["warnings"]
+                          if "released by" in w["reason"]], [])
+
+    def test_fix671_missing_with_second_item_never_releases(self):
+        from checks import review_fuse
+        rounds = review_fuse._build_rounds(
+            [_entry("FIX-930", 4, "BLOCKED", gate="G7", ledger_min=40)],
+            lambda: [])
+        records = review_fuse._Records(
+            fixture=self._release_records(release=self._release()))
+        b_round = rounds[4]
+        self.assertIsNone(review_fuse._decision_release(
+            records, "FIX-930", b_round.blocked_receipt(), b_round,
+            ["unit resolution", "ordering"], set(),
+            segment_limit_reached=True))
+        # 同一决定在单一项缺项下可以解除（证明上面的 None 来自缺项形状）。
+        self.assertIsNotNone(review_fuse._decision_release(
+            records, "FIX-930", b_round.blocked_receipt(), b_round,
+            ["unit resolution"], set(), segment_limit_reached=True))
+
+    def test_fix671_pre_limit_flag_alone_blocks_the_release(self):
+        from checks import review_fuse
+        rounds = review_fuse._build_rounds(
+            [_entry("FIX-930", 4, "BLOCKED", gate="G7", ledger_min=40)],
+            lambda: [])
+        records = review_fuse._Records(
+            fixture=self._release_records(release=self._release()))
+        b_round = rounds[4]
+        self.assertIsNone(review_fuse._decision_release(
+            records, "FIX-930", b_round.blocked_receipt(), b_round,
+            ["unit resolution"], set(), segment_limit_reached=False))
+
+    def test_fix671_multiple_release_decisions_take_the_lowest_id(self):
+        # 多份满足条件的决定按 id 排序取最早一条。
+        first = self._release(did="DEC-912")
+        second = self._release(did="DEC-911")
+        records = self._release_records(
+            decisions=[_decision("DEC-900", "Q-0130"), first, second])
+        res = self.check(self._post_limit_entries(unit="U1"), records)
+        self.assertEqual(self._fuse_violations(res), [], res["violations"])
+        released = [w for w in res["warnings"] if "released by" in w["reason"]]
+        self.assertEqual(len(released), 1, res["warnings"])
+        self.assertIn("released by DEC-911", released[0]["reason"])
+        self.assertNotIn("released by DEC-912", released[0]["reason"])
+
+    def test_fix671_release_decision_without_a_date_does_not_release(self):
+        release = self._release()
+        release.pop("date")
+        res = self.check(self._post_limit_entries(unit="U1"),
+                         self._release_records(release=release))
+        v3e = [v for v in res["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, res["violations"])
+        self.assertEqual([w for w in res["warnings"]
+                          if "released by DEC-910" in w["reason"]], [])
+
+    def test_fix671_release_uses_the_round_max_date_fail_closed(self):
+        # R1 P3-4 取舍：日期基准保持整轮最大日期（同轮更晚回执抬高门槛），
+        # fail-closed；不改成 BLOCKED 回执自身日期。
+        from checks import review_fuse
+        entries = [
+            _entry("FIX-930", 4, "BLOCKED", gate="G7", ledger_min=40),
+            _entry("FIX-930", 4, "ABORTED", ledger_min=50,
+                   date="2026-12-12"),
+        ]
+        rounds = review_fuse._build_rounds(entries, lambda: [])
+        b_round = rounds[4]
+        self.assertEqual(b_round.date, date(2026, 12, 12))
+        same_day = review_fuse._Records(
+            fixture=self._release_records(release=self._release(day="2026-12-11")))
+        self.assertIsNone(review_fuse._decision_release(
+            same_day, "FIX-930", b_round.blocked_receipt(), b_round,
+            ["unit resolution"], set(), segment_limit_reached=True))
+        max_day = review_fuse._Records(
+            fixture=self._release_records(release=self._release(day="2026-12-12")))
+        self.assertIsNotNone(review_fuse._decision_release(
+            max_day, "FIX-930", b_round.blocked_receipt(), b_round,
+            ["unit resolution"], set(), segment_limit_reached=True))
+
+    def test_fix671_release_covers_the_hash_mismatch_shape(self):
+        # 第二允许项：恢复事件的摘要与文件不符 -> missing 为
+        # resolution file hash or citations，同样可被用户决定解除。
+        task = "FIX-935"
+        entries = self._post_limit_entries(task=task, unit="U1")
+        release = self._release(
+            did="DEC-916",
+            content=f"解除 REVIEW-{task}-R4；引用 Q-0136。")
+        records = {
+            "questions": [_sheet("Q-0136", trigger=f"REVIEW-{task}-R4",
+                                 gate="G7", unit="U1", task=task)],
+            "decisions": [_decision("DEC-906", "Q-0136"), release],
+            "units": {},
+            "events": [{
+                "unit_id": "U1", "event_type": "phase_enter",
+                "to_phase": "plan", "evidence_ref": "materials/resolution.md",
+                "timestamp": "2026-12-11T09:00:00Z",
+                "payload": {"evidence": "materials/resolution.md",
+                            "sha256": "0" * 64, "actor": "coordinator"}}],
+            "resolution_files": {
+                "materials/resolution.md":
+                    "resolution citing Q-0136 and DEC-906"},
+        }
+        res = self.check(entries, records)
+        self.assertEqual(self._fuse_violations(res), [], res["violations"])
+        released = [w for w in res["warnings"]
+                    if "released by DEC-916" in w["reason"]]
+        self.assertEqual(len(released), 1, res["warnings"])
+        self.assertIn("missing: resolution file hash or citations",
+                      released[0]["reason"])
+
+    def test_fix671_chain_release_wins_single_warn(self):
+        task = "FIX-932"
+        entries = [_entry(task, n, "NEEDS_CHANGE", gate="G7")
+                   for n in range(5)]
+        entries += [_entry(task, 5, "BLOCKED", gate="G7", unit="U1",
+                           ledger_min=50),
+                    _entry(task, 6, "APPROVED", gate="G7", ledger_min=60)]
+        body = "resolution citing Q-0132 and DEC-902"
+        sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        release = self._release(
+            did="DEC-912",
+            content=f"解除 REVIEW-{task}-R5；引用 Q-0132。")
+        records = {
+            "questions": [_sheet("Q-0132", trigger=f"REVIEW-{task}-R5",
+                                 gate="G7", unit="U1", task=task)],
+            "decisions": [_decision("DEC-902", "Q-0132"), release],
+            "units": {},
+            "events": [{
+                "unit_id": "U1", "event_type": "phase_enter",
+                "to_phase": "plan", "evidence_ref": "materials/resolution.md",
+                "timestamp": "2026-12-11T08:55:00Z",
+                "payload": {"evidence": "materials/resolution.md",
+                            "sha256": sha, "actor": "coordinator"}}],
+            "resolution_files": {"materials/resolution.md": body},
+        }
+        res = self.check(entries, records)
+        self.assertEqual(self._fuse_violations(res), [], res["violations"])
+        late = [w for w in res["warnings"]
+                if "escalated" in w["reason"] and "late" in w["reason"]]
+        self.assertEqual(len(late), 1, res["warnings"])
+        self.assertEqual([w for w in res["warnings"]
+                          if "released by DEC-912" in w["reason"]], [])
+
+    def test_fix671_second_shape_silent_absorption_pinned(self):
+        # FIX-671 第二形状（钉现状，修前修后同绿）：R4 是到限后无接受记录的
+        # 通过；R5 的已接受降级通过按 C5 关闭整条线，R4 不再单独报第 2 行；
+        # R6 的链成立按第 3 行解除。只有 C5 WARN 与链解除 WARN。
+        task = "FIX-933"
+        entries = [_entry(task, n, "NEEDS_CHANGE", gate="G7")
+                   for n in range(4)]
+        entries += [_entry(task, 4, "APPROVED", gate="G7", ledger_min=10),
+                    _entry(task, 5, "APPROVED", gate="G7", ledger_min=20),
+                    _entry(task, 6, "BLOCKED", gate="G7", ledger_min=30),
+                    _entry(task, 7, "APPROVED", gate="G7", ledger_min=40)]
+        records = _accept_records(task, 5, sheet="Q-0133",
+                                  decision="DEC-903")
+        records["questions"].append(_sheet(
+            "Q-0134", trigger=f"REVIEW-{task}-R6", gate="G7", unit=None,
+            task=task))
+        records["decisions"].append(_decision("DEC-904", "Q-0134"))
+        res = self.check(entries, records)
+        self.assertEqual(self._fuse_violations(res), [], res["violations"])
+        self.assertEqual([w["rule"] for w in self._fuse_warnings(res)],
+                         ["V3", "V3E"], res["warnings"])
+        c5 = [w for w in res["warnings"] if "accepted as degraded" in w["reason"]]
+        self.assertEqual(len(c5), 1, res["warnings"])
+        released = [w for w in res["warnings"]
+                    if "followed the accepted-degraded" in w["reason"]]
+        self.assertEqual(len(released), 1, res["warnings"])
+        self.assertIn("R6", released[0]["reason"])
+        # 前一份超限通过（R4）没有第 2 行 V3E。
+        self.assertEqual([v for v in res["violations"]
+                          if "R4" in v.get("reason", "")], [])
+
+    # ── FIX-678: recovery candidates narrow by the naming sheet unit ────
+
+    @staticmethod
+    def _recovery_event(unit, ts="2026-12-11T09:00:00Z"):
+        body = "resolution citing Q-0140 and DEC-900"
+        sha = hashlib.sha256(body.encode("utf-8")).hexdigest()
+        return {"unit_id": unit, "event_type": "phase_enter",
+                "to_phase": "plan", "evidence_ref": "materials/resolution.md",
+                "timestamp": ts,
+                "payload": {"evidence": "materials/resolution.md",
+                            "sha256": sha, "actor": "coordinator"}}, body
+
+    @staticmethod
+    def _blocked_event(unit, receipt_id, ts="2026-12-11T08:45:00Z"):
+        return {"unit_id": unit, "event_type": "unit_blocked",
+                "evidence_ref": receipt_id, "timestamp": ts}
+
+    def test_fix678_other_unit_recovery_event_is_not_used(self):
+        # 修前：单元未知（回执无 unit）→ 4b 不按单元过滤，unit-b 的恢复事件
+        # 被当作恢复；修后：unit 从指名提问单 refs.unit 解析为 unit-a，只认
+        # unit-a 的事件 → 缺 unit resolution。
+        task = "FIX-940"
+        entries = self._post_limit_entries(task=task, gate="G6")
+        event, body = self._recovery_event("unit-b")
+        records = {
+            "questions": [_sheet("Q-0140", trigger=f"REVIEW-{task}-R4",
+                                 gate="G6", unit="unit-a", task=task)],
+            "decisions": [_decision("DEC-900", "Q-0140")],
+            "units": {},
+            "events": [self._blocked_event("unit-a",
+                                           f"REVIEW-{task}-R4"), event],
+            "resolution_files": {"materials/resolution.md": body},
+        }
+        res = self.check(entries, records)
+        v3e = [v for v in res["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, res["violations"])
+        self.assertIn("unit resolution", v3e[0]["reason"])
+        self.assertEqual(res["stats"]["valid_chains"], 0, res["stats"])
+
+    def test_fix678_sheet_unit_narrows_to_the_same_unit(self):
+        task = "FIX-940"
+        entries = self._post_limit_entries(task=task, gate="G6")
+        event, body = self._recovery_event("unit-a")
+        records = {
+            "questions": [_sheet("Q-0140", trigger=f"REVIEW-{task}-R4",
+                                 gate="G6", unit="unit-a", task=task)],
+            "decisions": [_decision("DEC-900", "Q-0140")],
+            "units": {},
+            "events": [self._blocked_event("unit-a",
+                                           f"REVIEW-{task}-R4"), event],
+            "resolution_files": {"materials/resolution.md": body},
+        }
+        res = self.check(entries, records)
+        self.assertEqual(self._fuse_violations(res), [], res["violations"])
+        self.assertEqual(res["stats"]["valid_chains"], 1, res["stats"])
+
+    def test_fix678_blocked_event_is_not_filtered_by_the_sheet_unit(self):
+        # 4a(ii) 的触发事件不按 sheet unit 过滤：sheet 说 unit-a，但
+        # unit_blocked 命中在 unit-b 上，仍成立 premise；4b 只认 unit-a，
+        # 于是缺 unit resolution。
+        task = "FIX-945"
+        entries = self._post_limit_entries(task=task, gate="G6")
+        event, body = self._recovery_event("unit-b")
+        records = {
+            "questions": [_sheet("Q-0146", trigger=f"REVIEW-{task}-R4",
+                                 gate="G6", unit="unit-a", task=task)],
+            "decisions": [_decision("DEC-906", "Q-0146")],
+            "units": {},
+            "events": [self._blocked_event("unit-b",
+                                           f"REVIEW-{task}-R4"), event],
+            "resolution_files": {"materials/resolution.md": body},
+        }
+        res = self.check(entries, records)
+        v3e = [v for v in res["violations"] if v["rule"] == "V3E"]
+        self.assertEqual(len(v3e), 1, res["violations"])
+        self.assertIn("unit resolution", v3e[0]["reason"])
+
+    def test_fix678_withdrawn_sheet_does_not_narrow_the_unit(self):
+        # withdrawn 提问单不参与 unit 收窄（与 _related_sheets 对齐）：
+        # 唯一指名 B 的 sheet 已撤回 -> unit 未知 -> 跳过恢复子项 + advisory，
+        # 不按该 sheet 的 unit-a 去收窄 4b。
+        task = "FIX-946"
+        entries = self._post_limit_entries(task=task, gate="G6")
+        event, body = self._recovery_event("unit-b")
+        records = {
+            "questions": [_sheet("Q-0147", state="withdrawn",
+                                 trigger=f"REVIEW-{task}-R4", gate="G6",
+                                 unit="unit-a", task=task)],
+            "decisions": [_decision("DEC-907", "Q-0147")],
+            "units": {},
+            "events": [self._blocked_event("unit-b",
+                                           f"REVIEW-{task}-R4"), event],
+            "resolution_files": {"materials/resolution.md": body},
+        }
+        res = self.check(entries, records)
+        self.assertEqual(self._fuse_violations(res), [], res["violations"])
+        adv = [d for d in res["disclosures"]
+               if d.get("category") == "unit_history_unverified"]
+        self.assertEqual(len(adv), 1, res["disclosures"])
+        self.assertIn("no naming sheet with refs.unit", adv[0]["note"])
+        self.assertEqual(res["stats"]["valid_chains"], 1, res["stats"])
+
+    def test_fix678_missing_refs_unit_advisory_before_the_limit(self):
+        # 提问单无 refs.unit：不扫描候选、不写 missing、不置 records_needed；
+        # 到限前给 ADVISORY，链按跳过恢复子项处理（valid_chains 照计）。
+        task = "FIX-941"
+        entries = [_entry(task, 0, "NEEDS_CHANGE", gate="G6"),
+                   _entry(task, 1, "BLOCKED", gate="G6", ledger_min=10),
+                   _entry(task, 2, "APPROVED", gate="G6", ledger_min=40)]
+        records = {
+            "questions": [_sheet("Q-0141", trigger=f"REVIEW-{task}-R1",
+                                 gate="G6", unit=None, task=task)],
+            "decisions": [_decision("DEC-901", "Q-0141")],
+            "units": {},
+            "events": [self._blocked_event("unit-a",
+                                           f"REVIEW-{task}-R1")],
+            "resolution_files": {},
+        }
+        res = self.check(entries, records)
+        self.assertEqual(self._fuse_violations(res), [], res["violations"])
+        self.assertEqual([w for w in res["warnings"]
+                          if w["rule"] in ("V3", "V3E")], [], res["warnings"])
+        adv = [d for d in res["disclosures"]
+               if d.get("category") == "unit_history_unverified"]
+        self.assertEqual(len(adv), 1, res["disclosures"])
+        self.assertEqual(adv[0]["level"], "ADVISORY")
+        self.assertIn("no naming sheet with refs.unit", adv[0]["note"])
+        self.assertIn("cannot narrow recovery by unit", adv[0]["note"])
+        self.assertEqual(res["stats"]["valid_chains"], 1, res["stats"])
+
+    def test_fix678_missing_refs_unit_warns_after_the_limit(self):
+        task = "FIX-942"
+        entries = self._post_limit_entries(task=task, gate="G6")
+        records = {
+            "questions": [_sheet("Q-0142", trigger=f"REVIEW-{task}-R4",
+                                 gate="G6", unit=None, task=task)],
+            "decisions": [_decision("DEC-902", "Q-0142")],
+            "units": {},
+            "events": [self._blocked_event("unit-a",
+                                           f"REVIEW-{task}-R4")],
+            "resolution_files": {},
+        }
+        res = self.check(entries, records)
+        self.assertEqual(self._fuse_violations(res), [], res["violations"])
+        adv = [d for d in res["disclosures"]
+               if d.get("category") == "unit_history_unverified"]
+        self.assertEqual(len(adv), 1, res["disclosures"])
+        self.assertEqual(adv[0]["level"], "WARN")
+        self.assertIn("no naming sheet with refs.unit", adv[0]["note"])
+        self.assertIn("cannot narrow recovery by unit", adv[0]["note"])
+        self.assertEqual(res["stats"]["disclosure_warn"], 1, res["stats"])
+        v3h = [w for w in res["warnings"] if w["rule"] == "V3H"]
+        self.assertEqual(len(v3h), 1, res["warnings"])
+        # FIX-678 R1 P2-1: the post-limit advisory is a JUDGED disclosure and
+        # must not borrow the row-13 historical/not-judged head.
+        self.assertIn("[WARN] review line cannot verify the unit history "
+                      "(judged segment)", v3h[0]["reason"])
+        self.assertNotIn("historical", v3h[0]["reason"])
+        self.assertNotIn("not judged", v3h[0]["reason"])
+
+    def test_fix678_missing_refs_unit_and_unreadable_events_warns_after_limit(self):
+        # 4a 末句（事件日志不可读）与 FIX-678 的单元缺口叠加：仍不写 missing、
+        # 不置 records_needed；到限后按 N03 选 WARN，note 保留 no refs.unit。
+        task = "FIX-944"
+        entries = self._post_limit_entries(task=task, gate="G6")
+        records = {
+            "questions": [_sheet("Q-0145", trigger=f"REVIEW-{task}-R4",
+                                 gate="G6", unit=None, task=task)],
+            "decisions": [_decision("DEC-905", "Q-0145")],
+            "units": {}, "resolution_files": {},
+            "unreadable": {"events": "loop-event-log.jsonl missing"},
+        }
+        res = self.check(entries, records)
+        self.assertEqual(self._fuse_violations(res), [], res["violations"])
+        self.assertEqual([v for v in res["violations"]
+                          if v["rule"] == "V3U"], [], res["violations"])
+        adv = [d for d in res["disclosures"]
+               if d.get("category") == "unit_history_unverified"]
+        self.assertEqual(len(adv), 1, res["disclosures"])
+        self.assertEqual(adv[0]["level"], "WARN")
+        self.assertIn("no naming sheet with refs.unit", adv[0]["note"])
+        self.assertIn("cannot narrow recovery by unit", adv[0]["note"])
+        self.assertEqual(res["stats"]["disclosure_warn"], 1, res["stats"])
+        v3h = [w for w in res["warnings"] if w["rule"] == "V3H"]
+        self.assertEqual(len(v3h), 1, res["warnings"])
+        self.assertIn("[WARN] review line cannot verify the unit history "
+                      "(judged segment)", v3h[0]["reason"])
+        self.assertNotIn("historical", v3h[0]["reason"])
+        self.assertNotIn("not judged", v3h[0]["reason"])
+
+    def test_fix678_unit_history_warn_judged_segment_title(self):
+        # FIX-678 R2 P2-1: the WARN is triggered by the segment limit, but
+        # the head must follow the date/effective-derived judged fact. This
+        # segment (2026-12-11) is judged -> judged head, no historical text.
+        task = "FIX-948"
+        entries = self._post_limit_entries(task=task, gate="G6")
+        records = {
+            "questions": [_sheet("Q-0149", trigger=f"REVIEW-{task}-R4",
+                                 gate="G6", unit=None, task=task)],
+            "decisions": [_decision("DEC-909", "Q-0149")],
+            "units": {},
+            "events": [self._blocked_event("unit-a",
+                                           f"REVIEW-{task}-R4")],
+            "resolution_files": {},
+        }
+        res = self.check(entries, records)
+        self.assertEqual(self._fuse_violations(res), [], res["violations"])
+        adv = [d for d in res["disclosures"]
+               if d.get("category") == "unit_history_unverified"]
+        self.assertEqual(len(adv), 1, res["disclosures"])
+        self.assertEqual(adv[0]["level"], "WARN")
+        self.assertIs(adv[0].get("judged"), True)
+        v3h = [w for w in res["warnings"] if w["rule"] == "V3H"]
+        self.assertEqual(len(v3h), 1, res["warnings"])
+        self.assertIn("[WARN] review line cannot verify the unit history "
+                      "(judged segment)", v3h[0]["reason"])
+        self.assertNotIn("historical", v3h[0]["reason"])
+        self.assertNotIn("not judged", v3h[0]["reason"])
+
+    def test_fix678_unit_history_warn_pre_effective_segment_title(self):
+        # FIX-678 R2 P2-1: post-limit but PRE-effective (2026-12-11 <
+        # 2026-12-20) is NOT a judged segment (judged_segments stays 0) and
+        # must keep the row-13 historical/not-judged head — never
+        # "(judged segment)".
+        task = "FIX-947"
+        entries = self._post_limit_entries(task=task, gate="G6")
+        records = {
+            "questions": [_sheet("Q-0148", trigger=f"REVIEW-{task}-R4",
+                                 gate="G6", unit=None, task=task)],
+            "decisions": [_decision("DEC-908", "Q-0148")],
+            "units": {},
+            "events": [self._blocked_event("unit-a",
+                                           f"REVIEW-{task}-R4")],
+            "resolution_files": {},
+        }
+        with _patch_effective(date(2026, 12, 20)):
+            res = self.check(entries, records)
+        self.assertEqual(self._fuse_violations(res), [], res["violations"])
+        self.assertEqual(res["stats"]["judged_segments"], 0, res["stats"])
+        adv = [d for d in res["disclosures"]
+               if d.get("category") == "unit_history_unverified"]
+        self.assertEqual(len(adv), 1, res["disclosures"])
+        self.assertEqual(adv[0]["level"], "WARN")
+        self.assertIs(adv[0].get("judged"), False)
+        v3h = [w for w in res["warnings"] if w["rule"] == "V3H"]
+        self.assertEqual(len(v3h), 1, res["warnings"])
+        self.assertIn("[WARN] historical segment before the "
+                      "escalation-record effective date (not judged)",
+                      v3h[0]["reason"])
+        self.assertNotIn("judged segment", v3h[0]["reason"])
+
+    def test_fix678_conflicting_sheet_units_do_not_guess(self):
+        task = "FIX-943"
+        entries = [_entry(task, 0, "NEEDS_CHANGE", gate="G6"),
+                   _entry(task, 1, "BLOCKED", gate="G6", ledger_min=10),
+                   _entry(task, 2, "APPROVED", gate="G6", ledger_min=40)]
+        first = _sheet("Q-0143", trigger=f"REVIEW-{task}-R1", gate="G6",
+                       unit="unit-a", task=task)
+        second = _sheet("Q-0144", trigger=f"REVIEW-{task}-R1", gate="G6",
+                        unit="unit-b", task=task)
+        records = {
+            "questions": [first, second],
+            "decisions": [_decision("DEC-903", "Q-0143"),
+                          _decision("DEC-904", "Q-0144")],
+            "units": {},
+            "events": [self._blocked_event("unit-a",
+                                           f"REVIEW-{task}-R1")],
+            "resolution_files": {},
+        }
+        res = self.check(entries, records)
+        self.assertEqual(self._fuse_violations(res), [], res["violations"])
+        adv = [d for d in res["disclosures"]
+               if d.get("category") == "unit_history_unverified"]
+        self.assertEqual(len(adv), 1, res["disclosures"])
+        self.assertIn("multiple naming sheets with different units",
+                      adv[0]["note"])
+        self.assertIn("cannot narrow recovery by unit", adv[0]["note"])
 
 
 if __name__ == "__main__":

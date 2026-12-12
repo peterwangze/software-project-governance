@@ -247,7 +247,10 @@ DEC_ROW_PREFIX = "DEC-"
 #: Engine-mirrored skeleton regexes (verify_workflow.py Check 16/18 caliber).
 #: Mirrored verbatim so write-time validation and the post-write engine
 #: checks agree — a row accepted here cannot add engine findings.
-_GOAL_ALIGNMENT_RE = re.compile(
+#: FIX-672 (REL-113 B4): the goal-alignment regex is a PUBLIC single source;
+#: plan_impact.check_goal_alignment imports this exact object (function-level,
+#: keeping the governance_store <- plan_impact import direction one-way).
+GOAL_ALIGNMENT_RE = re.compile(
     r"目标对齐[:：]\s*(.+?)(?:\s*(?:用户影响[:：]|范围[:：]|依赖[:：]|架构影响[:：]|$))")
 _FACT_BASIS_RE = re.compile(
     r"事实依据[:：]\s*(.+?)(?:\s*(?:目标对齐[:：]|用户影响[:：]|范围[:：]|依赖[:：]|架构影响[:：]|$))")
@@ -1626,7 +1629,7 @@ def _validate_evidence_content(cells):
     """Skeleton-only content checks (W-4: NO semantic scanning beyond the
     mirrored engine rules — Check 16 skeleton pair + the B4-1 Check 17
     intake mirror)."""
-    goal = _GOAL_ALIGNMENT_RE.search(cells[3])
+    goal = GOAL_ALIGNMENT_RE.search(cells[3])
     if goal is None:
         _refuse({
             "code": "schema_violation",
@@ -1666,6 +1669,15 @@ def _validate_evidence_content(cells):
 # vocabulary, and the passage terminator live HERE as the single
 # definition — the engine's Check 17 imports these constants (one
 # definition, two consumers; the writer domain owns the intake shape).
+#
+# FIX-668 (REL-113 B4): ONE four-subfield parser for both faces. The pre-fix
+# write-side regexes stopped only at commas/semicolons, so a
+# space-separated legacy row (「体验变化=是 迁移指南=不需要」) made the value
+# swallow the next label. The lookahead on the NEXT KNOWN SUBFIELD NAME keeps
+# that legacy row readable without weakening the separator set (， , ; ；).
+# ``parse_user_impact_subscores`` is the single consumer entry point;
+# plan_impact.judge_user_impact_row imports it function-level (same
+# one-way import direction as VALID_OBTAIN_VALUES).
 _USER_IMPACT_PASSAGE_RE = re.compile(
     r"用户影响[:：](.+?)(?:目标对齐[:：]|范围[:：]|依赖[:：]|架构影响[:：]|$)",
     re.S)
@@ -1673,12 +1685,30 @@ VALID_OBTAIN_VALUES = (
     "plugin update", "governance-init", "governance-update",
     "手动", "自动生效（下次会话）", "自动生效", "不需要",
 )
-USER_IMPACT_SUBFIELD_RES = (
-    ("获得=", re.compile(r"获得=([^,，;；]*)")),
-    ("感知=", re.compile(r"感知=([^,，;；]*)")),
-    ("体验变化=", re.compile(r"体验变化=([^,，;；]*)")),
-    ("迁移指南=", re.compile(r"迁移指南=([^,，;；]*)")),
+_USER_IMPACT_LABELS = ("获得", "感知", "体验变化", "迁移指南")
+USER_IMPACT_SUBFIELD_RES = tuple(
+    (label + "=", re.compile(
+        re.escape(label) + r"\s*=\s*([^,，;；]*?)\s*"
+        r"(?=[,，;；]|(?:获得|感知|体验变化|迁移指南)\s*=|$)"))
+    for label in _USER_IMPACT_LABELS
 )
+
+
+def parse_user_impact_subscores(text):
+    """Parse the four 用户影响 sub-fields out of a passage (shared by both
+    the writer intake and ``plan_impact.judge_user_impact_row``).
+
+    Trailing sentence punctuation rides the LAST sub-field's value (the
+    passage ends with 「…迁移指南=不需要。」) — stripped here so both faces
+    compare the same strings. Missing sub-fields are simply absent from the
+    returned dict; each caller keeps its own missing-field judgment.
+    """
+    values = {}
+    for label, pattern in USER_IMPACT_SUBFIELD_RES:
+        match = pattern.search(text or "")
+        if match is not None:
+            values[label] = match.group(1).strip().rstrip("。.，,；;、 ")
+    return values
 
 
 def _validate_user_impact_passage(description):
@@ -1687,17 +1717,9 @@ def _validate_user_impact_passage(description):
     if passage is None:
         return
     text = passage.group(1).strip()
-    missing = []
-    values = {}
-    for label, pattern in USER_IMPACT_SUBFIELD_RES:
-        match = pattern.search(text)
-        if match is None or not match.group(1).strip():
-            missing.append(label)
-        else:
-            # trailing sentence punctuation rides the LAST subfield's value
-            # (the passage ends with 「…迁移指南=不需要。」) — strip it before
-            # any equality/vocabulary comparison.
-            values[label] = match.group(1).strip().rstrip("。.，,；;、 ")
+    values = parse_user_impact_subscores(text)
+    missing = [label for label, _ in USER_IMPACT_SUBFIELD_RES
+               if not values.get(label)]
     if missing:
         _refuse({
             "code": "schema_violation",

@@ -527,6 +527,7 @@ Agent 从项目 profile 推断模式。用户可随时通过说"仅在关键决�
    - 产品代码/治理关键任务的证据说明 MUST 包含 `事实依据:`，列出可复查的文件、命令、测试输出、日志、用户明确输入或外部文档。
    - “已完成/已验证/已关闭/通过”声明必须能追溯到事实依据；未验证内容只能写成 `BLOCKED` / `待验证` / `未知`。
    - 禁止用假设、猜测、推测、估计、编造或幻觉作为闭环依据。
+   - **事实依据检查豁免（DEC-563 — MANDATORY）**：仅允许冻结 allowlist 中的 `EVD-2788`（task `FIX-665`，账本 `.governance/evidence-log.md` 第 1548 行，行（含 LF）sha256 `d76888acc2bb77dbedbc80ce4c54a9a79bdd9d71567c244a3b29b6832042b934`，目标短语“状态命令刷新了索引里的文件时间缓存”）。历史豁免截止日为 **2026-12-12**：只豁免目标行日期不晚于该日的历史行；当前 allowlist 仅 `EVD-2788`（2026-12-08）。豁免不修改历史行，只允许另起一条普通 EVD 行：标题 `事实依据检查豁免`，正文 `豁免目标=EVD-2788；依据=DEC-563；理由=<含目标短语的说明>`；`依据` MUST 逐字为 `DEC-563`，不接受其他 DEC；同任务、行号大于目标行、日期不早于目标行；提交人 MUST 是 `用户` 或独立审查角色（`Design Reviewer`/`Code Reviewer`/`Release Reviewer`），且 MUST NOT 等于目标行作者（Coordinator 不能自证）。真实注记 MUST 用原生 writer 追加：`python skills/software-project-governance/infra/governance_store.py --project-root <root> evidence-append --task FIX-665 --type 事实依据检查豁免 --description "豁免目标=EVD-2788；依据=DEC-563；理由=<含目标短语>；目标对齐：<≥30 字>" --basis "EVD-2788 原文；DEC-563" --artifacts ".governance/materials/REL-113/evidence-log-pre-0.103.2.md" --actor <Design Reviewer|Code Reviewer|Release Reviewer> --date <YYYY-MM-DD> --gate — --conclusion 已登记 --dry-run`；writer 骨架要求 `--description` 内嵌 `目标对齐：` 且其后不少于 30 字，先 `--dry-run` 核对整行，再去掉该参数落账。同一目标存在多条有效注记时全部无效；目标行或注记行的 EVD ID 在账本中出现多行时一律无效。该注记只把目标行与有效注记行从 `commit-msg` Step 12 的推断词 grep 中排除；`事实依据:` 存在性检查与编造/幻觉扫描仍对全量行执行，新行永不可豁免。有效命中打印逐字 stderr `FACT GROUNDING: exempt EVD-2788 per DEC-563 (historical wording)`（退出码不变）；无效或重复注记分别打印 `invalid fact-note` / `duplicate fact-note for <id>`，原阻断保持。回退到 0.103.1 后旧代码不识别该注记，仍会阻断 EVD-2788——这是预期行为，不是回归。
 2. **运行外部验证** — `python skills/software-project-governance/infra/verify_workflow.py check-governance`。按 M8.1，脚本验证可捕获 agent 自检无法发现的结构性问题。
 3. **自审计** — 如果任务是 P0 级别，或修改了任何治理关键文件（清单见步骤 4），执行 D1（目标对齐）+ D4（变更闭合）审计维度，参考 `core/audit-framework.md`。将审计结论记录到 evidence-log。
 4. **交付物审查（在 commit 之前 — MANDATORY，两种触发任一成立时）** — (a) 完成的任务修改了任何治理关键文件（SKILL.md、stage-gates.md、audit-framework.md、verify_workflow.py、lifecycle.md、profiles.md、onboarding.md、interaction-boundary.md、agent-failure-modes.md、skills/main-workflow/SKILL.md、infra/TOOLS.md、governance-init.md，以及主技能目录（skills/software-project-governance/）下 references/、core/ 与 infra/hooks/ 的全部文件，插件根下 commands/ 的全部命令文件、agents/ 的角色文件、agent-presets/ 的全部文件、各技能的 skills/*/SKILL.md，adapters/ 下各适配器的 adapter-manifest.json、host-contract.json、*.template 与 skill-shims/）；或 (b) 任务是 P0 级别，且这次交付含**用户看得见、用得上的成品**——成品是这次改动里属于产品的部分：产品代码（测试与夹具除外）与承载设计决策、设计的产品文档；只改治理记录、测试与夹具、构建与 CI 配置、调研与评审记录，或不改变行为的重构，不算成品。(a) 或 (b) 成立 → **MUST** 使用 AskUserQuestion 向用户展示交付物以供审查。**AskUserQuestion 就是此步骤的输出。** 问题正文包含所做工作的简要摘要并请用户确认；(b) 成立时另写明成品是什么、在哪里看、怎么用。选项："确认——继续 commit" / "修改——需要改动" / "拒绝——回滚"。**审查在 commit 之前：commit 是通过审查的奖励，而非跳过审查的触发器。** 跳过本审查 = M5 使用不足违规（Failure Mode 11）。P0 任务 MUST 在步骤 1 的证据说明里写明 (b) 的判定及依据（`成品:可见——<路径>` 或 `成品:不可见——<原因>`，原因只写事实，多个路径用「、」分隔，写在证据说明开头，其后用「；」接既有字段）。用户已就同类交付明确答复过的，按 M5.6 第 6 条沿用，不再问。提问无应答按 M5.6 处置——走第 2 条：继续提交属于 M5.3 列明的非关键决策（自然边界的 commit 时机），按现行 record_assumption 记录后继续提交，并标注「暂行、可推翻」；这次提交及包含它的后续提交在用户答复前 MUST NOT 推送。(a)、(b) 都不成立 → 进入步骤 5。
@@ -583,7 +584,7 @@ Agent 从项目 profile 推断模式。用户可随时通过说"仅在关键决�
      (C1) NEEDS_CHANGE 后，Coordinator MUST spawn 同一 Reviewer 复审（round 递增）。不得跳过复审直接标记完成。
      (C2) 复审 MUST 引用前轮 REVIEW-{task_id}-R{n-1} 的 findings，逐条给出”已修复/未修复/新引入”判定。
           re-spawn prompt MUST 注入 review-{id}-R{n-1}.md 路径为强制读取项（Reviewer 无状态，不注入就会不看前轮）。
-     (C3) 熔断：一个审查段内最多复审 3 次。段内第 3 次复审仍为 NEEDS_CHANGE（本审查段内退改计数达到 4 份或更多），MUST 按 M5.6「停放怎么落」登记 BLOCKED 回执并发「复审未通过的升级出口」提问单，不得再派普通复审。第 3 次复审通过是合法的通过终态。上限各层相同，取值以循环登记表 review_segment_fuse 为准；单元运行返工回边另按登记表 loop_fuses 计数。计数、归属与分段见「轮次计数与归属」，由 Check 30 的 V3、V3E 核对升级或用户接受记录。
+     (C3) 熔断：一个审查段内最多复审 3 次。段内第 4 次 NEEDS_CHANGE（本审查段内退改计数达到上限+1），MUST 按 M5.6「停放怎么落」登记 BLOCKED 回执并发「复审未通过的升级出口」提问单，不得再派普通复审。第 3 次复审通过是合法的通过终态。上限各层相同，取值以循环登记表 review_segment_fuse 为准；单元运行返工回边另按登记表 loop_fuses 计数。计数、归属与分段见「轮次计数与归属」，由 Check 30 的 V3、V3E 核对升级或用户接受记录。
      (C4) `APPROVED` 与 `APPROVED_WITH_NOTES` 是通过终态（✓）；后者必须保留备注，并在本轮审查输出与 REVIEW 证据中包含独立结构字段 `unresolved_blockers=0`。字段缺失、非零、非法或重复矛盾均必须 fail-closed；自然语言中偶然出现的 `blocking` 不构成该事实。`BLOCKED` 是闭链终态（✗ → escalation），但不是通过态。`NEEDS_CHANGE`、`NEEDS_CHANGES`、未知或格式错误结论均为非通过，必须 fail-closed。”审查拒绝”是中间态，不得作为任务最终状态。
           **可证明为零**：`APPROVED_WITH_NOTES` 的通过条件是 `unresolved_blockers` 为 0，或带注解但可证明为零——结构值为单个 0，其后只允许分隔符与 `P0`–`P3` 的计数项（写法固定为 `P<n>` 后接 `=`、`×`、`x`、`X` 再接不带前导零的 ASCII 数字，计数项前至少一个分隔符、之内不容空格），且 P0、P1 的计数为 0；分隔符只有半角与全角的逗号、分号、斜杠、括号与空白字符（含全角空格），以及 Markdown 的收尾记号（反引号、`**`、`__`）；白名单之外的任何写法（`P1: 1`、`P1 级 1 条`、`P1 = 0`、`P1=01`、全角数字、小写）都不可证明。首格是 `unresolved_blockers` 的表格行不是这个字段：两列、三列及以上、只有一格且格内只有键的，写入侧一律报 CONFLICT、读取侧不判为零；代价是报告同时有裸零与一行两列的汇总表时也报 CONFLICT，把那一行改写成字段行即可。非零、歧义、重复矛盾均 fail-closed。写入与读取采用同一判定。
           **备注去向**：备注是不阻断交付的建议。`APPROVED_WITH_NOTES` 且阻断为零表示可交付；是否处理备注由交付负责人在通过终态时显式决定并记录——带备注交付、转为后续任务、或修完备注再交付（后者作为同一单元的新尝试，轮次继续计数并受熔断约束）。MUST NOT 不做该决定而继续开审查轮次。
@@ -596,10 +597,10 @@ Agent 从项目 profile 推断模式。用户可随时通过说"仅在关键决�
    > **轮次计数与归属**
    >
    > - **N-1 全局回执编号只用于追溯与排序。** `REVIEW-{task_id}-R{n}` 的 n 按任务已存在的最大 n 派生，不因分段、换单元、换候选或恢复而重置。跳号不计轮数，也不补造缺轮。
-   > - **N-2 审查线 =（任务，门）。** 同一任务在同一道门上的审查是一条线。归属按全局轮次，一轮里各份回执按下列优先级取门：已核验的机器绑定；FIX-392 报告引用里的链名（没有门绑定的回执按链名各自成线）；指名本轮 BLOCKED 的提问单的 `refs.gate`；都没有则归该任务的「未绑定」线。
+   > - **N-2 审查线 =（任务，门）。** 同一任务在同一道门上的审查是一条线。归属按全局轮次，一轮里各份回执按下列优先级取门：已核验的机器绑定；FIX-392 报告引用里的链名（没有门绑定的回执按链名各自成线）；指名本轮 BLOCKED 的提问单的 `refs.gate`；当任务中存在既无门绑定也无链名、且含 BLOCKED 回执的轮（这是读取提问单的触发条件）时，被同一份提问单指名的无绑定轮（含非 BLOCKED 轮）也归该门线。都没有则归该任务的「未绑定」线。
    > - **N-3 按轮计，不按回执计。** 同一全局轮次的多份回执算一轮；该轮只要有一份 `NEEDS_CHANGE` 回执就计一份退改，即使同轮的 BLOCKED 回执在合并结论里盖住了它。`ABORTED`、`UNKNOWN` 占用全局编号，不计退改，也不结束段。
-   > - **N-4 退改计数与到限。** 退改计数是段内到该轮为止（含该轮）的 `NEEDS_CHANGE` 轮数；通过轮看它之前的份数。到限是进入该轮之前本段退改计数不小于上限。熔断点是计数到 4 的那一轮；上限之后同线再出现 `NEEDS_CHANGE`，一律是熔断后续跑；这由 Check 30 按本步「违反检测」报 V3（熔断后续跑），登记阻断升级并使升级链成立后转按第 5、6 行判，补齐记录即消除。
-   > - **N-5 段的边界。** 段在三种位置结束：通过终态轮（含已接受降级的超限通过）；升级链成立的 BLOCKED 轮；线的末尾。到限后的通过只在有用户接受记录时才是通过终态（C5），否则不是终止，段延续到其后链成立的 BLOCKED；到限前的 BLOCKED 续审而升级链不成立时，段不结束，计数延续。已接受降级的通过同时结束这条审查线（N-12）。
+   > - **N-4 退改计数与到限。** 退改计数是段内到该轮为止（含该轮）的 `NEEDS_CHANGE` 轮数；通过轮看它之前的轮数。到限是进入该轮之前本段退改计数不小于上限。熔断点是计数到 4 的那一轮；上限之后同线再出现 `NEEDS_CHANGE`，一律是熔断后续跑；这由 Check 30 按本步「违反检测」报 V3（熔断后续跑），登记阻断升级并使升级链成立后转按第 5、6 行判，补齐记录即消除。
+   > - **N-5 段的边界。** 段在三种位置结束：通过终态轮（含已接受降级的超限通过）；升级链成立的 BLOCKED 轮；线的末尾。到限后的通过只在有用户接受记录时才是通过终态（C5），否则不是终止，段延续到其后链成立的 BLOCKED；若有另一次已接受降级的通过，该通过已按 C5 关闭本线，前一份超限通过不再单独报第 2 行；其后的轮次按第 3 行判。到限前的 BLOCKED 续审而升级链不成立时，段不结束，计数延续。已接受降级的通过同时结束这条审查线（N-12）。
    > - **N-6 不重置计数的情形。** 换单元、换候选、换工作树、换报告名、换审查者，或在别的门返工后回到原门，都不重置计数。首次进入另一道门是另一条线，从计数 1 起算。
    > - **N-7 单元运行返工轮数归所属工作单元。** 随单元激活起算，失败回边加一，`loop resume` 清零，换层清零。它不跨单元承接，不用于审查段计数，也不替代审查计数。
    > - **N-8 升级链或接受记录的范围。** 一条升级链只对应提问单 refs 指名的那一份 BLOCKED 及它所在的审查线；只在那条线上分段，不替其他门、其他单元或后来的超限段背书。同一份提问单不为第二份 BLOCKED 背书。
@@ -613,9 +614,9 @@ Agent 从项目 profile 推断模式。用户可随时通过说"仅在关键决�
 
    **FIX-224 确定性触发器（M5.1b 风格——不依赖 Coordinator 自觉）**：
      当 Coordinator 收到 Reviewer 的审查结论时，MUST 先按 (C8) 通过 `review-record` CLI 机器持久化结论，再检测以下触发条件并执行对应动作，不得跳过：
-     - **T1（NEEDS_CHANGE 触发复审）**：审查结论含 `NEEDS_CHANGE`（含变体 `NEEDS_CHANGES`）且本轮是本审查段第 3 份或更少的 NEEDS_CHANGE → **MUST** 立即 spawn 同一 Reviewer 复审（round+1），注入前轮 review 报告路径。不得在此处输出任何”是否需要复审”的问句——复审是强制的，不是可选的。复审的工单不得预设裁决——不预设、暗示或要求审查结论或 `unresolved_blockers` 的取值。
+     - **T1（NEEDS_CHANGE 触发复审）**：审查结论含 `NEEDS_CHANGE`（含变体 `NEEDS_CHANGES`）且本轮是本审查段第 3 次或更少的 NEEDS_CHANGE → **MUST** 立即 spawn 同一 Reviewer 复审（round+1），注入前轮 review 报告路径。不得在此处输出任何”是否需要复审”的问句——复审是强制的，不是可选的。复审的工单不得预设裁决——不预设、暗示或要求审查结论或 `unresolved_blockers` 的取值。
         **R2 复审注入面（FEAT-091 delta 复审）**：复审必达、round+1、Reviewer 同人不变——变的是注入范围。R{n+1} 复审 prompt 注入面 = 修复 diff + 前轮 review 报告路径（review-{id}-R{n}.md）+ 验收标准，三者足矣；MUST NOT 默认全量重建上下文式重审（实测 REV×11=99.4M ≈ 全系统 31%、单 REV 平均 9M，R2 全量重审为成本大头，而契约原文只要求注入前轮报告路径——delta 复审不是降低标准，是消除上下文重建浪费）。边界：产物发生整体结构性变更（文件重组/大面积重写）时，Reviewer 仍可要求全量注入后再出结论（Reviewer 裁定权保留，复审结论注明「要求全量」即视为行使）。
-     - **T2（NEEDS_CHANGE 触发熔断）**：审查结论含 `NEEDS_CHANGE` 且本审查段内退改计数达到 4 份或更多（段首为 R0 时即第 3 次复审仍 NEEDS_CHANGE）→ **MUST** 按 M5.6「停放怎么落」登记 BLOCKED 回执，并 escalation AskUserQuestion；不得再派普通复审。
+     - **T2（NEEDS_CHANGE 触发熔断）**：审查结论含 `NEEDS_CHANGE` 且本审查段内退改计数达到上限+1（段首为 R0 时即第 4 次 NEEDS_CHANGE）→ **MUST** 按 M5.6「停放怎么落」登记 BLOCKED 回执，并 escalation AskUserQuestion；不得再派普通复审。
      - **T3（APPROVED 终态）**：审查结论含 `APPROVED` 或 `APPROVED_WITH_NOTES`（含 `unresolved_blockers=0`） → 审查通过终态，可继续 step 5 commit；本轮越过审查段上限时按 C5 不作为通过终态，改按 T2 登记阻断升级。
      - **T4（BLOCKED 终态）**：审查者返回的 `BLOCKED` → escalation AskUserQuestion，续审须有完整的升级链（见 escalation 出口条目）。协调者按 M5.6「停放怎么落」登记的停放回执是等待用户裁决的记录，本身不另触发升级；它是否同时是一次熔断升级，由审查段计数决定（到限时按 T2 另发升级出口提问单）。
      - **违反检测**：Check 21（review_spawn_gap）和 Check 30（review_closure）会检测 evidence-log 中 `NEEDS_CHANGE` 后无对应 R{n+1} 的记录——如果 Coordinator 跳过了 T1 复审，Check 会 FAIL。Check 30c（machine provenance，FIX-260/REQ-107；FEAT-089 / DEC-146 ② 升级批后 FAIL 语义）检测 REVIEW 记录未经 review-record CLI 机器写入（无机器来源标记 → FAIL，0.97.0 起升级）以及 NEEDS_CHANGE 记录缺 `next_round` 复审义务字段（→ FAIL）；无日期记录 → WARN（V6d 收紧，不计入 all_issues）。Check 30 另按「轮次计数与归属」核对超限轮次的升级或用户接受记录：到限后缺 BLOCKED 回执、提问单、决定或恢复记录的报 V3、V3E，已接受降级的通过之后同线再审的报 V3E；到限后先续审、其后登记阻断升级且链成立的，只给 WARN「晚升级」。这些都是缺记录的提示，记录补齐或解除条件成立后不再报。
@@ -797,6 +798,10 @@ Coordinator 在每次读取 `agent-locks.json` 时 **MUST** 检查 `file_locks` 
 **agent-locks.json 治理属性**：
 - 文件位于 `.governance/agent-locks.json`，由 `.gitignore` 排除——不提交到仓库。
 - 文件删除视为"重置所有锁"——Coordinator 发现文件缺失时自动重新初始化为空锁表。
+
+### M7.6b 发布候选守护的治理根边界（FIX-663 N10 — 已知限制）
+
+`loop gate` 消费版本绑定复审签核时的 release candidate guard 要求治理根（`.governance` 所在目录）就是其 git worktree 的顶层，且 `<git-dir>/index` 是该 worktree 的常规索引。治理根位于仓库子目录、索引被 `GIT_INDEX_FILE` 重定向或为临时索引时，一律按 `identity_unknown` 拒绝（失效关闭），不自动删除未知 `index.lock`，也不尝试改判。0.103.2 不支持此类布局；支持它需要改索引身份解析与 `_project_path` 语义（0.104+ 范围，D3）。守护的授权清理步骤见 `loop_alignment.py` 模块头。
 
 ### M7.7 用户真实环境操作防护（AUDIT-146 / FIX-271 — R1/R4/R5）
 

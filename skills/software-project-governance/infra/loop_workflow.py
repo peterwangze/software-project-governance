@@ -15,7 +15,7 @@ import loop_event_log
 import loop_paro_engine
 import loop_revalidation
 from checks.flow_unit_runtime_v2 import missing_runtime_issue, validate_native_loop_payload
-from loop_gate_processor import _MAPPED_PASSED, _map_result, process_gate_result
+from loop_gate_processor import _map_result, process_gate_result
 
 
 UNIT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}\Z")
@@ -75,12 +75,22 @@ def _unit(state, unit_id):
     raise _unknown_unit(unit_id)
 
 
-def _assert_open(unit):
+def _assert_open(unit, root=None):
+    """Refuse closed work. With a project root, a registered-but-unconsumed
+    G9 release review names itself as the remedy (FIX-661); the status command
+    and this gate envelope use the same helper text verbatim."""
     if unit["runtime_status"] != "active" or unit["gate_state"]["status"] == "passed":
         unit_id = unit["flow_unit_id"]
+        remedy = f"Run loop status --unit {unit_id} --json and follow its next_action."
+        if root is not None:
+            from governance_readers import release_review_next_action
+
+            action, _ = release_review_next_action(root, unit)
+            if action:
+                remedy = action
         raise _LoopDiagnostic("command_refused", "unit_not_open",
                             f"{unit_id} is {unit['runtime_status']}, gate {unit['gate_state']['status']}",
-                            f"Run loop status --unit {unit_id} --json and follow its next_action.")
+                            remedy)
 
 
 def _pending_recheck(unit):
@@ -88,8 +98,9 @@ def _pending_recheck(unit):
 
 
 def _pending_release_review(unit):
-    return (_pending_recheck(unit) and unit["gate_state"]["gate_id"] == "G9"
-            and bool(unit["recheck"].get("release_review_sha256")))
+    from loop_alignment import _is_protected
+
+    return _pending_recheck(unit) and _is_protected(unit, unit["gate_state"]["gate_id"])
 
 
 def _require_dependencies(root, state, unit):
@@ -292,12 +303,29 @@ def _existing_contract_remedy(state, unit):
     owner = loop_revalidation.owner_for(state, unit)
     contract = owner.get("root_contract")
     if contract:
+        from loop_alignment import authority_exit_remedy, authority_unspecified
+
         remedy += (f" To record counterevidence for the original criteria, use loop revise "
                    f"--unit {owner['flow_unit_id']} --evidence <revision-file>.")
-        if contract.get("authority") and not owner.get("acceptance_command"):
-            remedy += (" To change those criteria, reference the designated authority's original response "
-                       "in the revision evidence and supply its registered --decision <DEC-id>.")
+        if not owner.get("acceptance_command"):
+            if authority_unspecified(contract.get("authority")):
+                remedy += " " + authority_exit_remedy(owner["flow_unit_id"])
+            elif contract.get("authority"):
+                remedy += (" To change those criteria, reference the designated authority's original response "
+                           "in the revision evidence and supply its registered --decision <DEC-id>.")
     return remedy
+
+
+def _contracts_match(recorded, declared):
+    """FIX-679: compare root contracts after reading authority with its normalization."""
+    from loop_alignment import authority_value
+
+    def normalized(contract):
+        if not isinstance(contract, dict):
+            return contract
+        return {**contract, "authority": authority_value(contract.get("authority"))}
+
+    return normalized(recorded) == normalized(declared)
 
 
 def _start_identity(unit_id, task, tier, gate, after=None, from_learning=None):
@@ -421,9 +449,11 @@ def _original_unit_intake(root, uid, task, intake):
 
 def _formal_start_options(task, declaration):
     if (not isinstance(declaration, dict)
-            or set(declaration) - {"unit_id", "goal", "acceptance", "tier", "gate", "parent", "dependencies"}
+            or set(declaration) - {"unit_id", "goal", "acceptance", "tier", "gate", "parent", "dependencies",
+                                   "authority"}
             or not all(isinstance(declaration.get(k), str) for k in ("unit_id", "goal", "acceptance", "tier"))
-            or any(declaration.get(k) is not None and not isinstance(declaration[k], str) for k in ("gate", "parent"))
+            or any(declaration.get(k) is not None and not isinstance(declaration[k], str)
+                   for k in ("gate", "parent", "authority"))
             or not isinstance(declaration.get("dependencies", []), list)
             or not all(isinstance(ref, str) and ref for ref in declaration.get("dependencies", []))):
         raise ValueError(f"{task}: invalid original intake declaration")
@@ -613,7 +643,7 @@ def _prepare_start(root, state, intake, *, unit_id, task, tier, gate, requested_
     if from_learning is not None:
         definition["source_learning"] = from_learning
     context = _intake_intent(task, intake, intent, delivery_goal, goal, enclosing, previous)
-    from loop_alignment import declaration
+    from loop_alignment import authority_unspecified, authority_value, declaration
     if product_goal and (tier != "middle" or (delivery_goal and product_goal != delivery_goal)):
         raise ValueError("a product contract requires its own middle delivery or release")
     if criteria and not (product_goal or delivery_goal):
@@ -630,12 +660,16 @@ def _prepare_start(root, state, intake, *, unit_id, task, tier, gate, requested_
         if (tier != "middle" or product_goal not in (None, previous["product_goal"])
                 or criteria not in (None, loop_revalidation.current_criteria(owner))
                 or acceptance != previous["acceptance"] or intent not in (None, frozen["intent"])
-                or authority not in (None, frozen.get("authority")) or scope or scope_artifact):
+                or (authority is not None and (not isinstance(authority, str)
+                    or authority_value(authority) != authority_value(frozen.get("authority"))))
+                or scope or scope_artifact):
             raise ValueError("continue the frozen product contract or explicitly start a separately authorized goal")
         definition.update(continues_contract=after, product_goal=previous["product_goal"],
                           product_contract_sha256=previous["product_contract_sha256"])
     elif (not existing_unit or any(k in existing_unit for k in ("root_contract", "criterion_scope"))
-            or criteria is not None or scope or product_goal or authority or scope_artifact or adopt_legacy or intent_source):
+            or criteria is not None or scope or product_goal
+            or (authority is not None and not authority_unspecified(authority))
+            or scope_artifact or adopt_legacy or intent_source):
         definition.update(declaration(root, definition, context, intake, criteria, scope, enclosing,
                           {u["flow_unit_id"]: u for u in state["flow_units"]}, product_goal or delivery_goal, authority, scope_artifact))
     if adopt_legacy or intent_source:
@@ -643,7 +677,8 @@ def _prepare_start(root, state, intake, *, unit_id, task, tier, gate, requested_
         adopt(root, definition, _unit(state, adopt_legacy), intent, intent_source)
     for existing in state["flow_units"]:
         if existing["flow_unit_id"].casefold() == unit_id.casefold():
-            if (any(existing.get(k) != v for k, v in definition.items())
+            if (not _contracts_match(existing.get("root_contract"), definition.get("root_contract"))
+                    or any(existing.get(k) != v for k, v in definition.items() if k != "root_contract")
                     or existing.get("source_learning") != from_learning
                     or (("intent" in existing or intent is not None) and existing.get("intent") != context)
                     or existing.get("entry_gate") != gate or existing.get("entry_tier") != tier):
@@ -748,7 +783,9 @@ def add_arguments(parser):
     new.add_argument("--unit", required=True, help="Stable ID of the work unit to open or replay")
     new.add_argument("--goal", help="Defaults to the previous unit goal with --after")
     new.add_argument("--intent", help="Exact original user request that this unit serves")
-    new.add_argument("--authority", help="Project-designated person authorized to revise the root intent")
+    new.add_argument("--authority", help="Project-designated person authorized to revise the root intent "
+                                         "(授权人可未指定；未指定时不能改验收标准 — without one, only counterevidence "
+                                         "under the original acceptance can be revised)")
     new.add_argument("--adopt-legacy", help="Reference an older unit while opening a separate newly confirmed root")
     new.add_argument("--intent-source", help="Project-relative original response confirming the newly adopted intent")
     new.add_argument("--acceptance", help="Defaults to registered task acceptance")
@@ -778,7 +815,12 @@ def add_arguments(parser):
     learn.add_argument("--criterion", action="append", default=[], help="Criterion to recheck against the chosen candidate")
     learn.add_argument("--candidate", help="Project-relative artifact evaluated by the next acceptance receipt")
     learn.add_argument("--supersedes", help="ID of the previous selected candidate for the same criteria")
-    revision = actions.add_parser("revise", help="Import scoped counterevidence or a recorded authorization")
+    revision = actions.add_parser(
+        "revise",
+        help="Import scoped counterevidence or a recorded authorization",
+        description="Import scoped counterevidence or a recorded authorization. "
+                    "授权人可未指定；未指定时不能改验收标准 — a unit admitted without a designated "
+                    "authority can only import counterevidence under its original acceptance.")
     revision.add_argument("--unit", required=True, help="Work unit whose contract is being revised")
     revision.add_argument("--evidence", required=True)
     revision.add_argument("--decision", help="Registered decision approving the exact revision evidence digest")
@@ -1341,7 +1383,8 @@ def _gate_review_locked(root, unit_id, gate, review_id):
         _validate_review_inputs(root, current, actual, gate, binding, receipt["verdict"],
                                 receipt.get("bindings", []), review_snapshot=receipt)
 
-    if _pending_release_review(unit):
+    pending_release = _pending_release_review(unit)
+    if pending_release:
         # Registration is already durable; only a live, consumable receipt can activate this unit.
         reopening = {}
 
@@ -1356,11 +1399,30 @@ def _gate_review_locked(root, unit_id, gate, review_id):
         if not reopening:
             raise ValueError("another writer reopened the historical attempt; repeat the check")
     else:
-        _assert_open(unit)
+        _assert_open(unit, root)
         validate(state, unit)
     guard = _release_candidate_guard(root, unit_id, gate, binding, receipt, name, unit)
-    return _apply_receipt(path, unit, receipt["verdict"], name, receipt["reviewer"], acceptance=True,
-                          commit_guard=guard)
+    from cli_diagnostics import Refusal
+
+    try:
+        return _apply_receipt(path, unit, receipt["verdict"], name, receipt["reviewer"], acceptance=True,
+                              commit_guard=guard)
+    except Refusal as exc:
+        # FIX-661 / DEC-570: a zero-write candidate refusal on a versioned
+        # release recheck must point at the registration that already exists,
+        # not at another independent release review. The helper verifies the
+        # receipt belongs to THIS unit (task, gate, unit); the text is the same
+        # sentence loop status returns.
+        if (exc.remedy is None and exc.details.get("state_committed") is False
+                and exc.details.get("cause_key") in ("candidate_mismatch", "candidate_timeout",
+                                                     "candidate_failed")):
+            from governance_readers import release_review_next_action
+
+            action, _ = release_review_next_action(root, unit, review_id)
+            if action:
+                raise Refusal(exc.code, exc.message, cause=exc.cause, remedy=action,
+                               details=exc.details) from exc
+        raise
 
 
 def _release_candidate_guard(root, unit_id, gate, binding, receipt, name, unit):
@@ -1373,9 +1435,9 @@ def _release_candidate_guard(root, unit_id, gate, binding, receipt, name, unit):
     binding (unit/gate/iteration/attempt) is re-checked against the disk unit
     inside the PARO commit critical section.
     """
-    if gate != "G9" or _map_result(receipt.get("verdict")) != _MAPPED_PASSED:
-        return None
-    if not (unit.get("recheck") or {}).get("release_review_sha256"):
+    from loop_alignment import _is_protected
+
+    if not _is_protected(unit, gate, _map_result(receipt.get("verdict"))):
         return None
     from loop_alignment import release_candidate_guard
 

@@ -435,6 +435,16 @@ STATIC_PIN_EXEMPTIONS = {
         (18110, "0.94.0", _REASON_FIXTURE_ROW_TEXT, "DeferredRegistrationFace5Tests", "\"| **P1** | FEAT-081 | 词集夹具票 | — | 0.94.0 | closure | \""),
         # pins re-anchor op-b5bf500b1ff3452eb29db350fb5584b7 (FIX-462): 18113->18113 via machine writer (token unchanged)
         (18113, "0.94.0", _REASON_FIXTURE_ROW_TEXT, "DeferredRegistrationFace5Tests", "\"| **P2** | FEAT-082 | 下版处理 票 | — | 0.94.0 | closure | \""),
+        # pins register op-5ebacfe9dd2b428aa62cf0c2f5afb94d (FIX-462): machine-written exemption for a live scan hit
+        (27300, "0.103.2", _REASON_FIXTURE_ROW_TEXT, "Fix666EvidenceColumnOrderTests.test_implementation_row_with_review_word_in_description_counts", "result = self._debt(\"| P1 | FIX-485 | item | - | 0.103.2 | tests | 进行中 |\", row)"),
+        # pins register op-ee9dbc2dc2de407c8561286b78bc5232 (FIX-462): machine-written exemption for a live scan hit
+        (27310, "0.103.2", _REASON_FIXTURE_ROW_TEXT, "Fix666EvidenceColumnOrderTests.test_review_type_row_is_not_counted_as_execution", "result = self._debt(\"| P1 | FIX-486 | item | - | 0.103.2 | tests | 进行中 |\", row)"),
+        # pins register op-ae015361947541ce86ce5117f4bc3c79 (FIX-462): machine-written exemption for a live scan hit
+        (27345, "0.103.2", _REASON_FIXTURE_ROW_TEXT, "Fix670TaskDiagnosticsTests.test_non_delivery_only_origin_is_diagnostic_only", "\"| P1 | FIX-665 | item | - | 0.103.2 | tests | 进行中 |\","),
+        # pins register op-4b8359fb75874528804ce7ed22ab34cd (FIX-462): machine-written exemption for a live scan hit
+        (27346, "0.103.2", _REASON_FIXTURE_ROW_TEXT, "Fix670TaskDiagnosticsTests.test_non_delivery_only_origin_is_diagnostic_only", "\"| P1 | FIX-6700 | item | - | 0.103.2 | tests | 进行中 |\","),
+        # pins register op-db4d73fa158549228263ddcda351e501 (FIX-462): machine-written exemption for a live scan hit
+        (27389, "0.103.2", _REASON_FIXTURE_ROW_TEXT, "Fix670CliJsonTests._fixture", "\"| P1 | FIX-665 | item | - | 0.103.2 | tests | 进行中 |\","),
     ],
     # 0.95.0 bump-time rows (the FIX-361 designed double signal): the
     # FEAT-076 Q6 date-window fallback fail-closed fixture (roadmap row

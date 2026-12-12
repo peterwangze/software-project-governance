@@ -330,8 +330,13 @@ class ClosedCodeTableTest(unittest.TestCase):
             "review_record_exists", "unknown_governance_id", "governance_root_unresolved",
             "control_character", "task_table_parse_error", "unknown_dependency",
         }
+        fix664 = {
+            "degraded_line_closed", "degraded_line_unverified",
+            "record_only_unbound", "line_conflict", "line_unbound",
+        }
         self.assertTrue(s1a <= new)
-        self.assertEqual(new - s1a, {"internal_error"})
+        self.assertTrue(fix664 <= new)
+        self.assertEqual(new - s1a, {"internal_error"} | fix664)
 
     def test_every_code_has_a_known_disposition(self):
         # ``ok`` is the success result code (RESULT_OK), carried in the closed
@@ -341,6 +346,27 @@ class ClosedCodeTableTest(unittest.TestCase):
             self.assertIn(disposition, ERROR_DISPOSITIONS, code)
         self.assertEqual(cd.disposition_for("lock_contention"), "retryable")
         self.assertEqual(cd.disposition_for("command_refused"), "validation")
+        for code, disposition in (
+                ("degraded_line_closed", "conflict"),
+                ("degraded_line_unverified", "manual"),
+                ("record_only_unbound", "validation"),
+                ("line_conflict", "conflict"),
+                ("line_unbound", "validation")):
+            self.assertEqual(cd.disposition_for(code), disposition, code)
+
+    def test_fix664_line_codes_use_the_review_record_exit_ladder(self):
+        """Registered line refusals keep the review-record expected-refusal exit."""
+        for code, disposition in (
+                ("degraded_line_closed", "conflict"),
+                ("degraded_line_unverified", "manual"),
+                ("record_only_unbound", "validation"),
+                ("line_conflict", "conflict"),
+                ("line_unbound", "validation")):
+            payload = cd.refused("line refusal", code=code, cause_key=code)
+            self.assertEqual(payload["code"], code)
+            self.assertEqual(payload["disposition"], disposition)
+            self.assertEqual(payload["details"]["cause_key"], code)
+            self.assertEqual(cd.exit_code_for("review-record", code), 2)
 
     def test_family_code_tables_are_registered_and_agree(self):
         """contracts + execution_isolation + goal_bridge: code and disposition."""

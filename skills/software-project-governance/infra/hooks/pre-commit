@@ -3,7 +3,7 @@
 # Runs BEFORE every git commit. BLOCKS commits that don't meet governance criteria.
 # Handles FILE-DEPENDENT checks only. Message-dependent checks are in commit-msg (FIX-047).
 # Design assumption: agent WILL NOT follow rules voluntarily. System MUST enforce.
-# @version: 0.103.1
+# @version: 0.103.2
 
 set -e
 
@@ -36,7 +36,9 @@ find_spg_home() {
     for candidate in \
         "$SOFTWARE_PROJECT_GOVERNANCE_HOME" \
         "$SPG_HOME" \
+        "$WORK_ROOT/skills/software-project-governance" \
         "$REPO_ROOT/skills/software-project-governance" \
+        "$MAIN_WORKTREE/skills/software-project-governance" \
         "$dsh_preset_root/skills/software-project-governance" \
         "$dsh_link_home"
     do
@@ -194,7 +196,62 @@ print(read_active_version(Path(sys.argv[2]).parent) or "")
     return 0
 }
 
-REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo ".")
+# FIX-658: resolve the governance root separately from the git worktree.
+# A linked worktree does not carry the gitignored .governance/ directory, so
+# the hook keeps running against the main worktree instead of silently
+# allowing an unreviewed product change.  Resolution order: current worktree
+# (existing behavior, including a tracked .governance) -> parent of
+# --git-common-dir (the main worktree) -> first `git worktree list` root with
+# .governance (bounded to 8 entries).  All three hooks share this sequence.
+WORK_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo ".")
+REPO_ROOT="$WORK_ROOT"
+MAIN_WORKTREE=""
+SPG_GIT_COMMON_DIR=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+if [ -n "$SPG_GIT_COMMON_DIR" ]; then
+    MAIN_WORKTREE=$(dirname "$SPG_GIT_COMMON_DIR")
+fi
+
+resolve_governance_root() {
+    GOV_ROOT="$WORK_ROOT"
+    GOV_SPLIT=0
+    if [ -d "$WORK_ROOT/.governance" ] || git cat-file -e HEAD:.governance 2>/dev/null; then
+        return 0
+    fi
+    if [ -n "$MAIN_WORKTREE" ] && [ -d "$MAIN_WORKTREE/.governance" ]; then
+        GOV_ROOT="$MAIN_WORKTREE"
+        GOV_SPLIT=1
+        return 0
+    fi
+    local path
+    local count=0
+    while IFS= read -r line; do
+        case "$line" in
+            "worktree "*)
+                path=${line#worktree }
+                count=$((count + 1))
+                if [ "$count" -gt 8 ]; then
+                    break
+                fi
+                if [ -d "$path/.governance" ]; then
+                    GOV_ROOT="$path"
+                    GOV_SPLIT=1
+                    return 0
+                fi
+                ;;
+        esac
+    done <<EOF
+$(git worktree list --porcelain 2>/dev/null || true)
+EOF
+    return 1
+}
+
+GOV_DIAG_PREFIX=""
+gov_diag_line() {
+    if [ -n "$GOV_DIAG_PREFIX" ]; then
+        echo "$GOV_DIAG_PREFIX" >&2
+    fi
+}
+
 SPG_RESOLVED_HOME=$(find_spg_home 2>/dev/null || true)
 
 # --- Step 0: Hook self-upgrade check (FIX-046/FIX-132) ---
@@ -231,9 +288,24 @@ if [ -n "$INSTALLED_HOOK" ] && [ "$SELF_HOOK" = "$INSTALLED_HOOK" ] && [ -f "$SO
 fi
 
 # Installed hooks also run in ordinary repositories. An existing governance
-# directory (including a tracked directory removed from the working tree) owns this host.
-if [ ! -d "$REPO_ROOT/.governance" ] && ! git cat-file -e HEAD:.governance 2>/dev/null; then
+# directory (including a tracked directory removed from the working tree) owns
+# this host. FIX-658: resolve AFTER the self-upgrade section so an installed
+# hook upgrades first; only the split-root environment is exported afterwards.
+if ! resolve_governance_root; then
     exit 0
+fi
+if [ "$GOV_SPLIT" = "1" ]; then
+    GOV_DIAG_PREFIX="linked worktree $WORK_ROOT (governance root $GOV_ROOT)"
+    GIT_ABS_DIR=$(git -C "$WORK_ROOT" rev-parse --absolute-git-dir 2>/dev/null || true)
+    GIT_ABS_INDEX=$(git -C "$WORK_ROOT" rev-parse --path-format=absolute --git-path index 2>/dev/null || true)
+    if [ -z "$GIT_ABS_DIR" ] || [ -z "$GIT_ABS_INDEX" ]; then
+        echo "$GOV_DIAG_PREFIX GOVERNANCE BLOCKED: cannot resolve the linked worktree git environment" >&2
+        exit 2
+    fi
+    export GIT_DIR="$GIT_ABS_DIR"
+    export GIT_WORK_TREE="$WORK_ROOT"
+    export GIT_INDEX_FILE="$GIT_ABS_INDEX"
+    REPO_ROOT="$GOV_ROOT"
 fi
 
 # --- Clear legacy commit-message bridge state (FIX-133) ---
@@ -268,6 +340,7 @@ if git diff --cached --name-only 2>/dev/null | grep -q "^CLAUDE.md$"; then
     if is_claude_bootstrap_self_upgrade "$CHANGED_FILES"; then
         echo "✅ GOVERNANCE: CLAUDE.md bootstrap self-upgrade detected; Step 6 allowed."
     else
+        gov_diag_line
         echo ""
         echo "╔══════════════════════════════════════════════════════════════╗"
         echo "║  BOOTSTRAP DISCIPLINE: CLAUDE.md modified directly.         ║"

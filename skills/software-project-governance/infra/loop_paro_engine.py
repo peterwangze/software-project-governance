@@ -696,8 +696,14 @@ def _append_with_receipt(sink, path, ev):
     return receipt
 
 
-def _transition_diagnostics(unit_id, previous, committed, receipts, write_error=None, *, cleanup_warning=None):
-    if not write_error and not cleanup_warning and not any(receipt and "error" in receipt for receipt in receipts):
+def _transition_diagnostics(unit_id, previous, committed, receipts, write_error=None, *,
+                            cleanup_warning=None, cleanup_errors=None):
+    errors = [str(item).strip() for item in (cleanup_errors or []) if str(item).strip()]
+    if not errors and cleanup_warning and str(cleanup_warning).strip():
+        # Legacy callers pass the joined string only; never append it on top of
+        # the same structured items (that duplicated multi-item cleanup).
+        errors.append(str(cleanup_warning).strip())
+    if not write_error and not errors and not any(receipt and "error" in receipt for receipt in receipts):
         return None
     candidate = 1 if previous is None else previous + 1
     detail = {"unit": unit_id, "from_cas_version": previous, "candidate_cas_version": candidate,
@@ -708,21 +714,40 @@ def _transition_diagnostics(unit_id, previous, committed, receipts, write_error=
                           "step; use recover_state for a missing phase, without resubmitting the admission."}
     if write_error:
         detail["write_error"] = write_error
-    if cleanup_warning:
-        detail["cleanup_warning"] = cleanup_warning
+    if errors:
+        detail["cleanup_errors"] = errors
+        detail["cleanup_warning"] = "; ".join(errors)
     return detail
 
 
 def _release_guard_session(guard_session):
-    """Release a commit-guard session (idempotent); return its cleanup warning.
+    """Release a commit-guard session step by step; return structured errors.
 
-    Never raises (FIX-656 v6 C3): the replacement may already have committed, so
-    a release failure must surface as data, not as an exception over it.
+    FIX-662 N7: never raises (the replacement may already have committed) and
+    never relies on a session's own promise. Each Release step is guarded
+    separately; the caller writes the returned list into the diagnostics. A
+    string ``cleanup_error`` keeps its historical spelling.
     """
     if guard_session is None:
         return None
-    guard_session.close()
-    return getattr(guard_session, "cleanup_error", None)
+    errors = []
+    try:
+        guard_session.close()
+    except BaseException as exc:  # noqa: BLE001 — a release must never escape, not even BaseException
+        errors.append(f"guard session release failed: {type(exc).__name__}: {exc}")
+    try:
+        reported = getattr(guard_session, "cleanup_error", None)
+    except BaseException as exc:  # noqa: BLE001 — a broken accessor is data, not a raise
+        errors.append(f"cannot read the guard cleanup result: {type(exc).__name__}: {exc}")
+        reported = None
+    if isinstance(reported, str):
+        if reported.strip():
+            errors.append(reported.strip())
+    elif isinstance(reported, (list, tuple)):
+        errors.extend(str(item).strip() for item in reported if str(item).strip())
+    elif reported:
+        errors.append(str(reported).strip())
+    return errors or None
 
 
 def _guard_refusal_result(unit_id, to_phase, from_phase, stored_version, exc):
@@ -976,13 +1001,14 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
             = behavior unchanged). When supplied, ``commit_guard(on_disk_unit)``
             is invoked inside the .cas critical section right after the
             replacement bytes are frozen (``intended``) and before the atomic
-            replacement. It must return a context manager spanning the
-            replacement and its read-back (e.g.
-            ``loop_alignment.release_candidate_guard`` binding). A refusal
+            replacement. It returns a releasable guard session spanning the
+            replacement and its read-back (e.g. the lock returned by
+            ``loop_alignment.release_candidate_guard`` binding); this engine
+            releases it exactly once via ``_release_guard_session``. A refusal
             raises inside bind; this engine maps it to a non-success
             TransitionResult (STATUS_ILLEGAL) with zero writes and zero events,
-            and never lets the exception escape. The guard context's exit only
-            releases the guard's lock and never raises over a committed state;
+            and never lets the exception escape. The release only closes and
+            unlinks the guard's lock and never raises over a committed state;
             a cleanup failure is reported via the result's diagnostics.
 
     Returns:
@@ -1206,7 +1232,7 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
                         if committed is not True:
                             cleanup = _release_guard_session(guard_session)
                             detail = _transition_diagnostics(unit_id, stored_version, committed, [], write_error,
-                                                             cleanup_warning=cleanup)
+                                                             cleanup_errors=cleanup)
                             if readback_error:
                                 detail["readback_error"] = readback_error
                             return TransitionResult(status=STATUS_ERROR, unit_id=unit_id, to_phase=to_phase,
@@ -1260,7 +1286,7 @@ def apply_transition(unit_id, to_phase, event=None, *, runtime_file,
             reason="transition committed", unit=new_unit,
             diagnostics=_transition_diagnostics(
                 unit_id, stored_version, True, receipts, write_error,
-                cleanup_warning=_release_guard_session(guard_session)),
+                cleanup_errors=_release_guard_session(guard_session)),
         )
 
 

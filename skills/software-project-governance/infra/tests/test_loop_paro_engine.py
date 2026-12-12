@@ -1845,6 +1845,44 @@ class CommitGuardSeamTests(unittest.TestCase):
         self.assertTrue(r.diagnostics["state_committed"])
         self.assertIn("cleanup failed", r.diagnostics["cleanup_warning"])
 
+    def test_fix662_release_guard_session_structures_a_raising_close(self):
+        class _RaisingClose:
+            cleanup_error = None
+
+            def close(self):
+                raise PermissionError("unlink denied")
+
+        cleanup = paro._release_guard_session(_RaisingClose())
+        self.assertIsInstance(cleanup, list)
+        self.assertTrue(any("release failed" in item for item in cleanup), cleanup)
+
+        r = paro.apply_transition(self.unit_id, "act", {"reason": "x"},
+                                  runtime_file=self.runtime_path,
+                                  commit_guard=self._guard_factory({}, session=_RaisingClose()))
+        self.assertTrue(r.success, r.reason)
+        self.assertTrue(r.diagnostics["state_committed"])
+        self.assertTrue(r.diagnostics["cleanup_errors"])
+        self.assertIn("release failed", r.diagnostics["cleanup_warning"])
+
+    def test_fix662_release_guard_session_accepts_tuple_cleanup_errors(self):
+        class _TupleCleanup:
+            cleanup_error = ("first cleanup failure", "second cleanup failure")
+
+            def close(self):
+                pass
+
+        self.assertEqual(paro._release_guard_session(_TupleCleanup()),
+                         ["first cleanup failure", "second cleanup failure"])
+
+    def test_fix662_transition_diagnostics_does_not_duplicate_cleanup_errors(self):
+        detail = paro._transition_diagnostics(
+            "u", 0, True, [], cleanup_warning="first; second",
+            cleanup_errors=["first", "second"])
+        self.assertEqual(detail["cleanup_errors"], ["first", "second"])
+        self.assertEqual(detail["cleanup_warning"], "first; second")
+
+
+
 
 if __name__ == "__main__":
     unittest.main()

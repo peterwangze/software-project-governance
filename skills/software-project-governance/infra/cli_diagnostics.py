@@ -285,7 +285,8 @@ EXISTING_STRING_CODES = (
     "unknown_action",
 )
 
-#: Nine S1a codes and the S1b composition-root internal error.
+#: Nine S1a codes, the S1b composition-root internal error, and the FIX-664
+#: review-line write-side refusals (REL-113 B2, DEC-570).
 #: None collides with an existing code.
 NEW_DIAGNOSTIC_CODES = (
     "command_refused",
@@ -298,6 +299,11 @@ NEW_DIAGNOSTIC_CODES = (
     "task_table_parse_error",
     "unknown_dependency",
     "internal_error",
+    "degraded_line_closed",
+    "degraded_line_unverified",
+    "record_only_unbound",
+    "line_conflict",
+    "line_unbound",
 )
 
 #: Closed table: existing string codes + the eight L0 codes + the new codes.
@@ -337,6 +343,11 @@ CODE_DISPOSITIONS = MappingProxyType({
     "conflict_report_vs_record": "conflict",
     "unknown_task_id": "validation",
     "loop_gate_pending": "validation",
+    "degraded_line_closed": "conflict",
+    "degraded_line_unverified": "manual",
+    "record_only_unbound": "validation",
+    "line_conflict": "conflict",
+    "line_unbound": "validation",
     "command_refused": "validation",
     "unit_already_exists": "conflict",
     "review_round_not_integer": "validation",

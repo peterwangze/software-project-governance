@@ -1,5 +1,9 @@
 """Installed hook behavior, source-verified evidence claims and post-commit diagnostics."""
 
+import contextlib
+import hashlib
+import importlib.util
+import io
 import json
 import os
 import re
@@ -1144,10 +1148,12 @@ class PostCommitWriteGuardWiringTests(unittest.TestCase):
     def test_invocation_contract(self):
         """The guard subcommand is invoked with an explicit project root so
         the verdict always targets THIS repo's .governance (cwd-independent),
-        reusing the hook's already-resolved VERIFY_WORKFLOW path."""
+        reusing the hook's already-resolved VERIFY_WORKFLOW path.  FIX-658:
+        the governance root (not the git worktree) is the target — linked
+        worktrees keep .governance on the main worktree."""
         section = _wg_section()
         self.assertIn("governance-write-guard", section)
-        self.assertIn('--project-root "$REPO_ROOT"', section)
+        self.assertIn('--project-root "$GOV_ROOT"', section)
         self.assertIn('"$VERIFY_WORKFLOW"', section)
 
     def test_verdict_line_gate_present(self):
@@ -1200,13 +1206,16 @@ class PostCommitWriteGuardWiringTests(unittest.TestCase):
         self.assertNotIn("exit 2", section)
 
     def test_section_self_contained(self):
-        """The block only reads REPO_ROOT + VERIFY_WORKFLOW (both set by
-        Step 4 and earlier) plus its own SPG_WG_* locals — no hidden
-        coupling to Step 5 state (LOCKS_FILE) or resolution internals."""
+        """The block only reads GOV_ROOT + VERIFY_WORKFLOW (both set by Step 4
+        and earlier) plus its own SPG_WG_* locals — no hidden coupling to
+        Step 5 state (LOCKS_FILE) or resolution internals.  FIX-658: every
+        .governance target in this block goes through GOV_ROOT; the linked
+        worktree root must not leak back in."""
         section = _wg_section()
         self.assertNotIn("SPG_RESOLVED_HOME", section)
         self.assertNotIn("TASK_ID", section)
         self.assertNotIn("LOCKS_FILE", section)
+        self.assertNotIn("REPO_ROOT", section)
 
     def test_warn_count_line_present(self):
         """FEAT-057 R0 P2-1: WARN-class face-5 issues leave the exit code at
@@ -1308,9 +1317,12 @@ class PostCommitWriteGuardPanelTests(unittest.TestCase):
         self._td.cleanup()
 
     def _run_section(self, repo_root, verify_workflow, mode):
+        # FIX-658: the shipped Step 4b block targets GOV_ROOT; in these
+        # ordinary-repo cases the governance root equals the worktree root.
         script = (
             "set -e\n"
             "REPO_ROOT={0!r}\n"
+            "GOV_ROOT={0!r}\n"
             "VERIFY_WORKFLOW={1!r}\n"
             "{2}\n"
             "echo '__WG_DONE__'\n"
@@ -1378,6 +1390,810 @@ class PostCommitWriteGuardPanelTests(unittest.TestCase):
         self.assertIn("SKIPPED — verify_workflow.py not found", out)
         self.assertFalse(self.marker.exists())
         self.assertIn("__WG_DONE__", out)
+
+
+# ── FIX-658: split-root resolution for linked worktrees ─────────────────────
+
+_FIX658_REVIEW_STUB = """\
+import os, sys
+with open(os.environ["SPG_TEST_REVIEW_ARGV"], "a", encoding="utf-8") as log:
+    log.write(sys.argv[1] + "\\n")
+print("M7.4 BLOCKED: no registered unit for 'FIX-500'; use loop start",
+      file=sys.stderr)
+sys.exit(2)
+"""
+
+_FIX658_VERIFIER_STUB = """\
+import json, os, sys
+with open(os.environ["SPG_TEST_HOOK_ARGV"], "a", encoding="utf-8") as log:
+    print(json.dumps(sys.argv[1:]), file=log)
+if sys.argv[1] == "governance-write-guard":
+    print("Result: PASS")
+    sys.exit(0)
+print("Governance: N=0 (quick) | 0 passed / 0 failed")
+print("[PASS] Check 1")
+sys.exit(0)
+"""
+
+
+def _fix658_env(base):
+    """Hermetic hook environment: no inherited GIT_* / plugin pointers."""
+    env = {key: value for key, value in os.environ.items()
+           if not key.upper().startswith("GIT_")}
+    home = base / "home"
+    xdg = base / "xdg-cache"
+    config = base / "empty-gitconfig"
+    home.mkdir(exist_ok=True)
+    xdg.mkdir(exist_ok=True)
+    config.touch(exist_ok=True)
+    env.update(HOME=home.as_posix(), XDG_CACHE_HOME=xdg.as_posix(),
+               GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=config.as_posix())
+    for key in ("SPG_HOME", "SOFTWARE_PROJECT_GOVERNANCE_HOME"):
+        env.pop(key, None)
+    return env
+
+
+def _fix658_plugin(base):
+    plugin = base / "plugin"
+    (plugin / "infra" / "hooks").mkdir(parents=True)
+    (plugin / "SKILL.md").write_text("fixture skill\n", encoding="utf-8")
+    for name in ("pre-commit", "commit-msg", "post-commit"):
+        target = plugin / "infra" / "hooks" / name
+        shutil.copyfile(_HOOKS_DIR / name, target)
+        target.chmod(0o755)
+    return plugin
+
+
+@unittest.skipUnless(_BASH and shutil.which("git"),
+                     "requires Git with a functional bash")
+class GovernanceRootResolutionTests(unittest.TestCase):
+    """FIX-658: a linked worktree without .governance resolves the main
+    worktree's governance root, keeps git operations on the linked tree,
+    and keeps the ordinary-repo output byte-identical."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="fix658-")
+        self.addCleanup(self._td.cleanup)
+        self.base = Path(self._td.name)
+        self.env = _fix658_env(self.base)
+        self.disabled_hooks = self.base / "no-hooks"
+        self.disabled_hooks.mkdir()
+        self.main = self.base / "main-repo"
+        self.main.mkdir()
+        self._git("init", "-q", cwd=self.main)
+        self._git("config", "user.email", "fixture@example.invalid", cwd=self.main)
+        self._git("config", "user.name", "Fixture", cwd=self.main)
+        (self.main / ".gitignore").write_text(".governance/\n", encoding="utf-8")
+        (self.main / ".governance").mkdir()
+        (self.main / ".governance" / "evidence-log.md").write_text(
+            "| EVD-9001 | FIX-500 | fixture | 事实依据：fixture | — | "
+            "Fixture | 2026-01-01 | G5 | ok |\n", encoding="utf-8")
+        (self.main / "file.txt").write_text("base\n", encoding="utf-8")
+        self._git("add", ".", cwd=self.main)
+        self._git("commit", "-qm", "base", cwd=self.main)
+        self.linked = self.base / "linked"
+        self._git("worktree", "add", "-q", "-b", "linked-branch",
+                  str(self.linked), cwd=self.main)
+        self.plugin = _fix658_plugin(self.base)
+        hooks_dir = self.main / ".git" / "hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("pre-commit", "commit-msg", "post-commit"):
+            shutil.copyfile(_HOOKS_DIR / name, hooks_dir / name)
+            (hooks_dir / name).chmod(0o755)
+
+    def _git(self, *args, cwd):
+        # Fixture commits must not fire the governance hooks installed in
+        # .git/hooks; the per-invocation config never leaks into later hook
+        # runs (git rev-parse --git-path still points at .git/hooks).
+        return subprocess.run(
+            ["git", "-c", "core.hooksPath=" + self.disabled_hooks.as_posix(),
+             *args], cwd=str(cwd), env=self.env, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", check=True,
+            timeout=60).stdout.strip()
+
+    def _run_hook(self, name, args=(), cwd=None, extra_env=None):
+        env = dict(self.env)
+        env["SOFTWARE_PROJECT_GOVERNANCE_HOME"] = self.plugin.as_posix()
+        if extra_env:
+            env.update(extra_env)
+        return subprocess.run(
+            [_BASH, (self.main / ".git" / "hooks" / name).as_posix(),
+             *args],
+            cwd=str(cwd or self.linked), env=env, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", timeout=180,
+            check=False)
+
+    def test_linked_worktree_unreviewed_product_change_blocks(self):
+        review_log = self.base / "review-argv.log"
+        (self.plugin / "infra" / "commit_review.py").write_text(
+            _FIX658_REVIEW_STUB, encoding="utf-8")
+        (self.linked / "file.txt").write_text("changed\n", encoding="utf-8")
+        self._git("add", "file.txt", cwd=self.linked)
+        message = self.base / "message.txt"
+        message.write_text("FIX-500: linked fixture\n", encoding="utf-8")
+        proc = self._run_hook(
+            "commit-msg", [message.as_posix()],
+            extra_env={"SPG_TEST_REVIEW_ARGV": review_log.as_posix()})
+        self.assertEqual(2, proc.returncode, proc.stdout + proc.stderr)
+        combined = proc.stdout + proc.stderr
+        self.assertIn("M7.4 BLOCKED", combined)
+        self.assertIn("linked worktree", combined)
+        self.assertIn("(governance root", combined)
+        roots = review_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual([self.main.resolve()],
+                         [Path(root).resolve() for root in roots],
+                         "commit_review.py must receive the governance root")
+
+    def test_linked_worktree_pre_commit_runs_governance_steps(self):
+        (self.linked / "CLAUDE.md").write_text("# fixture\n", encoding="utf-8")
+        self._git("add", "CLAUDE.md", cwd=self.linked)
+        proc = self._run_hook("pre-commit")
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("BOOTSTRAP DISCIPLINE", proc.stdout)
+
+    def test_linked_post_commit_uses_linked_commit_and_main_governance(self):
+        (self.plugin / "infra" / "verify_workflow.py").write_text(
+            _FIX658_VERIFIER_STUB, encoding="utf-8")
+        (self.linked / "file.txt").write_text("linked commit\n", encoding="utf-8")
+        self._git("add", "file.txt", cwd=self.linked)
+        self._git("commit", "-qm", "FIX-500: linked commit", cwd=self.linked)
+        log = self.base / "hook-argv.jsonl"
+        proc = self._run_hook(
+            "post-commit", extra_env={"SPG_TEST_HOOK_ARGV": log.as_posix()})
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("Commit 'FIX-500' — evidence found in evidence-log",
+                      proc.stdout)
+        calls = [json.loads(line) for line in
+                 log.read_text(encoding="utf-8").splitlines() if line]
+        expected = self.main.resolve()
+        self.assertEqual(["check-governance", "--scope", "quick",
+                          "--project-root"], calls[0][:4])
+        self.assertEqual(expected, Path(calls[0][4]).resolve())
+        self.assertEqual(["governance-write-guard", "--project-root"],
+                         calls[1][:2])
+        self.assertEqual(expected, Path(calls[1][2]).resolve())
+        self.assertFalse((self.linked / ".governance").exists())
+
+    def test_ordinary_repo_hook_output_unchanged(self):
+        repo = self.base / "plain"
+        repo.mkdir()
+        self._git("init", "-q", cwd=repo)
+        self._git("config", "user.email", "fixture@example.invalid", cwd=repo)
+        self._git("config", "user.name", "Fixture", cwd=repo)
+        self._git("commit", "-q", "--allow-empty", "-m", "base", cwd=repo)
+        (repo / ".git" / "hooks").mkdir(parents=True, exist_ok=True)
+        for name in ("pre-commit", "commit-msg", "post-commit"):
+            shutil.copyfile(_HOOKS_DIR / name, repo / ".git" / "hooks" / name)
+        message = self.base / "plain-message.txt"
+        message.write_text("FIX-500: plain fixture\n", encoding="utf-8")
+        env = dict(self.env)
+        env["SOFTWARE_PROJECT_GOVERNANCE_HOME"] = self.plugin.as_posix()
+        pre = subprocess.run(
+            [_BASH, (repo / ".git" / "hooks" / "pre-commit").as_posix()],
+            cwd=str(repo), env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=120, check=False)
+        commit_msg = subprocess.run(
+            [_BASH, (repo / ".git" / "hooks" / "commit-msg").as_posix(),
+             message.as_posix()],
+            cwd=str(repo), env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=120, check=False)
+        post = subprocess.run(
+            [_BASH, (repo / ".git" / "hooks" / "post-commit").as_posix()],
+            cwd=str(repo), env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=120, check=False)
+        self.assertEqual(0, pre.returncode, pre.stdout + pre.stderr)
+        self.assertEqual(0, commit_msg.returncode,
+                         commit_msg.stdout + commit_msg.stderr)
+        self.assertEqual(0, post.returncode, post.stdout + post.stderr)
+        # Golden: 0.103.1 post-commit advisory output in an ordinary repo.
+        self.assertEqual([
+            "",
+            "⚠️  GOVERNANCE: Commit message has NO task ID reference.",
+            "   Expected format: 'AUDIT-XXX: description' or "
+            "'FIX-XXX: description'",
+            "   This commit is NOT traceable to plan-tracker tasks.",
+            "   Action: Update plan-tracker or amend commit message.",
+            "",
+            "⚠️  GOVERNANCE: write-guard SKIPPED — no .governance/ in this "
+            "repo (guard target absent).",
+        ], post.stdout.splitlines())
+
+    def test_self_upgrade_runs_before_split_root_environment(self):
+        marker = self.base / "source-marker.txt"
+        source_hook = self.plugin / "infra" / "hooks" / "post-commit"
+        source_hook.write_text(
+            "#!/bin/bash\n"
+            'echo "SOURCE_HOOK_RAN GIT_DIR=${GIT_DIR:-unset}"\n'
+            ': > "$SPG_TEST_MARKER"\n'
+            "exit 0\n", encoding="utf-8", newline="\n")
+        source_hook.chmod(0o755)
+        proc = self._run_hook(
+            "post-commit", extra_env={"SPG_TEST_MARKER": marker.as_posix()})
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("self-upgraded", proc.stdout)
+        self.assertIn("SOURCE_HOOK_RAN GIT_DIR=unset", proc.stdout)
+        self.assertTrue(marker.exists())
+        self.assertEqual(
+            source_hook.read_text(encoding="utf-8", newline=""),
+            (self.main / ".git" / "hooks" / "post-commit").read_text(
+                encoding="utf-8", newline=""))
+
+    def test_linked_worktree_migration_guide_accepts_worktree_root(self):
+        # FIX-658 acceptance: the migration-guide existence check accepts
+        # $REPO_ROOT/$path, $WORK_ROOT/$path and a relative $path.  The guide
+        # lives in the linked worktree only, so the WORK_ROOT branch is what
+        # keeps a legitimate commit from being blocked.
+        (self.plugin / "infra" / "commit_review.py").write_text(
+            "import sys\nsys.exit(0)\n", encoding="utf-8")
+        (self.main / ".governance" / "evidence-log.md").write_text(
+            "| EVD-9001 | FIX-500 | fixture | 事实依据：fixture | — | "
+            "Fixture | 2026-01-01 | G5 | ok |\n"
+            "| EVD-9002 | FIX-500 | fixture | 用户影响：获得=无；感知=无；"
+            "体验变化=是；迁移指南=docs/migration.md | 事实依据：fixture | "
+            "— | Fixture | 2026-01-01 | G5 | ok |\n",
+            encoding="utf-8")
+        guide = self.linked / "docs" / "migration.md"
+        guide.parent.mkdir(parents=True)
+        guide.write_text("# migration\n", encoding="utf-8")
+        (self.linked / "file.txt").write_text("changed\n", encoding="utf-8")
+        self._git("add", "file.txt", cwd=self.linked)
+        message = self.base / "message-migration.txt"
+        message.write_text("FIX-500: migration fixture\n", encoding="utf-8")
+        proc = self._run_hook("commit-msg", [message.as_posix()])
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        guide.unlink()
+        proc = self._run_hook("commit-msg", [message.as_posix()])
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("MIGRATION GUIDE MISSING", proc.stdout)
+
+    def test_linked_worktree_resolves_skill_from_main_worktree(self):
+        skill = self.main / "skills" / "software-project-governance"
+        shutil.copytree(self.plugin, skill, dirs_exist_ok=True)
+        (skill / "infra" / "commit_review.py").write_text(
+            _FIX658_REVIEW_STUB, encoding="utf-8")
+        review_log = self.base / "review-main-skill.log"
+        (self.linked / "file.txt").write_text("changed\n", encoding="utf-8")
+        self._git("add", "file.txt", cwd=self.linked)
+        message = self.base / "message-main-skill.txt"
+        message.write_text("FIX-500: main skill fixture\n", encoding="utf-8")
+        env = dict(self.env)
+        env["SPG_TEST_REVIEW_ARGV"] = review_log.as_posix()
+        proc = subprocess.run(
+            [_BASH, (self.main / ".git" / "hooks" / "commit-msg").as_posix(),
+             message.as_posix()],
+            cwd=str(self.linked), env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180, check=False)
+        self.assertEqual(2, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("M7.4 BLOCKED", proc.stderr)
+        roots = review_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual([self.main.resolve()],
+                         [Path(root).resolve() for root in roots])
+
+
+# ── DEC-563: frozen-allowlist fact-grounding note helper ────────────────────
+
+_FACT_PHRASE = "状态命令刷新了索引里的文件时间缓存"
+_FACT_LINE_NO = 1548
+
+
+def _load_fact_notes():
+    path = _INFRA_DIR / "fact_grounding_notes.py"
+    spec = importlib.util.spec_from_file_location(
+        "rel113_fact_grounding_notes", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def _fact_target_row(phrase=True, fact=True, task="FIX-665",
+                     actor="Coordinator", date="2026-12-08"):
+    description = "目标对齐：历史记录。" + (
+        " 唯一附带效果可能是" + _FACT_PHRASE + "。" if phrase else "")
+    basis = "事实依据：历史原文。" if fact else "—"
+    return ("| EVD-2788 | {task} | 过程偏差披露 | {description} | {basis} | "
+            ".governance/materials/fixture.md | {actor} | {date} | G5 | "
+            "已披露 |").format(task=task, description=description,
+                               basis=basis, actor=actor, date=date)
+
+
+def _fact_note_row(evd="EVD-2800", author="Design Reviewer",
+                   date="2026-12-09", target="EVD-2788", decision="DEC-563",
+                   reason=None, fact="事实依据：EVD-2788 原文；DEC-563",
+                   task="FIX-665"):
+    if reason is None:
+        reason = "按 DEC-563 复核：" + _FACT_PHRASE
+    return ("| {evd} | {task} | 事实依据检查豁免 | 豁免目标={target}；"
+            "依据={decision}；理由={reason} | {fact} | — | {author} | "
+            "{date} | G5 | 已登记 |").format(
+                evd=evd, task=task, target=target, decision=decision,
+                reason=reason, fact=fact, author=author, date=date)
+
+
+def _fact_spec(target_row, line_no=_FACT_LINE_NO):
+    digest = hashlib.sha256(
+        (target_row.rstrip("\r\n") + "\n").encode("utf-8")).hexdigest()
+    return {"EVD-2788": {"task": "FIX-665",
+                         "ledger": ".governance/evidence-log.md",
+                         "line_no": line_no,
+                         "line_sha256": digest,
+                         "snapshot_sha256": "0" * 64,
+                         "phrase": _FACT_PHRASE}}
+
+
+def _fact_ledger_text(rows):
+    return "\n".join(rows) + "\n"
+
+
+class FactGroundingNotesHelperTests(unittest.TestCase):
+    """DEC-563 helper: frozen allowlist + line hash + author isolation +
+    duplicate invalidation; a valid note never covers a different row."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="dec563-helper-")
+        self.addCleanup(self._td.cleanup)
+        self.root = Path(self._td.name)
+        (self.root / ".governance").mkdir()
+
+    def _write_ledger(self, text, newline="\n"):
+        if newline != "\n":
+            text = text.replace("\n", newline)
+        (self.root / ".governance" / "evidence-log.md").write_text(
+            text, encoding="utf-8", newline="")
+
+    def _invoke(self, spec, task="FIX-665"):
+        module = _load_fact_notes()
+        previous = module.FROZEN_FACT_NOTES
+        module.FROZEN_FACT_NOTES = spec
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(err):
+                rc = module.main(["--root", str(self.root), "--task", task,
+                                  "--format", "tsv"])
+        finally:
+            module.FROZEN_FACT_NOTES = previous
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_valid_note_exempts_frozen_target(self):
+        target = _fact_target_row()
+        self._write_ledger(_fact_ledger_text(
+            ["filler"] * (_FACT_LINE_NO - 1) + [target,
+                                                _fact_note_row()]))
+        rc, out, err = self._invoke(_fact_spec(target))
+        self.assertEqual(0, rc, err)
+        self.assertEqual("EVD-2788\tEVD-2800\tDEC-563\n", out)
+        self.assertEqual("", err)
+
+    def test_new_row_annotation_never_exempts(self):
+        target = _fact_target_row()
+        new_row = ("| EVD-2801 | FIX-665 | 推测 | 目标对齐：可能是新结论。 | "
+                   "事实依据：x | — | dev | 2026-12-09 | G5 | ok |")
+        self._write_ledger(_fact_ledger_text(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, new_row,
+                _fact_note_row(evd="EVD-2802", target="EVD-2801")]))
+        rc, out, err = self._invoke(_fact_spec(target))
+        self.assertEqual(0, rc)
+        self.assertEqual("", out)
+        self.assertIn("invalid fact-note", err)
+
+    def test_duplicate_notes_invalidate_all(self):
+        target = _fact_target_row()
+        self._write_ledger(_fact_ledger_text(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, _fact_note_row(evd="EVD-2800"),
+                _fact_note_row(evd="EVD-2801")]))
+        rc, out, err = self._invoke(_fact_spec(target))
+        self.assertEqual(0, rc)
+        self.assertEqual("", out)
+        self.assertIn("duplicate fact-note for EVD-2788", err)
+
+    def test_author_isolation_rejects_target_author_and_unknown_roles(self):
+        target = _fact_target_row()
+        for author in ("Coordinator", "Agent", "Developer"):
+            with self.subTest(author=author):
+                self._write_ledger(_fact_ledger_text(
+                    ["filler"] * (_FACT_LINE_NO - 1) + [
+                        target, _fact_note_row(author=author)]))
+                rc, out, err = self._invoke(_fact_spec(target))
+                self.assertEqual("", out)
+                self.assertIn("invalid fact-note", err)
+        for author in ("用户", "Design Reviewer", "Code Reviewer",
+                       "Release Reviewer"):
+            with self.subTest(author=author):
+                self._write_ledger(_fact_ledger_text(
+                    ["filler"] * (_FACT_LINE_NO - 1) + [
+                        target, _fact_note_row(author=author)]))
+                rc, out, err = self._invoke(_fact_spec(target))
+                self.assertEqual("EVD-2788\tEVD-2800\tDEC-563\n", out, err)
+
+    def test_line_hash_mismatch_and_non_allowlist_targets_are_invalid(self):
+        target = _fact_target_row()
+        tampered = target.replace("已披露", "已披露（改）")
+        self._write_ledger(_fact_ledger_text(
+            ["filler"] * (_FACT_LINE_NO - 1) + [tampered,
+                                                _fact_note_row()]))
+        rc, out, err = self._invoke(_fact_spec(target))
+        self.assertEqual("", out)
+        self.assertIn("invalid fact-note", err)
+        self._write_ledger(_fact_ledger_text(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target,
+                _fact_note_row(target="EVD-9999")]))
+        rc, out, err = self._invoke(_fact_spec(target))
+        self.assertEqual("", out)
+        self.assertIn("invalid fact-note", err)
+
+    def test_reason_must_contain_allowlist_phrase(self):
+        target = _fact_target_row()
+        self._write_ledger(_fact_ledger_text(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, _fact_note_row(reason="按 DEC-563 复核历史措辞")]))
+        rc, out, err = self._invoke(_fact_spec(target))
+        self.assertEqual("", out)
+        self.assertIn("invalid fact-note", err)
+
+    def test_line_order_and_date_are_enforced(self):
+        target = _fact_target_row()
+        # Annotation placed BEFORE the target line (line order violated).
+        self._write_ledger(_fact_ledger_text(
+            [_fact_note_row(), target] + ["filler"] * 10))
+        spec = _fact_spec(target, line_no=2)
+        rc, out, err = self._invoke(spec)
+        self.assertEqual("", out)
+        self.assertIn("invalid fact-note", err)
+        # Annotation dated before the target row.
+        self._write_ledger(_fact_ledger_text(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, _fact_note_row(date="2026-12-07")]))
+        rc, out, err = self._invoke(_fact_spec(target))
+        self.assertEqual("", out)
+        self.assertIn("invalid fact-note", err)
+
+    def test_unique_row_fallback_ignores_stale_line_number(self):
+        # R1-N7: a stale line_no falls back to the unique EVD row and the
+        # same normalized hash still validates the frozen target.
+        target = _fact_target_row()
+        self._write_ledger(_fact_ledger_text(
+            ["filler", "filler", target, _fact_note_row()]))
+        rc, out, err = self._invoke(_fact_spec(target, line_no=_FACT_LINE_NO))
+        self.assertEqual("EVD-2788\tEVD-2800\tDEC-563\n", out, err)
+
+    def test_duplicate_target_id_rows_invalidate_the_note(self):
+        # G6 R0 F1: two rows carrying | EVD-2788 | make the target ambiguous;
+        # the helper must not exempt either of them (fail-closed).
+        target = _fact_target_row()
+        duplicate = ("| EVD-2788 | FIX-665 | 推测 | 目标对齐：可能是重复 ID 的"
+                     "新推测行。 | 事实依据：x | — | dev | 2026-12-09 | G5 | ok |")
+        self._write_ledger(_fact_ledger_text(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, _fact_note_row(), duplicate]))
+        rc, out, err = self._invoke(_fact_spec(target))
+        self.assertEqual("", out)
+        self.assertIn("invalid fact-note", err)
+
+    def test_duplicate_annotation_id_rows_invalidate_the_note(self):
+        # G6 R1 F1-R1: the annotation row's EVD id must also be unique;
+        # otherwise commit-msg would delete the same-id new row by ID.
+        target = _fact_target_row()
+        duplicate = ("| EVD-2800 | FIX-665 | 推测 | 目标对齐：可能是复用注记 ID"
+                     " 的新结论。 | 事实依据：x | — | dev | 2026-12-09 | G5 | ok |")
+        self._write_ledger(_fact_ledger_text(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, _fact_note_row(evd="EVD-2800"), duplicate]))
+        rc, out, err = self._invoke(_fact_spec(target))
+        self.assertEqual("", out)
+        self.assertIn("invalid fact-note", err)
+
+    def test_target_after_the_historical_cutoff_is_invalid(self):
+        # G6 R0 P3-7: only historical rows dated <= 2026-12-12 are exempt.
+        target = _fact_target_row(date="2026-12-13")
+        self._write_ledger(_fact_ledger_text(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, _fact_note_row(date="2026-12-14")]))
+        rc, out, err = self._invoke(_fact_spec(target))
+        self.assertEqual("", out)
+        self.assertIn("invalid fact-note", err)
+
+    def test_invalid_calendar_date_is_rejected(self):
+        # G6 R0 P3-2: a date-shaped but invalid calendar value is not a date.
+        target = _fact_target_row()
+        self._write_ledger(_fact_ledger_text(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, _fact_note_row(date="9999-99-99")]))
+        rc, out, err = self._invoke(_fact_spec(target))
+        self.assertEqual("", out)
+        self.assertIn("invalid fact-note", err)
+
+    def test_crlf_ledger_normalizes_to_the_same_line_hash(self):
+        target = _fact_target_row()
+        self._write_ledger(_fact_ledger_text(
+            ["filler"] * (_FACT_LINE_NO - 1) + [target, _fact_note_row()]),
+            newline="\r\n")
+        rc, out, err = self._invoke(_fact_spec(target))
+        self.assertEqual("EVD-2788\tEVD-2800\tDEC-563\n", out, err)
+
+    def test_production_allowlist_is_exactly_evd_2788(self):
+        module = _load_fact_notes()
+        self.assertEqual({"EVD-2788"}, set(module.FROZEN_FACT_NOTES))
+        entry = module.FROZEN_FACT_NOTES["EVD-2788"]
+        self.assertEqual("FIX-665", entry["task"])
+        self.assertEqual(".governance/evidence-log.md", entry["ledger"])
+        self.assertEqual(1548, entry["line_no"])
+        self.assertEqual(
+            "d76888acc2bb77dbedbc80ce4c54a9a79bdd9d71567c244a3b29b6832042b934",
+            entry["line_sha256"])
+        self.assertEqual(
+            "72d1dd54d4724eca7ce6da95a22414a7d404340fa8eef44eecdcac2c8bb79f8f",
+            entry["snapshot_sha256"])
+        self.assertEqual(_FACT_PHRASE, entry["phrase"])
+
+    def test_only_tsv_format_is_accepted(self):
+        module = _load_fact_notes()
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = module.main(["--root", str(self.root), "--task", "FIX-665",
+                              "--format", "json"])
+        self.assertNotEqual(0, rc)
+
+
+@unittest.skipUnless(_BASH and shutil.which("git") and _BASH_PYTHON,
+                     "requires Git with a functional bash + python")
+class FactGroundingNoteHookTests(unittest.TestCase):
+    """DEC-563 end-to-end: the shipped commit-msg Step 12 removes only the
+    frozen target row and one valid annotation row from the speculation
+    grep, while fabrication scanning stays full-ledger."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="dec563-hook-")
+        self.addCleanup(self._td.cleanup)
+        self.base = Path(self._td.name)
+        self.env = _fix658_env(self.base)
+        self.disabled_hooks = self.base / "no-hooks"
+        self.disabled_hooks.mkdir()
+        self.repo = self.base / "repo"
+        (self.repo / ".governance").mkdir(parents=True)
+        (self.repo / ".gitignore").write_text(".governance/\n", encoding="utf-8")
+        self.plugin = _fix658_plugin(self.base)
+        (self.plugin / "infra" / "commit_review.py").write_text(
+            "import sys\nsys.exit(0)\n", encoding="utf-8")
+        self._git("init", "-q", cwd=self.repo)
+        self._git("config", "user.email", "fixture@example.invalid", cwd=self.repo)
+        self._git("config", "user.name", "Fixture", cwd=self.repo)
+        (self.repo / "file.txt").write_text("base\n", encoding="utf-8")
+        self._git("add", ".gitignore", "file.txt", cwd=self.repo)
+        self._git("commit", "-qm", "base", cwd=self.repo)
+        (self.repo / "file.txt").write_text("staged\n", encoding="utf-8")
+        self._git("add", "file.txt", cwd=self.repo)
+        self.message = self.base / "message.txt"
+        self.message.write_text("FIX-665: fixture\n", encoding="utf-8")
+
+    def _git(self, *args, cwd):
+        return subprocess.run(
+            ["git", "-c", "core.hooksPath=" + self.disabled_hooks.as_posix(),
+             *args], cwd=str(cwd), env=self.env, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", check=True,
+            timeout=60).stdout.strip()
+
+    def _write_helper_wrapper(self, spec):
+        wrapper = (
+            "import sys\n"
+            "sys.path.insert(0, " + repr(str(_INFRA_DIR)) + ")\n"
+            "import fact_grounding_notes as _helper\n"
+            "_helper.FROZEN_FACT_NOTES = " + repr(spec) + "\n"
+            "raise SystemExit(_helper.main())\n")
+        (self.plugin / "infra" / "fact_grounding_notes.py").write_text(
+            wrapper, encoding="utf-8")
+
+    def _write_ledger(self, rows):
+        (self.repo / ".governance" / "evidence-log.md").write_text(
+            _fact_ledger_text(rows), encoding="utf-8")
+
+    def _run_commit_msg(self):
+        env = dict(self.env)
+        env["SOFTWARE_PROJECT_GOVERNANCE_HOME"] = self.plugin.as_posix()
+        return subprocess.run(
+            [_BASH, (self.plugin / "infra" / "hooks" / "commit-msg").as_posix(),
+             self.message.as_posix()],
+            cwd=str(self.repo), env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180, check=False)
+
+    def test_valid_note_exempts_target_and_annotation(self):
+        target = _fact_target_row()
+        self._write_helper_wrapper(_fact_spec(target))
+        self._write_ledger(
+            ["filler"] * (_FACT_LINE_NO - 1) + [target, _fact_note_row()])
+        proc = self._run_commit_msg()
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("FACT GROUNDING: exempt EVD-2788 per DEC-563 "
+                      "(historical wording)", proc.stderr)
+        self.assertNotIn("FACT GROUNDING BLOCKED", proc.stdout)
+
+    def test_valid_note_with_speculation_in_note_is_excluded(self):
+        target = _fact_target_row()
+        self._write_helper_wrapper(_fact_spec(target))
+        self._write_ledger(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target,
+                _fact_note_row(
+                    reason="按 DEC-563 复核可能是历史措辞：" + _FACT_PHRASE)])
+        proc = self._run_commit_msg()
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+
+    def test_new_speculative_row_blocks_even_with_note(self):
+        target = _fact_target_row()
+        self._write_helper_wrapper(_fact_spec(target))
+        new_row = ("| EVD-2801 | FIX-665 | 推测 | 目标对齐：可能是新结论。 | "
+                   "事实依据：x | — | dev | 2026-12-09 | G5 | ok |")
+        self._write_ledger(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, new_row,
+                _fact_note_row(evd="EVD-2802", target="EVD-2801")])
+        proc = self._run_commit_msg()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("invalid fact-note", proc.stderr)
+        self.assertIn("FACT GROUNDING BLOCKED", proc.stdout)
+
+    def test_target_author_note_is_invalid(self):
+        target = _fact_target_row()
+        self._write_helper_wrapper(_fact_spec(target))
+        self._write_ledger(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, _fact_note_row(author="Coordinator")])
+        proc = self._run_commit_msg()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("invalid fact-note", proc.stderr)
+        self.assertNotIn("FACT GROUNDING: exempt", proc.stderr)
+
+    def test_duplicate_notes_keep_the_block(self):
+        target = _fact_target_row()
+        self._write_helper_wrapper(_fact_spec(target))
+        self._write_ledger(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, _fact_note_row(evd="EVD-2800"),
+                _fact_note_row(evd="EVD-2801")])
+        proc = self._run_commit_msg()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("duplicate fact-note for EVD-2788", proc.stderr)
+
+    def test_tampered_target_row_keeps_the_block(self):
+        target = _fact_target_row()
+        self._write_helper_wrapper(_fact_spec(target))
+        tampered = target.replace("已披露", "已披露（改）")
+        self._write_ledger(
+            ["filler"] * (_FACT_LINE_NO - 1) + [tampered, _fact_note_row()])
+        proc = self._run_commit_msg()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("invalid fact-note", proc.stderr)
+
+    def test_reason_without_phrase_keeps_the_block(self):
+        target = _fact_target_row()
+        self._write_helper_wrapper(_fact_spec(target))
+        self._write_ledger(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, _fact_note_row(reason="按 DEC-563 复核历史措辞")])
+        proc = self._run_commit_msg()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("invalid fact-note", proc.stderr)
+
+    def test_another_unannotated_speculative_row_blocks(self):
+        target = _fact_target_row()
+        self._write_helper_wrapper(_fact_spec(target))
+        other = ("| EVD-2803 | FIX-665 | 推测 | 目标对齐：可能是另一结论。 | "
+                 "事实依据：x | — | dev | 2026-12-09 | G5 | ok |")
+        self._write_ledger(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, _fact_note_row(), other])
+        proc = self._run_commit_msg()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("FACT GROUNDING: exempt EVD-2788 per DEC-563 "
+                      "(historical wording)", proc.stderr)
+        self.assertIn("FACT GROUNDING BLOCKED", proc.stdout)
+
+    def test_fabrication_terms_are_scanned_on_the_full_ledger(self):
+        target = _fact_target_row()
+        self._write_helper_wrapper(_fact_spec(target))
+        fabricated = ("| EVD-2804 | FIX-665 | 编造 | 目标对齐：我编造了测试"
+                      "结果。 | 事实依据：x | — | dev | 2026-12-09 | G5 | ok |")
+        self._write_ledger(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, _fact_note_row(), fabricated])
+        proc = self._run_commit_msg()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("FACT GROUNDING BLOCKED", proc.stdout)
+
+    def test_invalid_note_with_speculation_is_not_excluded(self):
+        target = _fact_target_row()
+        self._write_helper_wrapper(_fact_spec(target))
+        self._write_ledger(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target,
+                _fact_note_row(author="Coordinator",
+                               reason="可能是历史措辞：" + _FACT_PHRASE)])
+        proc = self._run_commit_msg()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("invalid fact-note", proc.stderr)
+        self.assertIn("FACT GROUNDING BLOCKED", proc.stdout)
+
+    def test_missing_fact_basis_still_blocks(self):
+        target = _fact_target_row(fact=False)
+        self._write_helper_wrapper(_fact_spec(target))
+        self._write_ledger(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, _fact_note_row(fact="—")])
+        proc = self._run_commit_msg()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("NO", proc.stdout)
+        self.assertIn("fact basis", proc.stdout)
+
+    def test_duplicate_target_id_row_blocks_even_with_valid_note(self):
+        # G6 R0 F1: a same-id speculative row must not be deleted from the
+        # scan set by an otherwise valid note; the note is invalid.
+        target = _fact_target_row()
+        self._write_helper_wrapper(_fact_spec(target))
+        duplicate = ("| EVD-2788 | FIX-665 | 推测 | 目标对齐：可能是重复 ID 的"
+                     "新推测行。 | 事实依据：x | — | dev | 2026-12-09 | G5 | ok |")
+        self._write_ledger(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, _fact_note_row(), duplicate])
+        proc = self._run_commit_msg()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("invalid fact-note", proc.stderr)
+        self.assertNotIn("FACT GROUNDING: exempt", proc.stderr)
+        self.assertIn("FACT GROUNDING BLOCKED", proc.stdout)
+
+    def test_duplicate_annotation_id_row_blocks_even_with_valid_note(self):
+        # G6 R1 F1-R1: a new speculative row reusing the annotation's EVD id
+        # must not be deleted by the ID-based scan-line removal.
+        target = _fact_target_row()
+        self._write_helper_wrapper(_fact_spec(target))
+        duplicate = ("| EVD-2800 | FIX-665 | 推测 | 目标对齐：可能是复用注记 ID"
+                     " 的新结论。 | 事实依据：x | — | dev | 2026-12-09 | G5 | ok |")
+        self._write_ledger(
+            ["filler"] * (_FACT_LINE_NO - 1) + [
+                target, _fact_note_row(evd="EVD-2800"), duplicate])
+        proc = self._run_commit_msg()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("invalid fact-note", proc.stderr)
+        self.assertNotIn("FACT GROUNDING: exempt", proc.stderr)
+        self.assertIn("FACT GROUNDING BLOCKED", proc.stdout)
+
+    def test_missing_helper_fails_closed(self):
+        # G6 R0 P3-1: no helper file -> no exemption, original block stays.
+        target = _fact_target_row()
+        self._write_ledger(
+            ["filler"] * (_FACT_LINE_NO - 1) + [target, _fact_note_row()])
+        proc = self._run_commit_msg()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("fact-note helper unavailable", proc.stderr)
+        self.assertNotIn("FACT GROUNDING: exempt", proc.stderr)
+        self.assertIn("FACT GROUNDING BLOCKED", proc.stdout)
+
+    def test_failing_helper_fails_closed(self):
+        target = _fact_target_row()
+        (self.plugin / "infra" / "fact_grounding_notes.py").write_text(
+            "import sys\nsys.exit(2)\n", encoding="utf-8")
+        self._write_ledger(
+            ["filler"] * (_FACT_LINE_NO - 1) + [target, _fact_note_row()])
+        proc = self._run_commit_msg()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("fact-note helper unavailable (rc=2)", proc.stderr)
+        self.assertNotIn("FACT GROUNDING: exempt", proc.stderr)
+        self.assertIn("FACT GROUNDING BLOCKED", proc.stdout)
+
+    def test_crlf_ledger_exempts_end_to_end(self):
+        # G6 R0 P3-1: the shipped hook path must accept a CRLF ledger too.
+        target = _fact_target_row()
+        self._write_helper_wrapper(_fact_spec(target))
+        text = _fact_ledger_text(
+            ["filler"] * (_FACT_LINE_NO - 1) + [target, _fact_note_row()])
+        (self.repo / ".governance" / "evidence-log.md").write_text(
+            text.replace("\n", "\r\n"), encoding="utf-8", newline="")
+        proc = self._run_commit_msg()
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("FACT GROUNDING: exempt EVD-2788 per DEC-563 "
+                      "(historical wording)", proc.stderr)
 
 
 if __name__ == "__main__":

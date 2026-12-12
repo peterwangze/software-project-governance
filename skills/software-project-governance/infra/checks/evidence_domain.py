@@ -5,6 +5,12 @@ import json
 from datetime import date, datetime
 from pathlib import Path
 
+# FIX-669 (REL-113 B4): PRODUCT_CODE_PATTERNS is defined ONCE in
+# plan_impact.py; this module consumes the same object at module level
+# (plan_impact has no import-time dependency back on this module — its
+# evidence_domain imports are function-level).
+from plan_impact import PRODUCT_CODE_PATTERNS
+
 GOVERNANCE_CONTEXT_EVIDENCE_UNFINISHED_MARKERS = (
     "进行中",
     "未完成",
@@ -537,7 +543,7 @@ def check_fact_grounding():
 
 
 def _is_product_code_location(file_location):
-    from checks.review_domain import PRODUCT_CODE_PATTERNS
+    # FIX-669: module-level import — no function-local copy/indirection.
     return any(pattern in file_location for pattern in PRODUCT_CODE_PATTERNS)
 
 

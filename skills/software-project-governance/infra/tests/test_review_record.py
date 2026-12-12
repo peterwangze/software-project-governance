@@ -10,6 +10,7 @@ Run:
     python -m pytest skills/software-project-governance/infra/tests/test_review_record.py -v
 """
 
+import copy
 import hashlib
 import io
 import os
@@ -19,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
@@ -1014,6 +1015,440 @@ class ReviewRecordWiringTests(unittest.TestCase):
                 self.assertFalse((self.root / ".governance" / "review-FIX-236-R0.md").exists())
                 if label != "missing":
                     self.assertEqual(runtime.read_bytes(), b'{"schema_version":"1.0"}')
+
+
+class ReviewLineGovernanceTests(unittest.TestCase):
+    """FIX-664 — write-side review-line identity, C5 isolation and guidance.
+
+    The line identity is ``(task, gate)``; the unit only binds the receipt.
+    Every test drives the public writer against a real runtime + ledger, so a
+    refusal is proven to leave no review file and no ledger event behind.
+    """
+
+    TASK = "FIX-664"
+    DAY = "2026-12-12"
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="rr664_")
+        self.root = Path(self.tmpdir)
+        (self.root / ".governance").mkdir()
+        _prepare_review_repository(self.root)
+        from loop_workflow import start
+        start(self.root, unit_id=self.TASK, tier="inner",
+              goal="Govern the review line", acceptance="The line is governed")
+
+    # ── fixture faces ──────────────────────────────────────────────────────
+    def _report(self, result, round_n):
+        path = self.root / ".governance" / f"observation-{round_n}.md"
+        text = "Reviewed the candidate against its acceptance criteria.\n"
+        if result == "APPROVED_WITH_NOTES":
+            text += "\nunresolved_blockers=0\n"
+        text += f"\n**{result}**\n"
+        path.write_text(text, encoding="utf-8")
+        return path.relative_to(self.root).as_posix()
+
+    def _register(self, result, *, round_n, **overrides):
+        kwargs = dict(
+            root=self.root, task_id=self.TASK, round_n=round_n, result=result,
+            report_path=self._report(result, round_n),
+            reviewer="Code Reviewer", record_only=True,
+            unit_id=self.TASK, require_loop=True, bind_files=["subject.txt"])
+        kwargs.update(overrides)
+        return review_record.write_review_record(**kwargs)
+
+    def _write_questions(self, sheets):
+        from question_batch import _fingerprint
+        from question_shapes import FIXED_SHAPES
+        items = []
+        for extra in sheets:
+            questions = copy.deepcopy(FIXED_SHAPES["F-02"]["questions"])
+            items.append({
+                "id": extra.get("id", "Q-0001"),
+                "source": "fixed",
+                "shape": "F-02",
+                "questions": questions,
+                "refs": {
+                    "task": self.TASK,
+                    "trigger_review": extra.get("trigger", "REVIEW-FIX-664-R0"),
+                    "gate": extra.get("gate", "G6"),
+                },
+                "registered_at": extra.get("registered_at",
+                                           self.DAY + "T08:30:00+00:00"),
+                "blocking": True,
+                "allowed_terms": [],
+                "question_sha256": _fingerprint(questions),
+                "state": "answered",
+                "review_round": 1,
+                "review": None,
+                "unanswered_count": 0,
+                "conflict_count": 0,
+                "last_asked_at": extra.get("last_asked_at",
+                                           self.DAY + "T08:31:00+00:00"),
+                "awaiting_result": False,
+                "last_result": "answered",
+                "answers": extra.get(
+                    "answers",
+                    {"1": "按降级收下、不再返工", "2": "接受降级"}),
+                "history": [{
+                    "at": extra.get("answered_at",
+                                    self.DAY + "T08:32:00+00:00"),
+                    "result": "answered", "raw_reply": "已答复"}],
+                "raw_reply": "已答复",
+            })
+        (self.root / ".governance" / "pending-questions.json").write_text(
+            json.dumps({"schema": "pending-questions/1", "items": items},
+                       ensure_ascii=False),
+            encoding="utf-8")
+
+    def _write_decisions(self, rows):
+        header = (
+            "| 编号 | 日期 | 主题 | 背景 | 决策内容 | 备选方案 | 选择原因 | "
+            "影响范围 | 决策人 | 关联任务 | 后续动作 |\n"
+            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
+        body = "".join(
+            "| {0} | {1} | {2} | {3} | 事实依据 |\n".format(*row)
+            for row in rows)
+        (self.root / ".governance" / "decision-log.md").write_text(
+            "# 当前项目决策记录\n\n" + header + body, encoding="utf-8")
+
+    def _append_gate_event(self, round_n, verdict="APPROVED", gate="G6", *,
+                           task_id=None, unit=None):
+        """One prior machine gate receipt (the write-side line source)."""
+        from authority_ledger import LedgerWriter
+        task_id = task_id or self.TASK
+        unit = unit or task_id
+        writer = LedgerWriter(self.root / ".governance", actor="review_record")
+        writer.transact([("review_recorded", {
+            "review_id": f"REVIEW-{task_id}-R{round_n}",
+            "task_id": task_id,
+            "round": round_n,
+            "verdict": verdict,
+            "reviewer": "Code Reviewer",
+            "report_path": "prior-report.md",
+            "report_sha256": "0" * 64,
+            "commit": "git:unavailable",
+            "worktree": "clean",
+            "bindings": [],
+            "scope": "full",
+            "loop_binding": {
+                "unit": unit, "gate": gate,
+                "iteration": 0, "attempt": round_n},
+        })])
+
+    def _review_events(self):
+        from authority_ledger import LedgerWriter
+        return [event for event in LedgerWriter(self.root / ".governance").events
+                if event.get("kind") == "review_recorded"]
+
+    # ── rule 1: C5 accepted-degraded line isolation ────────────────────────
+    def test_accepted_degraded_line_rejects_every_new_conclusion(self):
+        first = self._register("APPROVED", round_n=0)
+        self.assertNotIn("error", first, first)
+        self._write_questions([{}])
+        self._write_decisions([
+            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。")])
+        for round_n, result in enumerate(
+                ("APPROVED", "NEEDS_CHANGE", "BLOCKED"), 1):
+            with self.subTest(result=result):
+                refused = self._register(result, round_n=round_n)
+                self.assertEqual(refused.get("code"), "degraded_line_closed",
+                                 refused)
+                self.assertIn("accepted degraded delivery", refused["error"])
+                self.assertIn("DEC-900", refused["error"])
+                self.assertIn("Q-0001", refused["error"])
+                self.assertIn(f"REVIEW-{self.TASK}-R{round_n}",
+                              refused["error"])
+        self.assertEqual(
+            [event["payload"]["review_id"] for event in self._review_events()],
+            [f"REVIEW-{self.TASK}-R0"])
+        # N-12: supervisor terminal facts are not review rounds — they stay
+        # recordable on a closed line.
+        for round_n, result in ((4, "ABORTED"), (5, "UNKNOWN")):
+            with self.subTest(result=result):
+                allowed = self._register(result, round_n=round_n,
+                                         abort_reason="supervisor terminal")
+                self.assertNotIn("error", allowed, allowed)
+
+    def test_c5_rejects_gate_review_registrations_as_well(self):
+        import loop_workflow
+        self._register("APPROVED", round_n=0)
+        self._write_questions([{}])
+        self._write_decisions([
+            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。")])
+        binding = {"unit": self.TASK, "gate": "G6",
+                   "iteration": 0, "attempt": 1}
+        for round_n, result in enumerate(
+                ("APPROVED", "NEEDS_CHANGE", "BLOCKED"), 1):
+            with self.subTest(result=result):
+                report = self._report(result, round_n)
+                with mock.patch.object(loop_workflow, "review_binding",
+                                       return_value=binding):
+                    refused = review_record.write_review_record(
+                        root=self.root, task_id=self.TASK, round_n=round_n,
+                        result=result, report_path=report,
+                        reviewer="Code Reviewer", unit_id=self.TASK,
+                        gate_id="G6", require_loop=True)
+                self.assertEqual(refused.get("code"), "degraded_line_closed",
+                                 refused)
+
+    def test_reopen_decision_allows_one_round_then_closes_again(self):
+        self._register("APPROVED", round_n=0)
+        self._write_questions([{}])
+        self._write_decisions([
+            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。"),
+            ("DEC-901", self.DAY, "用户",
+             "重开审查线：按 Q-0001 重开 REVIEW-FIX-664-R1。"),
+        ])
+        with redirect_stderr(io.StringIO()):
+            reopened = self._register("APPROVED", round_n=1)
+        self.assertNotIn("error", reopened, reopened)
+        self.assertEqual(reopened["line_reopen"], "DEC-901")
+        self.assertEqual(reopened["line"]["gate"], "G6")
+        self.assertIn(
+            "line_reopen=DEC-901",
+            (self.root / ".governance/evidence-log.md").read_text(
+                encoding="utf-8"))
+        refused = self._register("APPROVED", round_n=2)
+        self.assertEqual(refused.get("code"), "degraded_line_closed", refused)
+
+    def test_reopen_decision_naming_another_round_does_not_reopen(self):
+        self._register("APPROVED", round_n=0)
+        self._write_questions([{}])
+        self._write_decisions([
+            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。"),
+            ("DEC-901", self.DAY, "用户",
+             "重开审查线：Q-0001；REVIEW-FIX-664-R1 REVIEW-FIX-664-R2。"),
+        ])
+        refused = self._register("APPROVED", round_n=1)
+        self.assertEqual(refused.get("code"), "degraded_line_closed", refused)
+
+    def test_accepted_degraded_closure_rejects_the_same_line_on_another_unit(self):
+        self._register("APPROVED", round_n=0)
+        from loop_workflow import start
+        start(self.root, unit_id="unit-b", task=self.TASK, tier="inner",
+              goal="Second unit on the same line",
+              acceptance="The same line stays closed")
+        self._write_questions([{}])
+        self._write_decisions([
+            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。")])
+        for round_n, result in enumerate(
+                ("APPROVED", "NEEDS_CHANGE", "BLOCKED"), 1):
+            with self.subTest(result=result):
+                refused = self._register(
+                    result, round_n=round_n, unit_id="unit-b")
+                self.assertEqual(refused.get("code"), "degraded_line_closed",
+                                 refused)
+
+    def test_unreadable_originals_on_a_machine_line_fail_closed(self):
+        self._register("APPROVED", round_n=0)
+        gov = self.root / ".governance"
+        (gov / "pending-questions.json").write_text("{not json", encoding="utf-8")
+        refused = self._register("APPROVED", round_n=1)
+        self.assertEqual(refused.get("code"), "degraded_line_unverified",
+                         refused)
+        self.assertIn("cannot verify whether this line was closed",
+                      refused["error"])
+        self.assertIn("pending-questions.json", refused["error"])
+
+        self._write_questions([{}])
+        (gov / ".decision-store-state.json").write_text(
+            "{bad json", encoding="utf-8")
+        refused = self._register("APPROVED", round_n=2)
+        self.assertEqual(refused.get("code"), "degraded_line_unverified",
+                         refused)
+        self.assertIn("decision snapshot", refused["error"])
+
+    # ── rule 2: segment boundary guidance ──────────────────────────────────
+    def test_boundary_r3_without_earlier_rework_has_no_guidance(self):
+        for round_n in range(3):
+            self._append_gate_event(round_n)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            summary = self._register("NEEDS_CHANGE", round_n=3)
+        self.assertNotIn("error", summary, summary)
+        self.assertEqual(summary["next_round"], "REVIEW-FIX-664-R4")
+        self.assertNotIn("next_round_guidance", summary)
+        self.assertNotIn("FUSE GUIDANCE", stderr.getvalue())
+        review_text = (self.root / ".governance/review-FIX-664-R3.md").read_text(
+            encoding="utf-8")
+        self.assertIn("- next_round: REVIEW-FIX-664-R4", review_text)
+        self.assertNotIn("next_round_guidance", review_text)
+
+    def test_boundary_r5_fourth_rework_reports_the_fuse_already_reached(self):
+        for round_n, verdict in enumerate(
+                ("NEEDS_CHANGE", "NEEDS_CHANGE", "NEEDS_CHANGE",
+                 "ABORTED", "UNKNOWN")):
+            self._append_gate_event(round_n, verdict=verdict)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            summary = self._register("NEEDS_CHANGE", round_n=5)
+        self.assertNotIn("error", summary, summary)
+        self.assertEqual(summary["next_round"], "REVIEW-FIX-664-R6")
+        self.assertIn("fuse is already reached",
+                      summary["next_round_guidance"])
+        self.assertIn("review-record: FUSE GUIDANCE:", stderr.getvalue())
+
+    def test_boundary_r6_third_rework_is_the_last_permitted_round(self):
+        for round_n, verdict in enumerate(
+                ("NEEDS_CHANGE", "NEEDS_CHANGE", "ABORTED",
+                 "UNKNOWN", "ABORTED", "UNKNOWN")):
+            self._append_gate_event(round_n, verdict=verdict)
+        with redirect_stderr(io.StringIO()):
+            summary = self._register("NEEDS_CHANGE", round_n=6)
+        self.assertNotIn("error", summary, summary)
+        self.assertEqual(summary["next_round"], "REVIEW-FIX-664-R7")
+        self.assertIn("last permitted rework round",
+                      summary["next_round_guidance"])
+
+    # ── rule 3: record-only BLOCKED line declaration ───────────────────────
+    def test_record_only_blocked_requires_a_derivable_line(self):
+        refused = self._register("BLOCKED", round_n=0, unit_id=None,
+                                 bind_files=[])
+        self.assertEqual(refused.get("code"), "record_only_unbound", refused)
+        self.assertIn("a record-only BLOCKED must name the review line",
+                      refused["error"])
+
+        self._append_gate_event(0)
+        allowed = self._register("BLOCKED", round_n=1, unit_id=None)
+        self.assertNotIn("error", allowed, allowed)
+        self.assertEqual(allowed["line"], {
+            "task": self.TASK, "unit": None, "gate": "G6",
+            "source": "implicit"})
+        self.assertIn("| G6 |", (self.root / ".governance/evidence-log.md")
+                      .read_text(encoding="utf-8"))
+
+        self._append_gate_event(2, gate="G7")
+        refused = self._register("BLOCKED", round_n=3, unit_id=None)
+        self.assertEqual(refused.get("code"), "record_only_unbound", refused)
+
+        refused = self._register("BLOCKED", round_n=4, unit_id="ghost-unit",
+                                 bind_files=[])
+        self.assertEqual(refused.get("code"), "record_only_unbound", refused)
+        self.assertIn("no current or recorded gate", refused["error"])
+
+    def test_record_only_blocked_refuses_a_unit_owned_by_another_task(self):
+        from loop_workflow import start
+        start(self.root, unit_id="unit-b", task="FIX-999", tier="inner",
+              goal="Foreign unit", acceptance="Foreign acceptance")
+        refused = self._register("BLOCKED", round_n=0, unit_id="unit-b",
+                                 bind_files=[])
+        self.assertEqual(refused.get("code"), "record_only_unbound", refused)
+        self.assertIn("no current or recorded gate", refused["error"])
+
+    def test_record_only_blocked_refuses_a_foreign_task_ledger_receipt(self):
+        self._append_gate_event(0, task_id="FIX-999", unit="ghost-unit",
+                                gate="G6")
+        refused = self._register("BLOCKED", round_n=1, unit_id="ghost-unit",
+                                 bind_files=[])
+        self.assertEqual(refused.get("code"), "record_only_unbound", refused)
+        self.assertIn("no current or recorded gate", refused["error"])
+
+    def test_completed_unit_falls_back_to_its_last_gate_bound_receipt(self):
+        import json
+        from loop_workflow import runtime_path
+        self._append_gate_event(0, gate="G6")
+        path = runtime_path(self.root)
+        state = json.loads(path.read_text(encoding="utf-8"))
+        unit = next(u for u in state["flow_units"]
+                    if u["flow_unit_id"] == self.TASK)
+        # A valid completed unit: its own gate G7 passed with an evidenced
+        # exit; the ledger's last gate-bound receipt is still G6.
+        unit["runtime_status"] = "completed"
+        unit["loop_state"]["active_loop"] = False
+        unit["loop_state"]["last_gate_result"] = "APPROVED"
+        unit["gate_state"].update({
+            "gate_id": "G7", "status": "passed",
+            "last_result": "APPROVED",
+            "evidence_refs": ["review-FIX-664-R0.md"]})
+        unit["gate_history"] = [{
+            "gate": "G7", "tier": "inner", "iteration": 0,
+            "result": "APPROVED",
+            "evidence_ref": "review-FIX-664-R0.md",
+            "actor": "Code Reviewer", "cas_version": 0,
+            "decision": "exit"}]
+        path.write_text(json.dumps(state, ensure_ascii=False),
+                        encoding="utf-8")
+        allowed = self._register("BLOCKED", round_n=1, unit_id=self.TASK,
+                                 bind_files=[])
+        self.assertNotIn("error", allowed, allowed)
+        self.assertEqual(allowed["line"]["gate"], "G6")
+        self.assertEqual(allowed["line"]["source"], "unit")
+        self.assertIn("| G6 |", (self.root / ".governance/evidence-log.md")
+                      .read_text(encoding="utf-8"))
+
+    def test_existing_record_branch_precedes_the_c5_rule(self):
+        self._register("APPROVED", round_n=0)
+        self._write_questions([{}])
+        self._write_decisions([
+            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。")])
+        before = [event["payload"]["review_id"]
+                  for event in self._review_events()]
+        replay = self._register("APPROVED", round_n=0)
+        self.assertEqual(replay.get("code"), "review_record_exists", replay)
+        self.assertNotEqual(replay.get("code"), "degraded_line_closed")
+        self.assertEqual(
+            [event["payload"]["review_id"] for event in self._review_events()],
+            before)
+
+    # ── rule 4: requested binding vs. derived line ─────────────────────────
+    def test_requested_gate_or_unit_must_match_the_native_binding(self):
+        # A real review_binding filters candidates by --unit/--gate, so the
+        # disagreement is a defensive consistency check: mock the binding to
+        # pin the refusal shape (the real runtime shape cannot produce it).
+        import loop_workflow
+        report = self._report("APPROVED", 0)
+        for binding in (
+                {"unit": "other-unit", "gate": "G6",
+                 "iteration": 0, "attempt": 0},
+                {"unit": self.TASK, "gate": "G7",
+                 "iteration": 0, "attempt": 0}):
+            with self.subTest(binding=binding):
+                with mock.patch.object(loop_workflow, "review_binding",
+                                       return_value=binding):
+                    refused = review_record.write_review_record(
+                        root=self.root, task_id=self.TASK, round_n=0,
+                        result="APPROVED", report_path=report,
+                        reviewer="Code Reviewer", unit_id=self.TASK,
+                        gate_id="G6", require_loop=True)
+                self.assertEqual(refused.get("code"), "line_conflict", refused)
+                self.assertIn("loop status", refused["error"])
+
+    def test_multi_line_observation_without_a_unit_is_unbound(self):
+        self._append_gate_event(0, gate="G6")
+        self._append_gate_event(1, gate="G7")
+        refused = self._register("APPROVED", round_n=2, unit_id=None,
+                                 bind_files=[])
+        self.assertEqual(refused.get("code"), "line_unbound", refused)
+        self.assertIn("multiple review lines", refused["error"])
+
+    def test_single_line_observation_binds_implicitly(self):
+        self._append_gate_event(0)
+        allowed = self._register("APPROVED", round_n=1, unit_id=None,
+                                 bind_files=[])
+        self.assertNotIn("error", allowed, allowed)
+        self.assertEqual(allowed["line"], {
+            "task": self.TASK, "unit": None, "gate": "G6",
+            "source": "implicit"})
+
+    def test_m0_fixture_keeps_the_segment_rework_caliber(self):
+        fixture = json.loads((_INFRA_DIR / "fixtures/m0/task_transitions.json")
+                             .read_text(encoding="utf-8"))
+        text = fixture["transition_grounding"]["review->blocked"]
+        self.assertIn("第 4 次 NEEDS_CHANGE", text)
+        self.assertIn("段内退改计数达到上限+1", text)
+        self.assertNotIn("round>3", text)
+
+    def test_review_record_still_has_no_chain_option(self):
+        completed = subprocess.run(
+            [sys.executable, "-X", "utf8",
+             str(_INFRA_DIR / "verify_workflow.py"),
+             "review-record", "--project-root", str(self.root),
+             "--task", self.TASK, "--round", "0", "--result", "APPROVED",
+             "--report", "report.md", "--chain", "G6"],
+            capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(completed.returncode, 2, completed.stdout)
+        self.assertIn("unrecognized arguments", completed.stderr)
+        self.assertIn("--chain", completed.stderr)
 
 
 class ReviewRecordCliTests(unittest.TestCase):

@@ -16388,10 +16388,14 @@ class CheckReviewDebtForensicsEvidenceTests(unittest.TestCase):
         ]
         with tempfile.TemporaryDirectory() as td:
             plan = self._plan_with_tasks("FIX-210")
+            # FIX-666: migrated to the LIVE writer column layout
+            # (_evidence_row_generic keeps the legacy cat|type shape, where
+            # the forensic label sat in parts[4] — the +1 offset itself).
             rows = [
-                _evidence_row_generic(
+                _evidence_row_live(
                     f"EVD-21{i}", "FIX-210",
                     evd_type=evd_type,
+                    description="forensic evidence body (read-only probe)",
                     file_location="skills/software-project-governance/infra/verify_workflow.py",
                     author="Analyst (read-only)",
                 )
@@ -16412,10 +16416,13 @@ class CheckReviewDebtForensicsEvidenceTests(unittest.TestCase):
         impl_types = ["修复", "文件编辑", "E2E 命令验证"]
         with tempfile.TemporaryDirectory() as td:
             plan = self._plan_with_tasks("FIX-211", "FIX-212", "FIX-213")
+            # FIX-666 R1: LIVE column order (parts[3]=evd_type) — the legacy
+            # cat|type fixture no longer classified anything after the read fix.
             rows = [
-                _evidence_row_generic(
+                _evidence_row_live(
                     f"EVD-21{i}", tid,
                     evd_type=evd_type,
+                    description="implementation delivery row",
                     file_location="skills/software-project-governance/infra/verify_workflow.py",
                     author="Developer",
                 )
@@ -16435,16 +16442,19 @@ class CheckReviewDebtForensicsEvidenceTests(unittest.TestCase):
         """any() aggregation: one implementation row keeps the task in the pool."""
         with tempfile.TemporaryDirectory() as td:
             plan = self._plan_with_tasks("FIX-214")
+            # FIX-666 R1: LIVE column order (parts[3]=evd_type).
             rows = [
-                _evidence_row_generic(
+                _evidence_row_live(
                     "EVD-214a", "FIX-214",
                     evd_type="调查：夹具漂移根因排查",
+                    description="forensic probe row",
                     file_location="skills/software-project-governance/infra/verify_workflow.py",
                     author="Analyst (read-only)",
                 ),
-                _evidence_row_generic(
+                _evidence_row_live(
                     "EVD-214b", "FIX-214",
                     evd_type="修复",
+                    description="implementation row",
                     file_location="skills/software-project-governance/infra/verify_workflow.py",
                     author="Developer",
                 ),
@@ -16467,10 +16477,12 @@ class CheckReviewDebtForensicsEvidenceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             tids = [f"FIX-21{i}" for i in range(5, 9)]
             plan = self._plan_with_tasks(*tids)
+            # FIX-666 R1: LIVE column order (parts[3]=evd_type).
             rows = [
-                _evidence_row_generic(
+                _evidence_row_live(
                     f"EVD-{tid}", tid,
                     evd_type=evd_type,
+                    description="prose wording delivery row",
                     file_location="skills/software-project-governance/infra/verify_workflow.py",
                     author="Developer",
                 )
@@ -27231,6 +27243,302 @@ class OperationalReviewBindingsTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             subprocess.run([sys.executable, "-I", "-B", "-c", program, str(Path(vw.__file__).parent)],
                            cwd=tmp, check=True, capture_output=True, text=True)
+
+
+# ────────────────────────────────────────────────────────────
+# REL-113 B4 — read-side single-source pins (FIX-666/667/668/670)
+# ────────────────────────────────────────────────────────────
+
+# FIX-666: the ONE column-order authority is the writer
+# ``governance_store._evidence_cells``:
+#   cells = [evd_id, task_id, evd_type, description, basis, refs, actor,
+#            date, gate, conclusion]
+# On the ``split("|")`` view of a written row that is exactly
+#   parts[1]=evd_id, parts[2]=task_id, parts[3]=evd_type, parts[4]=description,
+#   parts[5]=fact basis, parts[6]=file location.
+# Read-side consumers (checks/review_domain.py, plan_impact.py) MUST use these
+# indices; the pre-FIX-666 parts[4]/[5] type/description read was a +1 offset
+# that read the description/basis columns as type/description.
+EVIDENCE_ROW_COLUMN_ORDER = {
+    "evd_id": 1, "task_id": 2, "evd_type": 3, "description": 4,
+    "fact_basis": 5, "file_location": 6,
+}
+
+
+def _b4_plan(rows):
+    return "\n".join([
+        "# 计划跟踪",
+        "## 当前活跃事项",
+        "| 优先级 | ID | 事项 | 依赖 | 目标版本 | 闭环路径 | 状态 |",
+        "|--------|----|------|------|---------|---------|------|",
+    ] + rows)
+
+
+class Fix666EvidenceColumnOrderTests(unittest.TestCase):
+    """FIX-666: a product-path implementation row whose DESCRIPTION mentions
+    “审查” must still count as execution evidence; a row whose TYPE is a
+    review class must not. Both faces read parts[3]/[4]/[6] now."""
+
+    def _debt(self, plan_row, evidence_row):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gov = root / ".governance"; gov.mkdir(parents=True, exist_ok=True)
+            sp = gov / "plan-tracker.md"; ep = gov / "evidence-log.md"
+            sp.write_text(_b4_plan([plan_row]), encoding="utf-8")
+            ep.write_text(evidence_row + "\n", encoding="utf-8")
+            with patch.object(vw, "SAMPLE_PATH", sp), \
+                 patch.object(vw, "EVIDENCE_PATH", ep):
+                return vw.check_review_debt()
+
+    def test_implementation_row_with_review_word_in_description_counts(self):
+        row = _evidence_row_live(
+            "EVD-6661", "FIX-485", evd_type="实施开发",
+            description="目标对齐：实现行说明提到审查通道登记与复核，"
+                        "但本行的证据类型是实施开发，不是审查类。",
+            fact_basis="事实依据：B4 FIX-666 红绿用例（合成夹具）",
+            file_location="skills/software-project-governance/infra/x.py")
+        result = self._debt("| P1 | FIX-485 | item | - | 0.103.2 | tests | 进行中 |", row)
+        self.assertEqual(result["total_tasks"], 1, result)
+        self.assertEqual(result["review_debt_tasks"], ["FIX-485"], result)
+
+    def test_review_type_row_is_not_counted_as_execution(self):
+        row = _evidence_row_live(
+            "EVD-6662", "FIX-486", evd_type="审查",
+            description="目标对齐：审查类行的类型格是审查，不是产品执行证据。",
+            fact_basis="事实依据：B4 FIX-666 红绿用例（合成夹具）",
+            file_location="skills/software-project-governance/infra/x.py")
+        result = self._debt("| P1 | FIX-486 | item | - | 0.103.2 | tests | 进行中 |", row)
+        self.assertEqual(result["total_tasks"], 0, result)
+        self.assertEqual(result["review_debt_tasks"], [], result)
+
+    def test_column_order_constant_points_at_the_writer(self):
+        from governance_store import _evidence_cells
+        import inspect
+
+        source = inspect.getsource(_evidence_cells)
+        self.assertIn(
+            "return [evd_id, task_id, evd_type, description, basis_cell, refs_cell,",
+            source)
+        self.assertEqual(EVIDENCE_ROW_COLUMN_ORDER["evd_type"], 3)
+        self.assertEqual(EVIDENCE_ROW_COLUMN_ORDER["description"], 4)
+        self.assertEqual(EVIDENCE_ROW_COLUMN_ORDER["file_location"], 6)
+
+
+class Fix670TaskDiagnosticsTests(unittest.TestCase):
+    """FIX-670 (user ruling D4 “保持现状并加说明”): the debt/coverage lists
+    stay byte-identical; ``task_diagnostics`` is a NEW read-only key that
+    records WHERE a check-object task's product-path evidence comes from."""
+
+    def _run(self, rows, evidence_rows):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gov = root / ".governance"; gov.mkdir(parents=True, exist_ok=True)
+            sp = gov / "plan-tracker.md"; ep = gov / "evidence-log.md"
+            sp.write_text(_b4_plan(rows), encoding="utf-8")
+            ep.write_text("\n".join(evidence_rows) + "\n", encoding="utf-8")
+            with patch.object(vw, "SAMPLE_PATH", sp), \
+                 patch.object(vw, "EVIDENCE_PATH", ep):
+                return vw.check_review_debt()
+
+    def test_non_delivery_only_origin_is_diagnostic_only(self):
+        rows = [
+            "| P1 | FIX-665 | item | - | 0.103.2 | tests | 进行中 |",
+            "| P1 | FIX-6700 | item | - | 0.103.2 | tests | 进行中 |",
+        ]
+        evidence = [
+            _evidence_row_live(
+                "EVD-2761", "FIX-665", evd_type="缺陷登记",
+                description="目标对齐：该任务只有缺陷登记类产品路径行，"
+                            "没有实现/修复等交付类执行证据。",
+                fact_basis="事实依据：B4 FIX-670 合成夹具",
+                file_location="skills/software-project-governance/infra/x.py"),
+            _evidence_row_live(
+                "EVD-6701", "FIX-6700", evd_type="实施开发",
+                description="目标对齐：该任务有实现类产品路径执行证据，"
+                            "因此证据来源是交付类。",
+                fact_basis="事实依据：B4 FIX-670 合成夹具",
+                file_location="skills/software-project-governance/infra/y.py"),
+        ]
+        result = self._run(rows, evidence)
+        diagnostics = result.get("task_diagnostics")
+        self.assertIsInstance(diagnostics, dict, result)
+        self.assertEqual(diagnostics["FIX-665"]["evidence_origin"],
+                         "non-delivery-only", diagnostics)
+        self.assertEqual(diagnostics["FIX-665"]["supporting_rows"], ["EVD-2761"])
+        self.assertEqual(diagnostics["FIX-6700"]["evidence_origin"], "delivery")
+        self.assertEqual(diagnostics["FIX-6700"]["supporting_rows"], ["EVD-6701"])
+        # The original lists keep their shape and values.
+        self.assertEqual(result["review_debt_tasks"], ["FIX-665", "FIX-6700"])
+        self.assertEqual(result["spawn_gap_tasks"], ["FIX-665", "FIX-6700"])
+        self.assertEqual(result["degraded_fuse_tasks"], [])
+        self.assertEqual(result["review_debt_count"], 2)
+
+
+class Fix670CliJsonTests(unittest.TestCase):
+    """FIX-670 R1: ``check-review-debt --format json`` must expose the
+    read-only ``task_diagnostics`` object natively (the envelope the
+    migration/release docs promise), without changing the old summary keys
+    or the ``fail_on_issues`` exit-code semantics."""
+
+    @staticmethod
+    def _fixture(td):
+        root = Path(td)
+        gov = root / ".governance"; gov.mkdir(parents=True, exist_ok=True)
+        sp = gov / "plan-tracker.md"; ep = gov / "evidence-log.md"
+        sp.write_text(_b4_plan([
+            "| P1 | FIX-665 | item | - | 0.103.2 | tests | 进行中 |",
+        ]), encoding="utf-8")
+        ep.write_text(_evidence_row_live(
+            "EVD-2761", "FIX-665", evd_type="缺陷登记",
+            description="目标对齐：该任务只有缺陷登记类产品路径行，"
+                        "没有实现/修复等交付类执行证据。",
+            fact_basis="事实依据：B4 FIX-670 R1 CLI JSON 夹具",
+            file_location="skills/software-project-governance/infra/x.py"),
+            encoding="utf-8")
+        return sp, ep
+
+    def test_format_json_carries_task_diagnostics_and_legacy_summary(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp, ep = self._fixture(td)
+            stream = io.StringIO()
+            with patch.object(vw, "SAMPLE_PATH", sp), \
+                 patch.object(vw, "EVIDENCE_PATH", ep), \
+                 redirect_stdout(stream):
+                vw.cmd_check_review_debt(
+                    SimpleNamespace(format="json", fail_on_issues=False))
+            payload = json.loads(stream.getvalue())
+            # The result-dict keys stay present and unchanged in-process.
+            with patch.object(vw, "SAMPLE_PATH", sp), \
+                 patch.object(vw, "EVIDENCE_PATH", ep):
+                result = vw.check_review_debt()
+        self.assertEqual(payload["schema"], "governance-cli/1")
+        self.assertEqual(payload["command"], "check-review-debt")
+        self.assertTrue(payload["ok"])
+        self.assertEqual(payload["exit_code"], 0)
+        self.assertIn("Product-code tasks", payload["output"])
+        self.assertEqual(
+            payload["task_diagnostics"]["FIX-665"]["evidence_origin"],
+            "non-delivery-only")
+        self.assertEqual(
+            payload["task_diagnostics"]["FIX-665"]["supporting_rows"],
+            ["EVD-2761"])
+        for key in ("total_tasks", "review_debt_count", "review_debt_tasks",
+                    "spawn_gap_tasks", "degraded_fuse_tasks", "pass"):
+            self.assertIn(key, result)
+        self.assertEqual(result["total_tasks"], 1)
+        self.assertEqual(result["review_debt_tasks"], ["FIX-665"])
+
+    def test_fail_on_issues_exit_code_semantics_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            sp, ep = self._fixture(td)
+            stream = io.StringIO()
+            with patch.object(vw, "SAMPLE_PATH", sp), \
+                 patch.object(vw, "EVIDENCE_PATH", ep), \
+                 redirect_stdout(stream):
+                with self.assertRaises(SystemExit) as raised:
+                    vw.cmd_check_review_debt(
+                        SimpleNamespace(format="json", fail_on_issues=True))
+            payload = json.loads(stream.getvalue())
+        self.assertEqual(raised.exception.code, 1)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["exit_code"], 1)
+
+
+class Fix667Section17CountingTests(unittest.TestCase):
+    """FIX-667: section 17 already counts each failing entry inside its loop;
+    adding ``ui_issues`` again doubled the section total. One FAIL -> 1."""
+
+    @staticmethod
+    def _failing_result():
+        return {
+            "entries": [{
+                "task_id": "FIX-667", "evd_id": "EVD-667",
+                "status": "FAIL", "has_field": False, "obtain": "",
+                "perceive": "", "exp_change": "", "migration": "",
+                "issues": ["缺少 用户影响: 字段"],
+            }],
+            "blocking": [],
+            "pass": False,
+        }
+
+    def test_synthetic_single_fail_counts_once(self):
+        from health_delivery_sections import section_17_user_impact
+        with redirect_stdout(io.StringIO()):
+            count = section_17_user_impact(lambda: self._failing_result())
+        self.assertEqual(count, 1)
+
+    def test_live_check_single_fail_counts_once(self):
+        from health_delivery_sections import section_17_user_impact
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            gov = root / ".governance"; gov.mkdir(parents=True, exist_ok=True)
+            sp = gov / "plan-tracker.md"; ep = gov / "evidence-log.md"
+            sp.write_text(_b4_plan([]), encoding="utf-8")
+            ep.write_text(_impact_evidence_row(
+                "EVD-6671", "FIX-6671",
+                "用户影响: 获得=plugin update") + "\n", encoding="utf-8")
+            with patch.object(vw, "SAMPLE_PATH", sp), \
+                 patch.object(vw, "EVIDENCE_PATH", ep), \
+                 redirect_stdout(io.StringIO()):
+                count = section_17_user_impact(lambda: vw.check_user_impact())
+        self.assertEqual(count, 1)
+
+
+class Fix668SharedUserImpactParserTests(unittest.TestCase):
+    """FIX-668: 4 subfields x 4 separators — the shared parser must keep the
+    “next known subfield name” lookahead instead of only commas."""
+
+    ORDER = ("获得", "感知", "体验变化", "迁移指南")
+    VALUES = {"获得": "不需要", "感知": "无", "体验变化": "是", "迁移指南": "不需要"}
+    SEPARATORS = (", ", "，", "; ", "；")
+
+    @classmethod
+    def _description(cls, separator, rotation):
+        labels = cls.ORDER[rotation:] + cls.ORDER[:rotation]
+        body = separator.join(f"{label}={cls.VALUES[label]}" for label in labels)
+        return ("目标对齐：REL-113 B4 共享解析器矩阵用例文本，长度满足三十字符。"
+                "用户影响：" + body)
+
+    def test_sixteen_case_matrix_keeps_breaking_change_blocking(self):
+        from plan_impact import judge_user_impact_row
+        for separator in self.SEPARATORS:
+            for rotation in range(4):
+                description = self._description(separator, rotation)
+                verdict = judge_user_impact_row(
+                    description, "skills/x.py", vw.ROOT)
+                with self.subTest(separator=separator, rotation=rotation):
+                    self.assertEqual(verdict["obtain"], "不需要")
+                    self.assertEqual(verdict["perceive"], "无")
+                    self.assertEqual(verdict["exp_change"], "是")
+                    self.assertEqual(verdict["migration"], "不需要")
+                    self.assertEqual(verdict["status"], "BLOCKING")
+
+    def test_space_legacy_row_stays_blocking(self):
+        from plan_impact import judge_user_impact_row
+        description = ("目标对齐：空格分隔遗留行回归用例文本，长度满足三十字符门槛。"
+                       "用户影响：获得=不需要 感知=无 体验变化=是 迁移指南=不需要")
+        verdict = judge_user_impact_row(description, "skills/x.py", vw.ROOT)
+        self.assertEqual(verdict["exp_change"], "是", verdict)
+        self.assertEqual(verdict["migration"], "不需要", verdict)
+        self.assertEqual(verdict["status"], "BLOCKING", verdict)
+
+    def test_mixed_separators_with_trailing_period_stay_blocking(self):
+        from plan_impact import judge_user_impact_row
+        description = ("目标对齐：混合分隔符与尾部句号回归用例文本，长度满足三十字符。"
+                       "用户影响：获得=不需要; 感知=无，体验变化=是；迁移指南=不需要。")
+        verdict = judge_user_impact_row(description, "skills/x.py", vw.ROOT)
+        self.assertEqual(verdict["exp_change"], "是", verdict)
+        self.assertEqual(verdict["migration"], "不需要", verdict)
+        self.assertEqual(verdict["status"], "BLOCKING", verdict)
+
+    def test_missing_subfield_still_fails(self):
+        from plan_impact import judge_user_impact_row
+        description = ("目标对齐：缺子字段回归用例文本，长度满足三十字符门槛。"
+                       "用户影响：获得=不需要, 感知=无")
+        verdict = judge_user_impact_row(description, "skills/x.py", vw.ROOT)
+        self.assertEqual(verdict["status"], "FAIL", verdict)
+        self.assertIn("体验变化=", verdict["issues"][0])
+        self.assertIn("迁移指南=", verdict["issues"][0])
 
 
 if __name__ == "__main__":

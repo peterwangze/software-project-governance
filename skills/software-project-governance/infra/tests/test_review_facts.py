@@ -153,6 +153,22 @@ class ReviewFactsTests(unittest.TestCase):
         r3 = self.sign(3, "first.txt")
         self.assertEqual(self.derive(r2, r3)["review"]["conclusion"], "APPROVED")
 
+    def test_unreviewed_changes_name_the_bind_command_and_stop_at_ten(self):
+        ref = self.sign(0, "first.txt")
+        for index in range(12):
+            name = f"new-{index:02d}.txt"
+            (self.root / name).write_bytes(b"new\n")
+            self.git("add", name)
+        with self.assertRaises(ValueError) as caught:
+            self.derive(ref)
+        message = str(caught.exception)
+        self.assertEqual(message.count("unreviewed change:"), 10, message)
+        self.assertIn("unreviewed change: new-00.txt", message)
+        self.assertIn(
+            "bind it with review-record --unit <unit> --gate <gate> "
+            "--bind-file new-00.txt", message)
+        self.assertIn("2 more", message)
+
     def test_absolute_report_inside_host_works_external_report_refuses(self):
         with tempfile.TemporaryDirectory() as other:
             for n, directory in enumerate((self.root, Path(other))):

@@ -3056,5 +3056,93 @@ class HostRootRebindCanaryTests(unittest.TestCase):
             + repr(drifted))
 
 
+# ────────────────────────────────────────────────────────────
+# REL-113 B4 (FIX-668 / FIX-672) — shared parser and single-source regex
+# ────────────────────────────────────────────────────────────
+
+class Rel113B4UserImpactParserTests(unittest.TestCase):
+    """FIX-668: ``governance_store.parse_user_impact_subscores`` is the ONE
+    four-subfield parser; 4 separators x 4 rotations, tail punctuation, and
+    the space-separated legacy row must all land on the same values."""
+
+    ORDER = ("获得", "感知", "体验变化", "迁移指南")
+    VALUES = {"获得": "不需要", "感知": "无", "体验变化": "是", "迁移指南": "不需要"}
+    SEPARATORS = (", ", "，", "; ", "；")
+
+    def test_parser_matrix_16_cases(self):
+        for separator in self.SEPARATORS:
+            for rotation in range(4):
+                labels = self.ORDER[rotation:] + self.ORDER[:rotation]
+                text = separator.join(
+                    f"{label}={self.VALUES[label]}" for label in labels)
+                with self.subTest(separator=separator, rotation=rotation):
+                    parsed = gs.parse_user_impact_subscores(text)
+                    self.assertEqual(parsed, {
+                        f"{label}=": self.VALUES[label]
+                        for label in self.ORDER})
+
+    def test_space_legacy_row_parses_next_subfield_terminator(self):
+        parsed = gs.parse_user_impact_subscores(
+            "获得=不需要 感知=无 体验变化=是 迁移指南=不需要")
+        self.assertEqual(parsed["体验变化="], "是")
+        self.assertEqual(parsed["迁移指南="], "不需要")
+
+    def test_trailing_punctuation_is_stripped(self):
+        parsed = gs.parse_user_impact_subscores(
+            "获得=不需要; 感知=无，体验变化=是；迁移指南=不需要。")
+        self.assertEqual(parsed["迁移指南="], "不需要")
+        self.assertEqual(parsed["体验变化="], "是")
+
+    def test_write_side_uses_the_shared_parser(self):
+        with mock.patch.object(
+                gs, "parse_user_impact_subscores",
+                wraps=gs.parse_user_impact_subscores) as parser:
+            gs._validate_user_impact_passage(
+                "用户影响：获得=不需要, 感知=无, 体验变化=否, 迁移指南=不需要")
+        parser.assert_called_once()
+
+    def test_write_side_refuses_breaking_change_for_each_separator(self):
+        for separator in self.SEPARATORS:
+            body = separator.join([
+                "获得=不需要", "感知=无", "体验变化=是", "迁移指南=不需要"])
+            with self.subTest(separator=separator):
+                with self.assertRaises(gs.StoreError) as ctx:
+                    gs._validate_user_impact_passage("用户影响：" + body)
+                # Rule-5 mirror text, not a swallowed 获得= enum failure.
+                self.assertIn("破坏性变更", ctx.exception.payload["detail"])
+
+    def test_write_side_refuses_space_legacy_breaking_change(self):
+        with self.assertRaises(gs.StoreError) as ctx:
+            gs._validate_user_impact_passage(
+                "用户影响：获得=不需要 感知=无 体验变化=是 迁移指南=不需要")
+        self.assertIn("破坏性变更", ctx.exception.payload["detail"])
+
+
+class Rel113B4GoalAlignmentSingleSourceTests(unittest.TestCase):
+    """FIX-672: ``GOAL_ALIGNMENT_RE`` is defined once in governance_store and
+    consumed by plan_impact; the engine-side copy is gone."""
+
+    def test_public_constant_replaces_private_alias(self):
+        self.assertTrue(hasattr(gs, "GOAL_ALIGNMENT_RE"))
+        self.assertFalse(hasattr(gs, "_GOAL_ALIGNMENT_RE"))
+
+    def test_check_goal_alignment_consumes_the_shared_object(self):
+        import plan_impact
+        sentinel = re.compile(r"SENTINEL[:：]\s*(.+?)$")
+        entries = ([{
+            "evd_id": "EVD-1", "task_id": "TASK-1",
+            "description": "SENTINEL：共享常量消费证明文本，长度超过三十字符门槛。",
+            "file_location": "skills/x.py", "fact_basis": "",
+        }], [])
+        with mock.patch.object(gs, "GOAL_ALIGNMENT_RE", sentinel):
+            result = plan_impact.check_goal_alignment(
+                parse_impact_analysis_entries_with_exemptions=lambda: entries,
+                parse_project_config=lambda: {"项目目标": "目标"})
+        self.assertEqual(len(result["entries"]), 1)
+        self.assertTrue(
+            result["entries"][0]["goal_text"].startswith("共享常量消费证明"),
+            result["entries"][0])
+
+
 if __name__ == "__main__":
     unittest.main()

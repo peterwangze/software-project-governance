@@ -29,12 +29,16 @@ not judged.
 """
 
 import hashlib
+import re
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 __all__ = [
     "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
+    "accepted_degraded_line",
     "load_segment_fuse_limit",
     "evaluate_fuse",
+    "segment_rework_state",
 ]
 
 # DEC-546: the day after the planned merge — set at dispatch. Segments whose
@@ -226,13 +230,12 @@ def _build_rounds(entries, sheets_getter):
     to the read trigger). When the question list cannot be read, such a round
     falls to the ``"unbound"`` line (N-2 last priority).
 
-    Known residue (registered under FIX-680, not settled): when the task HAS
-    such a round the question list is read, and ANY unbound round named by a
-    sheet (``trigger_review`` / ``escalation_record``) takes that sheet's
-    ``refs.gate`` — including non-BLOCKED rounds, which is wider than N-2's
-    wording ("指名本轮 BLOCKED 的提问单"). The mapping below is left
-    unchanged by architect ruling R3 (Q3, residue R2), not because it matches
-    N-2's letter; see the known-deviations table in ``impl-report.md``.
+    FIX-680: the mapping below is consistent with the current N-2 wording
+    (the read trigger depends on an unbound BLOCKED round; a sheet naming
+    such a BLOCKED round also attributes the other unbound rounds it names,
+    including non-BLOCKED ones) and the mapping stays as ruled (architect
+    ruling R3, Q3). The known-deviations table in ``impl-report.md`` (R2 row)
+    points back here.
     """
     rounds = {}
     for entry in entries:
@@ -577,6 +580,223 @@ def _related_sheets(sheets, task_id, receipt_ids):
     return (named + related)[:3]
 
 
+def _line_receipts(ledger, task_id, gate):
+    """FIX-664 §3.7.1 — one task's machine receipts on ``(task, gate)``.
+
+    The line identity never includes the unit: every gate-bound receipt of
+    the task on this gate belongs to the same line, whatever unit it bound.
+    """
+    receipts = []
+    for event in (ledger.events if ledger is not None else ()):
+        if event.get("kind") != "review_recorded":
+            continue
+        payload = event.get("payload") or {}
+        if str(payload.get("task_id") or "") != str(task_id):
+            continue
+        binding = payload.get("loop_binding") or {}
+        if str(binding.get("gate") or "") != str(gate):
+            continue
+        receipts.append(payload)
+    return receipts
+
+
+def accepted_degraded_line(governance_dir, task_id, gate, ledger=None):
+    """FIX-664 §3.7.2 — read-only: was ``(task, gate)`` closed by an accepted
+    degraded delivery?
+
+    Returns ``(sheet, decision)`` when the line is closed, ``None`` when no
+    accepted-degraded sheet names the line, and ``(_UNVERIFIABLE, reason)``
+    when the originals that decide it cannot be read (fail-closed — the
+    caller refuses `degraded_line_unverified`, never passes by default).
+
+    Line attribution follows the write-side identity: ``refs.gate`` must
+    equal ``gate``; without it the sheet must name one of this line's
+    gate-bound receipts (``trigger_review`` / ``escalation_record``). The
+    sheet's ``refs.unit`` is deliberately NOT compared — the unit only binds
+    the receipt.
+    """
+    governance_dir = Path(governance_dir)
+    if ledger is None:
+        try:
+            from checks.loop_receipts import checked_review_ledger
+            ledger = checked_review_ledger(governance_dir.parent)
+        except (OSError, ValueError) as exc:
+            return _UNVERIFIABLE, str(exc)
+    line_ids = {str(payload.get("review_id") or "")
+                for payload in _line_receipts(ledger, task_id, gate)}
+    records = _Records(governance_dir=governance_dir,
+                       project_root=governance_dir.parent)
+    if records.questions is None:
+        return _UNVERIFIABLE, (records.unreadable.get("questions")
+                               or "pending-questions.json unreadable")
+    candidates = []
+    for sheet in records.questions:
+        refs = sheet.get("refs") or {}
+        if sheet.get("shape") != "F-02" or sheet.get("state") != "answered":
+            continue
+        if not _answered_degraded(sheet):
+            continue
+        if str(refs.get("task") or "") != str(task_id):
+            continue
+        if refs.get("gate"):
+            if str(refs["gate"]) != str(gate):
+                continue
+        else:
+            naming = {str(refs.get("trigger_review") or ""),
+                      str(refs.get("escalation_record") or "")}
+            if not (naming & line_ids):
+                continue
+        if not _asked_before_answered(sheet):
+            continue
+        answer_day = _answer_day(sheet)
+        if answer_day is None:
+            continue
+        candidates.append((sheet, answer_day))
+    if not candidates:
+        return None
+    if records.decisions is None:
+        return _UNVERIFIABLE, (records.unreadable.get("decisions")
+                               or "decision snapshot unreadable")
+    closed = []
+    for sheet, answer_day in candidates:
+        for row in records.decisions or []:
+            if not _decider_is_user(row):
+                continue
+            if not _decision_cites(row, sheet.get("id")):
+                continue
+            decide_day = _day(row.get("date"))
+            if decide_day is None:
+                continue
+            if decide_day < answer_day - timedelta(days=1):
+                continue
+            closed.append((answer_day, decide_day, str(sheet.get("id")),
+                           sheet, row))
+            break
+    if not closed:
+        return None
+    # §3.7.2 asks the message for the most recent accepted degraded receipt.
+    closed.sort(key=lambda item: (item[0], item[1], item[2]))
+    return closed[-1][3], closed[-1][4]
+
+
+_REVIEW_TOKEN_RE = re.compile(r"REVIEW-[A-Z]+-\d+-R\d+(?:-[A-Z0-9]+)*")
+_REOPEN_LINE_WORD = "重开审查线"
+
+
+def _line_reopen_decision(governance_dir, sheet, accepted_decision,
+                          new_review_id):
+    """FIX-664 §3.7.2 — the explicit reopen decision for one new round.
+
+    All conditions are required: a user decider; the accepted-degraded sheet
+    id cited; the fixed word ``重开审查线``; the decision's complete
+    ``REVIEW-…`` id set exactly ``{new_review_id}``; and a date not earlier
+    than the accepted-degraded decision. Anything unreadable or ambiguous
+    yields ``None`` (no reopen).
+    """
+    governance_dir = Path(governance_dir)
+    accepted_day = _day((accepted_decision or {}).get("date"))
+    sheet_id = str((sheet or {}).get("id") or "")
+    if accepted_day is None or not sheet_id:
+        return None
+    records = _Records(governance_dir=governance_dir,
+                       project_root=governance_dir.parent)
+    if records.decisions is None:
+        return None
+    candidates = []
+    for row in records.decisions or []:
+        if not _decider_is_user(row):
+            continue
+        text = _decision_text(row)
+        if _REOPEN_LINE_WORD not in text:
+            continue
+        if not _decision_cites(row, sheet_id):
+            continue
+        if set(_REVIEW_TOKEN_RE.findall(text)) != {new_review_id}:
+            continue
+        decide_day = _day(row.get("date"))
+        if decide_day is None or decide_day < accepted_day:
+            continue
+        candidates.append(row)
+    candidates.sort(key=lambda row: str(row.get("id") or ""))
+    return candidates[0] if candidates else None
+
+
+def _decision_release(records, task, b_receipt, b_round, missing,
+                      used_decisions, *, segment_limit_reached):
+    """FIX-671 §3.13.1 — first shape: a user decision row releases the
+    post-limit BLOCKED V3E.
+
+    Returns the decision row, or None. All conditions are required: the
+    segment is post-limit; ``missing`` is exactly ``["unit resolution"]`` or
+    ``["resolution file hash or citations"]``; a user decider; the decision
+    cites a sheet naming this receipt (``refs`` carry its id or filename);
+    the decision text carries the receipt id or filename; the date is not
+    earlier than the receipt's; the row was not already used as this check's
+    acceptance/chain decision; and its complete ``REVIEW-…`` id set is
+    exactly ``{b_receipt id}`` (one decision releases at most one BLOCKED —
+    extra ids never release). Multiple qualifying rows: lowest id first.
+    """
+    if not segment_limit_reached:
+        return None
+    if list(missing or []) not in (["unit resolution"],
+                                   ["resolution file hash or citations"]):
+        return None
+    if records.decisions is None:
+        return None
+    b_id = str(b_receipt.get("id") or "")
+    b_name = str(b_receipt.get("filename") or "")
+    names = {value for value in (b_id, b_name) if value}
+    if not names:
+        return None
+    # FIX-671 R1 P3-4: the date basis stays the ROUND date (the latest dated
+    # receipt of the round), not the BLOCKED receipt's own date. A later
+    # receipt in the same round therefore raises the bar for the release
+    # decision — fail-closed (a decision dated between the BLOCKED receipt
+    # and its round's later receipt does not release).
+    b_day = b_round.date if b_round is not None else None
+    if b_day is None:
+        b_day = _day(b_receipt.get("date"))
+    if b_day is None:
+        return None
+    related = []
+    for sheet in records.questions or []:
+        if sheet.get("shape") != "F-02":
+            continue
+        if sheet.get("state") == "withdrawn":
+            continue
+        refs = sheet.get("refs") or {}
+        if str(refs.get("task") or "") != str(task):
+            continue
+        values = {str(v) for v in refs.values() if isinstance(v, str)}
+        if values & names:
+            sheet_id = str(sheet.get("id") or "")
+            if sheet_id and sheet_id not in related:
+                related.append(sheet_id)
+    if not related:
+        return None
+    expected = {b_id or b_name}
+    candidates = []
+    for row in records.decisions or []:
+        if not _decider_is_user(row):
+            continue
+        rid = str(row.get("id") or "")
+        if not rid or rid in used_decisions:
+            continue
+        text = _decision_text(row)
+        if not any(name in text for name in names):
+            continue
+        if not any(sheet_id in text for sheet_id in related):
+            continue
+        if set(_REVIEW_TOKEN_RE.findall(text)) != expected:
+            continue
+        decide_day = _day(row.get("date"))
+        if decide_day is None or decide_day < b_day:
+            continue
+        candidates.append(row)
+    candidates.sort(key=lambda row: str(row.get("id") or ""))
+    return candidates[0] if candidates else None
+
+
 class _LineCtx:
     __slots__ = ("task", "line", "rounds", "last_nc_id", "pass_ids",
                  "ledger_of", "pending_decision", "out", "advisories")
@@ -609,20 +829,73 @@ def _trigger_receipt_id(sheet):
     return refs.get("trigger_review") or refs.get("escalation_record")
 
 
+def _naming_sheet_for(records, task, b_receipt):
+    """FIX-678 §3.15 — the F-02 sheet(s) naming this BLOCKED receipt.
+
+    Withdrawn sheets never narrow the unit (same exclusion as
+    ``_related_sheets``/``_decision_release``). Returns ``(sheet,
+    ambiguous)``. ``sheet`` is the first naming sheet in question-list
+    order; ``ambiguous`` is True when the naming sheets carry different
+    non-empty ``refs.unit`` values — never guess a unit then.
+    """
+    names = {str(b_receipt.get("id") or ""),
+             str(b_receipt.get("filename") or "")}
+    names.discard("")
+    sheets = []
+    for sheet in records.questions or []:
+        if sheet.get("state") == "withdrawn":
+            continue  # FIX-678 R1 P3: withdrawn sheets never narrow the unit
+        refs = sheet.get("refs") or {}
+        if sheet.get("shape") != "F-02":
+            continue
+        if str(refs.get("task") or "") != str(task):
+            continue
+        named = {str(refs.get("trigger_review") or ""),
+                 str(refs.get("escalation_record") or "")}
+        if named & names:
+            sheets.append(sheet)
+    units = []
+    for sheet in sheets:
+        unit = str((sheet.get("refs") or {}).get("unit") or "")
+        if unit and unit not in units:
+            units.append(unit)
+    if len(units) > 1:
+        return None, True
+    return (sheets[0] if sheets else None), False
+
+
 def _check_recovery(b_receipt, b_round, ctx, records, missing, sheet,
-                    continuation_ts):
+                    continuation_ts, naming_sheet=None,
+                    naming_ambiguous=False, segment_limit_reached=False,
+                    judged=True):
     """F1 conditions 4a-4g for one BLOCKED receipt.
 
+    FIX-678: the 4b recovery records are narrowed by the unit resolved from
+    ``b_receipt["unit"]`` -> ``b_round.unit`` -> the naming sheet's
+    ``refs.unit``. The 4a premise is unchanged: 4a(i) a verified machine
+    binding, 4a(ii) a ``unit_blocked`` event naming this receipt (the trigger
+    is never filtered by the sheet unit). When the unit stays unknown (no
+    ``refs.unit``, or several naming sheets disagree), no candidate is
+    scanned, nothing goes into ``missing`` and ``records_needed`` stays
+    unset: ``unit_history_unverified`` is disclosed (ADVISORY before the
+    limit, WARN after it) and the sub-item is skipped.
+
     Returns True when a recovery record was required (whatever the outcome),
-    False when the 4a premise did not hold (sub-item skipped).
+    False when the sub-item was skipped — the 4a premise did not hold, or the
+    unit could not be narrowed (the explanatory advisory is already
+    disclosed).
     """
     # 4g: record-only observation receipts never require a resume record.
     if b_receipt.get("awaiting_user") and not (b_receipt.get("gate")
                                                or b_receipt.get("unit")):
         return False
-    unit_id = b_receipt.get("unit") or b_round.unit
+    bound_unit = b_receipt.get("unit") or b_round.unit
+    sheet_unit = ""
+    if not naming_ambiguous and naming_sheet is not None:
+        sheet_unit = str((naming_sheet.get("refs") or {}).get("unit") or "")
+    unit_id = bound_unit or sheet_unit or None
     premise = False
-    if unit_id:
+    if bound_unit:
         premise = True  # 4a(i): a verified machine binding carries the unit
     else:
         events = records.events
@@ -643,16 +916,43 @@ def _check_recovery(b_receipt, b_round, ctx, records, missing, sheet,
                     premise = True
                     break
         elif records.unreadable.get("events"):
-            # 4a last sentence (addendum-2 §1.2/§1.3): no binding, unit
-            # unknown and the event log is unreadable — skip the recovery
-            # sub-item and disclose an explanatory ADVISORY.
-            ctx_advisory(ctx, "unit_history_unverified", [b_receipt],
-                         "unit unknown (no verified binding) and the event log "
-                         "is unreadable ({}); could not confirm whether the "
-                         "unit was ever blocked".format(
-                             records.unreadable["events"]))
+            # 4a last sentence (addendum-2 §1.2/§1.3): no binding and the
+            # event log is unreadable — skip the recovery sub-item and
+            # disclose an explanatory ADVISORY. FIX-678: a sheet-derived
+            # unit does not turn this into a verified requirement; without
+            # any unit the metadata gap follows the N03 level (ADVISORY
+            # before the limit, WARN after it).
+            if sheet_unit:
+                note = ("unit {0} is known only from the naming sheet's "
+                        "refs.unit and the event log is unreadable ({1}); "
+                        "could not confirm whether the unit was ever "
+                        "blocked".format(sheet_unit,
+                                         records.unreadable["events"]))
+                level = "ADVISORY"
+            else:
+                note = ("no naming sheet with refs.unit or verified binding "
+                        "and the event log is unreadable ({0}); cannot narrow "
+                        "recovery by unit".format(
+                            records.unreadable["events"]))
+                level = "WARN" if segment_limit_reached else "ADVISORY"
+            ctx_advisory(ctx, "unit_history_unverified", [b_receipt], note,
+                         level=level, judged=judged)
             return False
     if not premise:
+        return False
+    if not unit_id:
+        # FIX-678 §3.15: cannot narrow the recovery by unit — never guess.
+        # Skip 4b, claim no missing item and set no records_needed (the
+        # metadata gap is disclosed, not judged as V3U).
+        if naming_ambiguous:
+            note = ("multiple naming sheets with different units; cannot "
+                    "narrow recovery by unit")
+        else:
+            note = ("no naming sheet with refs.unit; cannot narrow recovery "
+                    "by unit")
+        ctx_advisory(ctx, "unit_history_unverified", [b_receipt], note,
+                     level="WARN" if segment_limit_reached else "ADVISORY",
+                     judged=judged)
         return False
     events = records.events
     if events is None or not events:
@@ -736,9 +1036,19 @@ def _check_recovery(b_receipt, b_round, ctx, records, missing, sheet,
     return True
 
 
-def ctx_advisory(ctx, category, receipts, reason):
+def ctx_advisory(ctx, category, receipts, reason, level="ADVISORY",
+                 judged=True):
     """Explanatory ADVISORY (resume_fallback / unit_history_unverified):
     lands in ``disclosures`` per addendum-1 §10.9, never in violations.
+
+    FIX-678 §3.15: ``level`` may be ``"WARN"`` for the post-limit
+    ``unit_history_unverified`` shape; ``_merge_disclosures`` then rebuilds
+    the V3H warning line from the WARN disclosure.
+
+    FIX-678 R2: ``judged`` carries the date/effective-derived fact of the
+    segment (not merely ``segment_limit_reached``) so the WARN head can say
+    whether the segment is judged; a post-limit pre-effective segment is not
+    judged and must not be labelled as one.
 
     One line per (task, line, category, receipts) per check (ruling R3 Q6):
     the BLOCKED of a degraded tail is validated twice — in
@@ -754,21 +1064,30 @@ def ctx_advisory(ctx, category, receipts, reason):
         ctx.out.disclosures.append({
             "task": ctx.task, "line": ctx.line, "category": category,
             "receipts": [str(r.get("id") or "") for r in receipts],
-            "level": "ADVISORY", "decision": "", "non_user_decisions": [],
-            "sheets": [], "note": reason})
-        ctx.out.stats["disclosure_advisory"] += 1
+            "level": level, "decision": "", "non_user_decisions": [],
+            "sheets": [], "note": reason, "judged": bool(judged)})
+        if level == "WARN":
+            ctx.out.stats["disclosure_warn"] += 1
+        else:
+            ctx.out.stats["disclosure_advisory"] += 1
         if category == "resume_fallback":
             ctx.out.stats["resume_fallback"] += 1
     ctx.advisories.append({
         "category": category, "task": ctx.task, "line": ctx.line,
-        "level": "ADVISORY",
+        "level": level,
         "receipts": [str(r.get("id") or "") for r in receipts],
-        "reason": reason})
+        "reason": reason, "judged": bool(judged)})
 
 
 def _validate_chain(b_receipt, b_round, ctx, records, line_has_later,
-                    continuation_receipts, judged, need_decisions=True):
+                    continuation_receipts, judged, need_decisions=True,
+                    segment_limit_reached=False):
     """Conditions 1-5 for one BLOCKED receipt.
+
+    ``segment_limit_reached`` only selects the FIX-678 ``unit_history_unverified``
+    level (ADVISORY before the limit, WARN after it); it changes no other
+    judgment. The post-limit walk passes True, the pre-limit walk and
+    ``_judge_degraded_tail`` keep False.
 
     Returns ``(ok, missing, sheet, decision, ordering_failed)``. When a
     judged segment needs originals that are unavailable, sets
@@ -869,8 +1188,13 @@ def _validate_chain(b_receipt, b_round, ctx, records, line_has_later,
         first = continuation_receipts[0]
         continuation_ts = _seconds(first.ledger_ts if hasattr(first, "ledger_ts")
                                    else _ts(first.get("ledger_ts")))
+    naming_sheet, naming_ambiguous = _naming_sheet_for(records, ctx.task,
+                                                       b_receipt)
     recovery = _check_recovery(b_receipt, b_round, ctx, records, missing, sheet,
-                               continuation_ts)
+                               continuation_ts, naming_sheet=naming_sheet,
+                               naming_ambiguous=naming_ambiguous,
+                               segment_limit_reached=segment_limit_reached,
+                               judged=judged)
     if recovery is _RECOVERY_UNVERIFIABLE:
         # 4d last sentence (ruling R3 Q1 items 1-3): "recovery record could
         # not be verified" is neither "chain holds" nor "chain does not
@@ -946,6 +1270,16 @@ class _FuseOutcome:
         self.records_needed = False
         self._roots_reported = False
         self._unverified_kinds = set()
+        # FIX-664 B02 read-only instrumentation (no output keys): the
+        # segment NEEDS_CHANGE count entering each round, and the count of
+        # the segment still open at the line end. The write side consumes
+        # only these to derive ``nc_before`` for the boundary guidance.
+        self.segment_nc = {}
+        self.segment_final = {}
+        # FIX-671 §3.13.2: decision rows already used as this check's
+        # acceptance record or chain decision. A row in this set never also
+        # releases a post-limit BLOCKED V3E (one decision, one role).
+        self.used_decisions = set()
         # Internal flags (never stats keys): a BLOCKED reached the
         # could-not-verify branch of the recovery sub-item in this check
         # (ruling R3 Q1/Q6); explanatory ADVISORY keys already issued
@@ -1167,18 +1501,34 @@ def _v3e_over_limit(task, line, pass_num, m):
         .format(task, line, pass_num, m + 1, m))
 
 
+def _incomplete_shape(b_num, follower):
+    if follower is not None:
+        return ("R{0} BLOCKED is followed by R{1} but the escalation record "
+                "is incomplete".format(b_num, follower))
+    return ("R{0} BLOCKED is the latest round but the escalation record "
+            "is incomplete".format(b_num))
+
+
 def _v3e_incomplete(task, line, b_num, follower, missing):
     items = ", ".join(missing) or "records"
-    if follower is not None:
-        shape = ("R{0} BLOCKED is followed by R{1} but the escalation record "
-                 "is incomplete".format(b_num, follower))
-    else:
-        shape = ("R{0} BLOCKED is the latest round but the escalation record "
-                 "is incomplete".format(b_num))
     return ("[V3E] {0} [line {1}] {2} — missing: {3}. Register: "
             "question-batch new (shape F-02; refs task/unit/gate/"
             "trigger_review=REVIEW-{0}-R{4})"
-            .format(task, line, shape, items, b_num))
+            .format(task, line, _incomplete_shape(b_num, follower), items,
+                    b_num))
+
+
+def _warn_v3e_released(task, line, b_num, follower, missing, decision):
+    """FIX-671 §3.13.1 — the released form of ``_v3e_incomplete``: the same
+    round and missing item, moved from violations to warnings and marked
+    with the user decision that released it."""
+    items = ", ".join(missing) or "records"
+    return ("[WARN] {0} [line {1}] {2} — missing: {3}. released by {4} (user "
+            "decision naming this receipt and a related sheet). Register: "
+            "question-batch new (shape F-02; refs task/unit/gate/"
+            "trigger_review=REVIEW-{0}-R{5})"
+            .format(task, line, _incomplete_shape(b_num, follower), items,
+                    (decision or {}).get("id"), b_num))
 
 
 def _v3e_degraded_tail(task, line, post_nums, pass_receipt, sheet, decision):
@@ -1299,6 +1649,7 @@ def _walk_line(out, records, task, line, rounds, m, effective, line_state):
     while i < n:
         rnd = rounds[i]
         entering = nc
+        out.segment_nc.setdefault(line, {})[rnd.num] = entering
         ctx.pending_decision = None
         if rnd.is_nc:
             if entering >= m and fuse is None:
@@ -1352,6 +1703,10 @@ def _walk_line(out, records, task, line, rounds, m, effective, line_state):
                 i += 1
                 continue
             sheet, decision = acceptance
+            if decision is not None:
+                # FIX-671 §3.13.2: remember the row's role — condition 5 of
+                # the first-shape release skips decisions used here.
+                out.used_decisions.add(str(decision.get("id") or ""))
             if sheet is not None:
                 out.stats["valid_chains"] += 1
                 # 2.1: the C5 accepted-degraded hint is a record-valid-class
@@ -1417,7 +1772,10 @@ def _walk_line(out, records, task, line, rounds, m, effective, line_state):
                 ok, missing, sheet, decision, ordering = _validate_chain(
                     b_receipt, b_round, ctx, records, bool(later_nonfact_j),
                     later_nonfact_j[:1], judged,
-                    need_decisions=need_decisions)
+                    need_decisions=need_decisions,
+                    segment_limit_reached=False)
+                if decision is not None:
+                    out.used_decisions.add(str(decision.get("id") or ""))
                 if ok:
                     # Chain-valid before the limit: the segment ends here
                     # legally (N-5) — zero output on every date side
@@ -1506,7 +1864,10 @@ def _walk_line(out, records, task, line, rounds, m, effective, line_state):
                 res = _validate_chain(b_round.blocked_receipt(), b_round,
                                       ctx, records, bool(later_nonfact_j),
                                       later_nonfact_j[:1],
-                                      _judged(b_round, effective))
+                                      _judged(b_round, effective),
+                                      segment_limit_reached=True)
+                if res[3] is not None:
+                    out.used_decisions.add(str(res[3].get("id") or ""))
                 results.append((j2, res))
             first_valid = next((r for r in results if r[1][0]), None)
             # General rule (ruling R4) & 4d last sentence (ruling R3 Q1 item
@@ -1610,8 +1971,32 @@ def _walk_line(out, records, task, line, rounds, m, effective, line_state):
                     segment_v3e_reported
                     and _judged(rounds[earliest[0]], effective)):
                 j = earliest[0]
-                if _emit_v3e_incomplete(out, records, task, line, rounds, j,
-                                        earliest[1][1], effective):
+                b_round = rounds[j]
+                missing = earliest[1][1]
+                # FIX-671 §3.13.1 first shape: a user decision row may
+                # release THIS BLOCKED — judged only, only when the chain is
+                # not released (this branch is reached with no chain-valid
+                # BLOCKED), and only for the two single-item missing shapes.
+                release = None
+                if _judged(b_round, effective) \
+                        and not out._attribution_unverified:
+                    release = _decision_release(
+                        records, task, b_round.blocked_receipt(), b_round,
+                        missing, out.used_decisions,
+                        segment_limit_reached=True)
+                if release is not None:
+                    follower = None
+                    for r in rounds[j + 1:]:
+                        if not r.fact_only:
+                            follower = r.num
+                            break
+                    out.warnings.append({
+                        "rule": "V3E", "task_id": task,
+                        "reason": _warn_v3e_released(
+                            task, line, b_round.num, follower, missing,
+                            release)})
+                elif _emit_v3e_incomplete(out, records, task, line, rounds, j,
+                                          missing, effective):
                     segment_v3e_reported = True
             i = last_b + 1
             break
@@ -1646,6 +2031,9 @@ def _walk_line(out, records, task, line, rounds, m, effective, line_state):
                     effective)
     # The line-end output (when any) belongs to the still-open segment.
     settle()
+    # FIX-664 B02 instrumentation: the count a following round would enter
+    # with (zero when every segment on the line has already closed).
+    out.segment_final[line] = nc
 
 
 def _judged(rnd, effective):
@@ -1707,6 +2095,8 @@ def _judge_degraded_tail(out, records, task, line, rounds, start, m,
         ok, missing, got_sheet, got_decision, _ordering = _validate_chain(
             rnd.blocked_receipt(), rnd, sub_ctx, records, bool(later),
             later[:1], _judged(rnd, effective))
+        if got_decision is not None:
+            out.used_decisions.add(str(got_decision.get("id") or ""))
         if missing is None and _judged(rnd, effective):
             unverifiable = True
         if ok:
@@ -1929,13 +2319,26 @@ def _merge_disclosures(out):
     out.warnings = [w for w in out.warnings if w.get("rule") != "V3H"]
     for d in out.disclosures:
         if d.get("level") == "WARN":
-            # E7 merge rule: the "unknown date" head wording only when ALL
-            # merged candidates are undated; otherwise the effective-date
-            # wording (the note still carries per-candidate `date unknown`).
-            head = ("[WARN] segment of unknown date (not judged)"
-                    if d.get("all_unknown")
-                    else "[WARN] historical segment before the "
-                         "escalation-record effective date (not judged)")
+            if d.get("category") == "unit_history_unverified":
+                # FIX-678 R2 P2-1: the WARN level is triggered by the
+                # segment limit, but the judged fact comes from the segment
+                # date vs the escalation-record effective date. Only a
+                # judged segment gets the judged head; a post-limit
+                # pre-effective segment is still not judged and must keep
+                # the historical/not-judged head (row-13 wording).
+                head = ("[WARN] review line cannot verify the unit history "
+                        "(judged segment)" if d.get("judged")
+                        else "[WARN] historical segment before the "
+                             "escalation-record effective date (not judged)")
+            else:
+                # E7 merge rule: the "unknown date" head wording only when
+                # ALL merged candidates are undated; otherwise the
+                # effective-date wording (the note still carries
+                # per-candidate `date unknown`).
+                head = ("[WARN] segment of unknown date (not judged)"
+                        if d.get("all_unknown")
+                        else "[WARN] historical segment before the "
+                             "escalation-record effective date (not judged)")
             out.warnings.append({
                 "rule": "V3H", "task_id": d.get("task") or "",
                 "reason": "{0}: {1} [line {2}] {3} — {4}. {5}".format(
@@ -1949,3 +2352,56 @@ def _merge_disclosures(out):
     out.stats.setdefault("disclosure_candidates", 0)
     out.stats.setdefault("disclosure_warn", 0)
     out.stats.setdefault("disclosure_advisory", 0)
+
+
+def segment_rework_state(governance_dir, task_id, gate, before_round, *,
+                         ledger=None, max_rounds=3):
+    """FIX-664 §3.7.3 — read-only ``nc_before`` for one new round.
+
+    Builds the Check-30 entries from the ledger's ``review_recorded`` events
+    and runs the SAME ``evaluate_fuse`` walk (no forked counter). The new
+    round is not in the ledger yet, so the answer is the entering count of
+    the first existing round ``>= before_round`` or, when no such round
+    exists, the count of the segment still open at the line end. A ledger
+    that cannot be read yields 0 (the boundary hint is additive; the
+    fail-closed judgments live in rule 1).
+    """
+    governance_dir = Path(governance_dir)
+    if ledger is None:
+        try:
+            from checks.loop_receipts import checked_review_ledger
+            ledger = checked_review_ledger(governance_dir.parent)
+        except (OSError, ValueError):
+            return 0
+    entries = []
+    for event in (ledger.events if ledger is not None else ()):
+        if event.get("kind") != "review_recorded":
+            continue
+        payload = event.get("payload") or {}
+        if str(payload.get("task_id") or "") != str(task_id):
+            continue
+        binding = payload.get("loop_binding") or {}
+        timestamp = event.get("timestamp")
+        entry = {
+            "id": payload.get("review_id"),
+            "task_ref": task_id,
+            "registered_round": payload.get("round"),
+            "conclusion": payload.get("verdict"),
+            "date": str(timestamp)[:10] if timestamp else None,
+            "ledger_ts": timestamp,
+        }
+        if binding.get("gate"):
+            entry["gate"] = str(binding["gate"])
+        if binding.get("unit"):
+            entry["unit"] = str(binding["unit"])
+        if payload.get("awaiting_user"):
+            entry["awaiting_user"] = True
+        entries.append(entry)
+    records = _Records(governance_dir=governance_dir,
+                       project_root=governance_dir.parent)
+    out = evaluate_fuse({task_id: entries}, records, max_rounds=max_rounds)
+    per_round = out.segment_nc.get(gate) or {}
+    for num in sorted(per_round):
+        if num >= before_round:
+            return per_round[num]
+    return out.segment_final.get(gate, 0)

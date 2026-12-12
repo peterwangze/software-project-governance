@@ -204,6 +204,178 @@ def _read_record_reviewer(review_file):
     return m.group(1).strip() if m else None
 
 
+# ── FIX-664 §3.7.1 — write-side review-line identity ──────────────────────
+# The line is protocol N-2's ``(task, gate)``; the unit only binds the
+# receipt. These helpers read the ledger/runtime faces only; no writes.
+
+_BINDING_SCOPE_WARNING = (
+    "this registration binds only governance records; an actual product "
+    "commit needs --bind-file <delivery paths> or --bind-tree <reviewed tree>")
+_BINDING_SCOPE_NO_OBJECT = (
+    "no binding object; an actual product commit needs --bind-file "
+    "<delivery paths> or --bind-tree <reviewed tree>")
+
+
+def _line_refusal(message, code, remedy=None):
+    """FIX-664 review-line refusal through the closed diagnostic table.
+
+    The five line codes are registered in ``cli_diagnostics`` (REL-113 B2,
+    DEC-570); this thin wrapper only carries the code as its ``cause_key``.
+    """
+    return refused(message, code=code, cause_key=code, remedy=remedy)
+
+
+def _resolved_path(root, spec):
+    path = Path(str(spec).replace("\\", "/"))
+    if not path.is_absolute() and root is not None:
+        path = Path(root) / path
+    try:
+        return path.resolve()
+    except (OSError, RuntimeError):
+        return path
+
+
+def _same_resolved(left, right):
+    if os.path.normcase(str(left)) == os.path.normcase(str(right)):
+        return True
+    try:
+        return left.samefile(right)
+    except OSError:
+        return False
+
+
+def _under_governance(path, governance):
+    try:
+        path.relative_to(governance)
+    except ValueError:
+        return False
+    return True
+
+
+def _binding_scope(root, bind_files, bind_tree, report_path=None):
+    """FIX-659 §3.2 — the registration's binding scope (four values).
+
+    Only ``--bind-file`` paths count. The reviewed REPORT itself never
+    binds: its resolved path is removed from the list before judging (a
+    registration that only names its own report has no binding object). A
+    reviewed tree is judged as ``tree``. ``governance-only`` and ``none``
+    both warn but never refuse.
+    """
+    if bind_tree:
+        return "tree"
+    specs = [str(raw) for raw in (bind_files or ()) if str(raw).strip()]
+    if not specs:
+        return "none"
+    governance = _resolved_path(root, ".governance")
+    resolved = [_resolved_path(root, spec) for spec in specs]
+    report = _resolved_path(root, report_path) if report_path is not None else None
+    non_report = ([path for path in resolved
+                   if not _same_resolved(path, report)]
+                  if report is not None else resolved)
+    if not non_report:
+        # Only the report was named. It still proves the governance-records
+        # scope when the report itself lives under .governance/; otherwise
+        # there is no binding object at all.
+        return ("governance-only"
+                if all(_under_governance(path, governance) for path in resolved)
+                else "none")
+    return ("governance-only"
+            if all(_under_governance(path, governance) for path in non_report)
+            else "files")
+
+
+def _task_gate_lines(ledger, task_id):
+    """The machine ``(task, gate)`` lines: distinct gate values only.
+
+    The unit is deliberately not collected: it binds a receipt, not a line.
+    """
+    lines = set()
+    for event in (ledger.events if ledger is not None else ()):
+        if event.get("kind") != "review_recorded":
+            continue
+        payload = event.get("payload") or {}
+        if str(payload.get("task_id") or "") != str(task_id):
+            continue
+        binding = payload.get("loop_binding") or {}
+        gate = binding.get("gate")
+        if gate:
+            lines.add(str(gate))
+    return lines
+
+
+def _unit_current_gate(units, task_id, unit_id):
+    """The runtime gate of a unit that BELONGS to ``task_id``.
+
+    A same-spelled unit id owned by another task is not this task's unit:
+    the result is ``None`` so the caller fails closed instead of borrowing
+    a foreign unit's gate.
+    """
+    for unit in units or ():
+        if (unit.get("flow_unit_id") == unit_id
+                and str(unit.get("task_id") or "") == str(task_id)):
+            gate = (unit.get("gate_state") or {}).get("gate_id")
+            return str(gate) if gate else None
+    return None
+
+
+def _unit_last_gate_receipt(ledger, task_id, unit_id):
+    """The last gate-bound receipt of one unit on ONE task's ledger lines.
+
+    Both the payload task and the bound unit must match: a receipt of
+    another task never lends its gate to this task's line.
+    """
+    last = None
+    for event in (ledger.events if ledger is not None else ()):
+        if event.get("kind") != "review_recorded":
+            continue
+        payload = event.get("payload") or {}
+        if str(payload.get("task_id") or "") != str(task_id):
+            continue
+        binding = payload.get("loop_binding") or {}
+        if binding.get("unit") == unit_id and binding.get("gate"):
+            last = str(binding["gate"])
+    return last
+
+
+def _unit_line_gate(units, task_id, unit_id, ledger):
+    """The gate a record-only unit binding derives: current, else last receipt.
+
+    The unit must belong to ``task_id``; a unit of another task (or a unit
+    with no current/recorded gate) yields ``None`` — the caller refuses
+    ``record_only_unbound`` rather than fabricating a line.
+    """
+    unit = next((u for u in (units or ())
+                 if u.get("flow_unit_id") == unit_id
+                 and str(u.get("task_id") or "") == str(task_id)), None)
+    if unit is not None and unit.get("runtime_status") != "completed":
+        gate = _unit_current_gate(units, task_id, unit_id)
+        if gate:
+            return gate
+    return _unit_last_gate_receipt(ledger, task_id, unit_id)
+
+
+def _line_binding(task_id, *, native_binding=None, units=(), ledger=None,
+                  unit_id=None):
+    """FIX-664 §3.7.1 — ``{task, gate, unit, source}`` for this registration.
+
+    ``source`` is ``machine`` (the native review binding), ``unit`` (a
+    record-only unit derived the gate) or ``implicit`` (one machine gate
+    line, or none, and no unit). The task/gate pair is the line identity.
+    """
+    if native_binding:
+        return {"task": task_id, "unit": native_binding.get("unit"),
+                "gate": native_binding.get("gate"), "source": "machine"}
+    if unit_id:
+        return {"task": task_id, "unit": unit_id,
+                "gate": _unit_line_gate(units, task_id, unit_id, ledger),
+                "source": "unit"}
+    lines = _task_gate_lines(ledger, task_id)
+    if len(lines) == 1:
+        return {"task": task_id, "unit": None, "gate": next(iter(lines)),
+                "source": "implicit"}
+    return {"task": task_id, "unit": None, "gate": None, "source": "implicit"}
+
+
 
 
 def _resolve_report_face(report_path, root=None):
@@ -1128,7 +1300,8 @@ def _evidence_pins(report_sha256, commit, obligations=()):
 
 
 def _evidence_row(task_id, round_n, result, reviewer, report_path,
-                  review_file_name, date_str, review_id=None, pins=None, gate_id=None):
+                  review_file_name, date_str, review_id=None, pins=None,
+                  gate_id=None, line_reopen=None):
     """Evidence-log row in the Check 30 live-scan contract.
 
     Column shape mirrors existing rows: | id | task_ref | type | description |
@@ -1141,7 +1314,8 @@ def _evidence_row(task_id, round_n, result, reviewer, report_path,
     way the Check 30/30c row scans keep matching its canonical prefix.
     ``pins`` (FEAT-094) appends short grep-able trust pins to the artifacts
     cell (full hashes live in the review record; the row carries the
-    12-char identification prefix).
+    12-char identification prefix). ``line_reopen`` (FIX-664) appends the
+    explicit reopen decision id to the same cell as plain text.
     """
     cells = [
         review_id or "REVIEW-{0}-R{1}".format(task_id, round_n),
@@ -1157,6 +1331,8 @@ def _evidence_row(task_id, round_n, result, reviewer, report_path,
     ]
     if pins:
         cells[5] = "{0}; {1}".format(cells[5], pins)
+    if line_reopen:
+        cells[5] = "{0}; line_reopen={1}".format(cells[5], line_reopen)
     if result == "APPROVED_WITH_NOTES":
         cells.append("unresolved_blockers=0")
     return "| " + " | ".join(cells) + " |\n", cells
@@ -1166,7 +1342,8 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
                                result_norm, review_id, reviewer,
                                report_path, report_sha256, binding,
                                scope_norm, review_file_name, today, gate_id,
-                               native_binding=None, observed_loop=None, awaiting_user=False):
+                               native_binding=None, observed_loop=None,
+                               awaiting_user=False, line_reopen=None):
     """FEAT-094 steps 3+4 — the ATOMIC ledger core of the review
     transaction: the ``review_recorded`` event and the recheck-obligation
     lifecycle events land in ONE ``transact`` batch (validation atomicity,
@@ -1252,7 +1429,8 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
     row, cells = _evidence_row(
         task_id, round_n, result_norm, reviewer, report_path,
         review_file_name, today, review_id=review_id, pins=pins,
-        gate_id=native_binding["gate"] if native_binding else gate_id)
+        gate_id=native_binding["gate"] if native_binding else gate_id,
+        line_reopen=line_reopen)
     from governance_store import validate_machine_evidence_row
     validate_machine_evidence_row(row, with_notes=result_norm == "APPROVED_WITH_NOTES",
                                   source_cells=cells)
@@ -1586,7 +1764,7 @@ def write_review_record(
         units = _payload(runtime_path)["flow_units"]
         matching = [u for u in units if u["task_id"] == task_id and (not unit_id or u["flow_unit_id"] == unit_id)]
         assigned = any(u["runtime_status"] in ("active", "dormant") for u in matching)
-        if record_only and unit_id and not matching:
+        if record_only and unit_id and not matching and result_norm != "BLOCKED":
             raise ValueError("no such unit for this observed task")
         if len(matching) == 1 and (record_only or (not assigned and not unit_id and not gate_id)):
             subject = matching[0]
@@ -1798,6 +1976,10 @@ def write_review_record(
             binding["tree"] = bind_tree
     except ValueError as exc:
         return refused_exc(exc, code="tree_binding")
+    # FIX-659 §3.2: only --bind-file paths count (the report never binds; a
+    # reviewed tree is its own scope). Warning only — never a refusal.
+    binding_scope = _binding_scope(repo_root, bind_files, bind_tree,
+                                   report_path=report_resolved)
 
     # Select and validate the prospective gate without activating dormant work.
     if not record_only and (unit_id or gate_id or assigned):
@@ -1812,6 +1994,110 @@ def write_review_record(
                 raise ValueError("this version requires its designated release reviewer")
         except (ValueError, OSError) as exc:
             return refused_exc(exc, code="loop_binding")
+
+    # ── FIX-664 §3.7 — write-side review line + four rules ────────────────
+    # Insertion point: after the existing record/replay branch (replays are
+    # never re-judged) and after the native binding. The line is
+    # ``(task, gate)``; the unit only binds the receipt.
+    if native_binding and gate_id and gate_id != native_binding.get("gate"):
+        return _line_refusal(
+            "the requested --gate {0} disagrees with the resolved review line "
+            "{1}; run loop status --unit {2} --json and register against its "
+            "current gate".format(gate_id, native_binding.get("gate"),
+                                  native_binding.get("unit")),
+            "line_conflict")
+    if native_binding and unit_id and unit_id != native_binding.get("unit"):
+        return _line_refusal(
+            "the requested --unit {0} disagrees with the resolved review line "
+            "unit {1}; run loop status --unit {1} --json and re-run with the "
+            "matching scope".format(unit_id, native_binding.get("unit")),
+            "line_conflict")
+    line = _line_binding(task_id, native_binding=native_binding, units=units,
+                         ledger=original_ledger, unit_id=unit_id)
+    gate_lines = _task_gate_lines(original_ledger, task_id)
+    if (record_only and not unit_id and result_norm != "BLOCKED"
+            and result_norm not in ("ABORTED", "UNKNOWN")
+            and len(gate_lines) > 1):
+        return _line_refusal(
+            "this task has multiple review lines ({0}); name the line with "
+            "--unit <open-unit>, or drop --record-only and register a gate "
+            "review with --gate <Gx>".format(", ".join(sorted(gate_lines))),
+            "line_unbound")
+    line_gate = line.get("gate")
+    record_only_gate = None
+    if record_only and result_norm == "BLOCKED":
+        if unit_id:
+            if not line_gate:
+                return _line_refusal(
+                    "a record-only BLOCKED must name the review line: unit {0} "
+                    "has no current or recorded gate; bind an open unit or "
+                    "register a gate review".format(unit_id),
+                    "record_only_unbound")
+            record_only_gate = line_gate
+        else:
+            if (not any(str(raw).strip() for raw in (bind_files or ()))
+                    or len(gate_lines) != 1):
+                return _line_refusal(
+                    "a record-only BLOCKED must name the review line: pass "
+                    "--unit <open-unit> or, on a single-line task, --bind-file "
+                    "<reviewed path>; this receipt is used by the 4a(ii) "
+                    "recovery check.",
+                    "record_only_unbound")
+            line_gate = next(iter(gate_lines))
+            record_only_gate = line_gate
+            line = {"task": task_id, "unit": None, "gate": line_gate,
+                    "source": "implicit"}
+    line_reopen = None
+    if line_gate and result_norm not in ("ABORTED", "UNKNOWN"):
+        from checks.review_fuse import (
+            _UNVERIFIABLE, _line_reopen_decision, accepted_degraded_line)
+        closure = accepted_degraded_line(evidence_dir, task_id, line_gate,
+                                         ledger=original_ledger)
+        if closure is not None:
+            if closure[0] is _UNVERIFIABLE:
+                return _line_refusal(
+                    "cannot verify whether this line was closed by an accepted "
+                    "degraded delivery: {0}; repair pending-questions.json / "
+                    "the decision snapshot and re-run".format(closure[1]),
+                    "degraded_line_unverified")
+            sheet, decision = closure
+            line_reopen = _line_reopen_decision(
+                evidence_dir, sheet, decision, review_id)
+            if line_reopen is None:
+                refs = sheet.get("refs") or {}
+                pass_id = (refs.get("trigger_review")
+                           or refs.get("escalation_record") or "-")
+                return _line_refusal(
+                    "this line was closed by an accepted degraded delivery "
+                    "({0}, {1}, {2}); a further review round needs a new "
+                    "task/line or an explicit reopen decision naming {3}".format(
+                        pass_id, sheet.get("id"), decision.get("id"),
+                        review_id),
+                    "degraded_line_closed")
+    fuse_guidance = None
+    if result_norm == "NEEDS_CHANGE" and line_gate:
+        from checks.review_fuse import (
+            load_segment_fuse_limit, segment_rework_state)
+        limit, _limit_warnings = load_segment_fuse_limit(plugin_home)
+        nc_before = segment_rework_state(
+            evidence_dir, task_id, line_gate, round_n,
+            ledger=original_ledger, max_rounds=limit)
+        nc_after = nc_before + 1
+        if nc_after >= limit:
+            if nc_before >= limit:
+                fuse_guidance = (
+                    "this registration is NEEDS_CHANGE {0} in the segment; "
+                    "the fuse is already reached. The next round must be the "
+                    "BLOCKED escalation + F-02 sheet or a user acceptance "
+                    "record; Check 30 reports V3/V3E until then."
+                    .format(nc_after))
+            else:
+                fuse_guidance = (
+                    "this registration brings the segment to {0}/{1} "
+                    "NEEDS_CHANGE rounds (the last permitted rework round). "
+                    "If the next review is NEEDS_CHANGE, register the BLOCKED "
+                    "escalation + F-02 sheet instead of another ordinary "
+                    "review.".format(nc_after, limit))
 
     # ── FEAT-094 step 2 — 验证结构与修订: conflict check + snapshot ──
     declarations = _registration_verdict_tokens(report_text)
@@ -1847,8 +2133,11 @@ def write_review_record(
             result_norm=result_norm, review_id=review_id, reviewer=reviewer,
             report_path=report_path, report_sha256=report_sha256,
             binding=binding, scope_norm=scope_norm, review_file_name=review_file.name,
-            today=today, gate_id=gate_id, native_binding=native_binding, observed_loop=observed_loop,
-            awaiting_user=awaiting_user)
+            today=today, gate_id=record_only_gate,
+            native_binding=native_binding, observed_loop=observed_loop,
+            awaiting_user=awaiting_user,
+            line_reopen=(str(line_reopen.get("id"))
+                         if line_reopen is not None else None))
     except Refusal as exc:
         return refused_exc(exc)
     except Exception as exc:
@@ -2039,6 +2328,8 @@ def write_review_record(
         },
         "ledger": ledger_face,
         "obligations": obligations,
+        "binding_scope": binding_scope,
+        "line": line,
     }
     if awaiting_user:
         summary["awaiting_user"] = True
@@ -2047,9 +2338,21 @@ def write_review_record(
     if result_norm == "NEEDS_CHANGE":
         summary["next_round"] = "REVIEW-{0}-R{1}".format(task_id, round_n + 1)
         summary["prev_report"] = str(report_path)
+    if line_reopen is not None:
+        summary["line_reopen"] = str(line_reopen.get("id"))
+    if fuse_guidance:
+        summary["next_round_guidance"] = fuse_guidance
+        print("review-record: FUSE GUIDANCE: " + fuse_guidance,
+              file=sys.stderr)
     if force_note is not None:
         summary["force_overwrite"] = True
         summary["previous_record_backup"] = str(evidence_dir / force_note)
+    if binding_scope == "governance-only":
+        print("review-record: WARNING: " + _BINDING_SCOPE_WARNING,
+              file=sys.stderr)
+    elif binding_scope == "none":
+        print("review-record: WARNING: " + _BINDING_SCOPE_NO_OBJECT,
+              file=sys.stderr)
     return summary
 
 

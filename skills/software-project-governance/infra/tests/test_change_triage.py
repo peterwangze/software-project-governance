@@ -2624,5 +2624,131 @@ class PriorArtGateCliTests(unittest.TestCase):
         self.assertFalse(record["prior_art_required"])
 
 
+class IntakeAuthorityTests(unittest.TestCase):
+    """FIX-679: the intake declaration, the root contract and loop start agree
+    on one authority field; an unspecified authority is a string, never None."""
+
+    PHRASE = "授权人可未指定；未指定时不能改验收标准"
+
+    def setUp(self):
+        self.tmpdir = tempfile.mkdtemp(prefix="ctauth_")
+        self.root = Path(self.tmpdir)
+        self.gov = _governance_dir(self.tmpdir)
+        from checks.version import extract_skill_version
+
+        self.planned = extract_skill_version(_INFRA_DIR.parent / "SKILL.md")
+        tracker = _FIXTURE_TRACKER.replace(
+            "| **0.75.0** | **规划** |",
+            f"| **{self.planned}** | **规划** |")
+        (self.gov / "plan-tracker.md").write_text(tracker, encoding="utf-8")
+        from loop_workflow import start
+
+        start(self.root, unit_id="FIX-100", tier="inner", goal="Establish input",
+              acceptance="The input specified by FIX-100 is available")
+
+    def _run_cli(self, *extra):
+        argv = [sys.executable, str(_INFRA_DIR / "verify_workflow.py"),
+                "change-triage", "--project-root", str(self.root),
+                "--demand-source", "machine-signal",
+                "--acceptance", "Observe the requested behavior in the scoped file"]
+        return subprocess.run(argv + list(extra), capture_output=True, text=True,
+                              encoding="utf-8", timeout=60)
+
+    def _record(self, task):
+        return json.loads((self.gov / "change-triage" / (task + ".json"))
+                          .read_text(encoding="utf-8"))
+
+    def _runtime(self):
+        return self.gov / "flow-unit-runtime.json"
+
+    def _status(self, unit):
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8", str(_INFRA_DIR / "verify_workflow.py"),
+             "--project-root", str(self.root), "loop", "status", "--unit", unit, "--json"],
+            cwd=self.root, capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        return json.loads(proc.stdout)
+
+    def test_intake_records_a_designated_authority_in_declaration_and_root_contract(self):
+        done = self._run_cli("--task", "NEW-930", "--title", "Record authority", "--priority", "P2",
+                             "--files", "src/authority.py", "--authority", "Alice")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self._record("NEW-930")["loop_intake"]["authority"], "Alice")
+        self.assertEqual(self._status("NEW-930")["root_contract"]["authority"], "Alice")
+
+    def test_intake_without_authority_records_the_unspecified_string(self):
+        done = self._run_cli("--task", "NEW-931", "--title", "No authority", "--priority", "P2",
+                             "--files", "src/authority.py")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self._record("NEW-931")["loop_intake"]["authority"], "未指定")
+        self.assertEqual(self._status("NEW-931")["root_contract"]["authority"], "未指定")
+
+    def test_blank_authority_is_the_unspecified_string(self):
+        done = self._run_cli("--task", "NEW-932", "--title", "Blank authority", "--priority", "P2",
+                             "--files", "src/authority.py", "--authority", "   ")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        self.assertEqual(self._record("NEW-932")["loop_intake"]["authority"], "未指定")
+
+    def test_authority_with_control_characters_is_refused_without_writes(self):
+        done = self._run_cli("--task", "NEW-933", "--title", "Bad authority", "--priority", "P2",
+                             "--files", "src/authority.py", "--authority", "Ali\u0001ce")
+        self.assertEqual(done.returncode, 2, done.stdout + done.stderr)
+        self.assertEqual(json.loads(done.stdout)["code"], "control_character")
+        self.assertFalse((self.gov / "change-triage" / "NEW-933.json").exists())
+
+    def test_padded_authority_values_are_recorded_normalized(self):
+        marker = self._run_cli("--task", "NEW-935", "--title", "Padded marker", "--priority", "P2",
+                               "--files", "src/authority.py", "--authority", " 未指定 ")
+        self.assertEqual(marker.returncode, 0, marker.stdout + marker.stderr)
+        self.assertEqual(self._record("NEW-935")["loop_intake"]["authority"], "未指定")
+        self.assertEqual(self._status("NEW-935")["root_contract"]["authority"], "未指定")
+        named = self._run_cli("--task", "NEW-936", "--title", "Padded name", "--priority", "P2",
+                              "--files", "src/authority.py", "--authority", " Alice ")
+        self.assertEqual(named.returncode, 0, named.stdout + named.stderr)
+        self.assertEqual(self._record("NEW-936")["loop_intake"]["authority"], "Alice")
+        self.assertEqual(self._status("NEW-936")["root_contract"]["authority"], "Alice")
+
+    def test_replay_requires_the_same_authority_and_accepts_legacy_records(self):
+        args = ("--task", "NEW-934", "--title", "Replay authority", "--priority", "P2",
+                "--files", "src/replay.py", "--authority", "Alice")
+        first = self._run_cli(*args)
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        same = self._run_cli(*args)
+        self.assertEqual(same.returncode, 0, same.stdout + same.stderr)
+        self.assertTrue(json.loads(same.stdout)["replayed"])
+        different = self._run_cli(*[value if value != "Alice" else "Bob" for value in args])
+        self.assertEqual(different.returncode, 2, different.stdout + different.stderr)
+        self.assertIn("immutable intake record", json.loads(different.stdout)["error"])
+
+        # A pre-fix record and root contract have no authority key at all; the
+        # replay normalizes both sides to the unspecified string.
+        record_path = self.gov / "change-triage" / "NEW-934.json"
+        record = self._record("NEW-934")
+        record["loop_intake"].pop("authority", None)
+        record_path.write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+        state = json.loads(self._runtime().read_text(encoding="utf-8"))
+        unit = next(u for u in state["flow_units"] if u["flow_unit_id"] == "NEW-934")
+        unit["root_contract"].pop("authority", None)
+        self._runtime().write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        legacy = self._run_cli("--task", "NEW-934", "--title", "Replay authority", "--priority", "P2",
+                               "--files", "src/replay.py")
+        self.assertEqual(legacy.returncode, 0, legacy.stdout + legacy.stderr)
+        self.assertTrue(json.loads(legacy.stdout)["replayed"])
+        # Explicitly naming the unspecified value is the same legacy reading.
+        explicit = self._run_cli("--task", "NEW-934", "--title", "Replay authority", "--priority", "P2",
+                                 "--files", "src/replay.py", "--authority", "未指定")
+        self.assertEqual(explicit.returncode, 0, explicit.stdout + explicit.stderr)
+        self.assertTrue(json.loads(explicit.stdout)["replayed"])
+
+    def test_change_triage_help_states_the_unspecified_authority_consequence(self):
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8", str(_INFRA_DIR / "verify_workflow.py"),
+             "change-triage", "--help"],
+            capture_output=True, text=True, encoding="utf-8", timeout=60)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertIn(self.PHRASE, proc.stdout)
+        self.assertIn("--authority", proc.stdout)
+
+
 if __name__ == "__main__":
     unittest.main()

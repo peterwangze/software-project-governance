@@ -800,9 +800,9 @@ def process_gate_result(
     # replacement. Without the guard the R3 window reopens (a candidate staged
     # after admission, before the final gate commit, would be consumed);
     # therefore the write is refused here, zero writes and zero events.
-    if (gate_id == "G9" and mapped == _MAPPED_PASSED
-            and (unit.get("recheck") or {}).get("release_review_sha256")
-            and commit_guard is None):
+    from loop_alignment import _is_protected
+
+    if _is_protected(unit, gate_id, mapped) and commit_guard is None:
         return GateOutcome(
             unit_id=unit_id, decision=DECISION_ESCALATE,
             status=loop_paro_engine.STATUS_ILLEGAL,
@@ -925,7 +925,8 @@ def process_gate_result(
             diagnostics = loop_paro_engine._transition_diagnostics(
                 unit_id, transition.from_cas_version, True, receipts,
                 transition_detail.get("write_error"),
-                cleanup_warning=transition_detail.get("cleanup_warning"))
+                cleanup_warning=transition_detail.get("cleanup_warning"),
+                cleanup_errors=transition_detail.get("cleanup_errors"))
             guard_fields = {key: value for key, value in transition_detail.items()
                             if key in ("cause_key", "guard_refusal", "guard_details")}
             if guard_fields:

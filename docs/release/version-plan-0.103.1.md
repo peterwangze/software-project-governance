@@ -36,15 +36,19 @@ REL-112 是补丁版，回退基线为 0.103.0（2026-12-04 发布，标签 `v0.
 
 ## 生效日
 
-生效日常量为 `2026-12-18`（DEC-561：预计合入日 2026-12-17 的次日）。升级记录只对不早于该日的终局轮要求。按 DEC-546 复核：冻结候选前核对一次常量，冻结后不改常量。推迟期间在 0.103.0 下产生的记录升级后按新规则判，会判不通过的段按协议补升级记录或交用户处置。生效日过后，同一批负例在不打补丁时应仍不通过；存量披露中终局轮早于生效日的仍按披露处理。发布前的旧读者窗口见[回退计划](rollback-plan-0.103.1.md)。
+生效日常量为 `2026-12-18`（DEC-561：预计合入日 2026-12-17 的次日）。升级记录只对不早于该日的终局轮要求。按 DEC-546 复核：冻结候选前复核一次；若复核当天已不早于预计合入日（2026-12-17），把常量改为新的预计合入日加一天，并在同一变更内更新版本计划、检查清单与测试；复核结果入账。冻结后不改常量。推迟期间在 0.103.0 下产生的记录升级后按新规则判，会判不通过的段按协议补升级记录或交用户处置。生效日过后，同一批负例在不打补丁时应仍不通过；存量披露中终局轮早于生效日的仍按披露处理。发布前的旧读者窗口见[回退计划](rollback-plan-0.103.1.md)。
 
 验收同时要求：Ubuntu 与 Windows 双平台 CI 在实际检出树上通过；全量套件通过；隔离的 Windows 与 Ubuntu 消费项目完成安装、升级、回退与重装；发布门按候选模式通过，并核对发布账本、标签与附件。
 
-证据引用：FIX-657 的 G6 代码审查 `REVIEW-FIX-657-R0`（APPROVED_WITH_NOTES、未解决阻断 0）；证据行 EVD-2864～EVD-2870；冻结记录 `materials/FIX-657/v3-frozen-20261211.txt`。FIX-665 的实现提交 `a1caee18`（14 文件，+1822/−137，父 `5ea7e145`），G6 代码审查回执 `REVIEW-FIX-665-R1-CODE-REVIEWER-FIX-665`（APPROVED_WITH_NOTES、未解决阻断 0，R0 的 F-1～F-9 全部闭环），主账更正记录 `EVD-2904`（点名 EVD-2753；原件行内容（不含行尾 CRLF）1,970 B、sha256 `994161cf…` 不变）。FIX-657 代码候选为 `57772477`（父 `a470f4bf`，18 个文件）。
+证据引用：FIX-656 的 G6 代码审查 `REVIEW-FIX-656-R5`（APPROVED_WITH_NOTES、未解决阻断 0；目标树红绿与隔离证据见 EVD-2708、EVD-2712）。FIX-657 的 G6 代码审查 `REVIEW-FIX-657-R0`（APPROVED_WITH_NOTES、未解决阻断 0）；证据行 EVD-2864～EVD-2870；冻结记录 `materials/FIX-657/v3-frozen-20261211.txt`。FIX-665 的实现提交 `a1caee18`（14 文件，+1822/−137，父 `5ea7e145`），G6 代码审查回执 `REVIEW-FIX-665-R1-CODE-REVIEWER-FIX-665`（APPROVED_WITH_NOTES、未解决阻断 0，R0 的 F-1～F-9 全部闭环），主账更正记录 `EVD-2904`（点名 EVD-2753；原件行内容（不含行尾 CRLF）1,970 B、sha256 `994161cf…` 不变）。FIX-657 代码候选为 `57772477`（父 `a470f4bf`，18 个文件）。
 
-发布任务为 REL-112，发布门按 `check-release --version 0.103.1 --unit REL-112 --require-changelog --lineage-mode candidate` 运行，不加 `--skip-execution-gates`。
+三项均以目标树先红后绿为验收：FIX-656 在 Windows 先红（原生两例），后绿为 28 项定向与 74 项相邻绿测（EVD-2708，`target-tree.json`/`red.log`/`green.log`），Ubuntu 从同一受审树导出后四组 28/18/4/52 正常结束（EVD-2712）；FIX-657 第二版两平台先红 28 败 2 错、后绿 68 例全过（EVD-2820）；第 3 版最终 95 例：基线 68 绿/27 红、daf4a795 上 90 绿/5 红、修复后 95/95 绿（EVD-2867），冻结后复测见 EVD-2868；FIX-665 三组新测试先红（读侧 19/22、写侧 20/20、归档 7/10 失败）、后绿 54 例（EVD-2901），主账由检查 17 判 EVD-2753 失败、全量 2 项问题变为 `entries=7`、`CORRECTED`、issues_count=0（EVD-2904、EVD-2905）。
+
+发布任务为 REL-112，发布门按 `check-release --version 0.103.1 --unit REL-112.release-g9 --require-changelog --lineage-mode candidate` 运行，不加 `--skip-execution-gates`。
 
 已知偏差 R1–R3、R5–R9 的处置：R8（以及 R7 的既有登记形状）在窄边界可能多报一条 V3/V3E，方向为假 FAIL（fail-closed），当前主账无该形状读数；其余为统计、文案与窄边界项。R1/R2 已登记后续任务 FIX-678/FIX-680（版本归属待 Q-0024）；R3/R5 于 0.104.0 开工前决定；R6–R9 于 0.104.0 开工前收口。
+
+审查记录钉面：`review-FIX-657-R1` 现有 8 处文件 bind 失配：`review_fuse.py`、`test_review_fuse.py` 由 P2 的 DEC-561 改期新增（`5ea7e145` 上一致），其余 6 处（根与 e2e `SKILL.md`、`review_domain.py`、`test_verify_workflow.py`、`behavior-protocol.md`、`persona.md.template`）为版本提升与 FIX-665 造成的既有漂移；Check 37 不计入当前门，FIX-657 复审时一并重钉/复核。
 
 RISK-036 跟踪外部验证。official approval、marketplace approval、universal/full runtime support 和 external first-session pilot success 仍需各自的独立证据。
 

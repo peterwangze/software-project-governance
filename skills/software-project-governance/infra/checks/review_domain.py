@@ -987,9 +987,8 @@ def _scope_evidence_rows(lines, split):
     identify their schema in their basis cell even when appended under that
     older header. An archive's generic presentation header declares neither.
     """
-    from contracts import OPERATION_ID_PATTERN
+    from checks.evidence_domain import parse_evidence_writer_marker
 
-    writer_marker = rf"（机器写入：governance-store evidence-append {OPERATION_ID_PATTERN}；schema v1）$"
     type_column = None
     for line in lines:
         stripped = line.strip()
@@ -1007,7 +1006,7 @@ def _scope_evidence_rows(lines, split):
         parts = [part.strip() for part in split(stripped)]
         if len(parts) <= 6:
             continue
-        if re.search(writer_marker, parts[5]):
+        if parse_evidence_writer_marker(parts[5]) is not None:
             yield parts, 3
         else:
             yield parts, type_column

@@ -58,6 +58,7 @@
 | TOOL-055 | 注入面体积预算门禁 | CLI check（可独立运行） | `infra/verify_workflow.py check-injection-budget [--budget-tokens N] [--profile lightweight\|standard\|strict] [--format text\|json]`（`check-governance` Check 33 内联同报） | 0.84.0 治理自身资源预算门禁（FEAT-039/AUDIT-154 切片 A-8）：对**实际加载集合**（多文件求和，非单文件——拆分文件不能绕过预算）定价并裁决；分项输出每面 bytes/chars/CJK/token（预算价 + DSH host 价）；口径 = CJK 1 tok/char、ASCII ceil(chars/4)、其他 ceil(chars*2/5)，**不引外部 tokenizer 依赖**（假设在 `--format json` 的 `tokenizer` 字段与 help 中文档化）；resident 层（persona + 所选 profile 入口模板 + 双入口薄指针 + agent-instructions）默认预算 6200 tok（**hard 硬门**，FEAT-050/DEC-211③ 翻 hard；arch 目标 4K），超限即显式 issue + FAIL（EVD-1104 瘦身后三 profile 4,216/5,694/5,966 全达标，当前树零超预算；未来增长 fail-closed）；skill 层独立预算 **16,000 tok**（FEAT-052：实测基线 14,456——FEAT-041 progressive disclosure 明细迁移的设计性增长；姿态保持 report-only 数据字段化——不翻硬门，翻硬为 0.86.0+ 候选经 FEAT-047 BaselineMetadata 承载）；command 层按需加载单独计量（report-only，实测 3,466 tok 远低于 resident 线，无独立数值需求）；任一 canonical 源解析失败 → 显式 issue + fail-closed；tool-return 面登记 FEAT-033 `MAX_JSON_BYTES=8192`（引用断言，不重实现） | 架构/开发/测试/发布/维护 | 是 |
 | TOOL-056 | 行为灰度开关 / legacy 回退通道 | 模块 + CLI 面（只读） | `infra/behavior_profile.py` + `infra/verify_workflow.py governance-bootstrap` 的 `behavior` 面 | 0.84.0 切片 A 行为变更回退通道（FEAT-040/AUDIT-154 切片 A-9）：`GOVERNANCE_LEGACY_BEHAVIOR=1` 或 plan-tracker `behavior_profile: legacy` → 只回退性能/编排行为（快路径/首次交互前置/≤8 字段视图/Scenario 按需）；**安全语义不回退**（升级确认门/异常不隐藏/fail-closed/真实环境防护/复审必达）——边界为机检契约（`revert_contract_issues`）非注释 | 全部阶段 | 是 |
 | TOOL-057 | Governance Write Guard（直写路径守卫 + 行族对账 + 违规持久状态机 + 分族 BLOCK 姿态） | CLI check（5 面） | `infra/verify_workflow.py governance-write-guard`（`check_governance_write_shapes`；状态机实体 `infra/write_guard_state.py`） | Coordinator 直写 `.governance/` 后一次性复跑：面 1 plan-tracker 任务行形状（M1 签名）/面 2 evidence-log 机器行族列数+ID（DEC-168）/面 3 agent-locks schema（Check 26）/面 4 execution-packets 结构（Check 18c）/面 5 **受管行族对账**（FEAT-057：EVD/DEC/REVIEW 行 + 任务状态列 + `*.ops.jsonl` receipt 台账的行级变更凭 `机器写入：governance-store` 标记、task_row_update `〔op-…〕` 锚、receipt `operation_id` 对账——无机器凭证 → 响亮披露 `unattributed row change — use governance_store/task_row_update`；分族 BLOCK 机制已交付未激活——FEAT-064，出厂默认全 WARN 字节恒等）。首跑建立 `.governance/.write-guard-state.json` 状态基线（amnesty——存量行不追溯，零 WARN）；状态文件为守卫自身工件非修复（治理记录零写入零改写语义不变）；对账基线仅在 CLI 路径落盘，probe 调用（contract-matrix/测试）零写入。**FEAT-060（0.88.0 B1）**：CLI 路径检测的违规额外持久化进 `.governance/.write-guard-violations.json` 违规状态机（12 规范字段 + 六规则 + 消费权台账 + ops 可恢复消费事务；消费权闭集 = guard CLI，hook 经 CLI 消费；健康宿主零足迹）。**FEAT-064（0.88.0 D1）**：分族 BLOCK 激活机制 + break-glass 恢复通道（详见工具详情 TOOL-057 节；真实翻转时点由 Coordinator 裁定） | 全部阶段（每次直写后） | 是 |
+| TOOL-057a | 证据更正入口（`evidence-append --corrects`，FIX-665 / DEC-558） | CLI 选项（非新子命令） | `infra/verify_workflow.py evidence-append --corrects EVD-<编号>` + `infra/plan_impact.py` 读侧认定 | 补正主账里已有的缺字段失败行：目标须为同任务 10 列热账行、被检查 17 选中且当前 FAIL；更正行自身须 PASS/WARN；读侧显示 `[CORRECTED]` 或 `target-not-FAIL`/`target-not-judged`/`target-not-selected`/`target-ambiguous` WARN | 全部阶段（账本补正） | 是 |
 
 ## 工具详情
 
@@ -595,6 +596,19 @@
 - **安全边界**：守卫只检不改——治理记录零写入零改写（faces 1-4 原契约不变）；唯一落盘工件是状态基线文件与违规台账（均为守卫自身工件，非修复），且仅在 CLI 路径（probe 调用——contract-matrix representative 提取/聚合读/测试——零写入、不消费对账窗口、不建台账）；SKIPPED 面 = 产物缺席非缺陷；faces 1-4 非 UTF-8 fail-closed（FIX-333），面 5 不可读面 WARN 披露后跳过
 - **发版管线自举面（FIX-383，0.88.0 B2——rollback §8 #7 ⑩拆票之一）**：`write-guard-bootstrap` 子命令——版本切换期发布链（M-1~M-8）依赖的检查器自身状态工件的自举恢复。**converge 模式**（默认）= 一次 guard persist 路径运行（基线 regen/推进 + FEAT-060 三分支查世界事务 resume + 违规重检测/资格消费）+ 收敛后世界判定——只写守卫自身工件，治理记录零写入；未收敛 → 结构化 `manual_intervention` 拒绝 + exit 1（响亮阻断，不静默吸收）。**`--check-only` 模式** = 只读世界判定（五检查：`guard_state_current` 基线在场且 schema 当前 / `row_families_clean` probe 面零问题〔零写入零消费〕/ `violation_ledger_healthy` 台账健康〔R6 损坏不吸收〕/ `no_pending_txn` 待完成消费事务为空 / `ledger_no_drift` 无行号漂移 open 记录——账本行号漂移 = open 违规登记内容摘要不再命中其登记身份；不可判定面缺席记录按资格规则消费，其余 R1/R4 保持 open 响亮）——发布窗口 preflight/审计面 + closure-chain 自举链 `release-window-bootstrap` 的效果探针（FIX-383：查世界不信日志，中断后重入零人工修复）。退出码：0 收敛 / 1 未收敛
 - **被以下子工作流使用**：全部阶段（Coordinator 直写后复跑）；CI/CD（post-commit hook 自动面板）；发布（M-1~M-8 版本切换期自举——closure-chain `release-window-bootstrap` 链承载）
+
+
+
+### TOOL-057a：证据更正入口（`evidence-append --corrects`，FIX-665 / DEC-558）
+
+- **命令**：`evidence-append ... --corrects EVD-<编号>`（一个选项，不是新子命令；`schema v1` 不变，关系写在机器标记尾部 `；corrects=EVD-<n>）`）。一次只接受一个 `--corrects`，不接受逗号列表；与 `--review-record` 不可同用。
+- **目标校验（真实写入与 `--dry-run` 共用同一函数）**：目标必须存在于主账热账、只出现一次、为 10 列机器布局、与更正行同任务、被检查 17 选中（任务活跃或类型为 `影响分析`），且当前判定为缺用户影响的 `FAIL`。目标不存在 / 已归档 / 重复 / 9 列 / 跨任务 / 未选中 / 非 FAIL 一律 `cross_record_violation`，写入前拒绝、零字节、操作账本不变。`--corrects` 只支持 10 列主账机器行；9 列手写目标不支持。
+- **段落要求**：被检查 17 选中的行缺 `用户影响：` 段落即拒写并给补写指引；完成态任务的历史豁免行除外（写侧与读侧同源）。非活跃/完成态任务的产品行仍接受。
+- **更正行自身**：必须被检查 17 选中且按读侧同一判定函数为 PASS/WARN；否则 `schema_violation`。推荐写法：`--type 影响分析` + `.governance/` 证据位置（避免被检查 21/22 当作产品执行证据）。
+- **读侧披露**：被更正且原判 FAIL 的行显示 `[CORRECTED] ... 更正于 <EVD>；原判 <原因>`，不置失败；无效更正输出 `[WARN] <更正行>: 更正无效（<原因>，目标 <EVD>），未改变任何判定`，原因取值为 `target-not-FAIL`（目标非 FAIL）、`target-not-judged`（目标被更晚的非更正行取代）、`target-not-selected`（目标属于完成态任务的历史豁免行）、`target-ambiguous`（目标 ID 同任务重复，无法确定对象，fail-closed）。`corrected` / `correction_issues` 两个结果键仅在非空时出现；均不影响 `pass` 与退出码。
+- **P0 角色标记口径（检查 20）**：不要为绕过检查无条件添加 `Analyst:`/`Architect:` 文本；只有该角色真实参与时才写，或把 `--actor` 设为含该角色的值（不编造参与事实）。
+- **归档**：更正行与目标同批迁移；目标被保留热账而更正行本可迁移时，分类结果钉住为 `correction_target_stays_hot`（允许悬空更正，不允许单独迁走更正行）。钉住取格与读侧共用 code-span 感知的行读取器（反引号内的 `|` 不会截断事实依据格）。
+- **本仓验收记录（0.103.1，FIX-665）**：临时副本演练使用 `--task REL-111 --corrects EVD-2753`，回执 `row_id=EVD-2901`，检查 17 entries 6→7、EVD-2753 由 FAIL 变 CORRECTED、EVD-2875 仍 PASS、目标行逐字节不变。
 
 
 

@@ -179,6 +179,7 @@
 - 提交前核对暂存内容；提交后传 `--review-commit <完整 SHA>`，需要跨提交对比时传 `--review-base <基线>`。CI 结果使用同一提交的真实查询回执。未取得回执时写明未验证。详细示例见 `core/templates/evidence-log.md`。
 - 同时支持既有显式记录（`commands`、`files_changed`、`diff_summary`、`review`）；无适用审查时在 `review` 中填写 `applicability: NOT_REQUIRED` 与 `reason`。仅记录脱敏输出或日志位置。
 - `目标对齐:` MUST 说明变更如何服务项目目标；`用户影响:` MUST 包含 `获得=`、`感知=`、`体验变化=`、`迁移指南=`。
+- 写入器在选择谓词为真时要求 `用户影响:` 段落已经存在（缺失即 `schema_violation` 拒写）；完成态任务的历史豁免行除外（写侧与读侧同源）。此项是写入侧与检查 17 同源的行为描述，不是新增的 MUST。账本里已有的缺字段行保持原样，用 `evidence-append --corrects EVD-<编号>` 追加一条更正记录：更正行自身必须被检查 17 选中并判 PASS/WARN，目标必须是同任务的 10 列热账行且当前判 FAIL；检查 17 对被更正行显示 `[CORRECTED]`（只在原判 FAIL 时出现，只抑制该 FAIL），无效更正显示 `[WARN]` 诊断（`target-not-FAIL` / `target-not-judged` / `target-not-selected` / `target-ambiguous`）且不改变任何判定。`--corrects` 只支持 10 列主账机器行，不接受归档行或 9 列手写行。
 
 **外部执行包**：用户明确要求交接，或接收宿主依赖执行包中的范围、冻结目标与判据时，使用 `execution-packet --task <id> --write`。Check 18c 核对已交接的包。正式交接须限定修改范围，明确证据、操作与完成条件；需要独立审查时传递对应身份和候选。本地可运行验收或 Pi 原生单元调度直接使用已有的目标、验收和证据。契约另有质量阈值时记录适用维度及实际结果。
 

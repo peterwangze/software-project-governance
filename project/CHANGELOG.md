@@ -6,8 +6,9 @@
 
 - FIX-656 修正发布签核的复审重开。活文件绑定不匹配后由原生循环复审重开，最终门提交在工作树索引锁内做治理 CAS 复核，一次登记只消费一次。
 - FIX-657 把复审轮次熔断统一为一条规则，替代协议正文与登记表的两处分叉。轮次按任务跨单元与候选计数，到限需要升级记录或用户接受记录，缺失时按判定表给出 V3/V3E/V3U 或披露存量段。
-- 读面先核提问单、再核决定快照，第 10 行「有提问单指名」不计链；归属无法核对时停步报 V3U 且不报 V6 视图。生效日常量为 2026-12-10，升级记录只对不早于该日的终局轮要求。
-- CLI 命令与 JSON 输出开关不变，无新增功能开关。升级与验收见[版本计划](../docs/release/version-plan-0.103.1.md)，回退见[回退计划](../docs/release/rollback-plan-0.103.1.md)。
+- 读面先核提问单、再核决定快照，第 10 行「有提问单指名」不计链；归属无法核对时停步报 V3U 且不报 V6 视图。生效日常量为 2026-12-18，升级记录只对不早于该日的终局轮要求。
+- FIX-665 增加证据更正入口。`evidence-append --corrects EVD-<n>` 把一条更正记录绑定到同任务、更早、被检查 17 选中且缺用户影响而判失败的目标行；读侧未放宽——更正行不参与 latest-wins 取代，只有目标原判失败时显示 `[CORRECTED]` 且不置失败，原件不改写、只追加。写入侧同批收紧到被选中的活跃产品行缺段落即拒写。对外可见面五项（选项、`；corrects=` 标记、`[CORRECTED]` 行、`corrected`/`correction_issues` 两个键、`CORRECTED` 状态）逐项见[版本计划](../docs/release/version-plan-0.103.1.md)；这是经 DEC-558 批准的一次性例外，不构成后续补丁版先例。
+- CLI 新增 `evidence-append --corrects` 选项；JSON 结果新增 `corrected`/`correction_issues` 键与 `CORRECTED` 状态，仅在非空或命中时出现；无功能开关。升级与验收见[版本计划](../docs/release/version-plan-0.103.1.md)，CLI 用法见[0.103.1 迁移指南](../docs/migration/governance-cli-migration-0.103.1.md)，回退见[回退计划](../docs/release/rollback-plan-0.103.1.md)。
 
 ## [0.103.0]
 

@@ -1415,7 +1415,7 @@ class FuseUnitTests(unittest.TestCase):
     def test_effective_date_constant(self):
         from checks import review_fuse
         self.assertEqual(review_fuse.FIX657_ESCALATION_RECORD_EFFECTIVE_DATE,
-                         date(2026, 12, 10))
+                         date(2026, 12, 18))
 
     def test_section30_three_categories_and_stats(self):
         import io

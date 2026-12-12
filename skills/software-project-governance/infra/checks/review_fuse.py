@@ -39,7 +39,11 @@ __all__ = [
 
 # DEC-546: the day after the planned merge — set at dispatch. Segments whose
 # terminal round is dated before this day are disclosed (row 13), not judged.
-FIX657_ESCALATION_RECORD_EFFECTIVE_DATE = date(2026, 12, 10)
+# DEC-561: the value is provisionally the day after the re-estimated merge day
+# (2026-12-17). Re-check it once before the freeze candidate per DEC-546; if
+# the re-check day is no longer earlier than the expected merge day, move the
+# constant to the new merge day plus one and update every document and test.
+FIX657_ESCALATION_RECORD_EFFECTIVE_DATE = date(2026, 12, 18)
 
 FUSE_FALLBACK_LIMIT = 3  # REVIEW_MAX_ROUNDS fallback (registry unreadable)
 

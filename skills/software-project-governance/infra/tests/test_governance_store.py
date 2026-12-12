@@ -57,6 +57,13 @@ from contracts import (  # noqa: E402
     OPERATION_ID_PATTERN,
     REFERENCE_VALIDATION_STATES,
 )
+from resolve_entry import read_active_version  # noqa: E402
+
+# FIX-665 R1 (REL-112 CI fix): the correction-entry fixtures speak the ACTIVE
+# version by DERIVATION, never by literal pin (DEC-213③ / FIX-352/353 shape,
+# test_bootstrap_aggregate precedent). After the next bump the fixtures
+# self-adapt with zero re-anchoring and zero exemption-ledger rows.
+_ACTIVE_VERSION = read_active_version() or "0.0.0"
 
 GOAL = ("目标对齐：批 1 写入器族把确定性结构操作软件化，"
         "消灭手工追加 schema 事故类，与项目目标（过程自动、质量不低质）一致。")
@@ -1920,7 +1927,7 @@ class FIX665CorrectionWriteTests(StoreTestCase):
         "## 当前活跃事项",
         "| 优先级 | ID | 事项 | 依赖 | 目标版本 | 闭环路径 | 状态 |",
         "| --- | --- | --- | --- | --- | --- | --- |",
-        "| **P1** | FIX-912 | active row | — | 0.103.1 | path | 🔄 进行中 |",
+        f"| **P1** | FIX-912 | active row | — | {_ACTIVE_VERSION} | path | 🔄 进行中 |",
         "",
     ])
     COMPLETED_PLAN = "\n".join([
@@ -1929,7 +1936,7 @@ class FIX665CorrectionWriteTests(StoreTestCase):
         "## 当前活跃事项",
         "| 优先级 | ID | 事项 | 依赖 | 目标版本 | 闭环路径 | 状态 |",
         "| --- | --- | --- | --- | --- | --- | --- |",
-        "| **P1** | FIX-913 | finished row | — | 0.103.1 | path | ✅ 已完成 |",
+        f"| **P1** | FIX-913 | finished row | — | {_ACTIVE_VERSION} | path | ✅ 已完成 |",
         "",
     ])
 

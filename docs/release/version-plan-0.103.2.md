@@ -1,6 +1,6 @@
 # 0.103.2 版本计划
 
-> 状态：C2 已冻结（`1cf11119`），G9 签核 APPROVED_WITH_NOTES / 0；G7 QA、双平台 CI、隔离演练与交付回执均已实测，全量候选门 PASS；待转换提交 T、合并与发布（DEC-566）。
+> 状态：已发布（2026-12-13；PR #55 合并 `4e1339e9`，标签 `v0.103.2` → T `8c560412`，DEC-566）。候选 C2 `1cf11119` / tree `b7f71848`，全量候选门 PASS；正式附件 `3,821,302` B / sha256 `0004decd…`，匿名下载与隔离安装已按发行页复验。
 
 REL-113 是 0.103 线最后的缺陷补丁，回退基线为 0.103.1（2026-12-12 发布，标签 `v0.103.1`，PR #53，合并提交 `db8563a2`）。范围是发布分支（C1 为 `zcode/v0.103.2-release`，C2 重冻后为 `zcode/v0.103.2-release-r2`）上的六项缺陷、八项技术债、FIX-678~680 后置发现、FIX-681 复审重钉、候选准备期发现的发布门缺陷 FIX-682 与 DEC-563 善后。不启动 0.104.0，不夹带演进，不改写历史。
 
@@ -65,8 +65,9 @@ REL-113 是 0.103 线最后的缺陷补丁，回退基线为 0.103.1（2026-12-1
 
 ## 发布后
 
-- PR 合入 `origin/master`，创建标签 `v0.103.2` 与 GitHub 发行页，匿名下载并隔离安装复验。
-- 同步本地 `master` 到 `origin/master`，删除本轮发布分支与临时工作树/临时文件。
-- 更新 `.governance/plan-tracker.md`、`project/CHANGELOG.md`、路线图与会话快照。
+2026-12-13 实测：PR #55 合并 `4e1339e9`；标签 `v0.103.2` → T `8c560412`；GitHub 发行页附件 `3,821,302` B / sha256 `0004decd9457956e918912a4f6b5868457adfe53b826b6aadaf59071a160016e`；released 账本为 NATIVE_RELEASED、tag PASS；匿名下载与隔离安装复验通过（`qa/github-release-anon.json`、`qa/anonymous-verify-0.103.2.md`）；T 树双平台 CI run `49058500190` 双作业 success（`qa/ci/ci-facts-t.json`）。
+
+- 已完成：同步本地 `master` 到 `origin/master`（`4e1339e9`）；删除本轮发布分支 `zcode/v0.103.2-release`（C1）与 `zcode/v0.103.2-release-r2`（T）；移除临时工作树与临时文件（明细见[发布核对清单](release-checklist-0.103.2.md)第 9 项）。
+- 已完成：`project/CHANGELOG.md` 随 T 提交；路线图随发布后文档提交更新；`plan-tracker` 与会话快照在单元退出后收口。
 
 RISK-036 跟踪外部验证。official approval、marketplace approval、universal/full runtime support 和 external first-session pilot success 仍需各自的独立证据。

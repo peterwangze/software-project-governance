@@ -34,6 +34,12 @@ from functools import lru_cache
 from datetime import date, timedelta
 
 from review_record import _BLOCKER_MARK_PATTERN
+# FIX-669 (REL-113 B4): PRODUCT_CODE_PATTERNS has exactly ONE definition —
+# plan_impact.py — consumed by this module, checks/evidence_domain.py and
+# workflow_context_bindings.py. The pre-fix module-level list literal here
+# and the function-local copy in check_review_debt are retired; an imported
+# object cannot drift from its source.
+from plan_impact import PRODUCT_CODE_PATTERNS
 
 
 def _review_fuse_module():
@@ -623,8 +629,13 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
                 continue
             evd_id = parts[1]
             raw_ids = parts[2]
-            evd_type = parts[4] if len(parts) > 4 else ""
-            description = parts[5] if len(parts) > 5 else ""
+            # FIX-666: LIVE column order is the writer's
+            # governance_store._evidence_cells layout —
+            # parts[3]=evd_type (阶段), parts[4]=description (证据类型),
+            # parts[6]=file location (证据位置). The pre-fix parts[4]/[5]
+            # read was a +1 offset that treated the description as the type.
+            evd_type = parts[3] if len(parts) > 3 else ""
+            description = parts[4] if len(parts) > 4 else ""
             file_location = parts[6] if len(parts) > 6 else ""
             author = parts[7] if len(parts) > 7 else ""
             notes = " ".join(parts[8:])
@@ -1243,7 +1254,9 @@ def _count_degraded_reviews_for_task(task_id, evidence_content):
     (DEC-090 three-word set) appears as a structural tag — i.e. in the
     author / notes / conclusion metadata columns or as an explicit tag like
     `degraded:` / `[degraded]` / `(coordinator-降级)` — NOT when the marker
-    merely appears inside the free-text description column (parts[5]).
+    merely appears inside the free-text description column (parts[4];
+    FIX-666 corrected the pre-fix parts[5] comment to the writer's LIVE
+    column order).
 
     This avoids false positives where a legitimately APPROVED independent
     review's description happens to discuss product runtime wording such as
@@ -1269,8 +1282,10 @@ def _count_degraded_reviews_for_task(task_id, evidence_content):
         parts = [p.strip() for p in line.split("|")]
         if len(parts) < 8:
             continue
-        # description column is parts[5] — excluded from marker scan to avoid
-        # prose false positives. Scan author (parts[7]) + tail notes (parts[9+]).
+        # description column is parts[4] — excluded from marker scan to avoid
+        # prose false positives (FIX-666: writer column order; the pre-fix
+        # parts[5] note was the same +1 offset). Scan author (parts[7]) +
+        # tail notes (parts[9+]).
         metadata = " ".join(parts[7:8]) + " " + " ".join(parts[9:])
         tail = " ".join(parts[8:])
         is_degraded = False
@@ -1294,16 +1309,17 @@ def check_review_debt():
     .codex-plugin/, .agents/, project/).
 
     Returns dict with total_tasks, review_debt_count, review_debt_tasks, pass.
+    FIX-670 (user ruling D4 “保持现状并加说明”): adds an INDEPENDENT read-only
+    ``task_diagnostics`` map — ``{task_id: {"evidence_origin":
+    "delivery"|"non-delivery-only", "supporting_rows": ["EVD-..."]}}`` —
+    without narrowing the check object or changing any list/verdict.
     """
     SAMPLE_PATH = _sources.plan_path()
     EVIDENCE_PATH = _sources.evidence_path()
     expand_task_ids = _sources.expand_task_ids
     _is_audit_or_review_type = _sources.is_audit_or_review_type
-    PRODUCT_CODE_PATTERNS = [
-        "skills/", "agents/", "infra/", "commands/",
-        "adapters/", ".claude-plugin/", ".codex-plugin/", ".agents/",
-        "project/",
-    ]
+    # FIX-669: no function-local copy — the module-level import of
+    # plan_impact.PRODUCT_CODE_PATTERNS is the single source.
 
     result = {
         "total_tasks": 0,
@@ -1314,6 +1330,10 @@ def check_review_debt():
         # diagnostic reasons).
         "spawn_gap_tasks": [],
         "degraded_fuse_tasks": [],
+        # FIX-670 (REL-113 B4, user ruling D4): independent read-only
+        # diagnostics for the tasks already in the check object. Never
+        # changes total_tasks / the three lists above / pass or exit codes.
+        "task_diagnostics": {},
         "pass": True,
     }
     reviewer_roles, registry_issue = _sources.reviewer_registry()
@@ -1353,8 +1373,11 @@ def check_review_debt():
             continue
         evd_id = parts[1]
         raw_ids = parts[2]
-        evd_type = parts[4] if len(parts) > 4 else ""
-        description = parts[5] if len(parts) > 5 else ""
+        # FIX-666: same LIVE column order as the writer
+        # (governance_store._evidence_cells) — parts[3]=evd_type,
+        # parts[4]=description, parts[6]=file location.
+        evd_type = parts[3] if len(parts) > 3 else ""
+        description = parts[4] if len(parts) > 4 else ""
         file_location = parts[6] if len(parts) > 6 else ""
 
         covered_ids = expand_task_ids(raw_ids) if raw_ids and re.search(r"[A-Z]+-\d+", raw_ids) else set()
@@ -1386,16 +1409,30 @@ def check_review_debt():
         if not entries:
             continue
 
-        # Determine if this task touched product code
-        is_product_code = any(
-            any(pat in e["file_location"] for pat in PRODUCT_CODE_PATTERNS)
+        # Determine if this task touched product code (same predicate as
+        # before FIX-670; the row list is kept only for the diagnostics).
+        product_rows = [
+            e for e in entries
+            if any(pat in e["file_location"] for pat in PRODUCT_CODE_PATTERNS)
             and not _is_audit_or_review_type(e["evd_type"])
-            for e in entries
-        )
-        if not is_product_code:
+        ]
+        if not product_rows:
             continue
 
         result["total_tasks"] += 1
+
+        # FIX-670: read-only diagnostic — WHERE the product-path execution
+        # evidence comes from. “non-delivery-only” iff EVERY product-path
+        # row's type is one of 影响分析/披露/调研/登记. Judgment untouched.
+        result["task_diagnostics"][task_id] = {
+            "evidence_origin": (
+                "non-delivery-only"
+                if all(any(kind in e["evd_type"]
+                           for kind in ("影响分析", "披露", "调研", "登记"))
+                       for e in product_rows)
+                else "delivery"),
+            "supporting_rows": [e["evd_id"] for e in product_rows],
+        }
 
         # FIX-174 (DEC-094): degraded-fuse check — even tasks WITH review
         # coverage must FAIL when the same task_id accumulated ≥ 3 degraded
@@ -1522,11 +1559,8 @@ def check_review_spawn_gap(task_id, git_diff_paths, routing_post_review,
 
 # ── FIX-037: Review Coverage Check (Check 22) ──────────────────────
 
-PRODUCT_CODE_PATTERNS = [
-    "skills/", "agents/", "infra/", "commands/",
-    "adapters/", ".claude-plugin/", ".codex-plugin/", ".agents/",
-    "project/",
-]
+# FIX-669: PRODUCT_CODE_PATTERNS is imported from plan_impact (module head) —
+# the pre-fix module-level literal here was a second definition.
 
 
 def check_review_coverage():
@@ -1594,7 +1628,9 @@ def check_review_coverage():
         if len(parts) < 8:
             continue
         raw_ids = parts[2]
-        evd_type = parts[4] if len(parts) > 4 else ""
+        # FIX-666: LIVE column order — parts[3]=evd_type (阶段),
+        # parts[6]=file location. The pre-fix parts[4] read the description.
+        evd_type = parts[3] if len(parts) > 3 else ""
         file_location = parts[6] if len(parts) > 6 else ""
         for tid in expand_task_ids(raw_ids) if raw_ids and re.search(r"[A-Z]+-\d+", raw_ids) else []:
             task_file_locations.setdefault(tid, []).append({
@@ -4746,36 +4782,62 @@ def check_loop_wiring_call_sites(roots=None):
 
 
 def cmd_check_review_debt(args):
-    """Run Check 21: Review Debt independently."""
+    """Run Check 21: Review Debt independently.
+
+    FIX-670 R1 (REL-113 B4): ``--format json`` emits the native envelope —
+    schema/command/ok/exit_code plus the human summary in ``output`` and the
+    read-only ``task_diagnostics`` object the design §5.1 publishes. The
+    ``fail_on_issues`` exit-code semantics are unchanged (1 only when a
+    verdict-bearing list is non-empty).
+    """
     try:
         sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     except Exception:
         pass
 
-    print("\n=== Check 21: Review Debt / Spawn Gap (SYSGAP-042 + FIX-174) ===")
+    report = []
+
+    def emit(text=""):
+        report.append(text)
+
+    emit()
+    emit("=== Check 21: Review Debt / Spawn Gap (SYSGAP-042 + FIX-174) ===")
     rd_result = check_review_debt()
-    print(f"  Product-code tasks (all, with evidence): {rd_result['total_tasks']}")
-    print(f"  Review debt (have execution evidence, no review): {rd_result['review_debt_count']}")
+    emit(f"  Product-code tasks (all, with evidence): {rd_result['total_tasks']}")
+    emit(f"  Review debt (have execution evidence, no review): {rd_result['review_debt_count']}")
     if rd_result["review_debt_count"] > 0:
-        print(f"  [FAIL] {rd_result['review_debt_count']} product-code task(s) with review debt:")
+        emit(f"  [FAIL] {rd_result['review_debt_count']} product-code task(s) with review debt:")
         for tid in rd_result["review_debt_tasks"]:
-            print(f"    - {tid}")
+            emit(f"    - {tid}")
     if rd_result.get("degraded_fuse_tasks"):
-        print(f"  [FAIL] {len(rd_result['degraded_fuse_tasks'])} task(s) hit degraded-fuse "
-              f"(≥{DEGRADED_FUSE_THRESHOLD} degraded reviews, M7.4 step 4.6):")
+        emit(f"  [FAIL] {len(rd_result['degraded_fuse_tasks'])} task(s) hit degraded-fuse "
+             f"(≥{DEGRADED_FUSE_THRESHOLD} degraded reviews, M7.4 step 4.6):")
         for tid in rd_result["degraded_fuse_tasks"]:
-            print(f"    - {tid}")
+            emit(f"    - {tid}")
     if rd_result["review_debt_count"] == 0 and not rd_result.get("degraded_fuse_tasks"):
         if rd_result["total_tasks"] > 0:
-            print(f"  [PASS] All product-code tasks have review evidence.")
+            emit(f"  [PASS] All product-code tasks have review evidence.")
         else:
-            print(f"  [PASS] No product-code tasks to check.")
-    print()
+            emit(f"  [PASS] No product-code tasks to check.")
+    emit()
+    human = "\n".join(report) + "\n"
     has_fail = (
         rd_result["review_debt_count"] > 0
         or bool(rd_result.get("degraded_fuse_tasks"))
     )
-    if args.fail_on_issues and has_fail:
+    exit_code = int(bool(getattr(args, "fail_on_issues", False) and has_fail))
+    if getattr(args, "format", None) == "json":
+        print(json.dumps({
+            "schema": "governance-cli/1",
+            "command": "check-review-debt",
+            "ok": exit_code == 0,
+            "exit_code": exit_code,
+            "output": human,
+            "task_diagnostics": rd_result.get("task_diagnostics", {}),
+        }, ensure_ascii=False))
+    else:
+        print(human, end="")
+    if exit_code:
         sys.exit(1)
 
 

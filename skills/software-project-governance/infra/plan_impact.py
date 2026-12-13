@@ -2,6 +2,9 @@
 import re
 
 
+# FIX-669 (REL-113 B4): the SINGLE definition of the product-path vocabulary.
+# checks/review_domain.py, checks/evidence_domain.py and
+# workflow_context_bindings.py import this object; no consumer keeps a copy.
 PRODUCT_CODE_PATTERNS = [
     "skills/", "agents/", "infra/", "commands/",
     "adapters/", ".claude-plugin/", ".codex-plugin/", ".agents/",
@@ -155,13 +158,15 @@ def check_goal_alignment(*, parse_impact_analysis_entries_with_exemptions, parse
 
     goal_map = {}  # goal_text -> [(evd_id, task_id)]
 
+    # FIX-672 (REL-113 B4): the goal-alignment regex single source lives in
+    # governance_store (same object as the writer's Check 16 mirror); the
+    # function-level import keeps this engine importable without a cycle.
+    from governance_store import GOAL_ALIGNMENT_RE
+
     for entry in entries:
         desc = entry["description"]
         # Extract 目标对齐: field — captures text until next known field or end
-        goal_match = re.search(
-            r'目标对齐[:：]\s*(.+?)(?:\s*(?:用户影响[:：]|范围[:：]|依赖[:：]|架构影响[:：]|$))',
-            desc
-        )
+        goal_match = GOAL_ALIGNMENT_RE.search(desc)
         goal_text = goal_match.group(1).strip() if goal_match else ""
         goal_len = len(goal_text)
 
@@ -228,29 +233,28 @@ def judge_user_impact_row(description, file_location, product_root):
     # ONCE in the writer domain (governance_store.VALID_OBTAIN_VALUES —
     # the intake mirror and this engine check consume the same constant;
     # the pre-fix local copy is retired so the two faces can never drift).
-    from governance_store import VALID_OBTAIN_VALUES
+    # FIX-668 (REL-113 B4): the passage terminator + four-subfield parser are
+    # the writer's single definitions too — imported here function-level to
+    # keep the governance_store <- plan_impact import direction one-way.
+    from governance_store import (
+        VALID_OBTAIN_VALUES,
+        _USER_IMPACT_PASSAGE_RE,
+        parse_user_impact_subscores,
+    )
 
     # Extract 用户影响: field — captures text until next known field or end
-    user_impact_match = re.search(
-        r'用户影响[:：]\s*(.+?)(?:\s*(?:目标对齐[:：]|范围[:：]|依赖[:：]|架构影响[:：]|$))',
-        description
-    )
+    user_impact_match = _USER_IMPACT_PASSAGE_RE.search(description)
     user_impact_text = user_impact_match.group(1).strip() if user_impact_match else ""
 
     has_field = bool(user_impact_text)
 
-    # Parse sub-fields
-    obtain_match = re.search(r'获得=([^,]*?)(?:,|，|\s*(?:感知=|体验变化=|迁移指南=|$))', user_impact_text)
-    obtain = obtain_match.group(1).strip() if obtain_match else ""
-
-    perceive_match = re.search(r'感知=([^,]*?)(?:,|，|\s*(?:获得=|体验变化=|迁移指南=|$))', user_impact_text)
-    perceive = perceive_match.group(1).strip() if perceive_match else ""
-
-    exp_change_match = re.search(r'体验变化=([^,]*?)(?:,|，|\s*(?:获得=|感知=|迁移指南=|$))', user_impact_text)
-    exp_change = exp_change_match.group(1).strip() if exp_change_match else ""
-
-    migration_match = re.search(r'迁移指南=([^,]*?)(?:,|，|\s*(?:获得=|感知=|体验变化=|$))', user_impact_text)
-    migration = migration_match.group(1).strip() if migration_match else ""
+    # Parse sub-fields (shared parser: separators ， , ; ； + next-known-name
+    # lookahead + trailing punctuation strip; missing keys stay absent).
+    values = parse_user_impact_subscores(user_impact_text) if has_field else {}
+    obtain = values.get("获得=", "")
+    perceive = values.get("感知=", "")
+    exp_change = values.get("体验变化=", "")
+    migration = values.get("迁移指南=", "")
 
     status = "PASS"
     issues = []

@@ -1,11 +1,55 @@
 #!/bin/bash
 # post-commit governance hook — installed by software-project-governance
 # Fires after every git commit. Forces governance visibility at each commit point.
-# @version: 0.103.1
+# @version: 0.103.2
 
 set -e
 
-REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo ".")
+# FIX-658: post-commit keeps REPO_ROOT as the git worktree (the linked
+# worktree where the commit happened) and resolves GOV_ROOT only for
+# .governance reads/writes.  It never exits early: ordinary repositories keep
+# the existing advisory output.
+WORK_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo ".")
+REPO_ROOT="$WORK_ROOT"
+MAIN_WORKTREE=""
+SPG_GIT_COMMON_DIR=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+if [ -n "$SPG_GIT_COMMON_DIR" ]; then
+    MAIN_WORKTREE=$(dirname "$SPG_GIT_COMMON_DIR")
+fi
+
+resolve_governance_root() {
+    GOV_ROOT="$WORK_ROOT"
+    GOV_SPLIT=0
+    if [ -d "$WORK_ROOT/.governance" ] || git cat-file -e HEAD:.governance 2>/dev/null; then
+        return 0
+    fi
+    if [ -n "$MAIN_WORKTREE" ] && [ -d "$MAIN_WORKTREE/.governance" ]; then
+        GOV_ROOT="$MAIN_WORKTREE"
+        GOV_SPLIT=1
+        return 0
+    fi
+    local path
+    local count=0
+    while IFS= read -r line; do
+        case "$line" in
+            "worktree "*)
+                path=${line#worktree }
+                count=$((count + 1))
+                if [ "$count" -gt 8 ]; then
+                    break
+                fi
+                if [ -d "$path/.governance" ]; then
+                    GOV_ROOT="$path"
+                    GOV_SPLIT=1
+                    return 0
+                fi
+                ;;
+        esac
+    done <<EOF
+$(git worktree list --porcelain 2>/dev/null || true)
+EOF
+    return 1
+}
 
 resolve_spg_home_candidate() {
     local candidate="$1"
@@ -36,7 +80,9 @@ find_spg_home() {
     for candidate in \
         "$SOFTWARE_PROJECT_GOVERNANCE_HOME" \
         "$SPG_HOME" \
+        "$WORK_ROOT/skills/software-project-governance" \
         "$REPO_ROOT/skills/software-project-governance" \
+        "$MAIN_WORKTREE/skills/software-project-governance" \
         "$dsh_preset_root/skills/software-project-governance" \
         "$dsh_link_home"
     do
@@ -124,6 +170,11 @@ if [ -n "$INSTALLED_HOOK" ] && [ "$SELF_HOOK" = "$INSTALLED_HOOK" ] && [ -f "$SO
     fi
 fi
 
+# FIX-658: resolve after the self-upgrade section.  post-commit never exits
+# early here: without any governance root GOV_ROOT stays the worktree and the
+# advisory steps below keep their historical output (B07).
+resolve_governance_root || true
+
 # --- Step 1: Extract task ID from commit message ---
 COMMIT_MSG=$(git log -1 --format=%B)
 TASK_ID=$(echo "$COMMIT_MSG" | grep -oE '[A-Z]+-[0-9]+' | head -1)
@@ -145,8 +196,8 @@ if [ -z "$TASK_ID" ]; then
     echo ""
 else
     # Check if evidence exists for this task (handles comma-separated and range IDs)
-    if [ -f "$REPO_ROOT/.governance/evidence-log.md" ]; then
-        if grep -qE "$TASK_ID" "$REPO_ROOT/.governance/evidence-log.md" 2>/dev/null; then
+    if [ -f "$GOV_ROOT/.governance/evidence-log.md" ]; then
+        if grep -qE "$TASK_ID" "$GOV_ROOT/.governance/evidence-log.md" 2>/dev/null; then
             echo ""
             echo "✅ GOVERNANCE: Commit '$TASK_ID' — evidence found in evidence-log."
             echo ""
@@ -168,8 +219,8 @@ else
 fi
 
 # --- Step 3: Check if plan-tracker knows about this task ---
-if [ -n "$TASK_ID" ] && [ -f "$REPO_ROOT/.governance/plan-tracker.md" ]; then
-    if ! grep -q "| $TASK_ID |" "$REPO_ROOT/.governance/plan-tracker.md" 2>/dev/null; then
+if [ -n "$TASK_ID" ] && [ -f "$GOV_ROOT/.governance/plan-tracker.md" ]; then
+    if ! grep -q "| $TASK_ID |" "$GOV_ROOT/.governance/plan-tracker.md" 2>/dev/null; then
         echo "⚠️  GOVERNANCE: Task '$TASK_ID' not found in plan-tracker."
         echo "   This task was NOT recorded before work started."
         echo "   Action: Add task to plan-tracker or use correct task ID."
@@ -190,7 +241,7 @@ fi
 if [ -n "$VERIFY_WORKFLOW" ]; then
     echo "--- Governance Quick Check ---"
     if [ -n "$SPG_VERIFY_QUICK" ]; then
-        if SPG_QUICK_OUTPUT=$(python "$VERIFY_WORKFLOW" check-governance --scope quick --project-root "$REPO_ROOT" 2>/dev/null); then
+        if SPG_QUICK_OUTPUT=$(python "$VERIFY_WORKFLOW" check-governance --scope quick --project-root "$GOV_ROOT" 2>/dev/null); then
             # The selector can place a fallback notice before its summary.
             if ! printf '%s\n' "$SPG_QUICK_OUTPUT" | awk '
                 /^Governance: / && !summary { summary = $0; next }
@@ -241,7 +292,7 @@ fi
 # governance-write-guard") with discovery deferred to the next session's
 # check-governance run. All variables below are SPG_WG_* section-local; no
 # later step reads them, so removal is self-contained.
-if [ ! -d "$REPO_ROOT/.governance" ]; then
+if [ ! -d "$GOV_ROOT/.governance" ]; then
     echo "⚠️  GOVERNANCE: write-guard SKIPPED — no .governance/ in this repo (guard target absent)."
 elif [ -z "$VERIFY_WORKFLOW" ]; then
     echo "⚠️  GOVERNANCE: write-guard SKIPPED — verify_workflow.py not found (guard command unavailable)."
@@ -267,10 +318,10 @@ else
         spg_wg_invoke() {
             if timeout --version 2>/dev/null | head -1 | grep -q "GNU coreutils"; then
                 timeout "$SPG_WG_TIMEOUT_SECONDS" "$SPG_WG_PY" "$VERIFY_WORKFLOW" \
-                    governance-write-guard --project-root "$REPO_ROOT"
+                    governance-write-guard --project-root "$GOV_ROOT"
             else
                 "$SPG_WG_PY" "$VERIFY_WORKFLOW" governance-write-guard \
-                    --project-root "$REPO_ROOT"
+                    --project-root "$GOV_ROOT"
             fi
         }
         # date +%s%N sanitized through tr: BSD/macOS date prints a literal
@@ -317,7 +368,7 @@ else
                     echo "║                                                            ║"
                     echo "║  Guard is check-only (零 .governance 写入) — fix the writer."
                     echo "║  Rerun for line numbers + expected shapes:"
-                    echo "║    ${SPG_WG_PY} \"${VERIFY_WORKFLOW}\" governance-write-guard --project-root \"${REPO_ROOT}\""
+                    echo "║    ${SPG_WG_PY} \"${VERIFY_WORKFLOW}\" governance-write-guard --project-root \"${GOV_ROOT}\""
                     echo "╚══════════════════════════════════════════════════════════════╝"
                     echo ""
                 else
@@ -335,7 +386,7 @@ else
 fi
 
 # --- Step 5: Agent lock cleanup + scope creep detection (FIX-056 Phase 2) ---
-LOCKS_FILE="$REPO_ROOT/.governance/agent-locks.json"
+LOCKS_FILE="$GOV_ROOT/.governance/agent-locks.json"
 if [ -f "$LOCKS_FILE" ]; then
     # 5a. Scope creep: detect if agent-locks.json was accidentally committed
     if git diff-tree --no-commit-id -r HEAD --name-only 2>/dev/null | grep -q "\.governance/agent-locks\.json"; then

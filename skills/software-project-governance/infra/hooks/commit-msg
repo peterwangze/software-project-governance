@@ -2,7 +2,7 @@
 # commit-msg governance hook — installed by software-project-governance
 # Runs AFTER prepare-commit-msg, so $1 reliably contains the current commit message.
 # Handles message-dependent checks that pre-commit cannot do (architectural fix: FIX-047).
-# @version: 0.103.1
+# @version: 0.103.2
 
 set -e
 
@@ -868,7 +868,9 @@ find_spg_home() {
     for candidate in \
         "$SOFTWARE_PROJECT_GOVERNANCE_HOME" \
         "$SPG_HOME" \
+        "$WORK_ROOT/skills/software-project-governance" \
         "$REPO_ROOT/skills/software-project-governance" \
+        "$MAIN_WORKTREE/skills/software-project-governance" \
         "$dsh_preset_root/skills/software-project-governance" \
         "$dsh_link_home"
     do
@@ -921,7 +923,62 @@ normalize_existing_path() {
     return 1
 }
 
-REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo ".")
+# FIX-658: resolve the governance root separately from the git worktree.
+# A linked worktree does not carry the gitignored .governance/ directory, so
+# the hook keeps running against the main worktree instead of silently
+# allowing an unreviewed product change.  Resolution order: current worktree
+# (existing behavior, including a tracked .governance) -> parent of
+# --git-common-dir (the main worktree) -> first `git worktree list` root with
+# .governance (bounded to 8 entries).  All three hooks share this sequence.
+WORK_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo ".")
+REPO_ROOT="$WORK_ROOT"
+MAIN_WORKTREE=""
+SPG_GIT_COMMON_DIR=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+if [ -n "$SPG_GIT_COMMON_DIR" ]; then
+    MAIN_WORKTREE=$(dirname "$SPG_GIT_COMMON_DIR")
+fi
+
+resolve_governance_root() {
+    GOV_ROOT="$WORK_ROOT"
+    GOV_SPLIT=0
+    if [ -d "$WORK_ROOT/.governance" ] || git cat-file -e HEAD:.governance 2>/dev/null; then
+        return 0
+    fi
+    if [ -n "$MAIN_WORKTREE" ] && [ -d "$MAIN_WORKTREE/.governance" ]; then
+        GOV_ROOT="$MAIN_WORKTREE"
+        GOV_SPLIT=1
+        return 0
+    fi
+    local path
+    local count=0
+    while IFS= read -r line; do
+        case "$line" in
+            "worktree "*)
+                path=${line#worktree }
+                count=$((count + 1))
+                if [ "$count" -gt 8 ]; then
+                    break
+                fi
+                if [ -d "$path/.governance" ]; then
+                    GOV_ROOT="$path"
+                    GOV_SPLIT=1
+                    return 0
+                fi
+                ;;
+        esac
+    done <<EOF
+$(git worktree list --porcelain 2>/dev/null || true)
+EOF
+    return 1
+}
+
+GOV_DIAG_PREFIX=""
+gov_diag_line() {
+    if [ -n "$GOV_DIAG_PREFIX" ]; then
+        echo "$GOV_DIAG_PREFIX" >&2
+    fi
+}
+
 SPG_RESOLVED_HOME=$(find_spg_home 2>/dev/null || true)
 
 # --- Step 0: Hook self-upgrade check (FIX-046/FIX-132) ---
@@ -958,9 +1015,24 @@ if [ -n "$INSTALLED_HOOK" ] && [ "$SELF_HOOK" = "$INSTALLED_HOOK" ] && [ -f "$SO
 fi
 
 # Installed hooks also run in ordinary repositories. An existing governance
-# directory (including a tracked directory removed from the working tree) owns this host.
-if [ ! -d "$REPO_ROOT/.governance" ] && ! git cat-file -e HEAD:.governance 2>/dev/null; then
+# directory (including a tracked directory removed from the working tree) owns
+# this host. FIX-658: resolve AFTER the self-upgrade section so an installed
+# hook upgrades first; only the split-root environment is exported afterwards.
+if ! resolve_governance_root; then
     exit 0
+fi
+if [ "$GOV_SPLIT" = "1" ]; then
+    GOV_DIAG_PREFIX="linked worktree $WORK_ROOT (governance root $GOV_ROOT)"
+    GIT_ABS_DIR=$(git -C "$WORK_ROOT" rev-parse --absolute-git-dir 2>/dev/null || true)
+    GIT_ABS_INDEX=$(git -C "$WORK_ROOT" rev-parse --path-format=absolute --git-path index 2>/dev/null || true)
+    if [ -z "$GIT_ABS_DIR" ] || [ -z "$GIT_ABS_INDEX" ]; then
+        echo "$GOV_DIAG_PREFIX GOVERNANCE BLOCKED: cannot resolve the linked worktree git environment" >&2
+        exit 2
+    fi
+    export GIT_DIR="$GIT_ABS_DIR"
+    export GIT_WORK_TREE="$WORK_ROOT"
+    export GIT_INDEX_FILE="$GIT_ABS_INDEX"
+    REPO_ROOT="$GOV_ROOT"
 fi
 
 # --- Clear legacy commit-message bridge state (FIX-133) ---
@@ -983,7 +1055,9 @@ fi
 
 # Governance records remain writable during intake or recovery. Every other
 # staged host artifact belongs to the same task-scoped product review contract.
-if git -C "$REPO_ROOT" diff --cached --quiet -- . ':(exclude,top).governance'; then
+# FIX-658: the index is the linked worktree's index (exported above); the
+# pathspec must be relative to the worktree, not to the governance root.
+if git -C "$WORK_ROOT" diff --cached --quiet -- . ':(exclude,top).governance'; then
     exit 0
 else
     rc=$?
@@ -993,17 +1067,39 @@ fi
 FIRST_LINE=${COMMIT_MSG%%$'\n'*}
 TASK_ID=${FIRST_LINE%%:*}
 if ! [[ "$TASK_ID" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]*$ ]]; then
-    echo "M7.4 BLOCKED: use '<work-unit>: <description>' for the staged product change" >&2
+    echo "${GOV_DIAG_PREFIX:+$GOV_DIAG_PREFIX }M7.4 BLOCKED: use '<work-unit>: <description>' for the staged product change" >&2
     exit 2
 fi
 checker="$SPG_RESOLVED_HOME/infra/commit_review.py"
 if [ ! -f "$checker" ]; then
-    echo "M7.4 BLOCKED: cannot locate the installed work-unit receipt checker" >&2
+    echo "${GOV_DIAG_PREFIX:+$GOV_DIAG_PREFIX }M7.4 BLOCKED: cannot locate the installed work-unit receipt checker" >&2
     exit 2
 fi
 py=python
 command -v "$py" >/dev/null 2>&1 || py=python3
-"$py" -X utf8 "$checker" "$REPO_ROOT" "$TASK_ID" || exit $?
+
+# FIX-658: keep the argv[1]=governance-root contract; in split-root mode the
+# checker's denial carries the linked-worktree context line by line.
+run_commit_review_checker() {
+    local output=""
+    local rc=0
+    output=$("$py" -X utf8 "$checker" "$REPO_ROOT" "$TASK_ID" 2>&1) || rc=$?
+    if [ -n "$output" ]; then
+        if [ -n "$GOV_DIAG_PREFIX" ]; then
+            printf '%s\n' "$output" | while IFS= read -r review_line; do
+                printf '%s %s\n' "$GOV_DIAG_PREFIX" "$review_line" >&2
+            done
+        else
+            printf '%s\n' "$output" >&2
+        fi
+    fi
+    return "$rc"
+}
+REVIEW_RC=0
+run_commit_review_checker || REVIEW_RC=$?
+if [ "$REVIEW_RC" -ne 0 ]; then
+    exit "$REVIEW_RC"
+fi
 
 # ── Step 12: Fact Grounding BLOCK (FIX-080) ──
 # Validate affirmative factual assertions already recorded for this task.
@@ -1011,6 +1107,7 @@ command -v "$py" >/dev/null 2>&1 || py=python3
 TASK_EVD_LINES=$(task_evidence_lines "$TASK_ID" || true)
 if [ -n "$TASK_EVD_LINES" ]; then
     if ! echo "$TASK_EVD_LINES" | grep -q "事实依据[:：]"; then
+        gov_diag_line
         echo ""
         echo "╔══════════════════════════════════════════════════════════════╗"
         echo "║  FACT GROUNDING BLOCKED: Task '$TASK_ID' has NO             ║"
@@ -1026,10 +1123,54 @@ if [ -n "$TASK_EVD_LINES" ]; then
         echo ""
         exit 1
     fi
+    # DEC-563: a frozen-allowlist annotation row may exempt one historical
+    # row (EVD-2788) from the speculation grep only.  The helper is the sole
+    # judge; a fault is fail-closed (no exemption).  The fact-basis presence
+    # check above and the fabrication scan below keep the FULL line set.
+    TASK_EVD_SCAN_LINES="$TASK_EVD_LINES"
+    EXEMPT_ROWS=""
+    FACT_NOTES_RC=0
+    FACT_NOTES_HELPER="$SPG_RESOLVED_HOME/infra/fact_grounding_notes.py"
+    if [ -n "$SPG_RESOLVED_HOME" ] && [ -f "$FACT_NOTES_HELPER" ]; then
+        EXEMPT_ROWS=$("$py" -X utf8 "$FACT_NOTES_HELPER" --root "$REPO_ROOT" --task "$TASK_ID" --format tsv) || FACT_NOTES_RC=$?
+    else
+        FACT_NOTES_RC=3
+    fi
+    if [ "$FACT_NOTES_RC" -ne 0 ]; then
+        EXEMPT_ROWS=""
+        echo "FACT GROUNDING: fact-note helper unavailable (rc=$FACT_NOTES_RC); no exemption applied" >&2
+    fi
+    if [ -n "$EXEMPT_ROWS" ]; then
+        EXEMPT_IDS=$(printf '%s\n' "$EXEMPT_ROWS" | awk -F'\t' 'NF >= 2 { print $1; print $2 }' | sort -u)
+        # Remove the frozen target row and the valid annotation row by exact
+        # first-cell EVD id (never by free text).
+        TASK_EVD_SCAN_LINES=$(printf '%s\n' "$TASK_EVD_LINES" | awk -v skip_ids="$EXEMPT_IDS" '
+            BEGIN {
+                n = split(skip_ids, list, "\n")
+                for (i = 1; i <= n; i++) if (list[i] != "") skip[list[i]] = 1
+            }
+            {
+                row = $0
+                sub(/^[[:space:]]*/, "", row)
+                if (substr(row, 1, 1) == "|") {
+                    count = split(row, cells, "|")
+                    if (count >= 2) {
+                        id = cells[2]
+                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", id)
+                        if (id in skip) next
+                    }
+                }
+                print
+            }')
+        printf '%s\n' "$EXEMPT_ROWS" | awk -F'\t' 'NF >= 3 { print "FACT GROUNDING: exempt " $1 " per DEC-563 (historical wording)" }' >&2
+    fi
     # FIX-444: speculation patterns stay verbatim (no negation handling
     # for them); 编造|幻觉 moved to the occurrence-local negation scan.
-    if echo "$TASK_EVD_LINES" | grep -Eq "我[[:space:]]*(假设|猜测|推测|估计)|(大概|应该|可能)(已经|是|可以|完成|存在)" \
+    # DEC-563: only this speculation grep uses the scan lines; the
+    # fabrication scan keeps TASK_EVD_LINES (full ledger).
+    if echo "$TASK_EVD_SCAN_LINES" | grep -Eq "我[[:space:]]*(假设|猜测|推测|估计)|(大概|应该|可能)(已经|是|可以|完成|存在)" \
         || has_unnegated_fabrication_terms "$TASK_EVD_LINES"; then
+        gov_diag_line
         echo ""
         echo "╔══════════════════════════════════════════════════════════════╗"
         echo "║  FACT GROUNDING BLOCKED: Task '$TASK_ID' evidence contains  ║"
@@ -1054,6 +1195,7 @@ if [ -f "$REPO_ROOT/.governance/evidence-log.md" ]; then
     if [ -n "$USER_IMPACT_LINE" ]; then
         # Check: 体验变化=是 + 迁移指南=不需要
         if echo "$USER_IMPACT_LINE" | grep -q "体验变化=是" && echo "$USER_IMPACT_LINE" | grep -q "迁移指南=不需要"; then
+            gov_diag_line
             echo ""
             echo "╔══════════════════════════════════════════════════════════════╗"
             echo "║  BREAKING CHANGE BLOCKED: Task '$TASK_ID' declares        ║"
@@ -1074,7 +1216,10 @@ if [ -f "$REPO_ROOT/.governance/evidence-log.md" ]; then
         if echo "$USER_IMPACT_LINE" | grep -q "体验变化=是"; then
             MIGRATION_PATH=$(echo "$USER_IMPACT_LINE" | sed -n 's/.*迁移指南=\([^,，[:space:]]*\).*/\1/p' | head -1 || true)
             if [ -n "$MIGRATION_PATH" ] && [ "$MIGRATION_PATH" != "不需要" ]; then
-                if [ ! -f "$REPO_ROOT/$MIGRATION_PATH" ] && [ ! -f "$MIGRATION_PATH" ]; then
+                # FIX-658: accept the governance root, the linked worktree,
+                # and a path relative to the current directory.
+                if [ ! -f "$REPO_ROOT/$MIGRATION_PATH" ] && [ ! -f "$WORK_ROOT/$MIGRATION_PATH" ] && [ ! -f "$MIGRATION_PATH" ]; then
+                    gov_diag_line
                     echo ""
                     echo "╔══════════════════════════════════════════════════════════════╗"
                     echo "║  MIGRATION GUIDE MISSING: Task '$TASK_ID' references      ║"

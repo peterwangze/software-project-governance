@@ -50,7 +50,7 @@
   "transition_grounding": {
     "review->approved": "behavior-protocol.md §4.6 T3 (APPROVED / APPROVED_WITH_NOTES unresolved_blockers=0 通过终态)",
     "review->dev": "behavior-protocol.md §4.6 T1 (NEEDS_CHANGE 返工, round+1, 同一 Reviewer 复审)",
-    "review->blocked": "behavior-protocol.md §4.6 T2 (round>3 仍 NEEDS_CHANGE 熔断) / T4 (BLOCKED 终态)",
+    "review->blocked": "behavior-protocol.md §4.6 T2 (本审查段第 4 次 NEEDS_CHANGE，段内退改计数达到上限+1) / T4 (BLOCKED 终态)",
     "blocked->dev": "escalation resolved — work resumes",
     "blocked->triaged": "delivery verdict C 撤回规划 (version-plan §4 第一层) — back to planning"
   },

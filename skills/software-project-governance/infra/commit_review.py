@@ -21,6 +21,14 @@ def delivery_path(path):
     return bool(path) and path.split("/", 1)[0] != ".governance"
 
 
+def _bind_remedy(message):
+    """FIX-659: an unreviewed-change refusal names the content-bound exit."""
+    if "unreviewed change:" not in message or "bind it with review-record" in message:
+        return message
+    return (message + "; bind it with review-record --unit <unit> --gate <gate> "
+            "--bind-file <path>")
+
+
 def check(root, task):
     staged = _git(root, "diff", "--cached", "--name-only", "--no-renames", "-z").split("\0")
     if not any(delivery_path(p) for p in staged):
@@ -78,7 +86,7 @@ def check(root, task):
             continue
         if facts["review"]["conclusion"] in ("APPROVED", "APPROVED_WITH_NOTES"):
             return True
-    raise ValueError(last_error)
+    raise ValueError(_bind_remedy(last_error))
 
 
 def main():

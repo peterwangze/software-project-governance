@@ -653,7 +653,8 @@ class ClockPort(Protocol):
 #     five-step write flow, CAS + lock split, PASS/FAIL/NOT_EVALUABLE vs
 #     BLOCK/ADVISORY separation, structured-result classes;
 #   * references/behavior-protocol.md M7.4 step 4.6 — the review closure
-#     state machine and the round≤3 circuit breaker (C3);
+#     state machine and the segment-rework fuse (C3: the segment's 4th
+#     NEEDS_CHANGE, i.e. the segment count reached limit+1);
 #   * docs/planning/version-plan-0.86.0.md §2/§3/§4 — delivery-verdict vs
 #     runtime-posture separation, 旧 CLI 遇新 schema 拒写.
 #
@@ -764,7 +765,8 @@ TASK_STATES: Tuple[str, ...] = (
 
 #: Legal transitions, frozen from behavior-protocol.md §4.6 (L516-531):
 #: review→approved = T3 pass terminal; review→dev = T1 NEEDS_CHANGE rework;
-#: review→blocked = T2 (round>3 circuit breaker) / T4 BLOCKED escalation;
+#: review→blocked = T2 (the review segment's 4th NEEDS_CHANGE — the segment
+#: rework count reached limit+1) / T4 BLOCKED escalation;
 #: blocked→dev = escalation resolved back to work; blocked→triaged = delivery
 #: verdict C (撤回规划) — back to planning. ``committed`` is terminal.
 TASK_TRANSITIONS = MappingProxyType({
@@ -782,8 +784,9 @@ TASK_TRANSITIONS = MappingProxyType({
 REVIEW_OUTCOMES: Tuple[str, ...] = (
     "approved", "approved_with_notes", "needs_change", "blocked")
 
-#: C3 circuit breaker: maximum re-review rounds; round > 3 still
-#: NEEDS_CHANGE MUST escalate as BLOCKED (never a round-4 quiet approval).
+#: C3 circuit breaker (read-side caliber): the review segment's 4th
+#: NEEDS_CHANGE (the segment rework count reached the limit + 1) MUST
+#: escalate as BLOCKED (never a round-4 quiet approval).
 REVIEW_CIRCUIT_BREAKER_ROUNDS = 3
 
 #: Execution state of an external action (arch round-2 §2: 持久化清单

@@ -618,7 +618,18 @@ class FormalReviewIdentityTests(unittest.TestCase):
         second = self.registered("FIX-578-R0", 1, "Design Reviewer")
         for number in (10, 11):
             with self.evidence.open("a", encoding="utf-8") as stream:
-                stream.write(f"| EVD-{number} | FIX-578-R0 | code | Code Review | independent | source.py | Code Reviewer | 2026-11-30 | G6 | APPROVED |\n")
+                # FIX-666 (REL-113 B4 R1): LIVE evidence-log column order is
+                # the writer's governance_store._evidence_cells layout —
+                # | evd_id | task | evd_type | description | basis |
+                #   file_location | author | date | gate | conclusion |
+                # The pre-fix fixture carried the legacy cat|type|desc|file
+                # shape (type at parts[4]); the corrected read takes the type
+                # from parts[3], so these rows must speak the LIVE order to
+                # stay in the historical task lookup (备份中性语义不变).
+                stream.write(
+                    f"| EVD-{number} | FIX-578-R0 | Code Review | independent "
+                    f"| 事实依据：备份中性夹具（FIX-666 LIVE 列序） "
+                    f"| source.py | Code Reviewer | 2026-11-30 | G6 | APPROVED |\n")
         covered, _ = domain._parse_review_coverage_details()
         self.assertIn(first["review_id"], covered["FIX-578-R0"])
         self.assertIn(second["review_id"], covered["FIX-578-R0"])

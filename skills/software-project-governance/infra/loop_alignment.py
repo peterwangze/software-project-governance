@@ -1,17 +1,92 @@
-"""Original task acceptance, local scope and evidenced changes to a root contract."""
+"""Original task acceptance, local scope and evidenced changes to a root contract.
+
+Module layout (FIX-663 N9; splitting this module is registered as 0.104+
+technical debt, not done in the 0.103.2 patch):
+
+  * intake and root-contract helpers (declaration/view/adopt),
+  * product binding and delivery preflights,
+  * release recheck, review drift and the recheck signoff validation,
+  * FIX-656 release-candidate guard primitives (lock, index identity,
+    categorized git comparison),
+  * loop commands (recheck/revise/activate_recheck).
+"""
 
 import hashlib
 import json
 import os
 import re
 import subprocess
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
 from delivery_acceptance import _contract, _hash_file, _json_object, _project_path, CONTRACT
 
 
+__all__ = [
+    "AUTHORITY_UNSPECIFIED",
+    "AUTHORITY_UNSPECIFIED_MESSAGE",
+    "ID",
+    "CONTRACT",
+    "GuardRefusal",
+    "INDEX_LOCK_MAGIC",
+    "GUARD_COMPARE_TIMEOUT",
+    "GUARD_MAPPED_PASSED",
+    "INDEX_REPLACE_ATTEMPTS",
+    "StatusProductFrontiers",
+    "acceptance_successors",
+    "activate_recheck",
+    "adopt",
+    "authority_exit_remedy",
+    "authority_unspecified",
+    "authority_value",
+    "bind_product",
+    "candidate_matches_index",
+    "continue_child",
+    "criteria_ok",
+    "current_criteria",
+    "declaration",
+    "evidence_issue",
+    "product_context",
+    "recheck",
+    "release_candidate_guard",
+    "revise",
+    "root_unit",
+    "scope_successors",
+    "shape_issue",
+    "validate_release_recheck_review",
+    "view",
+]
+
+
 ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}\Z")
+
+#: FIX-679: an admission without a designated person records this string, never
+#: null. Historical units have no key and read the same value.
+AUTHORITY_UNSPECIFIED = "未指定"
+AUTHORITY_UNSPECIFIED_MESSAGE = (
+    "this unit was admitted without a designated authority; record the user's decision and "
+    "re-intake with --authority <name>, or revise only counterevidence under the original acceptance")
+
+
+def authority_unspecified(value):
+    """Missing, blank/padded and the explicit marker all read as an unspecified authority."""
+    return not isinstance(value, str) or not value.strip() or value.strip() == AUTHORITY_UNSPECIFIED
+
+
+def authority_value(value):
+    """The normalized recorded authority: blank/marker -> exact marker, names stripped."""
+    if not isinstance(value, str):
+        return AUTHORITY_UNSPECIFIED
+    return value.strip() or AUTHORITY_UNSPECIFIED
+
+
+def authority_exit_remedy(unit_id):
+    """The two exits shared by the revision refusal and the existing-contract remedy."""
+    return ('Record the user\'s decision and re-intake with a designated authority: '
+            'loop start --unit <new> --authority <person> --acceptance "<acceptance>"; '
+            'otherwise revise only counterevidence under the original acceptance: '
+            f'loop revise --unit {unit_id} --evidence <revision-file>.')
 
 
 def criteria_ok(value):
@@ -34,11 +109,15 @@ def current_criteria(unit):
     return criteria
 
 
+# ── Intake: root contract, adoption and scoped children ────────────────────
 def declaration(root, definition, context, intake, criteria, scope, enclosing, by_id, product_goal, authority, scope_artifact):
     """Freeze a new root or scope a child. Historical declarations are not rewritten."""
     uid = definition["flow_unit_id"]
+    if authority is not None and not isinstance(authority, str):
+        raise ValueError("revision authority must name the user or project-designated decision maker")
     if enclosing:
-        if criteria is not None or product_goal or authority:
+        if (criteria is not None or product_goal
+                or (authority is not None and not authority_unspecified(authority))):
             raise ValueError("declare product criteria on the root and use --criterion on its child")
         owner = root_unit(enclosing, by_id)
         if scope and ("root_contract" not in owner or not set(scope) <= current_criteria(owner).keys()):
@@ -71,9 +150,11 @@ def declaration(root, definition, context, intake, criteria, scope, enclosing, b
         if criteria is not None and criteria != contract["criteria"]:
             raise ValueError("root criteria must match the product's frozen criteria")
         criteria = contract["criteria"]
-        if authority and contract.get("authority") and authority != contract["authority"]:
+        requested = None if authority_unspecified(authority) else authority_value(authority)
+        recorded = contract.get("authority")
+        if requested and recorded is not None and requested != authority_value(recorded):
             raise ValueError("revision authority differs from the original product contract")
-        authority = authority or contract.get("authority")
+        authority = requested if requested is not None else recorded
     if criteria is not None and not criteria_ok(criteria):
         raise ValueError("criteria must map stable criterion IDs to nonempty acceptance conditions")
     acceptance = intake.get("acceptance") or definition["acceptance"]
@@ -86,10 +167,9 @@ def declaration(root, definition, context, intake, criteria, scope, enclosing, b
     }}
     if product_goal:
         fields.update(product_goal=product_goal, product_contract_sha256=digest)
-    if authority is not None:
-        if not isinstance(authority, str) or not authority.strip():
-            raise ValueError("revision authority must name the user or project-designated decision maker")
-        fields["root_contract"]["authority"] = authority
+    # FIX-679: every new root records the field; blank/whitespace and a padded
+    # marker collapse to the exact string, a designated name is stripped.
+    fields["root_contract"]["authority"] = authority_value(authority)
     return fields
 
 
@@ -98,7 +178,10 @@ def view(owner):
     if not frozen:
         return None
     revisions = owner.get("contract_revisions", [])
-    return dict(frozen, criteria=current_criteria(owner), original_criteria=frozen["criteria"],
+    # FIX-679: a historical contract without the key projects the unspecified
+    # string; blank/padded markers and padded names read the normalized value.
+    return dict(frozen, authority=authority_value(frozen.get("authority")),
+                criteria=current_criteria(owner), original_criteria=frozen["criteria"],
                 revision=len(revisions), revisions=revisions, provenance="project-recorded source")
 
 
@@ -285,7 +368,8 @@ def bind_product(root, unit_id):
         frozen = unit.get("root_contract") or {}
         if (not unit.get("product_goal") or contract["goal_id"] != unit["product_goal"]
                 or contract["criteria"] != frozen.get("criteria") or unit.get("release_version") not in (None, contract["release_version"])
-                or contract.get("authority") not in (None, frozen.get("authority"))):
+                or (contract.get("authority") is not None
+                    and authority_value(contract["authority"]) != authority_value(frozen.get("authority")))):
             raise ValueError("product must match the originally declared goal, criteria, authority and release")
         if unit.get("product_contract_sha256") == digest:
             return unit
@@ -310,10 +394,16 @@ def _response(root, event):
 def _authorization(root, owner, event, digest, decision):
     from decision_repository import read_snapshot
     from governance_store import StoreError
+    from loop_workflow import _LoopDiagnostic
 
     if not isinstance(decision, str) or not re.fullmatch(r"DEC-\d+", decision):
         raise ValueError("an authorized revision requires a registered decision ID")
-    if owner["root_contract"].get("authority") != event["actor"]:
+    authority = owner["root_contract"].get("authority")
+    if authority_unspecified(authority):
+        raise _LoopDiagnostic("command_refused", "authority_unspecified",
+                              AUTHORITY_UNSPECIFIED_MESSAGE,
+                              authority_exit_remedy(owner["flow_unit_id"]))
+    if authority_value(authority) != authority_value(event["actor"]):
         raise ValueError("only the originally designated authority can authorize the revision")
     _response(root, event)
     try:
@@ -423,10 +513,54 @@ def _complete_file_pins(review):
     return pins
 
 
-def _release_review_drift(root, unit, item, attempt):
+# ── Release recheck: drift, signoff and current-tree validation ────────────
+class _DriftUnverified(Exception):
+    """The reviewed tree cannot be compared with the staged candidate.
+
+    FIX-660: a git failure or a categorized non-quiet outcome is NOT a drift.
+    The caller keeps the unit closed and reports "cannot be verified" instead
+    of reopening or allowing anything through.
+    """
+
+
+def _cached_tree_differs(root, tree):
+    """Compare the current Git index with one reviewed tree (FIX-660 N01).
+
+    Uses the one categorized comparison (``_git_checked``): ``match`` → no
+    difference; ``mismatch`` (rc 1) → the staged candidate differs;
+    ``failed``/``timeout`` → raise :class:`_DriftUnverified` so the caller
+    keeps the closed state instead of guessing.
+    """
+    verdict = candidate_matches_index(root, tree)
+    if verdict == "match":
+        return False
+    if verdict == "mismatch":
+        return True
+    raise _DriftUnverified(f"the reviewed tree comparison returned {verdict}")
+
+
+def _reviewed_tree(root, receipt):
+    """The tree recorded by the original signoff, or ``commit^{tree}``."""
+    from review_record import _GIT_OID
+
+    tree = receipt.get("tree")
+    if isinstance(tree, str) and re.fullmatch(_GIT_OID, tree):
+        return tree
+    commit = receipt.get("commit")
+    if not isinstance(commit, str) or not re.fullmatch(_GIT_OID, commit):
+        raise _DriftUnverified("the original receipt has no reviewed tree or commit")
+    status, code, out, err = _git_checked(root, "rev-parse", "--verify", commit + "^{tree}")
+    if status != "ok" or code != 0 or not re.fullmatch(_GIT_OID, out.strip()):
+        raise _DriftUnverified(f"cannot resolve the reviewed tree: {status} {err}".strip())
+    return out.strip()
+
+
+def _release_review_drift(root, unit, item, attempt, binding=None):
     from checks.loop_receipts import review_id_from_ref
     from review_record import _GIT_OID, verify_review_trust
 
+    if binding is None or not _versioned_g9_exit(unit, item, binding):
+        return None
     ref = item["evidence_ref"]
     gate = unit["gate_state"]
     if gate["status"] != "passed" or gate.get("evidence_refs", [])[-1:] != [ref] or not review_id_from_ref(ref):
@@ -451,6 +585,17 @@ def _release_review_drift(root, unit, item, attempt):
     if trust["verdict"] == "CONFLICT" and drift and all(
             check["state"] == "mismatch" and check["check"] in ("snapshot_bind", "snapshot_mode") for check in drift):
         return digest
+    if drift:
+        return None
+    # Second drift class (FIX-660): every original pin still matches, but the
+    # staged candidate now carries a tree outside the reviewed scope. Reopen so
+    # the release check can demand a fresh full signoff of that tree; a git
+    # failure keeps the unit closed ("cannot be verified").
+    try:
+        if _cached_tree_differs(root, _reviewed_tree(root, receipt)):
+            return digest
+    except _DriftUnverified:
+        return None
     return None
 
 
@@ -461,7 +606,7 @@ def validate_release_recheck_review(root, unit, gate, binding, review, *, consum
     if gate != "G9" or not digest:
         return
 
-    from review_record import _GIT_OID, _git_output
+    from review_record import _GIT_OID
 
     history = unit["gate_history"]
     original_attempt = marker["attempt"] - 1
@@ -491,10 +636,13 @@ def validate_release_recheck_review(root, unit, gate, binding, review, *, consum
         raise ValueError("release recheck requires verified coverage of all original file bindings")
     commit = review.get("commit", "")
     tree = review.get("tree", "")
-    if (not re.fullmatch(_GIT_OID, commit)
-            or _git_output(root, "rev-parse", "--verify", commit + "^{commit}") != commit
-            or not re.fullmatch(_GIT_OID, tree) or _git_output(root, "cat-file", "-t", tree) != "tree"
-            or _git_output(root, "diff-index", "--cached", "--quiet", "--ignore-submodules=none", tree, "--") != ""):
+    resolved_commit = _git_checked(root, "rev-parse", "--verify", commit + "^{commit}") if commit else None
+    tree_type = _git_checked(root, "cat-file", "-t", tree) if tree else None
+    if (not re.fullmatch(_GIT_OID, commit) or resolved_commit[:2] != ("ok", 0)
+            or resolved_commit[2].strip() != commit
+            or not re.fullmatch(_GIT_OID, tree) or tree_type[:2] != ("ok", 0)
+            or tree_type[2].strip() != "tree"
+            or candidate_matches_index(root, tree) != "match"):
         raise ValueError("release recheck requires a signed current Git candidate tree")
 
 
@@ -543,10 +691,17 @@ def validate_release_recheck_review(root, unit, gate, binding, review, *, consum
 #: Ownership marker magic (C6): a lock created by this guard is recognizable.
 INDEX_LOCK_MAGIC = "SPG release-candidate guard index lock v6"
 #: Explicit shorter comparison budget (C5), replacing the folded 30 s default.
+#: FIX-662 N8: one monotonic deadline for all identity-resolution git calls.
 GUARD_COMPARE_TIMEOUT = 10
-#: Replacement retry ceiling, mirroring loop_paro_engine._replace_with_retry.
+#: Replacement retry ceiling, same value as loop_paro_engine._replace_with_retry;
+#: a test pins the equality so neither side silently drifts (FIX-663 N5).
 INDEX_REPLACE_ATTEMPTS = 12
+#: The mapped gate status meaning "passed". Mirrors
+#: loop_gate_processor._MAPPED_PASSED without importing the gate processor here;
+#: a test pins both literals equal (FIX-663 N4 follow-up).
+GUARD_MAPPED_PASSED = "passed"
 
+#: The only cause keys a GuardRefusal may carry (FIX-663 N5).
 _GUARD_CAUSE_KEYS = ("guard_binding_mismatch", "identity_unknown", "index_busy",
                      "candidate_mismatch", "candidate_failed", "candidate_timeout")
 
@@ -559,6 +714,8 @@ class GuardRefusal(Exception):
     """
 
     def __init__(self, cause_key, message, *, details=None):
+        if cause_key not in _GUARD_CAUSE_KEYS:
+            raise ValueError(f"unknown guard refusal cause key: {cause_key}")
         super().__init__(message)
         self.cause_key = cause_key
         self.details = dict(details or {})
@@ -598,6 +755,21 @@ def _git_checked(repo_root, *argv, timeout=GUARD_COMPARE_TIMEOUT):
             proc.stderr.decode("utf-8", errors="replace").strip())
 
 
+def _guard_identity_call(root, deadline, *argv):
+    """One identity-resolution git call inside the shared monotonic budget.
+
+    FIX-662 N8: every call gets ``min(GUARD_COMPARE_TIMEOUT, remaining)`` and a
+    spent budget is ``identity_unknown`` — the six probes can no longer stack
+    their individual timeouts.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise GuardRefusal("identity_unknown",
+                           "the guard identity resolution exceeded its shared "
+                           f"{GUARD_COMPARE_TIMEOUT} s comparison budget")
+    return _git_checked(root, *argv, timeout=min(GUARD_COMPARE_TIMEOUT, remaining))
+
+
 def _resolve_guard_index(root):
     """Resolve the governance root's own worktree index path, or refuse (C4).
 
@@ -609,9 +781,15 @@ def _resolve_guard_index(root):
     created, so a failed identity resolution never leaves a lock behind.
     Returns the index path in Git's own spelling (identity comparisons go
     through _guard_norm_path, so short/case variant roots still converge).
+
+    Known limitation (FIX-663 N10): the governance root must be the top of its
+    git worktree. A governance root nested below the worktree top, or one whose
+    index cannot be resolved, is refused as ``identity_unknown``; this patch
+    does not support such layouts (see references/behavior-protocol.md).
     """
     root = Path(root)
-    status, _, inside, err = _git_checked(root, "rev-parse", "--is-inside-work-tree")
+    deadline = time.monotonic() + GUARD_COMPARE_TIMEOUT
+    status, _, inside, err = _guard_identity_call(root, deadline, "rev-parse", "--is-inside-work-tree")
     if status != "ok":
         raise GuardRefusal("identity_unknown", f"cannot resolve the git work tree: {status} {err}".strip())
     if inside.strip() != "true":
@@ -620,7 +798,7 @@ def _resolve_guard_index(root):
     for key, argv in (("toplevel", ("rev-parse", "--show-toplevel")),
                       ("gitdir", ("rev-parse", "--absolute-git-dir")),
                       ("index", ("rev-parse", "--git-path", "index"))):
-        probes[key] = _git_checked(root, *argv)
+        probes[key] = _guard_identity_call(root, deadline, *argv)
         if probes[key][0] != "ok":
             raise GuardRefusal("identity_unknown",
                                f"rev-parse {argv[-1]} failed: {probes[key][3] or probes[key][0]}")
@@ -641,7 +819,10 @@ def _resolve_guard_index(root):
     # missing objects; the guard never runs network code under the lock.
     for argv in (("config", "--get", "extensions.partialClone"),
                  ("config", "--get-regexp", r"^remote\..*\.promisor$")):
-        status, code, out, _ = _git_checked(root, *argv)
+        status, code, out, _ = _guard_identity_call(root, deadline, *argv)
+        if status == "timeout":
+            raise GuardRefusal("identity_unknown",
+                               "the guard identity resolution timed out inside its shared comparison budget")
         if status == "ok" and code == 0 and out.strip():
             raise GuardRefusal("identity_unknown",
                                "partial clone repositories are not supported by the release candidate guard")
@@ -666,6 +847,22 @@ def candidate_matches_index(root, tree, *, timeout=GUARD_COMPARE_TIMEOUT):
     if code == 1:
         return "mismatch"
     return "failed"
+
+
+def _is_protected(unit, gate, mapped=None):
+    """The FIX-656 protected write, defined once (FIX-663 N4).
+
+    Protected means a versioned release recheck's G9 pass: the unit carries the
+    ``recheck.release_review_sha256`` marker and the gate is G9. When ``mapped``
+    is supplied it must be the mapped "passed" status (the final G9 pass); a
+    pending/recheck question passes ``None`` to ask about the unit's marking.
+    Callers: ``loop_workflow._pending_release_review``,
+    ``loop_workflow._release_candidate_guard`` and
+    ``loop_gate_processor``'s enforced guard rule.
+    """
+    if mapped is not None and mapped != GUARD_MAPPED_PASSED:
+        return False
+    return gate == "G9" and bool((unit.get("recheck") or {}).get("release_review_sha256"))
 
 
 class _GuardIndexLock:
@@ -730,13 +927,6 @@ class _GuardIndexLock:
                               f"{type(last).__name__}: {last}; follow the authorized cleanup steps "
                               "documented in loop_alignment (guard module header)")
 
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *_exc):
-        self.close()
-        return False
-
 
 def release_candidate_guard(root, *, unit_id, gate, iteration, attempt, tree, evidence_ref):
     """Bind the final-pass commit guard to one verified review receipt (C1).
@@ -753,10 +943,12 @@ def release_candidate_guard(root, *, unit_id, gate, iteration, attempt, tree, ev
         3. single O_CREAT|O_EXCL acquisition of ``<index>.lock`` (C6);
         4. one categorized diff-index comparison under the lock (C5).
 
-    On success bind returns the acquired lock as a context manager that spans
-    the replacement and its read-back; its exit only releases the lock and
-    never raises (C3). Cleanup failures surface via ``lock.cleanup_error`` and
-    must be reported by the caller after the committed state is disclosed.
+    On success bind returns the acquired guard session — the index lock — which
+    spans the replacement and its read-back. The caller must release it exactly
+    once via ``loop_paro_engine._release_guard_session``; that release never
+    raises over an already-committed state (C3). Cleanup failures surface via
+    the session's ``cleanup_error`` / the release result and must be reported by
+    the caller after the committed state is disclosed.
     """
     root = Path(root)
     marker = (f"{INDEX_LOCK_MAGIC}\npid: {os.getpid()}\n"
@@ -775,21 +967,35 @@ def release_candidate_guard(root, *, unit_id, gate, iteration, attempt, tree, ev
                                "current attempt")
         index_path = _resolve_guard_index(root)
         lock = _GuardIndexLock(index_path, marker).acquire()
-        verdict = candidate_matches_index(root, tree)
-        if verdict != "match":
-            lock.close()
-            reasons = {
-                "mismatch": "the staged candidate no longer matches the reviewed tree; restore the reviewed "
-                            "candidate and rerun loop gate with the same review registration",
-                "timeout": "the candidate comparison timed out; rerun loop gate with the same review "
-                           "registration",
-                "failed": "the candidate comparison failed; inspect the worktree and rerun loop gate with "
-                          "the same review registration",
-            }
-            raise GuardRefusal(f"candidate_{verdict}", reasons[verdict],
-                               details={"tree": tree, "index_lock": str(Path(index_path).with_name(
-                                   Path(index_path).name + ".lock"))})
-        return lock
+        try:
+            verdict = candidate_matches_index(root, tree)
+            if verdict != "match":
+                reasons = {
+                    "mismatch": "the staged candidate no longer matches the reviewed tree; restore the reviewed "
+                                "candidate and rerun loop gate with the same review registration",
+                    "timeout": "the candidate comparison timed out; rerun loop gate with the same review "
+                               "registration",
+                    "failed": "the candidate comparison failed; inspect the worktree and rerun loop gate with "
+                              "the same review registration",
+                }
+                raise GuardRefusal(f"candidate_{verdict}", reasons[verdict],
+                                   details={"tree": tree, "index_lock": str(Path(index_path).with_name(
+                                       Path(index_path).name + ".lock"))})
+            return lock
+        except BaseException as exc:
+            # FIX-662 N6: any exception between acquisition and return releases
+            # the guard-owned lock exactly once. A release failure is recorded
+            # (details/add_note) and never masks the original exception.
+            from loop_paro_engine import _release_guard_session
+
+            cleanup_errors = _release_guard_session(lock)
+            if cleanup_errors:
+                message = "release candidate guard index lock cleanup: " + "; ".join(cleanup_errors)
+                if isinstance(exc, GuardRefusal):
+                    exc.details.setdefault("cleanup_errors", cleanup_errors)
+                elif hasattr(exc, "add_note"):
+                    exc.add_note(message)
+            raise
 
     return bind
 
@@ -833,7 +1039,7 @@ def recheck(root, unit_id):
         binding = verify_attempt(root, unit, last, attempt)
         digest = None
         if _versioned_g9_exit(unit, last, binding):
-            digest = _release_review_drift(root, unit, last, attempt)
+            digest = _release_review_drift(root, unit, last, attempt, binding)
             if not digest:
                 raise ValueError("the latest scoped acceptance is still current or the release binding drift cannot be verified")
         elif not exit_issue(root, unit, owner_for(state, unit)):

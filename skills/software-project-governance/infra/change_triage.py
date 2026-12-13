@@ -2482,9 +2482,22 @@ def _validate_formal_intake_text(record):
     refusal = control_character_refusal(
         ("title", record["title"]), ("acceptance", record.get("acceptance")),
         ("loop_intake.goal", declaration.get("goal")), ("loop_intake.acceptance", declaration.get("acceptance")),
+        ("loop_intake.authority", declaration.get("authority")),
         ("demand_basis", record.get("demand_basis")), ("prior_art", record.get("prior_art")))
     if refusal:
         raise refusal
+
+
+def _same_intake_declaration(stored, declared):
+    """FIX-679: replay compares the immutable declaration with authority normalized."""
+    from loop_alignment import authority_value
+
+    def normalized(value):
+        if not isinstance(value, dict):
+            return value
+        return {**value, "authority": authority_value(value.get("authority"))}
+
+    return normalized(stored) == normalized(declared)
 
 
 def _publish_triage(record, records_dir, evidence_path, summary, evidence_row):
@@ -2682,6 +2695,7 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
     from loop_workflow import (_check_archived_task, _dependency_definition, _original_unit_intake, _payload,
                                _prepare_start, _registration_locks_exist, _start_identity, _start_transaction,
                                _triage_intake, _validate_new_unit_text, runtime_path)
+    from loop_alignment import authority_value
 
     root = Path(host_root)
     path = runtime_path(root)
@@ -2689,6 +2703,10 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
     record_path = gov / TRIAGE_SUBDIR / (args.task + ".json")
     evidence_path = gov / "evidence-log.md"
     declared_side_effects = str(getattr(args, "side_effects", "") or "").strip()
+    # FIX-679: --authority is optional; a blank/padded value records the exact
+    # unspecified string, a padded name is stripped, so declaration, root
+    # contract and loop start agree.
+    authority = authority_value(str(getattr(args, "authority", "") or ""))
 
     def evaluate(state, commit=None):
         # Index rebuilds can finish between preflight and this transaction.
@@ -2713,17 +2731,19 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
                                        native_task_ids=(unit["task_id"] for unit in units), previous_intake=stored)
         declaration = dict(unit_id=args.task, goal=title, acceptance=args.acceptance,
                            tier=getattr(args, "tier", "inner"), gate=getattr(args, "gate", None),
-                           parent=getattr(args, "parent", None), dependencies=list(classified["deps"]))
+                           parent=getattr(args, "parent", None), authority=authority,
+                           dependencies=list(classified["deps"]))
         options = {**declaration, **identity}
         owner = _original_unit_intake(root, args.task, args.task, stored)
         if owner and owner["task_id"] != args.task:
             raise ValueError(f"{args.task} belongs to original intake {owner['task_id']}")
         if exists:
-            if stored.get("loop_intake") != declaration:
+            if not _same_intake_declaration(stored.get("loop_intake"), declaration):
                 refusal = _dependency_without_unit(classified["deps"], units, live_ids, archived)
                 if refusal is not None:
                     return _with_archive_read_errors(refusal, archive_read_errors)
-            if (stored.get("loop_intake") != declaration or stored.get("files") != split_cli_items(args.files)
+            if (not _same_intake_declaration(stored.get("loop_intake"), declaration)
+                    or stored.get("files") != split_cli_items(args.files)
                     or stored.get("priority") != args.priority or stored.get("demand_source") != args.demand_source
                     or stored.get("reason") != args.reason or stored.get("target_version") != args.version
                     or stored.get("demand_basis") != args.demand_basis

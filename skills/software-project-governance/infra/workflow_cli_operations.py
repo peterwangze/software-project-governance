@@ -319,6 +319,10 @@ def register_change_requests(subparsers):
                              "banned real-env wording (真实安装/真实环境) "
                              "auto-attaches the R1 review condition "
                              "(FIX-271 / AUDIT-146)")
+    ctri_p.add_argument("--authority", default="",
+                        help="FIX-679: project-designated person authorized to revise the root acceptance "
+                             "(optional; blank or missing records the string 未指定 — "
+                             "授权人可未指定；未指定时不能改验收标准)")
     ctri_p.add_argument("--side-effects", default="",
                         help="Side-effect declaration (surface + blast "
                              "radius) for outside-repo effects (installer "

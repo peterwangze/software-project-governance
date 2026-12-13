@@ -153,6 +153,115 @@ class OutcomeWorkflowTest(unittest.TestCase):
         self.cli("loop", "accept", "--unit", "invoice")
         self.assertTrue(evaluate_delivery_acceptance(self.root, release_version="1.2.0")["pass"])
 
+    def test_legacy_unit_status_projects_the_unspecified_authority(self):
+        self.cli("loop", "start", "--unit", "memo", "--tier", "middle",
+                 "--goal", "Track the memo", "--acceptance", "The memo total is observed")
+        runtime = self.root / ".governance/flow-unit-runtime.json"
+        state = json.loads(runtime.read_text(encoding="utf-8"))
+        unit = next(u for u in state["flow_units"] if u["flow_unit_id"] == "memo")
+        unit["root_contract"].pop("authority", None)  # the pre-FIX-679 recorded shape
+        runtime.write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+        before = runtime.read_bytes()
+        contract = self.status("memo")["root_contract"]
+        self.assertEqual(contract["authority"], "未指定")
+        self.assertEqual(runtime.read_bytes(), before)  # projection never rewrites the record
+
+    def test_unspecified_authority_refuses_acceptance_changes_but_accepts_counterevidence(self):
+        self.cli("loop", "start", "--unit", "memo", "--tier", "middle",
+                 "--goal", "Track the memo", "--acceptance", "The memo total is observed")
+        observation = dict(id="observed", kind="counterevidence", unit="memo", base_revision=0,
+                           actor="reporter", reason="The total disagreed after reopening",
+                           criteria={"acceptance": "The memo total is observed"})
+        self.write_json("observed.json", observation)
+        allowed = self.cli("loop", "revise", "--unit", "memo", "--evidence", "observed.json")
+        self.assertEqual((allowed["kind"], allowed["base_revision"]), ("counterevidence", 0))
+
+        quote = "Please change the acceptance to include tax."
+        self.file("reply.txt", quote)
+        change = dict(id="change", kind="authorization", unit="memo", base_revision=1,
+                      actor="someone", reason="Add tax to the acceptance",
+                      criteria={"acceptance": "The memo total includes tax"},
+                      response=dict(message_id="m-1", source="reply.txt",
+                                    sha256=self.sha("reply.txt"), quote=quote))
+        self.write_json("change.json", change)
+        refused = self.cli("loop", "revise", "--unit", "memo", "--evidence", "change.json",
+                           "--decision", "DEC-001", ok=False)
+        self.assertEqual(refused["details"]["cause_key"], "authority_unspecified")
+        self.assertIn(
+            "this unit was admitted without a designated authority; record the user's decision and "
+            "re-intake with --authority <name>, or revise only counterevidence under the original acceptance",
+            refused["error"])
+        self.assertIn("loop start --unit", refused["remedy"])
+        self.assertIn("--authority <person>", refused["remedy"])
+        self.assertIn("loop revise --unit memo --evidence", refused["remedy"])
+        # The refusal left the frozen acceptance untouched.
+        self.assertEqual(self.status("memo")["root_contract"]["revision"], 1)
+
+    def test_designated_authority_mismatch_keeps_the_original_refusal(self):
+        self.start()  # product contract names "customer" as the revision authority
+        quote = "Please include tax in the reopened invoice."
+        self.file("reply.txt", quote)
+        change = dict(id="change", kind="authorization", unit="invoice", base_revision=0,
+                      actor="intruder", reason="Add tax to the acceptance",
+                      criteria={"tax": "See tax after reopening"},
+                      response=dict(message_id="m-1", source="reply.txt",
+                                    sha256=self.sha("reply.txt"), quote=quote))
+        self.write_json("change.json", change)
+        refused = self.cli("loop", "revise", "--unit", "invoice", "--evidence", "change.json",
+                           "--decision", "DEC-001", ok=False)
+        self.assertIn("only the originally designated authority can authorize the revision",
+                      refused["error"])
+        self.assertNotEqual(refused["details"].get("cause_key"), "authority_unspecified")
+
+    def test_padded_unspecified_authority_is_refused_like_the_exact_marker(self):
+        self.cli("loop", "start", "--unit", "memo", "--tier", "middle",
+                 "--goal", "Track the memo", "--acceptance", "The memo total is observed",
+                 "--authority", " 未指定 ")
+        self.assertEqual(self.status("memo")["root_contract"]["authority"], "未指定")
+        quote = "Please change the acceptance to include tax."
+        self.file("reply.txt", quote)
+        change = dict(id="change", kind="authorization", unit="memo", base_revision=0,
+                      actor="someone", reason="Add tax to the acceptance",
+                      criteria={"acceptance": "The memo total includes tax"},
+                      response=dict(message_id="m-1", source="reply.txt",
+                                    sha256=self.sha("reply.txt"), quote=quote))
+        self.write_json("change.json", change)
+        refused = self.cli("loop", "revise", "--unit", "memo", "--evidence", "change.json",
+                           "--decision", "DEC-001", ok=False)
+        self.assertEqual(refused["details"]["cause_key"], "authority_unspecified")
+        self.assertIn("this unit was admitted without a designated authority", refused["error"])
+
+    def test_padded_named_authority_matches_the_trimmed_actor(self):
+        self.cli("loop", "start", "--unit", "memo", "--tier", "middle",
+                 "--goal", "Track the memo", "--acceptance", "The memo total is observed",
+                 "--authority", " Alice ")
+        self.assertEqual(self.status("memo")["root_contract"]["authority"], "Alice")
+        quote = "Please change the acceptance to include tax."
+        self.file("reply.txt", quote)
+        change = dict(id="change", kind="authorization", unit="memo", base_revision=0,
+                      actor="Alice", reason="Add tax to the acceptance",
+                      criteria={"acceptance": "The memo total includes tax"},
+                      response=dict(message_id="m-1", source="reply.txt",
+                                    sha256=self.sha("reply.txt"), quote=quote))
+        self.write_json("change.json", change)
+        refused = self.cli("loop", "revise", "--unit", "memo", "--evidence", "change.json",
+                           "--decision", "DEC-001", ok=False)
+        self.assertNotIn("only the originally designated authority", refused["error"])
+        self.assertNotEqual(refused["details"].get("cause_key"), "authority_unspecified")
+
+    def test_help_and_lifecycle_document_the_unspecified_authority(self):
+        phrase = "授权人可未指定；未指定时不能改验收标准"
+        for command in (("loop", "start"), ("loop", "revise"), ("change-triage",)):
+            with self.subTest(command=command):
+                proc = subprocess.run(
+                    [sys.executable, "-X", "utf8", str(INFRA / "verify_workflow.py"),
+                     *command, "--help"],
+                    capture_output=True, text=True, encoding="utf-8", timeout=60)
+                self.assertEqual(0, proc.returncode, proc.stderr)
+                self.assertIn(phrase, proc.stdout)
+        document = (INFRA.parent / "core" / "lifecycle.md").read_text(encoding="utf-8")
+        self.assertIn(phrase, document)
+
     def _record_invoice_review(self, *, versioned):
         self.start(*(("--release-version", "1.2.0") if versioned else ()))
         for key in self.labels:
@@ -331,6 +440,211 @@ class OutcomeWorkflowTest(unittest.TestCase):
         self.assertEqual(self._governance_files(), completed)
         self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"))
 
+    # ── REL-113 B3: FIX-660 whole-tree drift; FIX-661 shared next action ──
+
+    def _commit_outside_reviewed_pins(self):
+        """Advance the branch with a path the original review did not bind."""
+        self.file("outside-pins.txt", "Committed outside the reviewed pins")
+        self._git("add", "outside-pins.txt")
+        self._git("commit", "--quiet", "-m", "Commit outside the reviewed pins")
+
+    def test_fix660_release_recheck_reopens_on_a_commit_outside_the_pinned_scope(self):
+        self._prepare_release_recheck()
+        self._review_pin(1)
+        self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"))
+        signed = self._pinned_unit()
+        signoff = self.root / ".governance" / "review-REL-656-R1.md"
+        signoff_bytes = signoff.read_bytes()
+
+        self._commit_outside_reviewed_pins()
+        self.assertTrue(release_issues(self.root, "REL-656", "1.2.0"),
+                        "the release check must keep refusing a tree outside the signed pins")
+
+        reopened = self.cli("loop", "recheck", "--unit", "REL-656")
+        self.assertEqual(reopened["runtime_status"], "dormant", reopened)
+        self.assertEqual(reopened["gate_history"], signed["gate_history"])
+        self.assertEqual(signoff.read_bytes(), signoff_bytes)
+        self.assertEqual(len(reopened["recheck"]["release_review_sha256"]), 64, reopened["recheck"])
+
+        self.assertTrue(release_issues(self.root, "REL-656", "1.2.0"),
+                        "an unconsumed recheck still refuses the release")
+        self._review_pin(2)
+        self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"),
+                         "a new full review of the current tree restores the release")
+
+    def test_fix660_release_recheck_stays_current_without_tree_drift(self):
+        self._prepare_release_recheck()
+        self._review_pin(1)
+        before = self._governance_files()
+        refused = self.cli("loop", "recheck", "--unit", "REL-656", ok=False)
+        self.assertIn("still current", refused["error"])
+        self.assertEqual(self._governance_files(), before)
+
+    def test_fix660_unverified_tree_comparison_keeps_the_unit_closed(self):
+        import loop_alignment
+
+        self._prepare_release_recheck()
+        self._review_pin(1)
+        self._commit_outside_reviewed_pins()
+        before = self._governance_files()
+        original = loop_alignment._git_checked
+
+        def failing_comparison(root, *argv, **kwargs):
+            if argv and argv[0] == "diff-index":
+                return ("ok", 128, "", "fatal: simulated comparison failure")
+            return original(root, *argv, **kwargs)
+
+        with patch.object(loop_alignment, "_git_checked", side_effect=failing_comparison):
+            with self.assertRaises(ValueError) as raised:
+                loop_alignment.recheck(self.root, "REL-656")
+        self.assertIn("cannot be verified", str(raised.exception))
+        self.assertEqual(self._governance_files(), before)
+        self.assertEqual(self._pinned_unit()["runtime_status"], "completed")
+
+    def test_fix660_missing_receipt_tree_falls_back_to_commit_tree(self):
+        # R0 carries no `- snapshot_tree:` line; the drift comparison must fall
+        # back to `git rev-parse <commit>^{tree}` and still reopen (N01).
+        self._start_pin_review(tree="")
+        record = (self.root / ".governance" / "review-REL-656-R0.md").read_text(encoding="utf-8")
+        self.assertNotIn("- snapshot_tree:", record)
+        signed = self._pinned_unit()
+        self._commit_outside_reviewed_pins()
+        reopened = self.cli("loop", "recheck", "--unit", "REL-656")
+        self.assertEqual(reopened["runtime_status"], "dormant", reopened)
+        self.assertEqual(reopened["gate_history"], signed["gate_history"])
+        self.assertEqual(len(reopened["recheck"]["release_review_sha256"]), 64)
+        self._review_pin(1)
+        self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"))
+
+    def test_fix660_unversioned_recheck_does_not_use_whole_tree_drift(self):
+        # The second drift class is versioned-G9 only (risk stop condition).
+        self._start_pin_review(release=False)
+        self._commit_outside_reviewed_pins()
+        before = self._governance_files()
+        refused = self.cli("loop", "recheck", "--unit", "REL-656", ok=False)
+        self.assertIn("still current", refused["error"])
+        self.assertEqual(self._governance_files(), before)
+        self.assertNotIn("release_review_sha256", self._pinned_unit().get("recheck") or {})
+        self.assertEqual(self._pinned_unit()["runtime_status"], "completed")
+
+
+    def _leave_registered_recheck_open(self):
+        """Admit a versioned G9 recheck, then refuse the candidate at the final gate."""
+        import loop_workflow
+        from cli_diagnostics import Refusal
+
+        self._prepare_release_recheck()
+        self._interrupted_registration(self._rereview_request())
+        with self._stage_extra_candidate_before_final_gate():
+            with self.assertRaises(Refusal) as raised:
+                loop_workflow.gate_review(self.root, "REL-656", "G9", "REVIEW-REL-656-R1")
+        self.assertEqual(raised.exception.details.get("cause_key"), "candidate_mismatch")
+        self._git("rm", "--cached", "--", "candidate-extra.txt")
+        return raised.exception
+
+    def test_fix661_status_full_text_survives_a_task_lock_prefix(self):
+        import loop_workflow
+        from cli_diagnostics import Refusal
+        from governance_readers import release_review_next_action
+
+        refused = self._leave_registered_recheck_open()
+        self.write_json(".governance/agent-locks.json", {
+            "active_tasks": {"OTHER-1": {"spawned_at": "2026-12-13T00:00:00Z",
+                                        "coordinator_session": "fixture", "target_files": []}},
+            "file_locks": {}})
+        expected = release_review_next_action(self.root, self._pinned_unit())[0]
+        self.assertIsNotNone(expected)
+        status = self.cli("loop", "status", "--unit", "REL-656", "--json")
+        self.assertEqual(status["next_action"], expected, status)
+        self.assertNotIn("agent-locks-acquire", status["next_action"])
+        self.assertIn("agent-locks-acquire", status.get("next_action_note", ""))
+
+        # A retry refusal reaches the gate envelope from the active (already
+        # admitted) unit, not only from the dormant registration path.
+        with self._stage_extra_candidate_before_final_gate():
+            with self.assertRaises(Refusal) as raised:
+                loop_workflow.gate_review(self.root, "REL-656", "G9", "REVIEW-REL-656-R1")
+        self.assertEqual(raised.exception.remedy, status["next_action"])
+        self._git("rm", "--cached", "--", "candidate-extra.txt")
+
+    def test_fix661_recovery_replacement_never_replaces_the_registered_action(self):
+        import governance_readers
+        import loop_revalidation
+
+        self._leave_registered_recheck_open()
+        expected = governance_readers.release_review_next_action(self.root, self._pinned_unit())[0]
+        with patch.object(loop_revalidation, "recovery",
+                          return_value=({}, "PRODUCT GAP: recheck every criterion from scratch")):
+            view = governance_readers.loop_state(self.root)
+        unit = next(u for u in view["units"] if u["flow_unit_id"] == "REL-656")
+        self.assertEqual(unit["next_action"], expected)
+        self.assertEqual(unit["next_action_note"], "PRODUCT GAP: recheck every criterion from scratch")
+
+    def test_fix661_consumed_review_keeps_the_exact_original_action(self):
+        from governance_readers import _active_unit_action, release_review_next_action
+
+        self._prepare_release_recheck()
+        unit = self._pinned_unit()
+        self.assertEqual(release_review_next_action(self.root, unit), (None, None))
+        self.assertEqual(_active_unit_action(unit, None, self.root),
+                         "Obtain independent release review and authorization for 1.2.0.")
+
+    def test_fix661_unreadable_ledger_keeps_the_exact_original_action(self):
+        from governance_readers import _active_unit_action, release_review_next_action
+        from checks import loop_receipts
+
+        self._prepare_release_recheck()
+        unit = self._pinned_unit()
+        with patch.object(loop_receipts, "checked_review_ledger", side_effect=ValueError("corrupt ledger")):
+            self.assertEqual(release_review_next_action(self.root, unit), (None, None))
+            self.assertEqual(_active_unit_action(unit, None, self.root),
+                             "Obtain independent release review and authorization for 1.2.0.")
+
+    def test_fix661_gate_refusal_and_status_share_the_registered_review_action(self):
+        import loop_workflow
+        from cli_diagnostics import Refusal
+
+        self._prepare_release_recheck()
+        self._interrupted_registration(self._rereview_request())
+        events_before = self._events()
+        with self._stage_extra_candidate_before_final_gate():
+            with self.assertRaises(Refusal) as raised:
+                loop_workflow.gate_review(self.root, "REL-656", "G9", "REVIEW-REL-656-R1")
+        refused = raised.exception
+        self.assertEqual(refused.details.get("cause_key"), "candidate_mismatch", refused.details)
+        self._assert_refusal_left_no_lock()
+        self._assert_no_consumption_events(events_before)
+
+        status = self.cli("loop", "status", "--unit", "REL-656", "--json")
+        self.assertEqual(status["next_action"], refused.remedy)
+        self.assertIn("loop gate --unit REL-656 --gate G9 --review REVIEW-REL-656-R1",
+                      status["next_action"])
+        self.assertIn("do not register a new release review", status["next_action"])
+        self.assertNotIn("Obtain independent release review", status["next_action"])
+
+        self._git("rm", "--cached", "--", "candidate-extra.txt")
+        consumed = self.cli("loop", "gate", "--unit", "REL-656", "--gate", "G9",
+                            "--review", "REVIEW-REL-656-R1")
+        self.assertEqual(consumed["decision"], "exit", consumed)
+        completed = self.cli("loop", "status", "--unit", "REL-656", "--json")
+        self.assertNotIn("REVIEW-REL-656-R1", completed["next_action"])
+
+    def test_fix661_helper_stays_silent_without_an_unconsumed_registration(self):
+        from governance_readers import release_review_next_action
+
+        self._prepare_release_recheck()
+        unit = self._pinned_unit()
+        self.assertEqual(release_review_next_action(self.root, unit), (None, None))
+
+    def test_fix661_assert_open_keeps_the_legacy_one_argument_call(self):
+        from loop_workflow import _assert_open
+
+        closed = {"flow_unit_id": "closed", "runtime_status": "completed",
+                  "gate_state": {"gate_id": "G9", "status": "passed"}}
+        with self.assertRaises(ValueError) as raised:
+            _assert_open(closed)
+        self.assertIn("follow its next_action", raised.exception.remedy)
+
     def _stage_extra_candidate_before_final_gate(self):
         """Stage an extra file after admission, before the final gate CAS (the R3 window).
 
@@ -392,6 +706,12 @@ class OutcomeWorkflowTest(unittest.TestCase):
         self._assert_refusal_left_no_lock()
         replayed = write_review_record(**request)
         self.assertFalse(replayed["wiring"]["wired"], replayed)
+        # N11: entry A must also prove the recovery path, not only the refusal.
+        self._git("rm", "--cached", "--", "candidate-extra.txt")
+        consumed = self.cli("loop", "gate", "--unit", "REL-656", "--gate", "G9",
+                             "--review", "REVIEW-REL-656-R1")
+        self.assertEqual(consumed["decision"], "exit", consumed)
+        self.assertEqual([], release_issues(self.root, "REL-656", "1.2.0"))
 
     def test_release_recheck_gate_consumption_rechecks_the_candidate_and_recovers_once(self):
         import loop_workflow
@@ -573,18 +893,16 @@ class OutcomeWorkflowTest(unittest.TestCase):
     def _orphan_index_lock(self):
         """Create the index lock in a child process, then hard-kill it (V5.1)."""
         lock = self.root / ".git" / "index.lock"
-        holder = subprocess.Popen(
+        with subprocess.Popen(
             [sys.executable, "-c",
              "import os, sys, time\n"
              "fd = os.open(sys.argv[1], os.O_CREAT | os.O_EXCL | os.O_WRONLY)\n"
              "os.write(fd, b'killed while holding\\n')\n"
              "print('locked', flush=True)\n"
              "time.sleep(60)\n",
-             str(lock)], stdout=subprocess.PIPE, cwd=self.root)
-        self.addCleanup(holder.wait)
-        self.assertIn("locked", holder.stdout.readline().decode())
-        holder.kill()
-        holder.wait()
+             str(lock)], stdout=subprocess.PIPE, cwd=self.root) as holder:
+            self.assertIn("locked", holder.stdout.readline().decode())
+            holder.kill()
         return lock
 
     def test_orphan_index_lock_refuses_consumption_until_authorized_cleanup(self):
@@ -1650,6 +1968,131 @@ class ReleaseCandidateGuardTest(unittest.TestCase):
         self.assertEqual(mismatch.exception.cause_key, "guard_binding_mismatch")
         self.assertEqual([], self._no_lock_files())
 
+    def test_fix662_comparison_exception_releases_the_index_lock(self):
+        import loop_alignment
+
+        with patch.object(loop_alignment, "candidate_matches_index",
+                          side_effect=RuntimeError("comparison exploded")):
+            with self.assertRaises(RuntimeError) as raised:
+                self.bind()
+        self.assertIn("comparison exploded", str(raised.exception))
+        self.assertEqual([], self._no_lock_files(), "an exception path must not orphan index.lock")
+
+    def test_fix662_identity_resolution_shares_one_monotonic_deadline(self):
+        import loop_alignment
+
+        clock = [1000.0]
+        timeouts = []
+
+        def fake_run(argv, **_kwargs):
+            timeouts.append(_kwargs["timeout"])
+            clock[0] += 1.0
+            tail = argv[argv.index("-C") + 2:]
+            if tail[:1] == ["rev-parse"]:
+                if tail[1] == "--is-inside-work-tree":
+                    return subprocess.CompletedProcess(argv, 0, stdout=b"true\n", stderr=b"")
+                if tail[1] == "--show-toplevel":
+                    return subprocess.CompletedProcess(argv, 0, stdout=str(self.root).encode() + b"\n", stderr=b"")
+                if tail[1] == "--absolute-git-dir":
+                    return subprocess.CompletedProcess(argv, 0, stdout=str(self.root / ".git").encode() + b"\n", stderr=b"")
+                if tail[1] == "--git-path":
+                    return subprocess.CompletedProcess(
+                        argv, 0, stdout=str(self.root / ".git" / "index").encode() + b"\n", stderr=b"")
+            return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"")
+
+        with patch.object(loop_alignment.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(loop_alignment.subprocess, "run", side_effect=fake_run):
+            resolved = loop_alignment._resolve_guard_index(self.root)
+
+        self.assertEqual(len(timeouts), 6, timeouts)
+        self.assertEqual([10, 9, 8, 7, 6, 5], timeouts,
+                         "each git call must take min(GUARD_COMPARE_TIMEOUT, remaining budget)")
+        self.assertTrue(Path(resolved).is_file())
+
+    def test_fix662_identity_budget_exhaustion_is_identity_unknown(self):
+        import loop_alignment
+
+        clock = [1000.0]
+        timeouts = []
+
+        def slow_run(argv, **_kwargs):
+            timeouts.append(_kwargs["timeout"])
+            clock[0] += _kwargs["timeout"]  # consumes the whole remaining budget
+            return subprocess.CompletedProcess(argv, 0, stdout=b"true\n", stderr=b"")
+
+        with patch.object(loop_alignment.time, "monotonic", side_effect=lambda: clock[0]), \
+                patch.object(loop_alignment.subprocess, "run", side_effect=slow_run):
+            with self.assertRaises(loop_alignment.GuardRefusal) as raised:
+                loop_alignment._resolve_guard_index(self.root)
+        self.assertEqual(raised.exception.cause_key, "identity_unknown")
+        self.assertIn("budget", str(raised.exception))
+        self.assertEqual(len(timeouts), 1, "no further git call may start after the shared budget is spent")
+        self.assertEqual([], self._no_lock_files())
+
+    def test_fix662_config_probe_timeout_is_identity_unknown(self):
+        import loop_alignment
+
+        def timeout_config(argv, **_kwargs):
+            tail = argv[argv.index("-C") + 2:]
+            if tail[:1] == ["config"]:
+                raise subprocess.TimeoutExpired(cmd=argv, timeout=_kwargs["timeout"])
+            if tail[:2] == ["rev-parse", "--is-inside-work-tree"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=b"true\n", stderr=b"")
+            if tail[:2] == ["rev-parse", "--show-toplevel"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=str(self.root).encode() + b"\n", stderr=b"")
+            if tail[:2] == ["rev-parse", "--absolute-git-dir"]:
+                return subprocess.CompletedProcess(argv, 0, stdout=str(self.root / ".git").encode() + b"\n", stderr=b"")
+            if tail[:2] == ["rev-parse", "--git-path"]:
+                return subprocess.CompletedProcess(
+                    argv, 0, stdout=str(self.root / ".git" / "index").encode() + b"\n", stderr=b"")
+            return subprocess.CompletedProcess(argv, 1, stdout=b"", stderr=b"")
+
+        with patch.object(loop_alignment.subprocess, "run", side_effect=timeout_config):
+            with self.assertRaises(loop_alignment.GuardRefusal) as raised:
+                loop_alignment._resolve_guard_index(self.root)
+        self.assertEqual(raised.exception.cause_key, "identity_unknown")
+        self.assertIn("timed out", str(raised.exception))
+        self.assertEqual([], self._no_lock_files())
+
+    def test_fix662_cleanup_failure_during_comparison_keeps_the_original_error(self):
+        import loop_alignment
+
+        original_close = loop_alignment._GuardIndexLock.close
+
+        def noisy_close(lock):
+            original_close(lock)
+            raise PermissionError(5, "unlink denied", str(lock.lock_path))
+
+        with patch.object(loop_alignment, "candidate_matches_index",
+                          side_effect=RuntimeError("comparison exploded")), \
+                patch.object(loop_alignment._GuardIndexLock, "close", noisy_close):
+            with self.assertRaises(RuntimeError) as raised:
+                self.bind()
+        self.assertIn("comparison exploded", str(raised.exception))
+        self.assertEqual([], self._no_lock_files())
+        notes = "\n".join(getattr(raised.exception, "__notes__", []))
+        self.assertIn("release failed", notes, notes)
+
+    def test_fix663_guard_cause_keys_and_retry_mirror_are_fact_pins(self):
+        """Fact pins: these values were already true before the patch (not red cases)."""
+        import inspect
+        import loop_alignment
+        import loop_paro_engine
+
+        self.assertEqual(
+            tuple(loop_alignment._GUARD_CAUSE_KEYS),
+            ("guard_binding_mismatch", "identity_unknown", "index_busy",
+             "candidate_mismatch", "candidate_failed", "candidate_timeout"))
+        mirrored = inspect.signature(loop_paro_engine._replace_with_retry).parameters["attempts"].default
+        self.assertEqual(loop_alignment.INDEX_REPLACE_ATTEMPTS, mirrored)
+
+    def test_fix663_mapped_passed_mirror_is_single_sourced(self):
+        import loop_alignment
+        import loop_gate_processor
+
+        self.assertEqual(loop_alignment.GUARD_MAPPED_PASSED, loop_gate_processor._MAPPED_PASSED)
+
+
     def test_cleanup_failure_is_reported_and_never_raised(self):
         import loop_alignment
 
@@ -1677,6 +2120,8 @@ class ReleaseCandidateGuardTest(unittest.TestCase):
 
         expected = _guard_norm_path(_resolve_guard_index(self.root))
         variants = [str(self.root).replace(os.sep, "/"), str(self.root) + os.sep]
+        short_name = None
+        short_issue = None
         if os.name == "nt":
             flipped = self.root.name.swapcase()
             variants.append(str(self.root).replace(self.root.name, flipped))
@@ -1685,12 +2130,26 @@ class ReleaseCandidateGuardTest(unittest.TestCase):
 
                 buffer = ctypes.create_unicode_buffer(1024)
                 if ctypes.windll.kernel32.GetShortPathNameW(str(self.root), buffer, 1024) and buffer.value != str(self.root):
-                    variants.append(buffer.value)
-            except (OSError, AttributeError):  # pragma: no cover - short names can be disabled
-                pass
+                    short_name = buffer.value
+                    variants.append(short_name)
+                else:
+                    short_issue = ("Windows 8.3 short names are unavailable on this volume; "
+                                   "the short-path variant was not exercised")
+            except (OSError, AttributeError) as exc:  # pragma: no cover - short names can be disabled
+                short_issue = f"the Windows 8.3 short-path variant is unavailable: {exc}"
+        executed = []
         for variant in variants:
             with self.subTest(variant=variant):
+                executed.append(variant)
                 self.assertEqual(_guard_norm_path(_resolve_guard_index(variant)), expected)
+        self.assertEqual(executed, variants, "every path spelling variant must execute the resolver")
+        if short_name is not None:
+            self.assertIn(short_name, executed, "the Windows 8.3 short-path variant must be exercised")
+        elif short_issue is not None:
+            # Only the short-path sub-item is unavailable; the other spellings
+            # above already executed on this platform.
+            with self.subTest(variant="windows-short-name"):
+                self.skipTest(short_issue)
         self.assertEqual([], self._no_lock_files())
 
     def test_case_variant_root_is_refused_on_case_sensitive_filesystems(self):

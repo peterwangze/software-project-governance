@@ -72,6 +72,90 @@ class NativeWorkflowTest(unittest.TestCase):
             self.assertIn("loop revise", refusal["remedy"])
             self.assertEqual(before, snapshot())
 
+    def test_start_records_the_designated_authority(self):
+        unit = self.start("authored", "inner", authority="Alice")
+        self.assertEqual(unit["root_contract"]["authority"], "Alice")
+
+    def test_formal_start_options_accepts_the_authority_field(self):
+        options = loop_workflow._formal_start_options(
+            "FIX-912", dict(unit_id="FIX-912", goal="g", acceptance="a",
+                            tier="inner", authority="Alice"))
+        self.assertEqual(options["authority"], "Alice")
+        legacy = loop_workflow._formal_start_options(
+            "FIX-913", dict(unit_id="FIX-913", goal="g", acceptance="a", tier="inner"))
+        self.assertNotIn("authority", legacy)
+        with self.assertRaisesRegex(ValueError, "invalid original intake declaration"):
+            loop_workflow._formal_start_options(
+                "FIX-914", dict(unit_id="FIX-914", goal="g", acceptance="a",
+                                tier="inner", authority=7))
+
+    def test_legacy_root_contract_replays_with_the_unspecified_authority(self):
+        args = ("loop", "start", "--unit", "legacy", "--tier", "inner",
+                "--goal", "Repair output", "--acceptance", "Expected output observed")
+        self.cli(*args)
+        runtime = loop_workflow.runtime_path(self.root)
+        state = json.loads(runtime.read_bytes())
+        state["flow_units"][0]["root_contract"].pop("authority", None)  # pre-FIX-679 shape
+        runtime.write_bytes(json.dumps(state, ensure_ascii=False).encode("utf-8"))
+        before = runtime.read_bytes()
+        replayed = loop_workflow.start(self.root, unit_id="legacy", tier="inner",
+                                       goal="Repair output",
+                                       acceptance="Expected output observed")
+        self.assertEqual(replayed["flow_unit_id"], "legacy")
+        self.assertEqual(runtime.read_bytes(), before)  # read-only normalization, no rewrite
+
+    def test_existing_contract_remedy_offers_the_unspecified_authority_exit(self):
+        args = ("loop", "start", "--unit", "sample", "--tier", "inner",
+                "--goal", "Repair output", "--acceptance", "Expected output observed")
+        self.cli(*args)
+        changed = list(args)
+        changed[-1] = "Changed contract"
+        refusal = self.cli(*changed, ok=False)
+        self.assertIn("re-intake with a designated authority", refusal["remedy"])
+        self.assertIn("--authority <person>", refusal["remedy"])
+        self.assertIn("loop revise --unit sample --evidence", refusal["remedy"])
+        # The recorded pre-fix shape (no authority key) reads the same way.
+        runtime = loop_workflow.runtime_path(self.root)
+        state = json.loads(runtime.read_bytes())
+        state["flow_units"][0]["root_contract"].pop("authority", None)
+        runtime.write_bytes(json.dumps(state, ensure_ascii=False).encode("utf-8"))
+        refusal = self.cli(*changed, ok=False)
+        self.assertIn("--authority <person>", refusal["remedy"])
+        self.assertIn("loop revise --unit sample --evidence", refusal["remedy"])
+
+    def test_blank_authority_on_a_child_is_unspecified(self):
+        self.start("parent", "middle")
+        opened = self.cli("loop", "start", "--unit", "child", "--parent", "parent",
+                          "--criterion", "acceptance", "--goal", "Child goal",
+                          "--acceptance", "Child acceptance observed", "--tier", "inner",
+                          "--authority", "")
+        self.assertEqual(opened["flow_unit_id"], "child")
+        self.assertNotIn("root_contract", opened)
+
+    def test_blank_and_padded_authorities_are_normalized_at_intake(self):
+        self.assertEqual(self.start("blank", "inner", authority="")["root_contract"]["authority"],
+                         "未指定")
+        self.assertEqual(self.start("padded", "inner", authority=" Alice ")["root_contract"]["authority"],
+                         "Alice")
+        self.assertEqual(self.start("marker", "inner", authority=" 未指定 ")["root_contract"]["authority"],
+                         "未指定")
+
+    def test_blank_authority_replays_a_unit_without_a_root_contract(self):
+        args = ("loop", "start", "--unit", "heritage", "--tier", "inner",
+                "--goal", "Repair output", "--acceptance", "Expected output observed")
+        self.cli(*args)
+        runtime = loop_workflow.runtime_path(self.root)
+        state = json.loads(runtime.read_bytes())
+        state["flow_units"][0].pop("root_contract", None)  # pre-root-contract shape
+        runtime.write_bytes(json.dumps(state, ensure_ascii=False).encode("utf-8"))
+        before = runtime.read_bytes()
+        replayed = loop_workflow.start(self.root, unit_id="heritage", tier="inner",
+                                       goal="Repair output", acceptance="Expected output observed",
+                                       authority="")
+        self.assertEqual(replayed["flow_unit_id"], "heritage")
+        self.assertNotIn("root_contract", replayed)
+        self.assertEqual(runtime.read_bytes(), before)
+
     def test_nested_start_remedies_identify_the_owner_of_the_original_criteria(self):
         import re
 
@@ -1846,3 +1930,39 @@ class NativeWorkflowTest(unittest.TestCase):
                     self.assertNotIn("error", record)
                     state = loop_workflow._payload(loop_workflow.runtime_path(root))["flow_units"][0]
                     self.assertEqual(next_gate, state["gate_state"]["gate_id"])
+
+    def test_fix661_sibling_unit_review_is_never_selected(self):
+        """DEC-570: the line is (task, gate, unit); a sibling's higher round is not ours."""
+        from unittest.mock import patch
+        from governance_readers import release_review_next_action
+
+        for unit_id in ("rel-a", "rel-b"):
+            loop_workflow.start(self.root, unit_id=unit_id, task="REL-900", tier="middle", gate="G9",
+                                 goal="Release " + unit_id, acceptance=unit_id + " verified",
+                                 release_version="1.2.0")
+
+        def register(unit_id, round_n):
+            report = self.root / f"{unit_id}-{round_n}.md"
+            report.write_text(f"Candidate 1.2.0 for {unit_id}.\n**审查结论**: **APPROVED**\n", encoding="utf-8")
+            with patch.object(loop_workflow, "_gate_review_locked", side_effect=OSError("gate unavailable")):
+                record = write_review_record(task_id="REL-900", unit_id=unit_id, gate_id="G9",
+                                             round_n=round_n, result="APPROVED", report_path=report.name,
+                                             reviewer="Release Reviewer", root=self.root, require_loop=True)
+            self.assertEqual(record.get("code"), "loop_gate_pending", record)
+            self.assertEqual(record.get("review_id"), f"REVIEW-REL-900-R{round_n}")
+
+        register("rel-a", 1)
+        register("rel-b", 2)
+        text_a, review_a = release_review_next_action(self.root, self.state("rel-a"))
+        self.assertEqual(review_a, "REVIEW-REL-900-R1")
+        self.assertIn("--unit rel-a", text_a)
+        self.assertEqual(release_review_next_action(self.root, self.state("rel-b"))[1],
+                         "REVIEW-REL-900-R2")
+
+        # A consumed sibling still must not stand in for this unit's review.
+        consumed = self.cli("loop", "gate", "--unit", "rel-b", "--gate", "G9",
+                            "--review", "REVIEW-REL-900-R2")
+        self.assertEqual(consumed["decision"], "exit", consumed)
+        self.assertEqual(release_review_next_action(self.root, self.state("rel-a"))[1],
+                         "REVIEW-REL-900-R1")
+        self.assertEqual(release_review_next_action(self.root, self.state("rel-b")), (None, None))

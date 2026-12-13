@@ -116,7 +116,9 @@ def section_17_user_impact(check_user_impact):
             f"未改变任何判定")
     if ui_issues == 0:
         print(f"│  [PASS] User impact check passed.")
-    issue_count += ui_issues
+    # FIX-667 (REL-113 B4): each failing entry was already counted in the
+    # loop above; adding ``ui_issues`` again doubled the section total.
+    # ``ui_issues`` remains the [PASS] text predicate only.
     print("└──────────────────────────────────────────────────────┘")
     return issue_count
 

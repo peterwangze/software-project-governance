@@ -359,7 +359,11 @@ def _project_loop_state(root, latest_learning_only, include_wip):
         else:
             learning["root_provenance"] = "legacy: original root contract not recorded; historical goal and receipts retained"
         waiting_action = issue or _pending_unit_action(unit, waiting, open_children)
-        next_action = waiting_action or _active_unit_action(unit, return_to)
+        # DEC-570: assemble the registered-review sentence once; decorations
+        # below may describe the same state but must never change it.
+        registered_action = (release_review_next_action(root, unit)[0]
+                             if unit.get("release_version") and gate["gate_id"] == "G9" else None)
+        next_action = waiting_action or registered_action or _active_unit_action(unit, return_to, root)
         if not issue and unit_id in successors:
             learning["scope_successors"] = successors[unit_id]
             next_action = "Historical scoped exit. Continue with " + ", ".join(successors[unit_id]) + "."
@@ -377,6 +381,13 @@ def _project_loop_state(root, latest_learning_only, include_wip):
             if (opportunity and not opportunity["evidence_issue"]
                     and (unit_id, opportunity["id"]) not in selected):
                 next_action += f" Optional next step: review opportunity {opportunity['id']}."
+        next_action_note = None
+        if registered_action and not waiting_action and not issue and unit_id not in successors:
+            # The acceptance sentence is the helper text verbatim; task-lock,
+            # recovery and opportunity decorations move to a sibling field.
+            if next_action != registered_action:
+                next_action_note = next_action.replace(registered_action, "").strip() or next_action
+            next_action = registered_action
         view["units"].append({
             "flow_unit_id": unit_id, "title": unit.get("title") or unit["goal"],
             "task_id": unit.get("task_id"), "unit_type": unit.get("unit_type", "work-unit"),
@@ -396,6 +407,7 @@ def _project_loop_state(root, latest_learning_only, include_wip):
             "open_children": open_children,
             **({"dependency_evidence_issue": dependency_issue} if dependency_issue else {}),
             "next_action": next_action,
+            **({"next_action_note": next_action_note} if next_action_note else {}),
             **learning,
             **({"state": "invalid", "recorded_runtime_status": unit["runtime_status"],
                 "recorded_gate_status": gate["status"]} if issue else {}),
@@ -434,11 +446,94 @@ def _pending_unit_action(unit, waiting, open_children):
     return None
 
 
-def _active_unit_action(unit, return_to):
+_RELEASE_REVIEW_NEXT_ACTION = (
+    "Re-run loop gate --unit {unit} --gate {gate} --review {review} "
+    "against the existing registration; do not register a new release review.")
+
+
+def _release_review_text(unit, gate, review_id):
+    """The one registered-review sentence (status and gate envelope share it)."""
+    return _RELEASE_REVIEW_NEXT_ACTION.format(
+        unit=unit.get("flow_unit_id"), gate=gate, review=review_id)
+
+
+def _review_registration_rows(ledger, unit, gate):
+    """DEC-570: a line is (task, gate, unit); sibling units never stand in."""
+    task_id = unit.get("task_id")
+    unit_id = unit.get("flow_unit_id")
+    return [
+        event for event in ledger.events
+        if event.get("kind") == "review_recorded"
+        and isinstance(event.get("payload"), dict)
+        and event["payload"].get("task_id") == task_id
+        and ((event["payload"].get("loop_binding") or {}).get("gate")) == gate
+        and ((event["payload"].get("loop_binding") or {}).get("unit")) == unit_id
+        and isinstance(event["payload"].get("review_id"), str)
+    ]
+
+
+def release_review_next_action(root, unit, registration=None):
+    """FIX-661: name an already-registered G9 review instead of a new one.
+
+    Read-only. Returns ``(text, review_id)`` when this versioned G9 unit has a
+    registered, unconsumed APPROVED/APPROVED_WITH_NOTES review, otherwise
+    ``(None, None)``. ``registration`` is the explicit review id a gate refusal
+    already verified; without it the ledger is scanned for the highest round on
+    this ``(task, gate, unit)`` line. Sibling units sharing the same task+gate
+    never qualify (DEC-570): the ledger row must bind
+    ``payload.loop_binding.unit`` to this unit, and consumption is proven only
+    by this unit's own ``gate_history`` — a review file's
+    ``- wiring: pending`` line is never consulted.
+
+    Never raises: status is a read model, so an unreadable ledger falls back to
+    the pre-existing status text.
+    """
+    gate = (unit.get("gate_state") or {}).get("gate_id")
+    task_id = unit.get("task_id")
+    if gate != "G9" or not unit.get("release_version") or not task_id or not unit.get("flow_unit_id"):
+        return None, None
+    try:
+        from checks.loop_receipts import checked_review_ledger, review_id_from_ref
+
+        history = unit.get("gate_history") or []
+        consumed = {review_id_from_ref(item.get("evidence_ref")) for item in history}
+        consumed.discard(None)
+        ledger = checked_review_ledger(root)
+        attempt = len(unit.get("gate_history") or [])
+        iteration = (unit.get("loop_state") or {}).get("loop_count")
+        rows = [
+            event for event in _review_registration_rows(ledger, unit, gate)
+            if (event["payload"].get("loop_binding") or {}).get("attempt") == attempt
+            and (event["payload"].get("loop_binding") or {}).get("iteration") == iteration
+        ]
+        if registration is not None:
+            row = next((event for event in rows
+                        if event["payload"].get("review_id") == registration), None)
+            if (row is None or registration in consumed
+                    or row["payload"].get("verdict") not in ("APPROVED", "APPROVED_WITH_NOTES")):
+                return None, None
+            return _release_review_text(unit, gate, registration), registration
+        if not rows:
+            return None, None
+        latest = max(rows, key=lambda event: (event["payload"].get("round", -1), event.get("seq", -1)))
+        review_id = latest["payload"]["review_id"]
+        if (review_id in consumed
+                or latest["payload"].get("verdict") not in ("APPROVED", "APPROVED_WITH_NOTES")):
+            return None, None
+        return _release_review_text(unit, gate, review_id), review_id
+    except (AttributeError, KeyError, OSError, TypeError, ValueError):
+        return None, None
+
+
+def _active_unit_action(unit, return_to, root=None):
     loop, gate = unit["loop_state"], unit["gate_state"]
     if unit.get("delivery_goal") and gate["gate_id"] == "G9":
         return "Verify the delivered product on the user’s path. Have the host check its independent acceptance receipt and open work."
     if unit.get("release_version") and gate["gate_id"] == "G9":
+        if root is not None:
+            action, _ = release_review_next_action(root, unit)
+            if action:
+                return action
         return f"Obtain independent release review and authorization for {unit['release_version']}."
     if unit.get("acceptance_command"):
         return f"Run loop verify --unit {unit['flow_unit_id']} against its acceptance command."

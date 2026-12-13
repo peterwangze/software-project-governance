@@ -138,6 +138,17 @@ def _record(root, review_id, resolved, changed=()):
     return origin, pins, modes
 
 
+def _unreviewed_change_error(paths):
+    """FIX-659: one line per unreviewed path (max ten) + the omitted count."""
+    lines = [
+        f"unreviewed change: {path}; bind it with review-record "
+        f"--unit <unit> --gate <gate> --bind-file {path}"
+        for path in paths[:10]]
+    if len(paths) > 10:
+        lines.append(f"... and {len(paths) - 10} more unreviewed change(s)")
+    return "\n".join(lines)
+
+
 def derive_review_facts(root, task, review_ids, *, base=None, commit=None, path_filter=None):
     """Reuse signed rounds only when their per-file pins cover the delivery diff."""
     refs = list(review_ids)
@@ -176,21 +187,29 @@ def derive_review_facts(root, task, review_ids, *, base=None, commit=None, path_
         raise ValueError(f"review evidence unavailable: {exc}") from exc
     outcomes = set()
     latest_by_path = {}
+    unreviewed = []
     for path, (old_mode, mode, blob) in changed.items():
         applicable = [(record, pins[path], modes.get(path)) for record, pins, modes in rounds if path in pins]
         if not applicable:
-            raise ValueError(f"unreviewed change: {path}")
+            unreviewed.append(path)
+            continue
         latest = max(item[0]["round"] for item in applicable)
         latest_by_path[path] = latest
         for record, pin, signed_mode in applicable:
             if record["round"] != latest:
                 continue
             if record.get("tree") and record["tree"] != git["tree"]:
+                if unreviewed:
+                    raise ValueError(_unreviewed_change_error(unreviewed))
                 raise ValueError(f"{record['id']}: staged or committed tree differs from the reviewed tree")
             if pin != blob or (signed_mode != mode and not (
                     signed_mode is None and mode == "100644" and old_mode in ("100644", "000000"))):
+                if unreviewed:
+                    raise ValueError(_unreviewed_change_error(unreviewed))
                 raise ValueError(f"{record['id']}: reviewed content or mode differs at {path}")
             outcomes.add(record["conclusion"])
+    if unreviewed:
+        raise ValueError(_unreviewed_change_error(unreviewed))
     final_round = rounds[-1][0]["round"]
     outcomes.update(record["conclusion"] for record, _, _ in rounds if record["round"] == final_round)
     earliest = min(latest_by_path.values())

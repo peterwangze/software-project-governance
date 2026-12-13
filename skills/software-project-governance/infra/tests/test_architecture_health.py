@@ -9,6 +9,7 @@ Run:
 """
 
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -563,6 +564,60 @@ class ArchiveFamilySizeGuardTests(unittest.TestCase):
             self.assertLessEqual(count, warn,
                                  f"{name} exceeds module_size warn_lines "
                                  f"{warn} (FIX-435 ratchet: 只紧不松)")
+
+
+class Rel113B4ConstantSingleSourceTests(unittest.TestCase):
+    """FIX-669: ``PRODUCT_CODE_PATTERNS`` has ONE definition (plan_impact.py).
+
+    Drift face: a function-local copy (the pre-fix
+    ``checks/review_domain.py:1302`` list literal) silently shadows the
+    module constant while importers keep working. The generic
+    ``duplicate_constant`` ArchGuard rule scans only column-0 assignments
+    (``^[A-Z][A-Z0-9_]+ *=`` in checks/architecture_health.py), so
+    function-local copies are NOT covered by that rule. Extending the rule
+    requires ``checks/architecture_health.py``, which is outside this
+    batch's writable file set (REL-113 dev-workorder-B4 “可写文件”);
+    the exemption is recorded here instead — object identity plus a
+    definition-site scan below pin the same drift face for this constant.
+    """
+
+    CONSTANT = "PRODUCT_CODE_PATTERNS"
+    EXPECTED = [
+        "skills/", "agents/", "infra/", "commands/", "adapters/",
+        ".claude-plugin/", ".codex-plugin/", ".agents/", "project/",
+    ]
+
+    def test_all_consumers_share_one_object(self):
+        import plan_impact
+        import workflow_context_bindings
+        from checks import evidence_domain, review_domain
+
+        shared = plan_impact.PRODUCT_CODE_PATTERNS
+        self.assertEqual(shared, self.EXPECTED, "nine-value vocabulary drifted")
+        for module in (review_domain, evidence_domain,
+                       workflow_context_bindings):
+            self.assertIs(getattr(module, self.CONSTANT), shared,
+                          f"{module.__name__} does not expose the shared "
+                          "PRODUCT_CODE_PATTERNS object")
+
+    def test_definition_sites_only_in_plan_impact(self):
+        targets = (
+            "plan_impact.py",
+            "checks/review_domain.py",
+            "checks/evidence_domain.py",
+            "workflow_context_bindings.py",
+        )
+        pattern = re.compile(rf"^\s*{self.CONSTANT}\s*=")
+        for rel in targets:
+            text = (_INFRA_DIR / rel).read_text(encoding="utf-8")
+            hits = [line for line in text.splitlines()
+                    if pattern.match(line)]
+            if rel == "plan_impact.py":
+                self.assertEqual(len(hits), 1,
+                                 f"{rel}: expected the single definition")
+            else:
+                self.assertEqual(hits, [],
+                                 f"{rel}: function-local/module copy found")
 
 
 if __name__ == "__main__":

@@ -341,8 +341,8 @@ class NativeReceiptTests(unittest.TestCase):
         view = {
             "state": "ok",
             "units": [
-                {"flow_unit_id": "REL-103-1", "runtime_status": "completed", "release_version": "0.103.1"},
-                {"flow_unit_id": "REL-103-2", "runtime_status": "active", "release_version": "0.103.2"},
+                {"flow_unit_id": "REL-HISTORICAL", "runtime_status": "completed", "release_version": "1.0.0"},
+                {"flow_unit_id": "REL-CURRENT", "runtime_status": "active", "release_version": "2.0.0"},
             ],
         }
         calls = []
@@ -353,7 +353,7 @@ class NativeReceiptTests(unittest.TestCase):
 
         with patch.object(governance_readers, "loop_state", lambda root: view), \
              patch.object(loop_workflow, "release_issues", fake_release_issues):
-            issues = release_unit_issues(self.root, active_version="0.103.2")
+            issues = release_unit_issues(self.root, active_version="2.0.0")
         self.assertEqual([], calls)
         self.assertEqual([], issues)
 

@@ -1613,10 +1613,11 @@ class GovernanceRootResolutionTests(unittest.TestCase):
         self.assertIn("self-upgraded", proc.stdout)
         self.assertIn("SOURCE_HOOK_RAN GIT_DIR=unset", proc.stdout)
         self.assertTrue(marker.exists())
+        # Byte comparison keeps line endings exact and needs no 3.13-only
+        # ``Path.read_text(newline=...)`` (CI runs 3.11).
         self.assertEqual(
-            source_hook.read_text(encoding="utf-8", newline=""),
-            (self.main / ".git" / "hooks" / "post-commit").read_text(
-                encoding="utf-8", newline=""))
+            source_hook.read_bytes(),
+            (self.main / ".git" / "hooks" / "post-commit").read_bytes())
 
     def test_linked_worktree_migration_guide_accepts_worktree_root(self):
         # FIX-658 acceptance: the migration-guide existence check accepts

@@ -30,7 +30,7 @@ from pathlib import Path
 _INFRA_DIR = Path(__file__).resolve().parents[1]
 _REPO_ROOT = _INFRA_DIR.parents[2]
 
-#: The product entries of probe-1 A: ``infra/`` 27 + ``adapters/`` 7.
+#: The product entries of probe-1 A: ``infra/`` 28 + ``adapters/`` 7.
 ENTRIES = (
     "skills/software-project-governance/infra/archive.py",
     "skills/software-project-governance/infra/authority_ledger.py",
@@ -47,6 +47,7 @@ ENTRIES = (
     "skills/software-project-governance/infra/dsh_goal_native.py",
     "skills/software-project-governance/infra/enforcement.py",
     "skills/software-project-governance/infra/execution_isolation.py",
+    "skills/software-project-governance/infra/fact_grounding_notes.py",
     "skills/software-project-governance/infra/goal_bridge.py",
     "skills/software-project-governance/infra/governance_store.py",
     "skills/software-project-governance/infra/loop_admission.py",
@@ -244,10 +245,10 @@ class EntryIsolationTests(unittest.TestCase):
         )
 
     def test_entry_set_is_fully_accounted_for(self):
-        # The count pins the probe-1 A inventory (infra 27 + adapters 7); the
+        # The count pins the probe-1 A inventory (infra 28 + adapters 7); the
         # tree scan in test_entries_match_the_tree is what actually catches an
         # unlisted new entry.
-        self.assertEqual(len(ENTRIES), 34)
+        self.assertEqual(len(ENTRIES), 35)
         self.assertEqual(len(set(ENTRIES)), len(ENTRIES))
         self.assertEqual(set(TESTED) | set(IMPORT_ONLY_PROBES), set(ENTRIES))
         self.assertEqual(set(IMPORT_ONLY_PROBES), set(EXEMPT))

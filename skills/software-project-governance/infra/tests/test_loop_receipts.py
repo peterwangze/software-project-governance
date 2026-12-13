@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
 INFRA = Path(__file__).resolve().parents[1]
 if str(INFRA) not in sys.path:
@@ -310,6 +311,97 @@ class NativeReceiptTests(unittest.TestCase):
         loop_workflow.verify_command(self.root, "FIX-901")
         require_task_exit(self.root, "FIX-901")
         self.assertEqual([], release_unit_issues(self.root))
+
+    def test_release_unit_issues_validates_only_the_active_version(self):
+        import governance_readers
+
+        view = {
+            "state": "ok",
+            "units": [
+                {"flow_unit_id": "REL-OLD", "runtime_status": "completed", "release_version": "1.0.0"},
+                {"flow_unit_id": "REL-CURRENT", "runtime_status": "completed", "release_version": "2.0.0"},
+                {"flow_unit_id": "REL-PENDING", "runtime_status": "active", "release_version": "2.0.0"},
+            ],
+        }
+        calls = []
+
+        def fake_release_issues(root, unit_id, version):
+            calls.append((unit_id, version))
+            return [f"{unit_id}: current release issue"] if unit_id == "REL-CURRENT" else []
+
+        with patch.object(governance_readers, "loop_state", lambda root: view), \
+             patch.object(loop_workflow, "release_issues", fake_release_issues):
+            issues = release_unit_issues(self.root, active_version="2.0.0")
+        self.assertEqual([("REL-CURRENT", "2.0.0")], calls)
+        self.assertEqual(["REL-CURRENT: current release issue"], issues)
+
+    def test_release_unit_issues_without_current_release_skips_history(self):
+        import governance_readers
+
+        view = {
+            "state": "ok",
+            "units": [
+                {"flow_unit_id": "REL-103-1", "runtime_status": "completed", "release_version": "0.103.1"},
+                {"flow_unit_id": "REL-103-2", "runtime_status": "active", "release_version": "0.103.2"},
+            ],
+        }
+        calls = []
+
+        def fake_release_issues(root, unit_id, version):
+            calls.append((unit_id, version))
+            return ["historical drift must not surface"]
+
+        with patch.object(governance_readers, "loop_state", lambda root: view), \
+             patch.object(loop_workflow, "release_issues", fake_release_issues):
+            issues = release_unit_issues(self.root, active_version="0.103.2")
+        self.assertEqual([], calls)
+        self.assertEqual([], issues)
+
+    def test_release_unit_issues_default_reads_the_active_version(self):
+        import governance_readers
+        import resolve_entry
+
+        view = {
+            "state": "ok",
+            "units": [
+                {"flow_unit_id": "REL-OLD", "runtime_status": "completed", "release_version": "1.0.0"},
+                {"flow_unit_id": "REL-CURRENT", "runtime_status": "completed", "release_version": "2.0.0"},
+            ],
+        }
+        calls = []
+
+        def fake_release_issues(root, unit_id, version):
+            calls.append((unit_id, version))
+            return []
+
+        with patch.object(governance_readers, "loop_state", lambda root: view), \
+             patch.object(loop_workflow, "release_issues", fake_release_issues), \
+             patch.object(resolve_entry, "read_active_version", return_value="2.0.0"):
+            self.assertEqual([], release_unit_issues(self.root))
+        self.assertEqual([("REL-CURRENT", "2.0.0")], calls)
+
+    def test_release_unit_issues_falls_back_when_active_version_unreadable(self):
+        import governance_readers
+        import resolve_entry
+
+        view = {
+            "state": "ok",
+            "units": [
+                {"flow_unit_id": "REL-OLD", "runtime_status": "completed", "release_version": "1.0.0"},
+                {"flow_unit_id": "REL-CURRENT", "runtime_status": "completed", "release_version": "2.0.0"},
+            ],
+        }
+        calls = []
+
+        def fake_release_issues(root, unit_id, version):
+            calls.append((unit_id, version))
+            return []
+
+        with patch.object(governance_readers, "loop_state", lambda root: view), \
+             patch.object(loop_workflow, "release_issues", fake_release_issues), \
+             patch.object(resolve_entry, "read_active_version", side_effect=OSError("unreadable")):
+            self.assertEqual([], release_unit_issues(self.root))
+        self.assertEqual([("REL-OLD", "1.0.0"), ("REL-CURRENT", "2.0.0")], calls)
 
     def test_tracker_writer_refuses_premature_completion_in_native_project(self):
         from task_row_update import execute_update

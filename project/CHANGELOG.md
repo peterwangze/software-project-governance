@@ -6,7 +6,7 @@
 
 - 六项缺陷收口。FIX-658 让 linked worktree 的提交钩子按主工作目录同一规则拦住未受审产品改动，普通无治理账本仓库仍放行；FIX-659 在审查只绑定治理材料时给出补登记入口；FIX-660 为签核消费后的整树漂移提供 `loop recheck` 原生重开；FIX-661 让状态与门拒绝信封复用已登记回执的下一步；FIX-666 修正检查 21/22 的证据行格序；FIX-668 让检查 17 读写共用子字段解析器。
 - 八项技术债收口：FIX-662 候选守护异常安全与共用截止时间；FIX-663 受保护谓词单一出处与非顶层治理根已知限制；FIX-664 降级审查线的写侧拒绝码与轮次提示；FIX-667 检查 17 一条失败只计一次；FIX-669 产品代码路径模式单一常量；FIX-670 只读 `task_diagnostics`；FIX-671 放宽到限 BLOCKED 的用户决定释放提示；FIX-672 目标对齐正则单一来源。
-- FIX-678 的恢复判定按指名提问单的 `refs.unit` 收窄；FIX-679 新增 `change-triage --authority <name>`，缺省写“未指定”，存量单元不迁移；FIX-680 只同步 N-2 文字；FIX-681 完成 `review-FIX-657-R1` 的独立重钉并恢复 Check 37。
+- FIX-678 的恢复判定按指名提问单的 `refs.unit` 收窄；FIX-679 新增 `change-triage --authority <name>`，缺省写“未指定”，存量单元不迁移；FIX-680 只同步 N-2 文字；FIX-681 完成 `review-FIX-657-R1` 的独立重钉；Check 37 复评按 DEC-568 的字面条件通过（不作为 FIX-657 的因果证据，Check 37 的实际修复归 FIX-682）。
 - FIX-682 修正 Check 37 对历史发布单元的误报：`release_unit_issues` 只校验当前活动版本的已完成发布单元，历史 `REL-112.release-g9`（0.103.1）的 trust pin 漂移不再被当作当前版本的发布冲突；当前版本仍按原规则校验，活动版本不可读时保留全量校验。
 - DEC-563 为历史存疑措辞提供窄豁免：只豁免冻结 allowlist 的 `EVD-2788`，历史截止日 2026-12-12，新行仍阻断，历史行不改写。
 - 对外可见面：新增 `--authority` 选项；写侧新增 `degraded_line_closed`、`degraded_line_unverified`、`record_only_unbound`、`line_conflict`、`line_unbound` 拒绝码；`loop status --json` 新增只读 `next_action_note`；`check-review-debt --format json` 新增只读 `task_diagnostics`；检查 21/22 的产品任务集合主账 17→19、主账+归档合并副本 29→31，欠账与未审查清单不变；检查 17 汇总数更正为一条失败计一次，归档合并副本 `EVD-1947` 因共享解析器变严为 BLOCKING。

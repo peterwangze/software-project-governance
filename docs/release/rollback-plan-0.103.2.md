@@ -1,6 +1,6 @@
 # 0.103.2 回退到 0.103.1
 
-在隔离的消费项目副本上演练。保存项目治理文件、归档、操作账本与用户文件的备份和摘要。使用已校验的 [v0.103.1 正式附件](https://github.com/peterwangze/software-project-governance/releases/tag/v0.103.1) 作为回退基线。
+在隔离的消费项目副本上演练。保存项目治理文件、归档、操作账本与用户文件的备份和摘要。使用已校验的 [v0.103.1 正式附件](https://github.com/peterwangze/software-project-governance/releases/tag/v0.103.1) 作为回退基线。实测口径：主矩阵（各 23 条命令）使用 REL-112 候选件 `ad55db1e…`（与正式件 `0b690a53…` 逐文件比较仅差已发布账本 `core/releases/0.103.1.json`，代码面一致）；另以正式件 `0b690a53…` 在 Windows 与 WSL Ubuntu 各复跑同一矩阵均 PASS（`qa/lifecycle-0.103.2-c2-formal-baseline-windows.json`、`…-ubuntu.json`），因此不以候选件冒充正式附件。
 
 1. 在 0.103.2 中记录项目根、当前任务行、操作回执与归档完整性。本版不新增或翻转功能开关；FIX-660 复用 `loop recheck`，不新增命令或选项。回退后旧代码的整树漂移判定消失，签核消费后的漂移不再有原生重开路径，发布检查会继续拒绝；在回退记录中注明。
 2. 将插件换成 0.103.1。npm 安装使用隔离的 prefix、缓存和 npm 配置。通过 Git 或市场安装时恢复到先前核验的 0.103.1。

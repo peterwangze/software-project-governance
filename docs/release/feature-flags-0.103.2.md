@@ -15,6 +15,7 @@
 - FIX-670：用户已裁决保持现状，不缩小检查对象；`check-review-debt --format json` 新增只读 `task_diagnostics`（含 `evidence_origin`/`supporting_rows`），判定与退出码不变。
 - FIX-679：`change-triage --authority <name>` 已获用户批准（补丁版一次性例外），是用户可见选项，不是功能开关；缺省写字符串 `"未指定"`，存量单元不迁移。
 - FIX-681：只重钉历史审查绑定，不改变运行时开关；R1 原件保留。
+- FIX-682：Check 37 只校验当前活动版本的已完成发布单元，历史 `REL-112.release-g9`（0.103.1）的 trust pin 漂移不再误报当前发布；不改历史回执、不放宽当前版本校验，不是功能开关。
 
 发布门与迁移入口：范围与验收见[版本计划](version-plan-0.103.2.md)，发布门核对见[发布核对清单](release-checklist-0.103.2.md)，安装与回退见[回退计划](rollback-plan-0.103.2.md)。
 

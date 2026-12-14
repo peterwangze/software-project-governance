@@ -1,6 +1,8 @@
 """Phase 6 commit and release-lineage checks."""
 
+import os
 import re
+import subprocess
 from pathlib import Path
 from typing import Optional
 
@@ -58,10 +60,133 @@ def check_release_lineage(
     return CheckResult(tagged.state, tagged.issues, base).as_dict()
 
 
+def _git_bytes(root, *args, data=None):
+    """Unlike run_git, preserve arbitrary path bytes and file contents."""
+    try:
+        result = subprocess.run(
+            ["git", "--no-replace-objects", *args],
+            cwd=root, input=data, capture_output=True, timeout=15,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1"},
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def _raw_tree_delta(root, before, after, objects):
+    """Map each changed leaf to its old and new (mode, object ID) pairs."""
+    # -r alone omits tree-only changes, including injected empty directories.
+    raw = _git_bytes(root, "diff-tree", "-r", "-t", "--raw", "-z", "--no-renames",
+                     "--no-ext-diff", "--no-textconv", "--no-abbrev", "--no-color",
+                     "--ignore-submodules=none", before, after, "--")
+    if not raw or not raw.endswith(b"\0"):
+        return None
+    # Without rename detection each record is exactly a header and one path.
+    oid = rb"([0-9a-f]{%d})" % len(before)
+    # Gitlinks refer to a different repository and cannot be proved locally.
+    mode = rb"(000000|040000|100644|100755|120000)"
+    header = re.compile(b":" + b" ".join((mode, mode, oid, oid, rb"([ADMT])")))
+    missing = b"0" * len(before)
+    fields = raw.split(b"\0")
+    if len(fields) % 2 == 0:
+        return None
+    entries = {}
+    directories = set()
+    for index in range(0, len(fields) - 1, 2):
+        match = header.fullmatch(fields[index])
+        path = fields[index + 1]
+        if not match or not path or path in entries or path in directories:
+            return None
+        old_mode, new_mode, old, new, status = match.groups()
+        if (old_mode == b"000000") != (old == missing) or (new_mode == b"000000") != (new == missing):
+            return None
+        if old_mode == new_mode and old == new:
+            return None
+        expected = b"M" if old_mode[:3] == new_mode[:3] else b"T"
+        if status != (b"A" if old == missing else b"D" if new == missing else expected):
+            return None
+        for file_mode, object_id in ((old_mode, old), (new_mode, new)):
+            if file_mode != b"000000":
+                objects.add((object_id, b"tree" if file_mode == b"040000" else b"blob"))
+        if b"040000" in (old_mode, new_mode):
+            if status == b"T":
+                return None
+            directories.add(path)
+            continue
+        entries[path] = ((old_mode, old.decode("ascii")), (new_mode, new.decode("ascii")))
+    # Every changed directory must lead to a leaf change, and vice versa.
+    if directories != {p.rpartition(b"/")[0] for p in directories | entries.keys() if b"/" in p}:
+        return None
+    return entries
+
+
+def _verified_objects(root, objects):
+    """IDs alone do not prove the referenced blobs and nonempty trees exist."""
+    requested = sorted(objects)
+    data = b"".join(oid + b"\n" for oid, _ in requested)
+    result = _git_bytes(root, "cat-file", "--batch-check", data=data)
+    if not result or not result.endswith(b"\n"):
+        return False
+    rows = result.splitlines()
+    if len(rows) != len(requested):
+        return False
+    for row, (oid, kind) in zip(rows, requested):
+        prefix, _, size = row.rpartition(b" ")
+        if prefix != oid + b" " + kind or not size.isdigit() or (kind == b"tree" and size == b"0"):
+            return False
+    return True
+
+
+def _independent_text_edits(root, original, first, incoming, merged):
+    """Replay the merge and undo each contribution to rule out shared edits."""
+    modes, blobs = zip(original, first, incoming, merged)
+    if len(set(modes)) != 1 or modes[0] not in (b"100644", b"100755") or len(set(blobs)) != 4:
+        return False
+    origin, left, right, merged = blobs
+    # -p never writes objects. merge-file uses the built-in three-way merge,
+    # without consulting custom merge drivers. Conflicts have a nonzero exit.
+    for current, base, other, expected in (
+        (left, origin, right, merged), (merged, left, origin, right),
+        (merged, right, origin, left), (left, merged, right, origin),
+    ):
+        result = _git_bytes(root, "merge-file", "-p", "--object-id", current, base, other)
+        if not result or b"\0" in result or result != _git_bytes(root, "cat-file", "blob", expected):
+            return False
+    return True
+
+
+def _preserves_both_deltas(root, common, first, incoming, merged):
+    objects = set()
+    left = _raw_tree_delta(root, common, first, objects)
+    right = _raw_tree_delta(root, common, incoming, objects)
+    after_right = _raw_tree_delta(root, incoming, merged, objects)
+    after_left = _raw_tree_delta(root, first, merged, objects)
+    if not all((left, right, after_right, after_left)):
+        return False
+    if left.keys() != after_right.keys() or right.keys() != after_left.keys():
+        return False
+    if not _verified_objects(root, objects):
+        return False
+    for path in left.keys() - right.keys():
+        if left[path] != after_right[path]:
+            return False
+    for path in right.keys() - left.keys():
+        if right[path] != after_left[path]:
+            return False
+    for path in left.keys() & right.keys():
+        original, first_entry = left[path]
+        incoming_entry, merged_entry = after_right[path]
+        if right[path] != (original, incoming_entry) or after_left[path] != (first_entry, merged_entry):
+            return False
+        if not _independent_text_edits(root, original, first_entry, incoming_entry, merged_entry):
+            return False
+    return True
+
+
 def github_merge_task_match(root, oid, subject, task_pattern):
     """Inherit the incoming task only for a content-preserving GitHub PR merge."""
     title = re.fullmatch(r"Merge pull request #[1-9][0-9]* from [A-Za-z0-9][A-Za-z0-9-]*/(\S+)", subject)
-    if not title:
+    if not title or "\ufffd" in subject:
         return None
 
     def git(*args):
@@ -71,18 +196,34 @@ def github_merge_task_match(root, oid, subject, task_pattern):
     rc, validated_branch, _ = git("check-ref-format", "--branch", branch)
     if rc or validated_branch != branch:
         return None
-    rc, metadata, _ = git("show", "-s", "--no-show-signature", "--format=%T %P", oid)
-    fields = metadata.split()
-    if rc or len(fields) != 3:
+    rc, metadata, _ = git("show", "-s", "--no-show-signature", "--format=%T %P%x00%s%x00%b", oid)
+    info = metadata.split("\x00")
+    if rc or len(info) != 3 or info[1] != subject:
+        return None
+    fields = info[0].split()
+    if len(fields) != 3 or len(fields[0]) not in (40, 64):
         return None
     tree, base, incoming = fields
-    if git("merge-base", "--is-ancestor", base, incoming)[0] != 0:
+    object_id = re.compile(r"[0-9a-f]{%d}" % len(tree))
+    if base == incoming or not all(object_id.fullmatch(value) for value in fields):
         return None
-    rc, tip, _ = git("show", "-s", "--no-show-signature", "--format=%T%x00%s", incoming)
-    incoming_tree, separator, incoming_subject = tip.partition("\x00")
-    if rc or not separator or tree != incoming_tree:
+    rc, common, _ = git("merge-base", "--all", base, incoming)
+    if rc or not object_id.fullmatch(common) or common == incoming:
         return None
-    return task_pattern.match(incoming_subject)
+    rc, tip, _ = git("show", "-s", "--no-show-signature", "--format=%T%x00%P%x00%s", incoming)
+    parts = tip.split("\x00")
+    if rc or len(parts) != 3 or not object_id.fullmatch(parts[0]):
+        return None
+    incoming_tree, parents, incoming_subject = parts
+    task = task_pattern.match(incoming_subject)
+    if common == base:  # The first parent is an ancestor of the incoming commit.
+        return task if tree == incoming_tree else None
+
+    # A diverged PR must name its single incoming commit in the merge body.
+    body_title = next((line.strip() for line in info[2].split("\n") if line.strip()), "")
+    if not task or parents != common or "\ufffd" in incoming_subject or body_title != incoming_subject.strip():
+        return None
+    return task if _preserves_both_deltas(root, common, base, incoming, oid) else None
 
 
 from datetime import date
@@ -152,7 +293,7 @@ def check_commit_task_references(limit=20, *, product_root):
             else:
                 # A GitHub-generated merge may have no ticket in its title.
                 # Its incoming ticket applies only when Git proves that the
-                # wrapper contributes no additional content or divergence.
+                # wrapper preserves both sides without adding content.
                 task_match = github_merge_task_match(product_root, parts[0], message, task_id_pattern)
         has_task_id = task_match is not None
         task_id = task_match.group(1) if has_task_id else None

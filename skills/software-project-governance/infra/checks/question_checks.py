@@ -35,6 +35,107 @@ _FORBIDDEN_ATTRIBUTION = re.compile(
     r"(?:不[能可应得]|避免|防止|禁止).*"
     r"(?:记(?:录)?|写|报(?:告)?|判(?:定)?|认定|称|描述|视|当)(?:为|成|作)$"
 )
+# Exempt only the object of an affirmative ratification or marker cleanup.
+# A complete quoted example takes precedence over action clauses inside it.
+_PAST_DECISION = r"(?:(?:待确认|此前|历史|既有|原有)的?)?暂行(?:裁决|决定)"
+_PROVISIONAL_LABEL = r"暂行(?:/(?:非用户|待)确认)?"
+# A comma alone can introduce a qualification. Require a separate action or a
+# question tail, and verify the closure object without consuming its contents.
+_REFERENCE_END = (
+    r"(?:[，,]\s*另采纳[\u4e00-\u9fff]+的建议)?"
+    rf"(?:$|[。；;]|[，,]\s*{_QUESTION_TAIL.pattern})"
+)
+_TICKET = r"[A-Z][A-Z0-9]*-[0-9]+"
+# A colon needs a completed archive statement or a fully validated list.
+# The lookahead leaves any additional 暂行 visible to the main scan.
+_CLOSURE_NOTE = (
+    rf"(?:(?P<archive>[\u4e00-\u9fff]+)已经存档|追认\s*(?P<objects>[^。；;]+?)){_REFERENCE_END}"
+)
+_ANNOTATION = r"(?:（[^（）()]+）|\([^（）()]+\))"
+_RATIFIED_ITEM = re.compile(
+    rf"\s*{_TICKET}(?:(?:/[0-9]+)+|\.\.{_TICKET})?(?P<note>{_ANNOTATION})?\s*"
+)
+_FINAL_TOPIC = re.compile(rf"与\s*{_TICKET}\s+(.+)默认")
+_TOPIC_WORD = r"[A-Za-z0-9\u4e00-\u9fff]+"
+_TOPIC_LABEL = re.compile(rf"{_TOPIC_WORD}(?:(?:[_/]|(?<=[A-Z0-9])-(?=[0-9])){_TOPIC_WORD})*")
+# A predicate, condition or review state cannot identify a historical subject.
+# Review terms may still modify nouns (e.g. a limit on the number of reviews).
+_DISPOSITION = re.compile(
+    r"[已拟未待否吗呢若须需将尚不]|申请|草案|建议|提[案议]|计划|仅供|假[如设]|如果|条件|可能|取决"
+    r"|追认|确认|认可|同意|审批|批准|通过|采纳|授权|许可|决定|裁决|拒绝|驳回"
+    r"|撤[回销消]|取消|[失生无]效|作废|废[止弃除]|暂[行定缓停]|搁置|挂起|[中终]止|延期|推迟|延后"
+    # Progressive aspect at a topic boundary also covers unfamiliar processes.
+    r"|[正仍]在|处于|在[审议核批查办]|中(?=$|[与及和/_])"
+    r"|(?:审[议核查理阅]|[复评会联]审|复核|讨论|表决|评估|投票|公示|处理|进行)"
+    r"(?:中|阶段|期间|前|后|$|[与及和/_])"
+)
+_ENGLISH_STATUS = re.compile(
+    r"(?<![a-z])(?:pending|denied|proposed|approved|rejected|ratified|void(?:ed)?|cancelled|canceled"
+    r"|invalid(?:ated)?|revoked|withdrawn|deferred|postponed|suspended|on[ _]?hold|under[ _]?review"
+    r"|in[ _]?progress)(?![a-z])", re.I,
+)
+_CLOSURE = rf"并关闭\s*(?:[\u4e00-\u9fff]*工单|{_TICKET})(?:{_REFERENCE_END}|[:：]\s*{_CLOSURE_NOTE})"
+_MARKER_NOTE = re.compile(r"历史(.*)保留|附[表件录]仍?供查阅")
+_RATIFIED_REFERENCE = re.compile(
+    r"""(?P<quotation>“[^“”]*”|‘[^‘’]*’|「[^「」]*」|『[^『』]*』|"[^"]*"|'[^']*'|`[^`]*`)"""
+    r"|(?:^|[。；;])\s*(?:(?:\([0-9]+\)|（[0-9]+）)\s*)?"
+    r"(?:"
+    rf"(?:(?:用户)?(?:已经?)?(?:正式)?追认了?(?:全部|所有)?{_PAST_DECISION}"
+    rf"|{_PAST_DECISION}已经?(?:获用户)?(?:正式)?追认)"
+    rf"(?={_REFERENCE_END}|{_CLOSURE})"
+    r"|(?:(?:活跃|当前)?正文)?清理已获?追认的"
+    rf'(?:{_PROVISIONAL_LABEL}|“{_PROVISIONAL_LABEL}”|"{_PROVISIONAL_LABEL}")标注'
+    rf"(?=(?P<marker>{_ANNOTATION})?{_REFERENCE_END})"
+    r")"
+)
+
+
+def _is_topic(label):
+    compact = label.replace(" ", "")
+    if _ENGLISH_STATUS.search(label) or _ENGLISH_STATUS.search(compact):
+        return False
+    # 延期 is a status on its own. In a coordinated title, require complete,
+    # neutral subjects on both sides of the conjunction.
+    return all(_TOPIC_LABEL.fullmatch(part) and not _DISPOSITION.search(part)
+               for part in re.split(r"延期[与及和]", compact))
+
+
+def _ratified_objects(text):
+    """Consume every item, including its annotation and any final numbered topic."""
+    pos = 0
+    while True:
+        item = _RATIFIED_ITEM.match(text, pos)
+        if not item:
+            return False
+        note = item["note"]
+        if note and not _is_topic(note[1:-1]):
+            return False
+        pos = item.end()
+        if pos == len(text):
+            return True
+        if text[pos] != "、":
+            topic = _FINAL_TOPIC.fullmatch(text, pos)
+            return bool(topic and _is_topic(topic[1]))
+        pos += 1
+
+
+def _keep_unresolved_reference(match):
+    if match["quotation"]:
+        return match[0]
+    if match["archive"] and not _is_topic(match["archive"]):
+        return match[0]
+    if match["objects"] and not _ratified_objects(match["objects"]):
+        return match[0]
+    if match["marker"]:
+        note = _MARKER_NOTE.fullmatch(match["marker"][1:-1])
+        if not note or (note[1] and not _is_topic(note[1])):
+            return match[0]
+    return ""
+
+
+def _has_provisional_decision(content):
+    """Keep quotations and every 暂行 outside the recognized historical phrases."""
+    return "暂行" in content and "暂行" in _RATIFIED_REFERENCE.sub(_keep_unresolved_reference, content)
 
 
 def _asserts_completed_risk(text):
@@ -176,7 +277,7 @@ def _check_provisional(item, decisions, decision_targets, failures, warnings):
     if isinstance(link, dict) and link.get("type") == "decision":
         dec_id = link.get("id")
         row = decisions.get(dec_id) if isinstance(dec_id, str) else None
-        if row is None or row[1] == "用户" or "暂行" not in row[2]:
+        if row is None or row[1] == "用户" or not _has_provisional_decision(row[2]):
             failures.append(f"{qid} 关联的是决定行而不合规：{dec_id}")
         else:
             target = decision_targets.get(dec_id)
@@ -211,7 +312,7 @@ def check_question_channel(root, *, now=None):
     active = {item["id"]: item for item in items}
     decision_targets = {}
     for dec_id, (day, _, content) in decisions.items():
-        if "暂行" not in content or not _on_or_after_effective_date(day):
+        if not _has_provisional_decision(content) or not _on_or_after_effective_date(day):
             continue
         match = _QUESTION_TAIL.search(content)
         target = active.get(match[1]) if match else None

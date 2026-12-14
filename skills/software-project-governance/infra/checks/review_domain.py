@@ -2951,6 +2951,109 @@ def _run_review_fuse(entries_by_task, records):
     return fuse
 
 
+def _verified_gate_sequence(governance_dir, task, entries, missing):
+    """Explain every skipped label by consecutive, authenticated native approvals.
+
+    Use original identities, never the most-terminal-per-round projection. A
+    contiguous prefix of independent observations may precede the first gate,
+    but no observation can supply an endpoint or stand in for an attempt.
+    """
+    from checks.loop_receipts import (PublishedReceiptScan, checked_review_ledger,
+                                      health_receipt_scan, verify_attempt)
+    from governance_readers import read_health_snapshot
+    from loop_engine import load_loop_registry
+    from loop_event_log import _forward_gate_options
+    from loop_revalidation import exit_issue, owner_for
+    from loop_workflow import _payload, _unfinished, runtime_path
+
+    if (not entries or any("registered_round" not in entry for entry in entries)
+            or _sources.plan_path() != governance_dir / "plan-tracker.md"
+            or _sources.evidence_path() != governance_dir / "evidence-log.md"):
+        return None
+    root = governance_dir.parent
+    try:
+        state = read_health_snapshot(_payload, runtime_path(root))
+        units = [u for u in state["flow_units"] if u["task_id"] == task]
+        if len(units) != 1 or units[0]["runtime_status"] != "completed":
+            return None
+        unit = units[0]
+        uid, history = unit["flow_unit_id"], unit["gate_history"]
+        loop = unit["loop_state"]
+        if (len(history) < 2 or unit.get("blockers") or unit.get("recheck")
+                or loop.get("return_to") or loop["loop_count"] != 0
+                or loop["active_loop_tier"] != unit["entry_tier"]
+                or unit["gate_state"]["evidence_refs"] != [history[-1]["evidence_ref"]]):
+            return None
+        registry, issues = load_loop_registry()
+        if issues:
+            return None
+        ledger = checked_review_ledger(root)
+        if any(o["task_id"] == task for o in ledger.state["open_recheck_obligations"]):
+            return None
+        # Match the complete ledger in transaction order. Reject ambiguous
+        # identities, hidden/superseded records and unconsumed gate reviews.
+        records = [r for r in ledger.state["reviews"] if r.get("task_id") == task]
+        by_id = {e["id"]: e for e in entries}
+        if (len(records) != len(entries) or len(records) < len(history)
+                or len(by_id) != len(entries) or set(by_id) != {r["review_id"] for r in records}):
+            return None
+        scan = health_receipt_scan(root, PublishedReceiptScan(e["filename"] for e in entries))
+        prefix, attempts = records[:-len(history)], records[-len(history):]
+        objects = scan.objects_for(root, ledger)
+        if objects is None:
+            return None
+        for record in prefix:
+            entry = by_id[record["review_id"]]
+            observed = record.get("observed_loop") or {}
+            if (record.get("loop_binding") or observed.get("unit") != uid
+                    or type(observed.get("attempt")) is not int or observed["attempt"] != 0
+                    or record["round"] >= attempts[0]["round"]
+                    or record["verdict"] not in (*_REVIEW_APPROVAL_CONCLUSIONS, "NEEDS_CHANGE")
+                    or objects.verify(governance_dir / entry["filename"], root)["verdict"] != "CLEAN"):
+                return None
+            if record["verdict"] == "APPROVED_WITH_NOTES":
+                facts = entry["blocker_evidence"]
+                if not ((facts["status"] == "valid" and facts["value"] == 0)
+                        or _blocker_evidence_provably_zero(facts)):
+                    return None
+
+        transitions = []
+        unexplained = set(missing)
+        expected = {(unit["entry_tier"], unit["entry_gate"])}
+        for index, (item, record) in enumerate(zip(history, attempts)):
+            tier, gate = item["tier"], item["gate"]
+            entry = by_id[record["review_id"]]
+            rnd = record["round"]
+            last = index == len(history) - 1
+            if ((tier, gate) not in expected or item["iteration"] != 0 or record.get("observed_loop")
+                    or item["decision"] != ("exit" if last else "advance")
+                    or item["result"] not in _REVIEW_APPROVAL_CONCLUSIONS
+                    or item["actor"] != record["reviewer"] or item["evidence_ref"] != entry["filename"]
+                    or (entry.get("unit"), entry.get("gate"), entry["registered_round"],
+                        entry["conclusion"]) != (uid, gate, rnd, item["result"])):
+                return None
+            binding = verify_attempt(root, unit, item, index, ledger=ledger, published_scan=scan)
+            if not binding or type(binding["attempt"]) is not int or type(binding["iteration"]) is not int:
+                return None
+            expected = _forward_gate_options(registry, tier, gate, unit)
+            if len(expected) != (0 if last else 1):
+                return None
+            if index:
+                prior_gate, prior = history[index - 1]["gate"], attempts[index - 1]["round"]
+                if gate == prior_gate or rnd <= prior:
+                    return None
+                if rnd > prior + 1:
+                    unexplained.difference_update(range(prior + 1, rnd))
+                    transitions.append(f"{prior_gate} R{prior} → {gate} R{rnd}")
+        if (unexplained or not transitions or exit_issue(root, unit, owner_for(state, unit))
+                or _unfinished(root, state, unit, children=True, published_scan=scan)):
+            return None
+        return f"verified consecutive gate approvals on completed unit {uid} ({', '.join(transitions)})"
+    except (AttributeError, IndexError, KeyError, OSError, RuntimeError, TypeError, ValueError):
+        # Incomplete, unreadable or contradictory originals never excuse V2.
+        return None
+
+
 @_task_type_scope()
 def check_review_closure(review_sequence=None, plan_tracker_completed=None,
                          routing_table=None, legacy_files=None,
@@ -3012,8 +3115,9 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
             _collect_live_review_sequences_full()
         _governance_dir = _sources.governance_dir()
         _review_fuse = _review_fuse_module()
+        live_reviews = _group_fuse_entries(raw_entries)
         _fuse = _run_review_fuse(
-            _group_fuse_entries(raw_entries),
+            live_reviews,
             _review_fuse._Records(
                 governance_dir=_governance_dir,
                 project_root=_governance_dir.parent,
@@ -3041,6 +3145,7 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
         # resolution order) keeps a reopened/stale-row task FAILing. Absence or
         # unreadability of the index yields an empty set, i.e. the pre-FIX-355
         # live-only gate (zero-regression path).
+        live_active = None
         try:
             # Second tracker scan (~1 ms) — same negligible-cost trade-off as
             # reading the current host on each check, and this runs once
@@ -3202,12 +3307,26 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
                               f"router EV-066 pattern); {cause}; downgraded",
                 })
                 continue
-            result["violations"].append({
+            proof = None
+            if (review_sequence is None and not roots_differ and task_id in closed
+                    and live_active is not None and task_id not in live_active
+                    and not seq.get("identity_issues") and not seq.get("has_unknown_legacy")):
+                proof = _verified_gate_sequence(
+                    _governance_dir, task_id, live_reviews.get(task_id), missing_rounds)
+            if not proof:
+                result["violations"].append({
+                    "rule": "V2",
+                    "task_id": task_id,
+                    "reason": f"round continuity broken — missing R{sorted(missing_rounds)}",
+                })
+                continue
+            # Only the numbering gap is explained. Fuse and terminal rules still apply.
+            cause = _terminal_exemption_cause_clause(task_id, closed, completed)
+            result["warnings"].append({
                 "rule": "V2",
                 "task_id": task_id,
-                "reason": f"round continuity broken — missing R{sorted(missing_rounds)}",
+                "reason": f"review numbering gap — missing R{sorted(missing_rounds)} — {proof}; {cause}; downgraded",
             })
-            continue
 
         terminal = rounds[max_round]["conclusion"]
 

@@ -1,6 +1,6 @@
 # 0.103.3 发布核对清单
 
-REL-114 候选准备中。下列步骤均待核验。在仓库根执行治理子命令时使用 `python skills/software-project-governance/infra/verify_workflow.py`。
+REL-114 已通过候选验收及完整发布门。各项证据见[发布签核](signoff-0.103.3.md)，转换与发行以对应的远端回执为准。在仓库根执行治理子命令时使用 `python skills/software-project-governance/infra/verify_workflow.py`。
 
 1. 对照[版本计划](version-plan-0.103.3.md)核实 FIX-683、FIX-684、FIX-685 的正反样本及独立签核。核对版本投影、变更日志、发布文档与 Git 跟踪状态。依次运行 `release-projection`、`check-version-consistency`、`check-projection-sync`、`check-manifest-consistency --fail-on-issues`、`check-cross-references`、`check-archive-integrity` 和 `check-governance --level strict`。修复失败项，记录警告处置。
 2. 以首次添加 `skills/software-project-governance/core/releases/0.103.3.json` 的提交冻结候选 C。运行 `release-ledger --version 0.103.3 --no-remote`。核对 GitHub Actions 中 Ubuntu 与 Windows 两个作业实际检出的树均与 C 相同，保存运行链接、作业号、日志摘要和测试计数。

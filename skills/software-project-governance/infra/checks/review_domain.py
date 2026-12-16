@@ -33,7 +33,9 @@ from contextlib import contextmanager
 from functools import lru_cache
 from datetime import date, timedelta
 
-from review_record import _BLOCKER_MARK_PATTERN
+from review_record import (
+    LINE_MARKER_FIELDS, RECORD_ONLY_LINE_KIND, _BLOCKER_MARK_PATTERN,
+)
 # FIX-669 (REL-113 B4): PRODUCT_CODE_PATTERNS has exactly ONE definition —
 # plan_impact.py — consumed by this module, checks/evidence_domain.py and
 # workflow_context_bindings.py. The pre-fix module-level list literal here
@@ -2689,6 +2691,34 @@ def _chain_fuse_segments(chain_rounds):
     return segments
 
 
+_SOURCE_FORMAT_RANK = {"machine": 2, "machine_format": 2, "historical": 1}
+
+
+def _merge_review_observation(existing, raw_id, conclusion, parsed_date,
+                              source_format, terminal_conclusions):
+    """Merge a duplicate observation into a round/line summary (FIX-686).
+
+    Shared by the task-global ``rounds`` table and the per-line
+    ``marked_lines`` view: keep the most-terminal conclusion (terminal
+    outranks non-terminal), the latest evidence date, and the
+    highest-provenance source format.
+    """
+    if existing is None:
+        return {"id": raw_id, "conclusion": conclusion,
+                "date": parsed_date, "source_format": source_format}
+    if _SOURCE_FORMAT_RANK.get(source_format, 0) > _SOURCE_FORMAT_RANK.get(
+            existing.get("source_format") or "unknown", 0):
+        existing["source_format"] = source_format
+    if parsed_date is not None and (
+            existing.get("date") is None or parsed_date > existing["date"]):
+        existing["date"] = parsed_date
+    if (existing.get("conclusion") not in terminal_conclusions
+            and conclusion in terminal_conclusions):
+        existing["id"] = raw_id
+        existing["conclusion"] = conclusion
+    return existing
+
+
 def _build_review_sequence(review_entries, legacy_files=None):
     """Build per-task_id ordered review sequences from raw entry dicts.
 
@@ -2731,6 +2761,11 @@ def _build_review_sequence(review_entries, legacy_files=None):
     task-global judgment exactly. V3 (the only chain-sensitive rule)
     consumes this view; every other rule keeps reading the task-global
     ``rounds`` table, so the composite key changes nothing else.
+
+    FIX-686: entries carrying ``line_kind="record_only"`` and a non-empty
+    ``line_reviewer_slug`` additionally build ``marked_lines[SLUG][round]``
+    with the same most-terminal/latest-date merge (consumed by the Check 30
+    per-line V6 branch when a task has at least two marked lines).
     """
     _parse_iso_date = _sources.parse_date
     sequences = {}
@@ -2747,6 +2782,11 @@ def _build_review_sequence(review_entries, legacy_files=None):
             if parsed is not None:
                 parsed_date = parsed
         source_format = str(entry.get("source_format") or "unknown")
+        line_slug = None
+        if entry.get("line_kind") == RECORD_ONLY_LINE_KIND:
+            raw_line_slug = entry.get("line_reviewer_slug")
+            if isinstance(raw_line_slug, str) and raw_line_slug.strip():
+                line_slug = raw_line_slug.strip().upper()
         if "registered_round" in entry:
             task_id, round_n = task_ref, entry["registered_round"]
         else:
@@ -2796,38 +2836,25 @@ def _build_review_sequence(review_entries, legacy_files=None):
         if chain_round > chain_seq["max_round"]:
             chain_seq["max_round"] = chain_round
         if round_n in seq["rounds"]:
-            # Duplicate round — keep the most-terminal conclusion.
-            existing = seq["rounds"][round_n]["conclusion"]
-            seq["rounds"][round_n]["blocker_evidence"] = (
+            # Duplicate round — keep the most-terminal conclusion; merge rank
+            # (machine/machine_format > historical > unknown, FIX-291) and the
+            # LATEST date (FIX-233 R1 P1-1) are shared with marked_lines.
+            existing_round = seq["rounds"][round_n]
+            existing = existing_round["conclusion"]
+            existing_round["blocker_evidence"] = (
                 _merge_unresolved_blocker_evidence(
-                    seq["rounds"][round_n].get("blocker_evidence"),
+                    existing_round.get("blocker_evidence"),
                     blocker_evidence,
                 )
             )
-            # FIX-291: merge rank — machine/machine_format > historical >
-            # unknown (a current-format duplicate breaks the historical shape).
-            rank = {"machine": 2, "machine_format": 2, "historical": 1}
-            current = seq["rounds"][round_n].get("source_format") or "unknown"
-            if rank.get(source_format, 0) > rank.get(current, 0):
-                seq["rounds"][round_n]["source_format"] = source_format
-            # FIX-233 R1 (P1-1): retain the round's evidence date — the LATEST
-            # date observed for the round (fail-closed: a post-normalization
-            # date must never be masked by an older duplicate entry).
-            if parsed_date is not None:
-                cur_date = seq["rounds"][round_n].get("date")
-                if cur_date is None or parsed_date > cur_date:
-                    seq["rounds"][round_n]["date"] = parsed_date
-            if existing not in _REVIEW_TERMINAL_CONCLUSIONS and conclusion in _REVIEW_TERMINAL_CONCLUSIONS:
-                seq["rounds"][round_n] = {"id": raw_id, "conclusion": conclusion,
-                                          "blocker_evidence": seq["rounds"][round_n]["blocker_evidence"],
-                                          "round_explicit": bool(_REVIEW_ID_RE.match(raw_id)
-                                                                 and _REVIEW_ID_RE.match(raw_id).group(2)),
-                                          "date": seq["rounds"][round_n].get("date"),
-                                          "source_format": seq["rounds"][round_n].get("source_format"),
-                                          "chain": seq["rounds"][round_n].get(
-                                              "chain", _CANONICAL_REVIEW_CHAIN),
-                                          "chain_round": seq["rounds"][round_n].get(
-                                              "chain_round", round_n)}
+            _merge_review_observation(
+                existing_round, raw_id, conclusion, parsed_date,
+                source_format, _REVIEW_TERMINAL_CONCLUSIONS)
+            if (existing not in _REVIEW_TERMINAL_CONCLUSIONS
+                    and conclusion in _REVIEW_TERMINAL_CONCLUSIONS):
+                m = _REVIEW_ID_RE.match(raw_id)
+                existing_round["round_explicit"] = bool(
+                    m and m.group(2) is not None)
         else:
             m = _REVIEW_ID_RE.match(raw_id)
             round_explicit = bool(m and m.group(2) is not None)
@@ -2839,6 +2866,12 @@ def _build_review_sequence(review_entries, legacy_files=None):
                                       "chain": chain_key,
                                       "chain_round": chain_round}
         seq["max_round"] = max(seq["max_round"], round_n)
+        if line_slug is not None:
+            line_rounds = (seq.setdefault("marked_lines", {})
+                           .setdefault(line_slug, {}))
+            line_rounds[round_n] = _merge_review_observation(
+                line_rounds.get(round_n), raw_id, conclusion, parsed_date,
+                source_format, _REVIEW_TERMINAL_CONCLUSIONS)
         # Track naming migration + earliest evidence date for the V2 historical
         # exemption (FIX-174 R1 P0-2). A round-0 entry is "bare" when its id
         # carried no explicit -R{n} suffix (the pre-FIX-173 convention).
@@ -3200,6 +3233,11 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
         if _fv.get("task_id"):
             _fuse_task_violations.setdefault(_fv["task_id"], []).append(_fv)
 
+    _marked_line_limit = (
+        _review_fuse.load_segment_fuse_limit()[0]
+        if any(len(seq.get("marked_lines") or {}) >= 2
+               for seq in sequences.values())
+        else None)
     for task_id, seq in sorted(sequences.items()):
         result["tasks_checked"] += 1
         for issue in seq.get("identity_issues", ()):
@@ -3369,9 +3407,57 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
         # duration-only in this fixture/duration path (no git context → no
         # false positives). Rows without a date are not judged (V6d: no
         # false positive on an unknown date).
+        _marked_lines = seq.get("marked_lines") or {}
+        _per_line_v6 = len(_marked_lines) >= 2
+        _marked_latest_nc_rounds = {
+            max(line_rounds) for line_rounds in _marked_lines.values()
+            if line_rounds
+            and line_rounds[max(line_rounds)].get("conclusion") == "NEEDS_CHANGE"}
+        if _per_line_v6 and not is_exempt:
+            revisit_window = _review_revisit_window_hours()
+            if revisit_window is not None:
+                for _line_slug in sorted(_marked_lines):
+                    _line_rounds = _marked_lines[_line_slug]
+                    if not _line_rounds:
+                        continue
+                    _line_round = max(_line_rounds)
+                    _line_latest = _line_rounds[_line_round]
+                    _line_conclusion = _line_latest.get("conclusion")
+                    _line_date = _line_latest.get("date")
+                    if _line_conclusion != "NEEDS_CHANGE":
+                        continue
+                    if (_line_date is None
+                            or _line_date < FIX174_NORMALIZATION_DATE):
+                        continue
+                    _segment_nc = 0
+                    for _r in sorted(_line_rounds):
+                        _conclusion = _line_rounds[_r].get("conclusion")
+                        if _conclusion in _REVIEW_TERMINAL_CONCLUSIONS:
+                            _segment_nc = 0
+                        elif _conclusion == "NEEDS_CHANGE":
+                            _segment_nc += 1
+                    if _segment_nc > _marked_line_limit:
+                        continue
+                    _line_deadline = _line_date + timedelta(hours=revisit_window)
+                    if date.today() > _line_deadline:
+                        result["violations"].append({
+                            "rule": "V6",
+                            "task_id": task_id,
+                            "reason": (
+                                f"line {_line_slug} R{_line_round}=NEEDS_CHANGE "
+                                f"not revisited within {revisit_window}h window "
+                                f"(terminal {_line_date}, deadline "
+                                f"{_line_deadline}) — expected R{_line_round+1} "
+                                f"(复审必达, next_round=REVIEW-{task_id}-R{_line_round+1})"
+                            ),
+                        })
+        _suppress_task_v6 = bool(
+            _per_line_v6 and _marked_lines
+            and max_round in _marked_latest_nc_rounds)
         _v6_info = _fuse.v6_view.get(task_id)
         if (terminal == "NEEDS_CHANGE" and not pre_normalization
-                and _v6_info is not None and not is_exempt):
+                and _v6_info is not None and not is_exempt
+                and not _suppress_task_v6):
             revisit_window = _review_revisit_window_hours()
             terminal_date = rounds[max_round].get("date")
             if terminal_date is not None and revisit_window is not None:
@@ -4023,6 +4109,9 @@ def _collect_live_review_sequences_full():
                 _entry["unit"] = str(_binding["unit"])
         if _payload.get("awaiting_user"):
             _entry["awaiting_user"] = True
+        for _line_field in LINE_MARKER_FIELDS:
+            if _line_field in _payload:
+                _entry[_line_field] = _payload[_line_field]
         if isinstance(_event, dict) and _event.get("timestamp"):
             _entry["ledger_ts"] = _event["timestamp"]
         review_entries.append(_entry)

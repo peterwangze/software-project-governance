@@ -46,12 +46,17 @@ FEAT-094 — 审查可信链 (five-step indivisible review transaction):
   pins (untracked-safe — a rewrite after the record is detectable via
   :func:`verify_review_trust`).
   ② **R2 obligations live in the authority ledger** — a NEEDS_CHANGE
-  record registers its ``RECHECK-{task}-R{n+1}`` obligation in the SAME
-  ledger ``transact`` batch as the ``review_recorded`` event (atomic;
-  evaporation structurally impossible — the append-only log never drops
-  events) and the key is unique (duplicate open registrations refused at
-  the writer).  The ONLY discharger is the discharging round's own review
-  transaction (or an explicit manual ``recheck_obligation_cleared`` event).
+  record registers its obligation in the SAME ledger ``transact`` batch as
+  the ``review_recorded`` event (atomic; evaporation structurally
+  impossible — the append-only log never drops events). The key is
+  gate-scoped ``RECHECK-{unit}-{gate}-R{n+1}`` for gate-bound reviews,
+  reviewer-line ``RECHECK-{task}-R{n+1}-{SLUG}`` for record-only reviews,
+  and legacy ``RECHECK-{task}-R{n+1}`` when the reviewer is missing/unknown
+  or the observation is not record-only; the key is unique (duplicate open
+  registrations refused at the writer). The ONLY discharger is the same
+  review line's discharging round transaction (exact key; legacy task-key
+  compatibility; death handoff per FIX-686) or an explicit manual
+  ``recheck_obligation_cleared`` event.
   ③ **CONFLICT, never the optimistic winner** — when the report clearly
   carries verdict token(s) and the claimed result disagrees, the write is
   REFUSED with a manual-resolution disposition (nothing written).
@@ -166,6 +171,10 @@ _REPORT_FIELD_RE = re.compile(
 # safety); a name that normalizes to nothing fails closed at the caller.
 _REVIEWER_SLUG_RE = re.compile(r"[^a-z0-9]+")
 
+# FIX-686: record-only review-line marker schema shared by writer/readers.
+RECORD_ONLY_LINE_KIND = "record_only"
+LINE_MARKER_FIELDS = ("line_kind", "line_reviewer", "line_reviewer_slug")
+
 # FIX-314: the ``- reviewer:`` field line of an existing record — the owner
 # probe that decides whether an incoming record matches the canonical slot
 # or must be namespaced beside it.
@@ -188,6 +197,27 @@ def _record_names(task_id, round_n, slug=None):
     name = f"review-{task_id}-R{round_n}"
     ref = f"REVIEW-{task_id}-R{round_n}"
     return (f"{name}-{slug}.md", f"{ref}-{slug.upper()}") if slug else (f"{name}.md", ref)
+
+
+def recheck_obligation_key(task_id, round_n, *, scope=None,
+                           line_reviewer_slug=None):
+    """FIX-686 single-source recheck-obligation key formula.
+
+    The obligation line is the reviewer slug (not the N-2 review line
+    ``(task, gate)`` built by :func:`_line_binding`): gate-bound reviews use
+    ``scope`` (``{unit}-{gate}``), record-only reviews use
+    ``RECHECK-{task}-R{n}-{SLUG}``, and legacy/unknown or non-record-only
+    paths use ``RECHECK-{task}-R{n}``.
+    """
+    if line_reviewer_slug:
+        return "RECHECK-{0}-R{1}-{2}".format(
+            task_id, round_n, str(line_reviewer_slug).strip().upper())
+    return "RECHECK-{0}-R{1}".format(scope or task_id, round_n)
+
+
+def _record_only_line_markers(line_reviewer, line_reviewer_slug):
+    return dict(zip(LINE_MARKER_FIELDS,
+                    (RECORD_ONLY_LINE_KIND, line_reviewer, line_reviewer_slug)))
 
 
 def _read_record_reviewer(review_file):
@@ -1338,12 +1368,71 @@ def _evidence_row(task_id, round_n, result, reviewer, report_path,
     return "| " + " | ".join(cells) + " |\n", cells
 
 
+# FIX-686: the "obligation line" helpers below belong to recheck
+# obligations (reviewer slug), NOT the N-2 review line (task, gate) built by
+# _line_binding / line_gate in the CLI path.
+def _recheck_line_identity(reviewer):
+    """FIX-686: record-only obligation-line identity (reviewer-only).
+
+    Returns ``(line_reviewer, line_reviewer_slug)``. A missing/empty or
+    case-insensitive ``unknown`` reviewer has no obligation-line identity:
+    callers fall back to the legacy task+round obligation key with a ``None``
+    slug.
+    """
+    text = str(reviewer or "")
+    if text.strip() and text.strip().lower() != "unknown":
+        slug = _reviewer_slug(text).upper()
+        if slug:
+            return text, slug
+    return text or "unknown", None
+
+
+def _death_handoff_targets(task_id, round_n, reviewer, open_items, reviews):
+    """FIX-686 3.4(c): obligations owed by a dead record-only line.
+
+    Only same-task, same-target-round, non-gate obligations are candidates.
+    A slug-suffixed obligation clears only when a same-round death record
+    marked ``line_kind="record_only"`` names that obligation's reviewer and
+    the current record names another reviewer. A unique slug-less candidate
+    is the conservative fallback (canonical writers route those through the
+    legacy-key branch first; ambiguity is never guessed).
+    """
+    deaths = {
+        str(item.get("line_reviewer_slug") or "").strip().upper()
+        for item in reviews or ()
+        if (item.get("task_id") == task_id
+            and item.get("round") == round_n
+            and item.get("verdict") in ("ABORTED", "UNKNOWN")
+            and item.get("line_kind") == RECORD_ONLY_LINE_KIND
+            and item.get("line_reviewer_slug"))
+    }
+    if not deaths:
+        return []
+    current_slug = _recheck_line_identity(reviewer)[1]
+    slug_targets = []
+    slugless_targets = []
+    for key, item in open_items:
+        if (item.get("task_id") != task_id or item.get("gate_scope")
+                or item.get("round") != round_n):
+            continue
+        slug = str(item.get("line_reviewer_slug") or "").strip().upper()
+        if slug:
+            if slug in deaths and current_slug and current_slug != slug:
+                slug_targets.append(key)
+        else:
+            slugless_targets.append(key)
+    if slug_targets:
+        return slug_targets
+    return slugless_targets if len(slugless_targets) == 1 else []
+
+
 def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
                                result_norm, review_id, reviewer,
                                report_path, report_sha256, binding,
                                scope_norm, review_file_name, today, gate_id,
                                native_binding=None, observed_loop=None,
-                               awaiting_user=False, line_reopen=None):
+                               awaiting_user=False, line_reopen=None,
+                               record_only=False):
     """FEAT-094 steps 3+4 — the ATOMIC ledger core of the review
     transaction: the ``review_recorded`` event and the recheck-obligation
     lifecycle events land in ONE ``transact`` batch (validation atomicity,
@@ -1359,17 +1448,28 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
     """
     from authority_ledger import LedgerWriter, obligation_key
     writer = LedgerWriter(evidence_dir, actor="review_record")
-    open_keys = {
-        obligation_key(item) for item in
-        writer.state.get("open_recheck_obligations", ())}
-    this_key = "RECHECK-{0}-R{1}".format(task_id, round_n)
-    next_key = "RECHECK-{0}-R{1}".format(task_id, round_n + 1)
+    open_obligations = list(writer.state.get("open_recheck_obligations", ()))
+    open_by_key = {obligation_key(item): item for item in open_obligations}
+    open_keys = set(open_by_key)
+    line_reviewer = line_reviewer_slug = None
+    if record_only and native_binding is None:
+        line_reviewer, line_reviewer_slug = _recheck_line_identity(reviewer)
+    legacy_this_key = recheck_obligation_key(task_id, round_n)
+    legacy_next_key = recheck_obligation_key(task_id, round_n + 1)
     if native_binding:
         # A repair gate cannot discharge the parent gate's outstanding recheck.
         scope_key = f"{native_binding['unit']}-{native_binding['gate']}"
-        this_key = next((obligation_key(o) for o in writer.state.get("open_recheck_obligations", [])
+        this_key = next((obligation_key(o) for o in open_obligations
                          if o.get("gate_scope") == scope_key), "")
-        next_key = f"RECHECK-{scope_key}-R{round_n + 1}"
+        next_key = recheck_obligation_key(task_id, round_n + 1, scope=scope_key)
+    elif record_only:
+        this_key = recheck_obligation_key(
+            task_id, round_n, line_reviewer_slug=line_reviewer_slug)
+        next_key = recheck_obligation_key(
+            task_id, round_n + 1, line_reviewer_slug=line_reviewer_slug)
+    else:
+        this_key = legacy_this_key
+        next_key = legacy_next_key
     review_payload = {
         "review_id": review_id,
         "task_id": task_id,
@@ -1391,25 +1491,65 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
         review_payload["loop_binding"] = native_binding
     if awaiting_user:
         review_payload["awaiting_user"] = True
+    if record_only and not awaiting_user and native_binding is None:
+        review_payload.update(_record_only_line_markers(
+            line_reviewer, line_reviewer_slug))
     batch = [("review_recorded", review_payload)]
     obligations = []
-    if result_norm in _OBLIGATION_DISCHARGING_RESULTS and this_key in open_keys:
-        if not awaiting_user:
+    if awaiting_user:
+        if native_binding:
+            if this_key and this_key in open_keys:
+                obligations.append({"id": this_key, "state": "kept_open",
+                                    "by": review_id})
+        elif record_only:
+            for item in open_obligations:
+                if (item.get("task_id") == task_id
+                        and not item.get("gate_scope")):
+                    obligations.append({"id": obligation_key(item),
+                                        "state": "kept_open",
+                                        "by": review_id})
+        elif (result_norm in _OBLIGATION_DISCHARGING_RESULTS
+              and this_key in open_keys):
+            obligations.append({"id": this_key, "state": "kept_open",
+                                "by": review_id})
+    elif result_norm in _OBLIGATION_DISCHARGING_RESULTS:
+        clear_keys = []
+        if native_binding:
+            if this_key and this_key in open_keys:
+                clear_keys = [this_key]
+        elif record_only:
+            if this_key in open_keys:
+                clear_keys = [this_key]
+            else:
+                legacy = open_by_key.get(legacy_this_key)
+                if (legacy is not None and not legacy.get("gate_scope")
+                        and not legacy.get("line_reviewer_slug")):
+                    clear_keys = [legacy_this_key]
+                else:
+                    clear_keys = _death_handoff_targets(
+                        task_id, round_n, reviewer,
+                        list(open_by_key.items()),
+                        writer.state.get("reviews", ()))
+        else:
+            # 0.103.3 legacy observation path: same task+round key only.
+            if this_key in open_keys:
+                clear_keys = [this_key]
+        for clear_key in clear_keys:
             batch.append(("recheck_obligation_cleared", {
-                "obligation_id": this_key,
+                "obligation_id": clear_key,
                 "task_id": task_id,
                 "round": round_n,
                 "cleared_by": review_id,
                 "verdict": result_norm,
             }))
-        obligations.append({"id": this_key, "state": "kept_open" if awaiting_user else "cleared",
-                            "by": review_id})
+            obligations.append({"id": clear_key, "state": "cleared",
+                                "by": review_id})
     if result_norm == "NEEDS_CHANGE":
         if next_key in open_keys:
             obligations.append({"id": next_key, "state": "already_open",
                                 "by": review_id})
         else:
-            batch.append(("recheck_obligation_registered", {
+            registration = {
                 "obligation_id": next_key,
                 "task_id": task_id,
                 "round": round_n + 1,
@@ -1418,7 +1558,11 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
                 "prev_report": str(report_path),
                 "prev_report_sha256": report_sha256,
                 "commit": binding["commit"],
-            }))
+            }
+            if record_only and native_binding is None:
+                registration.update(_record_only_line_markers(
+                    line_reviewer, line_reviewer_slug))
+            batch.append(("recheck_obligation_registered", registration))
             obligations.append({"id": next_key, "state": "registered",
                                 "by": review_id})
     registered = [ob["id"] for ob in obligations
@@ -2135,7 +2279,7 @@ def write_review_record(
             binding=binding, scope_norm=scope_norm, review_file_name=review_file.name,
             today=today, gate_id=record_only_gate,
             native_binding=native_binding, observed_loop=observed_loop,
-            awaiting_user=awaiting_user,
+            awaiting_user=awaiting_user, record_only=record_only,
             line_reopen=(str(line_reopen.get("id"))
                          if line_reopen is not None else None))
     except Refusal as exc:

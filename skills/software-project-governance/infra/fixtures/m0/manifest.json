@@ -51,9 +51,9 @@
           562,
           639
         ],
-        "content_sha256": "600d3f009f1d79b55478ac97fc4e1034f57f2a6c60e59af4eaff55b1b0770b27",
-        "file_sha256": "58fadef25543cda44909dde5c87e91b4bbd86515785eb3426f8fd539d9ee2639",
-        "source_blob": "db048c0e8807075c123ff7e0146f16386a1e83cb"
+        "content_sha256": "1657c3958a0b3832092686a9843611d363d7941f92e1609ac9879d63b3bc8bb8",
+        "file_sha256": "06f53409f8e3274f04da951e6f6b653e6075df021342c672c0bc9746e44fa64f",
+        "source_blob": "5fa7e5307800129ebd17bab3385c3076b866069f"
       },
       {
         "path": "skills/software-project-governance/SKILL.md",
@@ -70,10 +70,10 @@
     ],
     "rebaseline": {
       "last": {
-        "at": "2026-12-13",
-        "task": "REL-113 / B5 docs sync",
-        "authorization": "DEC-566、DEC-569、DEC-570；设计 v1.2 R2；B5 G6 审查",
-        "scope": "行为协议 M7.4 C3/T2/T1/N-4/N-2/N-5 行 2(b)、M7.6b N10、DEC-563 注记段；其余契约未变",
+        "at": "2026-12-16",
+        "task": "FIX-686",
+        "authorization": "DEC-582（范围裁定）；REVIEW-FIX-686-R1-CODE-REVIEWER（代码审查第 0 轮）",
+        "scope": "行为协议 M7.4 第 4.6 步：C8 增补只留记录线的审查义务键/精确清除、同轮复审与门绑定顺序、死亡终态登记与补审记录形式、审查者 slug 跨轮一致；N-2 增补复审义务线与 N-2 审查线的区分；T1 增补只留记录 NEEDS_CHANGE 后过门前的同轮登记顺序；违反检测改为 Check 30 按审查线判断、检查 21 不判 NEEDS_CHANGE→R+1（现状）。其余契约未变；M5.6 第 5 条停放恢复例外在 pin 区间之外，不计入本 pin。",
         "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
         "prior": [
           {
@@ -84,12 +84,12 @@
               "end": "     不得自行\"拍板通过\"。"
             },
             "line_span": [
-              560,
-              617
+              562,
+              639
             ],
-            "content_sha256": "ecc89a1e1a573cfe1b46545597693a11e20c039d8609d9cb095b0b8952055441",
-            "file_sha256": "55e5c389be9601dec13b1b8c53c41d54ed1acdcc82fe690eedd924767ccb6f99",
-            "source_blob": "c14fb6f0970231eb236d8f2bd6d16cb9158ecd5a"
+            "content_sha256": "600d3f009f1d79b55478ac97fc4e1034f57f2a6c60e59af4eaff55b1b0770b27",
+            "file_sha256": "58fadef25543cda44909dde5c87e91b4bbd86515785eb3426f8fd539d9ee2639",
+            "source_blob": "db048c0e8807075c123ff7e0146f16386a1e83cb"
           },
           {
             "path": "skills/software-project-governance/SKILL.md",
@@ -99,13 +99,13 @@
               155,
               169
             ],
-            "content_sha256": "21e2e9f1588c38f8e3bdd719116f2aa6d58d4093dde37f5aec302479e6098448",
-            "file_sha256": "7d0e8e81da1f0126ba2ee8ed185f2fd3f656bebd483ed986f009e5b344dc8e76",
-            "source_blob": "b4ef186553b34a1792c6d253d12eadda6aa5806d"
+            "content_sha256": "626789888c2a9d1b7c18ff4df088e63d6e63963c810cd23321650a545dcf94e6",
+            "file_sha256": "71fa11bcfac690978f9a8160ac2084c3cd838db7a9b286513dd03e10723f2bdd",
+            "source_blob": "4fd9680bb19f180c94b3d4d4a485a92a79df5c37"
           }
         ],
         "source_blobs": {
-          "skills/software-project-governance/references/behavior-protocol.md": "db048c0e8807075c123ff7e0146f16386a1e83cb",
+          "skills/software-project-governance/references/behavior-protocol.md": "5fa7e5307800129ebd17bab3385c3076b866069f",
           "skills/software-project-governance/SKILL.md": "4fd9680bb19f180c94b3d4d4a485a92a79df5c37"
         }
       },
@@ -425,6 +425,46 @@
           ],
           "source_blobs": {
             "skills/software-project-governance/references/behavior-protocol.md": "6bd7bde3f79304a8b87068dafa71c27e4f4cead4",
+            "skills/software-project-governance/SKILL.md": "4fd9680bb19f180c94b3d4d4a485a92a79df5c37"
+          }
+        },
+        {
+          "at": "2026-12-13",
+          "task": "REL-113 / B5 docs sync",
+          "authorization": "DEC-566、DEC-569、DEC-570；设计 v1.2 R2；B5 G6 审查",
+          "scope": "行为协议 M7.4 C3/T2/T1/N-4/N-2/N-5 行 2(b)、M7.6b N10、DEC-563 注记段；其余契约未变",
+          "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
+          "prior": [
+            {
+              "path": "skills/software-project-governance/references/behavior-protocol.md",
+              "section": "M7.4 step 4.6 Review 闭环状态机（MANDATORY）——含转移表 + 强制条款 C1~C8（C8 含 FEAT-091 --scope/--delta-base 记录）+ FIX-253/REQ-112 最小契约投影 + FIX-224 确定性触发器 T1~T4（T1 含 FEAT-091 R2 复审注入面 delta 语义）",
+              "markers": {
+                "start": "4.6 **Review 闭环状态机（MANDATORY）** ——",
+                "end": "     不得自行\"拍板通过\"。"
+              },
+              "line_span": [
+                560,
+                617
+              ],
+              "content_sha256": "ecc89a1e1a573cfe1b46545597693a11e20c039d8609d9cb095b0b8952055441",
+              "file_sha256": "55e5c389be9601dec13b1b8c53c41d54ed1acdcc82fe690eedd924767ccb6f99",
+              "source_blob": "c14fb6f0970231eb236d8f2bd6d16cb9158ecd5a"
+            },
+            {
+              "path": "skills/software-project-governance/SKILL.md",
+              "section": "关键行为契约完整注入节（C1–C11）——含完整细则必读与不可读停止边界；FIX-450 已审正文迁移",
+              "heading": "### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）",
+              "line_span": [
+                155,
+                169
+              ],
+              "content_sha256": "21e2e9f1588c38f8e3bdd719116f2aa6d58d4093dde37f5aec302479e6098448",
+              "file_sha256": "7d0e8e81da1f0126ba2ee8ed185f2fd3f656bebd483ed986f009e5b344dc8e76",
+              "source_blob": "b4ef186553b34a1792c6d253d12eadda6aa5806d"
+            }
+          ],
+          "source_blobs": {
+            "skills/software-project-governance/references/behavior-protocol.md": "db048c0e8807075c123ff7e0146f16386a1e83cb",
             "skills/software-project-governance/SKILL.md": "4fd9680bb19f180c94b3d4d4a485a92a79df5c37"
           }
         }

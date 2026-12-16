@@ -114,6 +114,9 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertIn("re-intake with a designated authority", refusal["remedy"])
         self.assertIn("--authority <person>", refusal["remedy"])
         self.assertIn("loop revise --unit sample --evidence", refusal["remedy"])
+        for phrase in ("技术联动", "下一次状态迁移", "决定记录本身即为留痕",
+                       "governance_id:", "core/lifecycle.md:45"):
+            self.assertIn(phrase, refusal["remedy"])
         # The recorded pre-fix shape (no authority key) reads the same way.
         runtime = loop_workflow.runtime_path(self.root)
         state = json.loads(runtime.read_bytes())
@@ -122,6 +125,19 @@ class NativeWorkflowTest(unittest.TestCase):
         refusal = self.cli(*changed, ok=False)
         self.assertIn("--authority <person>", refusal["remedy"])
         self.assertIn("loop revise --unit sample --evidence", refusal["remedy"])
+
+    def test_help_texts_document_the_technical_linkage_exit(self):
+        for command in (("loop", "start"), ("loop", "revise")):
+            with self.subTest(command=command):
+                proc = subprocess.run(
+                    [sys.executable, "-X", "utf8", str(INFRA / "verify_workflow.py"),
+                     *command, "--help"],
+                    capture_output=True, text=True, encoding="utf-8", timeout=60)
+                self.assertEqual(0, proc.returncode, proc.stderr)
+                squashed = "".join(proc.stdout.split())
+                for phrase in ("技术联动", "独立复核", "governance_id:",
+                               "下一次状态迁移", "core/lifecycle.md:45"):
+                    self.assertIn("".join(phrase.split()), squashed)
 
     def test_blank_authority_on_a_child_is_unspecified(self):
         self.start("parent", "middle")

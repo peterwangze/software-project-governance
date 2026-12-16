@@ -822,6 +822,15 @@ class QuestionAuthorityTests(unittest.TestCase):
         )
         result = self.refuse("check", sheet=appended)
         self.assertIn("技术判断用词", str(result["details"]["issues"]))
+        # When the question is not exactly the template, the mask must not
+        # apply: the whole sentence, including the display_name, is scanned
+        # (review R1 P3-新4).
+        named_tail = build_sheet("F-02", display_name="状态输出", refs={"case": "mask-name-tail"})
+        named_tail["questions"][0]["question"] = (
+            "「状态输出」经多轮复审仍未通过，下一步怎么走？这次按您说的时间安排。"
+        )
+        result = self.refuse("check", sheet=named_tail)
+        self.assertIn("技术判断用词", str(result["details"]["issues"]))
         # Only source=="fixed" earns the F-02 template mask (review R0 P3-3).
         ad_hoc = self.base_sheet(ref="mask-source")
         ad_hoc["shape"] = "F-02"

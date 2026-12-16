@@ -4,6 +4,19 @@ import re
 
 _REVIEW_ROUND_ARG_RE = re.compile(r"[Rr]?([0-9]+)")
 
+#: FIX-694: synced copy of loop_alignment.TECHNICAL_LINKAGE_REMEDY (asserted
+#: equal by test_audit175_k5_admission_rule.py). Importing loop_alignment here
+#: would only add two modules without in-repo dependencies (loop_alignment and
+#: delivery_acceptance) at startup, but it would change ArchGuard R6's startup
+#: import-set fingerprint; the parser registers every subcommand on each
+#: invocation, so the copy keeps that fingerprint stable.
+_TECHNICAL_LINKAGE_REMEDY = (
+    "技术联动无需用户授权，也不改根契约：由协调者用 decision-append 把技术决定记为决定记录，"
+    "经独立复核；任务行在下一次状态迁移时用 task-row-update --refs governance_id:<决定号> 引用它，"
+    "没有待迁移时决定记录本身即为留痕；在进度摘要披露。技术联动可补充取证入口或证据路径，"
+    "不改单元的固定验收命令；固定验收命令的变更按 core/lifecycle.md:45 另建获授权单元；"
+    "不手工改行，不写自由文本约束字段。")
+
 
 def review_round_arg(text):
     """``3``/``R3``/``r3`` → 3; anything else is returned unchanged.
@@ -322,7 +335,8 @@ def register_change_requests(subparsers):
     ctri_p.add_argument("--authority", default="",
                         help="FIX-679: project-designated person authorized to revise the root acceptance "
                              "(optional; blank or missing records the string 未指定 — "
-                             "授权人可未指定；未指定时不能改验收标准)")
+                             "授权人可未指定；未指定时不能改验收标准。"
+                             + _TECHNICAL_LINKAGE_REMEDY + ")")
     ctri_p.add_argument("--side-effects", default="",
                         help="Side-effect declaration (surface + blast "
                              "radius) for outside-repo effects (installer "

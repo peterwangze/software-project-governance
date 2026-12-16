@@ -778,6 +778,8 @@ def release_issues(root, unit_id, version):
 
 
 def add_arguments(parser):
+    from loop_alignment import TECHNICAL_LINKAGE_REMEDY
+
     actions = parser.add_subparsers(dest="action", required=True)
     new = actions.add_parser("start", help="Open one goal and its acceptance condition")
     new.add_argument("--unit", required=True, help="Stable ID of the work unit to open or replay")
@@ -785,7 +787,8 @@ def add_arguments(parser):
     new.add_argument("--intent", help="Exact original user request that this unit serves")
     new.add_argument("--authority", help="Project-designated person authorized to revise the root intent "
                                          "(授权人可未指定；未指定时不能改验收标准 — without one, only counterevidence "
-                                         "under the original acceptance can be revised)")
+                                         "under the original acceptance can be revised. "
+                                         + TECHNICAL_LINKAGE_REMEDY + ")")
     new.add_argument("--adopt-legacy", help="Reference an older unit while opening a separate newly confirmed root")
     new.add_argument("--intent-source", help="Project-relative original response confirming the newly adopted intent")
     new.add_argument("--acceptance", help="Defaults to registered task acceptance")
@@ -820,7 +823,8 @@ def add_arguments(parser):
         help="Import scoped counterevidence or a recorded authorization",
         description="Import scoped counterevidence or a recorded authorization. "
                     "授权人可未指定；未指定时不能改验收标准 — a unit admitted without a designated "
-                    "authority can only import counterevidence under its original acceptance.")
+                    "authority can only import counterevidence under its original acceptance. "
+                    + TECHNICAL_LINKAGE_REMEDY)
     revision.add_argument("--unit", required=True, help="Work unit whose contract is being revised")
     revision.add_argument("--evidence", required=True)
     revision.add_argument("--decision", help="Registered decision approving the exact revision evidence digest")

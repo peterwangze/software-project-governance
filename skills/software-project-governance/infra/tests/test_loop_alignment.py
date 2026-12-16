@@ -194,8 +194,32 @@ class OutcomeWorkflowTest(unittest.TestCase):
         self.assertIn("loop start --unit", refused["remedy"])
         self.assertIn("--authority <person>", refused["remedy"])
         self.assertIn("loop revise --unit memo --evidence", refused["remedy"])
+        # FIX-694: the third exit carries technical linkage without user authorization.
+        for text in (refused["error"], refused["remedy"]):
+            self.assertIn("技术联动", text)
+            self.assertIn("技术决定", text)
+            self.assertIn("独立复核", text)
+            self.assertIn("下一次状态迁移", text)
+            self.assertIn("governance_id:", text)
+            self.assertIn("决定记录本身即为留痕", text)
+            self.assertIn("core/lifecycle.md:45", text)
+            self.assertIn("另建获授权单元", text)
+            self.assertNotIn("随时", text)
         # The refusal left the frozen acceptance untouched.
         self.assertEqual(self.status("memo")["root_contract"]["revision"], 1)
+
+    def test_the_unissued_technical_revision_kind_is_refused(self):
+        self.cli("loop", "start", "--unit", "memo", "--tier", "middle",
+                 "--goal", "Track the memo", "--acceptance", "The memo total is observed")
+        # Minimal shape: only the unissued kind makes the CLI refuse this event;
+        # test_audit175_k5_admission_rule.py keeps the extra-field shape.
+        event = dict(id="technical", kind="technical", unit="memo", base_revision=0,
+                     actor="coordinator", reason="Link one more file",
+                     criteria={"acceptance": "The memo total is observed"})
+        self.write_json("technical.json", event)
+        refused = self.cli("loop", "revise", "--unit", "memo", "--evidence", "technical.json", ok=False)
+        self.assertIn("revision needs a scoped original statement", refused["error"])
+        self.assertEqual(self.status("memo")["root_contract"]["revision"], 0)
 
     def test_designated_authority_mismatch_keeps_the_original_refusal(self):
         self.start()  # product contract names "customer" as the revision authority

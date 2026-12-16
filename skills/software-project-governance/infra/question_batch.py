@@ -10,14 +10,21 @@ from pathlib import Path, PureWindowsPath
 from cli_diagnostics import refused
 from governance_store import StoreError, _atomic_write_bytes, _TargetLock
 from interruption_contracts import validate_assumption_record
-from question_shapes import FIXED_SHAPES, PROCEED, WAIT, check_sheet
+from question_shapes import (
+    FIXED_SHAPES,
+    PROCEED,
+    WAIT,
+    check_sheet,
+    review_registration,
+    trim_why_user,
+)
 
 
 SCHEMA = "pending-questions/1"
 STATES = ("registered", "asked", "answered", "provisional", "parked", "withdrawn", "ratified")
 TERMINAL = ("answered", "withdrawn", "ratified")
 _CONCLUSIONS = {"通过": "review_pass", "属技术取法": "review_technical", "需修改": "review_needs_change"}
-_SHEET_FIELDS = ("source", "shape", "questions", "refs")
+_SHEET_FIELDS = ("source", "shape", "questions", "refs", "why_user")
 
 
 class _Refusal(ValueError):
@@ -39,6 +46,10 @@ def _json(value):
 
 def _fingerprint(questions):
     return hashlib.sha256(_json(questions)).hexdigest()
+
+
+def _why_user_digest(why_user):
+    return hashlib.sha256(_json(why_user)).hexdigest()
 
 
 def _time(value):
@@ -98,6 +109,13 @@ def _load(path):
                 or not isinstance(entry["answers"], dict)
                 or check_sheet(_sheet(entry), entry["allowed_terms"])
                 or _fingerprint(entry["questions"]) != entry["question_sha256"]
+                # ``why_user`` and its digest come as a pair; a legacy item has
+                # neither and stays readable (design section 4, path A).
+                or ("why_user" in entry) != ("why_user_sha256" in entry)
+                or (
+                    "why_user" in entry
+                    and _why_user_digest(entry["why_user"]) != entry["why_user_sha256"]
+                )
             ):
                 raise ValueError("事项字段或冻结的题面与指纹不符")
             review = entry["review"]
@@ -149,11 +167,42 @@ def _duplicate(data, sheet, digest, skip=None):
             )
 
 
+def _review_details(review):
+    return {
+        "issues": review["issues"],
+        "disclosures": review["disclosures"],
+        "expected_why_user": review["expected_why_user"],
+        "trimmed_why_user_keys": review["trimmed_why_user_keys"],
+    }
+
+
+def _refuse_review(review):
+    """Raise the hard refusal first, otherwise the status-quo disclosure."""
+    details = _review_details(review)
+    if review["issues"]:
+        _fail("question_sheet_invalid", "提问单需要改写", **details)
+    _fail(
+        "question_disclose_only",
+        "推荐项为维持现状且不带来新的用户可见后果：降为披露",
+        **details,
+    )
+
+
 def _checked(sheet, terms):
-    issues = check_sheet(sheet, terms)
-    if issues:
-        _fail("question_sheet_invalid", "提问单需要改写", issues=issues)
-    return deepcopy(_sheet(sheet)), _fingerprint(sheet["questions"])
+    review = review_registration(sheet, terms)
+    if review["issues"] or review["disclosures"]:
+        _refuse_review(review)
+    # Keep only the reasons for the questions that remain; extra keys are
+    # trimmed after (not before) the rule check and echoed to the caller.
+    kept, _ = trim_why_user(sheet.get("why_user"), len(sheet["questions"]))
+    clean = deepcopy(_sheet(sheet))
+    clean["why_user"] = deepcopy(kept)
+    return (
+        clean,
+        _fingerprint(sheet["questions"]),
+        _why_user_digest(kept),
+        review["trimmed_why_user_keys"],
+    )
 
 
 def _review_copy(item):
@@ -254,7 +303,7 @@ def _list(data, args, now):
 
 def _new(data, args, stamp):
     terms = args.get("allowed_terms", [])
-    sheet, digest = _checked(args.get("sheet"), terms)
+    sheet, digest, why_digest, trimmed = _checked(args.get("sheet"), terms)
     _duplicate(data, sheet, digest)
     blocking = args.get("blocking", False)
     if type(blocking) is not bool:
@@ -269,6 +318,7 @@ def _new(data, args, stamp):
         "blocking": blocking,
         "allowed_terms": list(dict.fromkeys(terms)),
         "question_sha256": digest,
+        "why_user_sha256": why_digest,
         "state": "registered",
         "review_round": 1,
         "review": None,
@@ -282,7 +332,32 @@ def _new(data, args, stamp):
         "raw_reply": None,
     }
     data["items"].append(item)
-    return {"item": item, "review_sheet": _review_copy(item)}
+    return {
+        "item": item,
+        "review_sheet": _review_copy(item),
+        "trimmed_why_user_keys": trimmed,
+    }
+
+
+def _shifted_why_user_keys(item, sheet):
+    """Retained reasons whose position now describes a different question.
+
+    A tail removal only trims keys; removing a question from the head or the
+    middle shifts the retained keys, which ``revise`` echoes apart from
+    ``trimmed_why_user_keys`` (design review R3 P3-28c).  Items written before
+    the ``why_user`` field existed retain no reasons, so nothing can shift.
+    """
+    previous = item.get("questions")
+    current = sheet["questions"]
+    if "why_user" not in item:
+        return []
+    if not isinstance(previous, list):
+        return []
+    return [
+        str(index)
+        for index in range(1, min(len(previous), len(current)) + 1)
+        if previous[index - 1] != current[index - 1]
+    ]
 
 
 def _revise(data, item, args):
@@ -291,22 +366,29 @@ def _revise(data, item, args):
     added = args.get("allowed_terms", [])
     if not isinstance(added, (list, tuple)):
         _fail("question_sheet_invalid", "专名须以列表给出")
-    sheet, digest = _checked(args.get("sheet"), item["allowed_terms"] + list(added))
+    sheet, digest, why_digest, trimmed = _checked(args.get("sheet"), item["allowed_terms"] + list(added))
     if (sheet["source"], sheet["shape"], sheet["refs"]) != (item["source"], item["shape"], item["refs"]):
         _fail("question_scope_changed", "改写只替换本事项的题面与专名；保留已登记的来源和引用")
     if item.get("review"):
         for key, result in item["review"]["conclusions"].items():
             if result == "review_technical" and item["questions"][int(key) - 1] in sheet["questions"]:
                 _fail("question_review_needed", f"须撤掉第 {key} 问的技术取法")
+    shifted = _shifted_why_user_keys(item, sheet)
     _duplicate(data, sheet, digest, item["id"])
     item.update(
         sheet,
         question_sha256=digest,
+        why_user_sha256=why_digest,
         allowed_terms=list(dict.fromkeys(item["allowed_terms"] + list(added))),
         review_round=item["review_round"] + 1,
         review=None,
     )
-    return {"item": item, "review_sheet": _review_copy(item)}
+    return {
+        "item": item,
+        "review_sheet": _review_copy(item),
+        "trimmed_why_user_keys": trimmed,
+        "why_user_shifted_keys": shifted,
+    }
 
 
 def _ask(root, data, args, stamp):
@@ -569,10 +651,16 @@ def question_batch(project_root, operation, *, now=None, **arguments):
     """Return (exit code, machine result) for one domain operation; CLI parsing stays outside."""
     try:
         if operation == "check":
-            issues = check_sheet(arguments.get("sheet"), arguments.get("allowed_terms", ()))
-            if issues:
-                _fail("question_sheet_invalid", "提问单需要改写", issues=issues)
-            return 0, {"issues": []}
+            review = review_registration(
+                arguments.get("sheet"), arguments.get("allowed_terms", ())
+            )
+            if review["issues"] or review["disclosures"]:
+                _refuse_review(review)
+            return 0, {
+                "issues": [],
+                "disclosures": [],
+                "trimmed_why_user_keys": review["trimmed_why_user_keys"],
+            }
         root = Path(project_root).resolve()
         if not root.is_dir():
             _fail("question_root_invalid", f"项目目录不存在：{root}")

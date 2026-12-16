@@ -35,6 +35,10 @@ INTERRUPTION_POLICY_PLACEHOLDER_RE = re.compile(
     re.IGNORECASE,
 )
 
+# K6 (FIX-693, DEC-592 (4) / DEC-599 (3)): acceptance_standard_unclear covers the
+# product-level done/acceptance ambiguity only. Acceptance commands, expected
+# outputs, demo evidence and non-user-perceivable engineering thresholds are
+# derived by the executor with a recorded assumption and independent review.
 INTERRUPTION_POLICY_CRITICAL_TRIGGER_KEYS = (
     "product_intent_unclear",
     "acceptance_standard_unclear",
@@ -62,9 +66,27 @@ INTERRUPTION_POLICY_DEFAULT_EXAMPLES = [
         "decision": {"product_intent_unclear": True, "reversible": True},
     },
     {
+        # Product-level done/acceptance ambiguity only (K6, FIX-693).
         "id": "acceptance-standard-ambiguity",
         "expected_action": "ask_user",
         "decision": {"acceptance_standard_unclear": True, "reversible": True},
+    },
+    {
+        # Acceptance commands/outputs/thresholds are technical details: derive
+        # them, record the assumption and submit it to independent review.
+        "id": "technical-acceptance-detail",
+        "expected_action": "record_assumption",
+        "decision": {
+            "reversible": True,
+            "known_scope": False,
+            "assumption_record": {
+                "assumption": "验收命令按相邻测试与既有工具链推导",
+                "basis": "依据是仓库既有测试入口与相邻模块的验收用例",
+                "reversibility": "该推导只影响取证入口，可回退且不改变产品验收结果",
+                "validation": "重跑受影响的验收测试并核对新增取证入口的输出",
+                "rollback": "失败时回到原验收命令并披露差异，不修改旧检查制造通过",
+            },
+        },
     },
     {
         "id": "irreversible-file-delete",

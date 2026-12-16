@@ -12948,6 +12948,36 @@ class InterruptionPolicyTests(unittest.TestCase):
         issues = vw._validate_interruption_policy_examples(examples)
         self.assertTrue(any("product-intent-ambiguity" in issue and "expected auto_execute" in issue for issue in issues))
 
+    def test_default_examples_cover_technical_acceptance_detail(self):
+        by_id = {example["id"]: example for example in vw.INTERRUPTION_POLICY_DEFAULT_EXAMPLES}
+        example = by_id["technical-acceptance-detail"]
+        self.assertEqual("record_assumption", example["expected_action"])
+        self.assertEqual("record_assumption", vw.classify_user_interruption(example["decision"]))
+        record = example["decision"]["assumption_record"]
+        for field in ("assumption", "basis", "reversibility", "validation", "rollback"):
+            with self.subTest(field=field):
+                self.assertGreaterEqual(len(record[field].strip()), 12)
+        self.assertEqual([], vw._validate_interruption_policy_examples(list(vw.INTERRUPTION_POLICY_DEFAULT_EXAMPLES)))
+
+    def test_default_examples_keep_product_level_acceptance_ambiguity(self):
+        by_id = {example["id"]: example for example in vw.INTERRUPTION_POLICY_DEFAULT_EXAMPLES}
+        example = by_id["acceptance-standard-ambiguity"]
+        self.assertEqual("ask_user", example["expected_action"])
+        self.assertEqual("ask_user", vw.classify_user_interruption(example["decision"]))
+
+    def test_template_splits_product_level_and_technical_acceptance(self):
+        text = vw.USER_INTERRUPTION_POLICY_TEMPLATE_PATH.read_text(encoding="utf-8")
+        self.assertIn("product-level acceptance standard or done criteria are unclear", text)
+        self.assertIn(
+            "Do not ask for acceptance commands, expected outputs, demo evidence, or "
+            "non-user-perceivable engineering thresholds; derive them and record assumptions.",
+            text,
+        )
+        self.assertIn("Derive acceptance commands, expected outputs, demo evidence", text)
+        self.assertIn("- product-level acceptance standard unclear -> `ask_user`", text)
+        self.assertIn("- technical acceptance detail missing -> `record_assumption`", text)
+        self.assertNotIn("- acceptance standard unclear -> `ask_user`", text)
+
     def test_packet_rejects_placeholder_assumption_record(self):
         with tempfile.TemporaryDirectory() as td:
             policy = self._valid_policy()

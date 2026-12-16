@@ -314,13 +314,19 @@ _INTERNAL_TERMS = tuple(sorted(INTERNAL_TERMS, key=len, reverse=True))
 
 # Rule 4 vocabulary: words that decide technical choices. Sources: M5.3
 # 「技术判断不是关键决策」(behavior-protocol.md :368) for the category words,
-# design v4 §3.2 (P2-2) for the closed list, and the registry questions quoted
-# below. Scope: rule 4 scans only question, header and why_user.consequence
-# (review R0 ruling on the §3.4 table). Maintenance: add a word only with its
-# source and a regression case; keep out generic computing nouns (排序, 命名,
-# 框架, 接口, 数据库, 默认值) that misfire on ordinary consequence sentences
-# ("导出清单按时间排序", "对外接口不兼容", "默认输出会变短"); edit under code
-# review; the list is not persisted and old items are not migrated.
+# design v4 §3.2 (P2-2) for the closed list, design v3 §3.2.2 / v4 §3.2 for the
+# expanded acceptance words (DEC-592 (4) and DEC-599 (3) rule which technical
+# details move out and keep user-perceivable quality goals product-level), and
+# the registry questions quoted below. Scope: rule 4 scans only
+# question, header and why_user.consequence (review R0 ruling on the §3.4
+# table). Option labels and descriptions are NOT scanned by rule 4; technical
+# wording there is left to Design Reviewer semantic review (DEC-599 (3)).
+# Maintenance: add a word only with its source and a regression case; keep out
+# generic computing nouns (排序, 命名, 框架, 接口, 数据库, 默认值) and
+# user-perceivable quality goals (性能, 准确率) that misfire on ordinary
+# consequence sentences ("导出清单按时间排序", "对外接口不兼容", "默认输出会变短");
+# edit under code review; the list is not persisted and old items are not
+# migrated.
 _TECH_CHOICE = tuple(
     sorted(
         (
@@ -332,6 +338,12 @@ _TECH_CHOICE = tuple(
             "实现方案",  # 同上
             "接口设计",  # M5.3 :368「接口与数据结构设计」
             "数据结构",  # M5.3 :368「接口与数据结构设计」
+            "验收命令",  # DEC-592 (4) 验收技术细节由执行者推导；DEC-599 (3)
+            "预期输出",  # DEC-592 (4)；DEC-599 (3)
+            "质量阈值",  # DEC-599 (3) 加回；裸词是内部用语，用户语言的产品问题不会命中
+            "工程阈值",  # DEC-599 (3) 非用户可察觉的工程阈值由工作流自定
+            "测试阈值",  # 设计 v3 3.2.2（v4 3.2 沿用）工程阈值的展开
+            "验收脚本",  # 设计 v3 3.2.2（v4 3.2 沿用）验收技术细节的展开
             "表结构",  # Q-0042 第 1 问选项说明 :50「字段位置由表结构定死」
             "字段设计",  # M5.3 :368「接口与数据结构设计」的展开
             "参数默认值",  # M5.3 :368「参数默认值」

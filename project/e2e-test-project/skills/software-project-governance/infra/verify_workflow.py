@@ -8573,6 +8573,7 @@ def build_execution_packet(task):
             "status": "TO_BE_DEFINED",
             "evidence": "TO_BE_DEFINED: latest demo proof or planned evidence location",
         },
+        # FIX-693 (backport of the AUDIT-175 K6 acceptance-trigger narrowing; ledger: core/version-projections.json declared_legacy_snapshots[id=fixture-engine].approved_backports; canonical source: skills/software-project-governance/infra/execution_packet.py::build_execution_packet)
         "interruption_policy": {
             "mode": "critical-only: default execute routine reversible work and record assumptions when needed",
             "critical_triggers": [

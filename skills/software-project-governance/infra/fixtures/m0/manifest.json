@@ -64,16 +64,16 @@
           169
         ],
         "content_sha256": "ca20c350377b3f0e8aa9c0e90b530ce135d2775df541ebea318e3398197912dd",
-        "file_sha256": "411392b8872aa3fdc5d38dccc2c000b20393145232a2975399d96f771efdfe8b",
-        "source_blob": "d5a5af167ee38d8b5309dd87f20b68a0eb69019d"
+        "file_sha256": "2e1ff0002627818a874346b51f391fe911f889caab9e0e905b3e9cb489524256",
+        "source_blob": "a84b282127b49ce45624ec93540d1699d73d6ba9"
       }
     ],
     "rebaseline": {
       "last": {
         "at": "2026-12-17",
         "task": "REL-115",
-        "authorization": "DEC-611 第 (1) 项（集成步骤的重钉记录）与第 (3) 项（集成收尾统一重钉）；DEC-610 第 (2) 项授权 FIX-691 重钉该文件，本提交由协调者以 REL-115 执行",
-        "scope": "五票（FIX-688、FIX-693、FIX-694、FIX-691、FIX-689）汇入后统一重钉。协议顶钉：钉区间 [570, 647] 与区间内容哈希不变；相对本条的 prior，整文件只多一处改动——第 448 行（FIX-691 主提交在 M5.7 新增的「审查债显示（条件项）」一行）括注里的「第一个边界」改为「第一个上限适用动作」（FIX-691 第 4 轮审查备注）。SKILL 顶钉：钉区间 [155, 169] 与区间内容哈希不变；相对本条的 prior，整文件只多一处改动——执法条文里的「、」改为「；」（同一轮审查备注；端到端镜像同文同改）。补记（审查者第 4 轮 P2）：history 里 FIX-691 主提交那条记录的 scope 只提到 SKILL，而它的协议重钉同时吸收了 FIX-691 主提交自己在 M5.7 新增的两行与 FIX-693 对钉区间之外的改动；FIX-687 在 0.103.3 尖端的区间外改动也没有自己的记录，已在此前集成步骤的重钉里吸收。history 归属：最后一条 FIX-691 记录（第 17 条）即 FIX-691 文字修补提交（6ff4038d）的重钉记录，它前面那条 FIX-691 记录（第 16 条）是主提交（80db91ca）的重钉记录。五个夹具未动；冻结哈希 contracts_module_sha256 同步为收尾树上 contracts.py 的 SHA-256（REL-113 先例），其余冻结字段未动。",
+        "authorization": "候选冻结提交的版本投影重钉（REL-113 / B5 docs sync 先例）；本提交由协调者以 REL-115 执行",
+        "scope": "版本投影 0.103.3→0.103.4：只改 SKILL.md front matter 的 version 一行（第 4 行），位于钉区间 [155, 169] 之外；区间 content_sha256 与 line_span 不变，整文件 file_sha256 与 source_blob 更新为升版后实测值；behavior-protocol.md 无版本行，协议顶钉（区间内容哈希、整文件哈希与 blob）不变；五个夹具逐个与文件实测核对一致、未动；其余冻结字段未动。",
         "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
         "prior": [
           {
@@ -88,8 +88,8 @@
               647
             ],
             "content_sha256": "1657c3958a0b3832092686a9843611d363d7941f92e1609ac9879d63b3bc8bb8",
-            "file_sha256": "ce5e0d710a40b78533212a32e2f9d8d2bdc101cd828d17a18ddf21fef2cbdac2",
-            "source_blob": "0a18da265792b7e87539f1d8e1f9ad48739d7ba6"
+            "file_sha256": "fa9f5a0cb76f14bdef8f66c782164bbf5b08f4c7e3ce6b3cb7a41d7b58657a1a",
+            "source_blob": "2c96692f8d709c8f67326617b9c9a746ef2d1160"
           },
           {
             "path": "skills/software-project-governance/SKILL.md",
@@ -100,13 +100,13 @@
               169
             ],
             "content_sha256": "ca20c350377b3f0e8aa9c0e90b530ce135d2775df541ebea318e3398197912dd",
-            "file_sha256": "09c2602a47aa63a59479f1f2aeef2b36ceb2295652747ef9a87863ca3ed851b8",
-            "source_blob": "8040f8aa4ff18a811bf018bd532f353d0b5ff848"
+            "file_sha256": "411392b8872aa3fdc5d38dccc2c000b20393145232a2975399d96f771efdfe8b",
+            "source_blob": "d5a5af167ee38d8b5309dd87f20b68a0eb69019d"
           }
         ],
         "source_blobs": {
           "skills/software-project-governance/references/behavior-protocol.md": "2c96692f8d709c8f67326617b9c9a746ef2d1160",
-          "skills/software-project-governance/SKILL.md": "d5a5af167ee38d8b5309dd87f20b68a0eb69019d"
+          "skills/software-project-governance/SKILL.md": "a84b282127b49ce45624ec93540d1699d73d6ba9"
         }
       },
       "history": [
@@ -686,6 +686,46 @@
           "source_blobs": {
             "skills/software-project-governance/references/behavior-protocol.md": "0a18da265792b7e87539f1d8e1f9ad48739d7ba6",
             "skills/software-project-governance/SKILL.md": "8040f8aa4ff18a811bf018bd532f353d0b5ff848"
+          }
+        },
+        {
+          "at": "2026-12-17",
+          "task": "REL-115",
+          "authorization": "DEC-611 第 (1) 项（集成步骤的重钉记录）与第 (3) 项（集成收尾统一重钉）；DEC-610 第 (2) 项授权 FIX-691 重钉该文件，本提交由协调者以 REL-115 执行",
+          "scope": "五票（FIX-688、FIX-693、FIX-694、FIX-691、FIX-689）汇入后统一重钉。协议顶钉：钉区间 [570, 647] 与区间内容哈希不变；相对本条的 prior，整文件只多一处改动——第 448 行（FIX-691 主提交在 M5.7 新增的「审查债显示（条件项）」一行）括注里的「第一个边界」改为「第一个上限适用动作」（FIX-691 第 4 轮审查备注）。SKILL 顶钉：钉区间 [155, 169] 与区间内容哈希不变；相对本条的 prior，整文件只多一处改动——执法条文里的「、」改为「；」（同一轮审查备注；端到端镜像同文同改）。补记（审查者第 4 轮 P2）：history 里 FIX-691 主提交那条记录的 scope 只提到 SKILL，而它的协议重钉同时吸收了 FIX-691 主提交自己在 M5.7 新增的两行与 FIX-693 对钉区间之外的改动；FIX-687 在 0.103.3 尖端的区间外改动也没有自己的记录，已在此前集成步骤的重钉里吸收。history 归属：最后一条 FIX-691 记录（第 17 条）即 FIX-691 文字修补提交（6ff4038d）的重钉记录，它前面那条 FIX-691 记录（第 16 条）是主提交（80db91ca）的重钉记录。五个夹具未动；冻结哈希 contracts_module_sha256 同步为收尾树上 contracts.py 的 SHA-256（REL-113 先例），其余冻结字段未动。",
+          "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
+          "prior": [
+            {
+              "path": "skills/software-project-governance/references/behavior-protocol.md",
+              "section": "M7.4 step 4.6 Review 闭环状态机（MANDATORY）——含转移表 + 强制条款 C1~C8（C8 含 FEAT-091 --scope/--delta-base 记录）+ FIX-253/REQ-112 最小契约投影 + FIX-224 确定性触发器 T1~T4（T1 含 FEAT-091 R2 复审注入面 delta 语义）",
+              "markers": {
+                "start": "4.6 **Review 闭环状态机（MANDATORY）** ——",
+                "end": "     不得自行\"拍板通过\"。"
+              },
+              "line_span": [
+                570,
+                647
+              ],
+              "content_sha256": "1657c3958a0b3832092686a9843611d363d7941f92e1609ac9879d63b3bc8bb8",
+              "file_sha256": "ce5e0d710a40b78533212a32e2f9d8d2bdc101cd828d17a18ddf21fef2cbdac2",
+              "source_blob": "0a18da265792b7e87539f1d8e1f9ad48739d7ba6"
+            },
+            {
+              "path": "skills/software-project-governance/SKILL.md",
+              "section": "关键行为契约完整注入节（C1–C11）——含完整细则必读与不可读停止边界；FIX-450 已审正文迁移",
+              "heading": "### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）",
+              "line_span": [
+                155,
+                169
+              ],
+              "content_sha256": "ca20c350377b3f0e8aa9c0e90b530ce135d2775df541ebea318e3398197912dd",
+              "file_sha256": "09c2602a47aa63a59479f1f2aeef2b36ceb2295652747ef9a87863ca3ed851b8",
+              "source_blob": "8040f8aa4ff18a811bf018bd532f353d0b5ff848"
+            }
+          ],
+          "source_blobs": {
+            "skills/software-project-governance/references/behavior-protocol.md": "2c96692f8d709c8f67326617b9c9a746ef2d1160",
+            "skills/software-project-governance/SKILL.md": "d5a5af167ee38d8b5309dd87f20b68a0eb69019d"
           }
         }
       ]

@@ -25304,7 +25304,7 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
             payload = {"raw": buffer.getvalue()}
         return code, payload
 
-    def test_goal_bridge_engine_record_checkpoint_blocked_gate(self):
+    def test_goal_bridge_engine_record_checkpoint_and_legacy_draining_gate(self):
         # ①+④ through the engine face: seed → checkpoint → the blocked
         # (scope-ruling-required) execution refuses with exit 2 and the
         # artifact stays CHECKPOINTED (未授权新增执行 = 0).
@@ -25326,6 +25326,11 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
                     authorized_by="", new_limits="", rules_version="",
                     obligations="", text=False)
                 self.assertEqual(checked[0], 0, checked[1])
+                artifact_path = gov / "goal-bridge" / "wiring-goal.json"
+                artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+                self.assertEqual("RUNNING", artifact["state"])
+                artifact["state"] = "DRAINING"
+                artifact_path.write_text(json.dumps(artifact), encoding="utf-8")
                 refused = self._run_engine(
                     action="record", goal="wiring-goal",
                     task="", rounds=11, tokens=1000, seconds=10.0,
@@ -25333,13 +25338,11 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
                     authorized_by="", new_limits="", rules_version="",
                     obligations="", text=False)
             self.assertEqual(refused[0], 2)
-            self.assertEqual(refused[1]["code"], "scope_ruling_required")
-            artifact = json.loads(
-                (gov / "goal-bridge" / "wiring-goal.json")
-                .read_text(encoding="utf-8"))
-            self.assertEqual(artifact["state"], "CHECKPOINTED")
+            self.assertEqual(refused[1]["code"], "draining_new_work_refused")
+            artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+            self.assertEqual(artifact["state"], "DRAINING")
 
-    def test_goal_bridge_engine_judge_danger_exits_2(self):
+    def test_goal_bridge_engine_judge_danger_exits_0_when_enabled(self):
         with _governance_temp_dir(prefix="feat097-jg-") as td:
             root, gov = self._make_world(td)
             with patch.object(vw, "GOVERNANCE_DIR", gov):
@@ -25348,7 +25351,7 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
                     tokens=100, seconds=10.0, cost=0.0, in_flight=False,
                     decision="", authorized_by="", new_limits="",
                     rules_version="", obligations="", text=False)
-            self.assertEqual(code, 2)  # any_danger → gate verdict exit 2
+            self.assertEqual(code, 0)  # budget lines are disclosure only
             self.assertTrue(judged["any_danger"])
 
     def test_goal_bridge_checkpoint_artifact_five_faces(self):
@@ -25375,7 +25378,7 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
             self.assertIn("ledger", artifact)
             self.assertEqual(artifact["obligations"][0]["obligation_id"],
                              "REVIEW-FEAT-097-R1")
-            self.assertGreaterEqual(artifact["revision"], 1)
+            self.assertEqual(artifact["state"], "RUNNING")
             self.assertTrue(artifact["rules_version"])
             self.assertIn("rounds", artifact["budget_consumption"])
 
@@ -25387,10 +25390,13 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
         text = buf.getvalue()
         self.assertIn("dimension=rounds", text)
         self.assertIn("danger_ratio=", text)
+        self.assertIn("path_stagnation_rounds=3", text)
+        self.assertIn("switch_menu=narrow-step:", text)
         with redirect_stdout(io.StringIO()) as buf:
             rc = vw.main(["goal-bridge", "--action", "mapping", "--text"])
         self.assertEqual(rc, 0)
         self.assertIn("RUNNING --danger_zone--> DRAINING", buf.getvalue())
+        self.assertIn("RUNNING --path_switch--> RUNNING", buf.getvalue())
 
     def test_goal_bridge_module_shares_one_option_fact_source(self):
         # FEAT-047 P2-1 caliber (module side): the add_arguments face

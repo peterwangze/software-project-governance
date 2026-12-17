@@ -29,6 +29,7 @@ PROFILE = ".governance/dsh-goal.json"
 MAX_REQUEST = 64 * 1024
 _MAX_NUMBER = 2**53 - 1
 _REQUEST_FIELDS = {"schema_version", "action", "session_id", "goal_id", "revision", "objective", "max_rounds", "usage"}
+_ADAPTER_EDIT_FIELDS = {"old_max_rounds", "new_max_rounds", "rounds_started", "reason"}
 _PROFILE_FIELDS = {"intent_sha256", "budget", "contract"}
 _LIMIT_FIELDS = {"rounds": "max_rounds", "tokens": "max_tokens", "wall_clock": "max_seconds"}
 _TREE_ACTIONS = ("tree-stop", "tree-settle")
@@ -56,6 +57,8 @@ def _request(stream):
     fields = _REQUEST_FIELDS | {"tree"} if tree else _REQUEST_FIELDS
     if action == "admit" and "direct_repair" in request:
         fields |= {"direct_repair"}
+    if action == "admit" and "adapter_round_limit_edit" in request:
+        fields |= {"adapter_round_limit_edit"}
     if (not isinstance(request, dict) or request.keys() != fields
             or type(request["schema_version"]) is not int or request["schema_version"] != 1
             or action not in ("admit", "complete", *_TREE_ACTIONS)
@@ -73,6 +76,15 @@ def _request(stream):
         raise ValueError("invalid native goal usage")
     for field, value in usage.items():
         _number(value, "wall_clock" if field == "seconds" else field)
+    if "adapter_round_limit_edit" in request:
+        edit = request["adapter_round_limit_edit"]
+        if (not isinstance(edit, dict) or edit.keys() != _ADAPTER_EDIT_FIELDS
+                or edit.get("reason") != "resume_after_rounds_exhausted"
+                or any(type(edit.get(field)) is not int or edit[field] < 0
+                       for field in ("old_max_rounds", "new_max_rounds", "rounds_started"))
+                or edit["old_max_rounds"] <= 0
+                or edit["new_max_rounds"] <= edit["old_max_rounds"]):
+            raise ValueError("invalid adapter round-limit edit record")
     if tree:
         branch = request["tree"]
         if (not isinstance(branch, dict) or branch.keys() != {"id", "observation"}
@@ -122,7 +134,8 @@ def _profile(root, request):
         raise ValueError("artifact must be separate from the acceptance records")
     config = {
         name: {"limit": _number(budget[field], name, positive=True),
-               "warn_ratio": bridge.DEFAULT_BUDGET_CONFIG["rounds"]["warn_ratio"], "danger_ratio": 1.0}
+               "warn_ratio": bridge.DEFAULT_BUDGET_CONFIG["rounds"]["warn_ratio"],
+               "danger_ratio": 1.0, "source": "user"}
         for name, field in _LIMIT_FIELDS.items()
     }
     packages, work_hash = read_work_packages(root, record["intent_sha256"], contract["criteria"])
@@ -250,22 +263,36 @@ def _publish_contract(path, contract):
 
 def _snapshot(artifact):
     used = bridge._bound_usage(artifact)
-    zones = bridge._judge_bound_usage(used, artifact["budget_config"])["zones"]
-    return {
+    effective = bridge._effective_budget_config(artifact)
+    zones = bridge._judge_bound_usage(used, effective)["zones"]
+    path_state = bridge._as_path_state(artifact)
+    snapshot = {
         "contract_sha256": artifact["contract_sha256"], "goal_state": artifact["state"],
         "checkpoint_materialized": artifact["checkpoint_materialized"],
         "open_obligations": len(artifact["obligations"]),
         "budget": {"zones": zones, "unmeasured_dimensions": sorted(artifact["budget_config"].keys() - used.keys())},
+        "artifact_revision": int(artifact.get("revision", 0)),
+        "current_path_id": path_state.get("current_path_id"),
+        "path_state": bridge._progress_summary(artifact),
+        "path_budget": bridge._path_budget_summary(artifact),
+        "disclosures": bridge._source_disclosures(artifact),
         **({"tree_stop": artifact["tree_stop"]} if "tree_stop" in artifact else {}),
     }
+    if path_state.get("switch_pending") or path_state.get("parked") or artifact["state"] in ("DRAINING", "CHECKPOINTED"):
+        snapshot["switch_menu"] = list(bridge.SWITCH_MENU)
+    if artifact["state"] in ("DRAINING", "CHECKPOINTED"):
+        snapshot["legacy_recovery_token"] = bridge._legacy_recovery_token(artifact)
+    return snapshot
 
 
-def _short_plan(project_root, goal, packages, direct_repair=None, goal_status=None):
+def _short_plan(project_root, goal, packages, direct_repair=None, goal_status=None,
+                acceptance=None):
     governance_dir = project_root / ".governance"
     try:
         result = plan_goal_candidates(project_root, goal, load_packets=lambda: _load_packets(governance_dir),
                                       work_packages=packages, direct_repair=direct_repair,
-                                      _validated_goal_status=goal_status)
+                                      _validated_goal_status=goal_status,
+                                      _validated_acceptance=acceptance)
     except (OSError, ValueError, RecursionError, StoreError):
         return {"state": "ERROR"}
     return {
@@ -283,19 +310,6 @@ def _short_plan(project_root, goal, packages, direct_repair=None, goal_status=No
     }
 
 
-def _checkpoint_reply(request, target, config, governance_dir, code):
-    goal = request["goal_id"]
-    checkpoint = bridge._write_checkpoint_locked(goal, target, task_ref="", obligations=None,
-                                                  governance_dir=governance_dir, config=config,
-                                                  rules_version=None)
-    if checkpoint.get("error"):
-        return _reply(request, "HOLD", "CHECKPOINT_INVALID")
-    artifact, error = bridge._load_artifact(target, goal, config)
-    if error:
-        return _reply(request, "HOLD", "STATE_INVALID")
-    return _reply(request, "HOLD", code, **_snapshot(artifact))
-
-
 def _tree_report(request, target, artifact, governance_dir):
     branch = request["tree"]
     stop = artifact.get("tree_stop")
@@ -303,13 +317,12 @@ def _tree_report(request, target, artifact, governance_dir):
     state = artifact["state"]
     settling = request["action"] == "tree-settle"
     if settling:
-        if not same_stop or state not in ("CHECKPOINTED", "BLOCKED"):
+        if (not same_stop
+                or state not in ("RUNNING", "DRAINING", "CHECKPOINTED", "PARKED", "BLOCKED")):
             return _reply(request, "HOLD", "TREE_STOP_MISMATCH")
         if stop["status"] != "PENDING":
             return _reply(request, "HOLD", "TREE_TAIL_RECORDED", **_snapshot(artifact))
-    elif state not in ("RUNNING", "DRAINING", "CHECKPOINTED") or (
-        stop is not None and stop["revision"] >= request["revision"]
-    ):
+    elif state != "RUNNING" or (stop is not None and stop["revision"] >= request["revision"]):
         code = "TREE_BUDGET_STOPPED" if same_stop else "TREE_STOP_MISMATCH"
         return _reply(request, "HOLD", code, **_snapshot(artifact))
 
@@ -317,8 +330,12 @@ def _tree_report(request, target, artifact, governance_dir):
     used = bridge._bound_usage(artifact)
     usage = request["usage"]
     measured = {"rounds": usage["rounds"], "tokens": usage["tokens"], "wall_clock": usage["seconds"]}
+    effective = bridge._effective_budget_config(artifact)
     zones = bridge._judge_bound_usage({key: max(used.get(key, 0), value)
-                                      for key, value in measured.items()}, config)["zones"]
+                                      for key, value in measured.items()}, effective)["zones"]
+    artifact["budget_consumption"] = zones
+    artifact.setdefault("usage_source", {}).update(
+        {key: "host" for key, value in measured.items() if value is not None})
     if settling:
         observation = dict(branch["observation"])
         observation["sessions"] = max(observation["sessions"], stop["observation"]["sessions"])
@@ -329,23 +346,50 @@ def _tree_report(request, target, artifact, governance_dir):
         stop["observation"] = observation
         stop["status"] = ("INCOMPLETE" if any(observation[key] for key in bridge._TREE_COUNTS - {"sessions"})
                           else "SETTLED")
-        artifact["budget_consumption"] = zones
         bridge._save(target, artifact)
         return _reply(request, "HOLD", "TREE_TAIL_RECORDED", **_snapshot(artifact))
 
-    dimensions = [key for key in ("tokens", "wall_clock") if measured[key] >= config[key]["limit"]]
+    path_state = bridge._as_path_state(artifact)
+    path_budget = bridge._path_budget_summary(artifact)
+    dimensions = [
+        key for key in ("tokens", "wall_clock")
+        if key in path_budget and measured[key] >= path_budget[key]["line"]
+    ]
     if not dimensions:
         return _reply(request, "HOLD", "TREE_BUDGET_NOT_REACHED", **_snapshot(artifact))
-    artifact["tree_stop"] = {"id": branch["id"], "revision": request["revision"], "status": "PENDING",
-                             "dimensions": dimensions, "observation": branch["observation"]}
-    artifact["budget_consumption"] = zones
-    if state == "CHECKPOINTED" and artifact["checkpoint_materialized"]:
+    current = bridge._current_path(path_state)
+    for dimension in dimensions:
+        current["budget_triggered"][dimension] = True
+    progress = bridge._progress_snapshot(artifact, request["goal_id"], governance_dir)
+    if path_state.get("path_has_accepted") or progress["accepted_new"]:
         bridge._save(target, artifact)
-    else:
-        bridge._write_checkpoint_locked(request["goal_id"], target, task_ref="", obligations=None,
-                                       governance_dir=governance_dir, config=config, rules_version=None,
-                                       artifact=artifact)
-    return _reply(request, "HOLD", "TREE_BUDGET_STOPPED", **_snapshot(artifact))
+        return _reply(request, "ALLOW", "TREE_BUDGET_REMINDER",
+                      reminder="path budget line reached with an accepted result — "
+                               "remind and continue; no pause, no checkpoint",
+                      **_snapshot(artifact))
+    if not progress["visible"]:
+        bridge._save(target, artifact)
+        snapshot = _snapshot(artifact)
+        snapshot["disclosures"] = list(snapshot.get("disclosures", [])) + [
+            "PROGRESS_UNAVAILABLE_REMINDER_ONLY"]
+        return _reply(request, "ALLOW", "TREE_BUDGET_REMINDER",
+                      reminder="path budget line reached but progress is not visible — "
+                               "remind and continue; no path switch, no tree stop",
+                      **snapshot)
+    trigger = bridge._path_trigger(
+        artifact, "budget_line_no_result:" + ",".join(sorted(dimensions)), dimensions,
+        progress=progress)
+    artifact["tree_stop"] = {
+        "id": branch["id"], "revision": request["revision"], "status": "PENDING",
+        "dimensions": dimensions, "observation": branch["observation"],
+    }
+    bridge._save(target, artifact)
+    if trigger["result"] == "parked":
+        return _reply(request, "HOLD", "GOAL_PARKED",
+                      handoff=trigger.get("handoff"),
+                      trigger_id=trigger.get("trigger_id"), **_snapshot(artifact))
+    return _reply(request, "HOLD", "PATH_SWITCH_REQUIRED",
+                  trigger_id=trigger.get("trigger_id"), **_snapshot(artifact))
 
 
 def _run_locked(root, target, request):
@@ -376,8 +420,8 @@ def _run_locked(root, target, request):
         config = artifact["budget_config"]
     elif existing or action != "admit":
         return _reply(request, "HOLD", "NATIVE_BINDING_REQUIRED")
-    if request["max_rounds"] != config["rounds"]["limit"]:
-        return _reply(request, "HOLD", "ROUND_LIMIT_MISMATCH")
+    # FIX-688: `rounds` is a consumption disclosure, not a budget line;
+    # the host's own max-round enforcement is a known limitation (README).
 
     direct_repair = None
     direct_error = False
@@ -409,35 +453,65 @@ def _run_locked(root, target, request):
     artifact["native_dsh"] = {"session_id": request["session_id"], "revision": request["revision"],
                               "profile_sha256": profile_hash}
     if artifact["state"] != "RUNNING":
-        if artifact["state"] == "DRAINING" or not artifact["checkpoint_materialized"]:
-            bridge._save(target, artifact)
-            return _checkpoint_reply(request, target, config, governance_dir, "AUTHORIZED_RESUME_REQUIRED")
         if scope != artifact["native_dsh"]:
             bridge._save(target, artifact)
-        return _reply(request, "HOLD", "AUTHORIZED_RESUME_REQUIRED", **_snapshot(artifact))
+        snapshot = _snapshot(artifact)
+        if artifact["state"] == "PARKED":
+            return _reply(request, "HOLD", "GOAL_PARKED",
+                          handoff=(snapshot.get("path_state") or {}).get("handoff"),
+                          **snapshot)
+        if artifact["state"] in ("DRAINING", "CHECKPOINTED"):
+            return _reply(request, "HOLD", "PATH_SWITCH_REQUIRED", **snapshot)
+        return _reply(request, "HOLD", "AUTHORIZED_RESUME_REQUIRED", **snapshot)
 
     stop = artifact.get("tree_stop")
     awaiting_native_resume = stop is not None and "resumed_revision" not in stop
     if awaiting_native_resume and (action != "admit" or request["revision"] <= stop["revision"]):
-        return _reply(request, "HOLD", "AUTHORIZED_RESUME_REQUIRED", **_snapshot(artifact))
+        return _reply(request, "HOLD", "NATIVE_RESUME_REQUIRED", **_snapshot(artifact))
 
     if direct_repair is not None:
         # Persist the observed association, leaving each admission to validate its live claim.
         artifact["direct_work"] = direct_repair
+    progress = bridge._progress_snapshot(artifact, goal, governance_dir)
     record = bridge._record_execution_locked(goal, target, in_flight=False, task_ref="", cost=None,
                                              governance_dir=governance_dir, config=config, artifact=artifact,
+                                             usage_source="host", progress=progress,
+                                             include_acceptance=True,
                                              rounds=request["usage"]["rounds"], tokens=request["usage"].get("tokens"),
                                              seconds=request["usage"].get("seconds"))
     if record.get("error"):
-        return _reply(request, "HOLD", "BUDGET_RECORD_INVALID")
-    if record["state"] == "DRAINING":
-        return _checkpoint_reply(request, target, config, governance_dir, "BUDGET_LIMIT_REACHED")
+        refreshed, load_error = bridge._load_artifact(target, goal, bridge.DEFAULT_BUDGET_CONFIG)
+        snapshot = _snapshot(refreshed if load_error is None else artifact)
+        if record.get("code") == bridge.CODE_PATH_SWITCH_REQUIRED:
+            return _reply(request, "HOLD", "PATH_SWITCH_REQUIRED", **snapshot)
+        if record.get("code") == bridge.CODE_GOAL_PARKED:
+            return _reply(request, "HOLD", "GOAL_PARKED",
+                          handoff=(snapshot.get("path_state") or {}).get("handoff"),
+                          **snapshot)
+        return _reply(request, "HOLD", "BUDGET_RECORD_INVALID",
+                      detail=record.get("detail"), **snapshot)
+    review = record.get("path_review") or {}
+    if review.get("result") == "switch_required":
+        return _reply(request, "HOLD", "PATH_SWITCH_REQUIRED", **_snapshot(artifact))
+    if review.get("result") == "parked":
+        snapshot = _snapshot(artifact)
+        return _reply(request, "HOLD", "GOAL_PARKED",
+                      handoff=(snapshot.get("path_state") or {}).get("handoff"),
+                      **snapshot)
 
     state = _snapshot(artifact)
+    if "adapter_round_limit_edit" in request:
+        bridge.record_advance_round_limit_edit(
+            artifact, request["adapter_round_limit_edit"])
+        bridge._save(target, artifact)
+        state = _snapshot(artifact)
+        state["round_limit_extension_recorded"] = True
     if action == "admit":
         live_work = artifact["direct_work"] if direct_repair is not None else None
         goal_status = bridge._status_from_artifact(artifact) if live_work is not None else None
-        plan = _short_plan(root, goal, packages, direct_repair=live_work, goal_status=goal_status)
+        plan = _short_plan(root, goal, packages, direct_repair=live_work,
+                           goal_status=goal_status,
+                           acceptance=record.get("_acceptance"))
         if plan["state"] in ("AWAIT_CONTRACT", "CONTRACT_CHANGED", "HOLD"):
             return _reply(request, "HOLD", "PLAN_GATE_CHANGED", **state, plan=plan)
         unit = bridge.bind_delivery_unit(governance_dir, goal, intent, current_contract, digest)

@@ -165,7 +165,7 @@ class GoalPlanningTests(unittest.TestCase):
         self.assertEqual(["FIX-802"], [entry["task_id"] for entry in plan["recommended_top_n"]])
         self.assertTrue(any("artifact SHA-256 mismatch" in item for item in plan["diagnostics"]))
 
-    def test_warning_prefers_small_work_and_holds_overlapping_live_criterion(self):
+    def test_budget_warning_no_longer_excludes_candidates(self):
         self.bind_and_record(38, "--task", "FIX-805")
         self.receipt(menu="FAIL", save="NOT_RUN")
         self.task_rows(
@@ -181,53 +181,47 @@ class GoalPlanningTests(unittest.TestCase):
             FIX_804=self.link("repair", "menu", rounds=1), FIX_805=self.link("repair", "menu", rounds=3),
             FIX_806=self.link("verify", "save", rounds=2), FIX_807=self.link("repair", "menu", rounds=1),
         )
-        plan = self.plan()
-        self.assertEqual("WARNING", plan["budget_state"])
-        self.assertEqual(["FIX-804", "FIX-806", "FIX-805"],
-                         [entry["task_id"] for entry in plan["recommended_top_n"]])
-        self.assertEqual("resume", plan["recommended_top_n"][-1]["mode"])
+        plan = self.plan("--top-n", "10")
+        self.assertEqual("SAFE", plan["budget_state"])
+        candidates = {entry["task_id"] for entry in plan["recommended_top_n"]}
+        self.assertEqual({"FIX-801", "FIX-802", "FIX-804", "FIX-805", "FIX-806"}, candidates)
 
         self.write_json(self.gov / "agent-locks.json", {"active_tasks": {"FIX-807": {
             "spawned_at": "2026-11-15T15:00:00Z", "coordinator_session": "previous", "target_files": [],
         }}, "file_locks": {}})
         plan = self.plan()
         self.assertEqual(["FIX-807"], plan["in_flight"])
-        self.assertEqual(["FIX-806"], [entry["task_id"] for entry in plan["recommended_top_n"]])
-
-    def test_restart_preserves_hold_and_bound_contract_after_budget_extension(self):
-        self.bind_and_record(42)
-        draining = self.plan()
-        self.assertEqual("HOLD", draining["state"])
-        self.assertEqual("DRAINING", draining["goal_state"])
-        self.assertIn("in-flight", draining["diagnostics"][0])
-        self.bridge("record", "--in-flight", "--rounds", "42")
-        pending = self.plan()
-        self.assertEqual("CHECKPOINTED", pending["goal_state"])
-        self.assertFalse(pending["checkpoint_materialized"])
-        self.assertIn("materialize", pending["diagnostics"][0])
-
-        self.bridge("checkpoint", "--task", "FIX-804", "--obligations", "menu-fix,independent-replay")
-        self.bridge("record", "--rounds", "0", expected_code=2)
-        before = self.plan()
-        self.assertEqual("HOLD", before["state"])
-        self.assertEqual("CHECKPOINTED", before["goal_state"])
-        self.assertTrue(before["checkpoint_materialized"])
-        self.assertIn("authorized scope ruling", before["diagnostics"][0])
-        self.assertEqual(42, before["zones"]["rounds"]["used"])
-        self.assertEqual(["menu-fix", "independent-replay"],
-                         [entry["obligation_id"] for entry in before["obligations"]])
-        self.assertEqual(before, self.plan())
-
-        self.bridge("ruling", "--decision", "extend-budget", "--authorized-by", "user",
-                    "--new-limit", "rounds=120")
+        self.assertNotIn("FIX-807",
+                         [entry["task_id"] for entry in plan["recommended_top_n"]])
+    def test_restart_preserves_switch_hold_and_bound_contract(self):
+        self.bridge("bind-intent", "--intent", self.intent)
+        runtime_path = self.gov / "flow-unit-runtime.json"
+        runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
+        runtime["flow_units"].append({
+            "flow_unit_id": "goal-replay-child", "parent_unit_id": self.goal_id,
+            "runtime_status": "active", "gate_history": [],
+        })
+        runtime_path.write_text(json.dumps(runtime), encoding="utf-8")
+        self.bridge("record", "--rounds", "1", "--tokens", "1500000")
+        holding = self.plan()
+        self.assertEqual("HOLD", holding["state"])
+        self.assertEqual("RUNNING", holding["goal_state"])
+        self.assertIn("path-switch", holding["diagnostics"][0])
+        status = self.bridge("status")
+        token = status["path_state"]["pending_switch"]["trigger_id"]
+        switched = self.bridge("path-switch", "--path-id", "path-2",
+                               "--switch-type", "narrow-step",
+                               "--idea", "Narrow the failing step",
+                               "--stagnation-evidence", "trigger_id=" + token)
+        self.assertEqual("RUNNING", switched["state"])
+        self.assertEqual(1_500_000, switched["path_budget"]["tokens"]["baseline"])
+        self.assertEqual(1_500_000, switched["path_budget"]["tokens"]["used"])
         contract_path = self.root / CONTRACT
         contract_path.write_bytes(contract_path.read_bytes() + b"\n")
         changed = self.plan()
         self.assertEqual("CONTRACT_CHANGED", changed["state"])
         self.assertEqual("RUNNING", changed["goal_state"])
         self.assertEqual(self.contract_sha256, changed["contract_sha256"])
-        self.assertEqual(42, changed["zones"]["rounds"]["used"])
-
     def test_completion_advice_requires_bound_intent_and_budget(self):
         self.receipt(menu="PASS", save="PASS")
         self.assertEqual("AWAIT_INTENT", self.plan()["state"])

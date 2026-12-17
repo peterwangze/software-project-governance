@@ -79,11 +79,11 @@ def _goal_link(packet: object, goal_id: str, contract_sha256: str, required_crit
 
 
 def _budget_state(zones: dict) -> str:
+    """Budget lines are disclosure only (FIX-688): never DANGER/WARNING."""
     if not isinstance(zones, dict):
         raise ValueError("budget zones must be a mapping")
     if not zones:
         return "UNMEASURED"
-    labels = set()
     for dimension, data in zones.items():
         if dimension not in ("rounds", "tokens", "wall_clock", "cost"):
             raise ValueError("unknown budget dimension")
@@ -93,15 +93,7 @@ def _budget_state(zones: dict) -> str:
         if (not all(type(value) in (int, float) and math.isfinite(value) for value in (used, limit))
                 or used < 0 or limit <= 0):
             raise ValueError("invalid budget consumption or limit")
-        remaining = data.get("remaining_until_danger")
-        if remaining is not None and (
-            type(remaining) not in (int, float) or not math.isfinite(remaining) or remaining < 0
-        ):
-            raise ValueError("invalid remaining budget")
-        labels.add(data["zone"])
-    if "danger" in labels:
-        return "DANGER"
-    return "WARNING" if "warning" in labels else "SAFE"
+    return "SAFE"
 
 
 def _gap_report(acceptance: dict) -> dict:
@@ -116,7 +108,7 @@ def _gap_report(acceptance: dict) -> dict:
     return gaps
 
 
-def _recommendations(report, packets, active, goal, gaps, remaining_rounds, warning):
+def _recommendations(report, packets, active, goal, gaps):
     ranked, in_flight, diagnostics = [], [], []
     required = set(goal["required_criteria"])
 
@@ -154,12 +146,6 @@ def _recommendations(report, packets, active, goal, gaps, remaining_rounds, warn
         if task.demand_source == DEMAND_SOURCE_CONFLICT:
             diagnostics.append(f"{task_id}: conflicting demand source")
             continue
-        if warning and (estimate is None or remaining_rounds is None):
-            diagnostics.append(f"{task_id}: budget warning requires an estimate and measured round limit")
-            continue
-        if estimate is not None and remaining_rounds is not None and estimate >= remaining_rounds:
-            diagnostics.append(f"{task_id}: estimated rounds can reach the collection boundary")
-            continue
         mode = "resume" if task_id == goal["task_ref"] else "new"
         candidate = {
             "task_id": task_id, "priority": task.priority, "demand_source": task.demand_source,
@@ -168,7 +154,7 @@ def _recommendations(report, packets, active, goal, gaps, remaining_rounds, warn
             "reason": "verified criterion failure" if action == "repair" else "criterion evidence must be verified",
         }
         priority, source, *legacy_tiebreak = _priority_sort_key(task)
-        ranked.append(((priority, source, estimate if warning else 0, action != "repair",
+        ranked.append(((priority, source, action != "repair",
                         mode != "resume", -len(matched), *legacy_tiebreak), candidate))
     for blocked in report.blocked:
         packet = packets.get(blocked.task.task_id)
@@ -178,7 +164,7 @@ def _recommendations(report, packets, active, goal, gaps, remaining_rounds, warn
     return [candidate for _, candidate in sorted(ranked, key=lambda item: item[0])], in_flight, diagnostics
 
 
-def _recommend_work_packages(packages, packets, active, goal, gaps, remaining_rounds, warning):
+def _recommend_work_packages(packages, packets, active, goal, gaps):
     if packets is None and active:
         # Missing packet associations prevent a reliable overlap check.
         return [], []
@@ -198,17 +184,13 @@ def _recommend_work_packages(packages, packets, active, goal, gaps, remaining_ro
         matched = [key for key in package["criteria"] if gaps.get(key) == package["action"]]
         if not matched or owned_gaps.intersection(matched):
             continue
-        if remaining_rounds is None:
-            if warning:
-                continue
-        elif package["estimated_rounds"] >= remaining_rounds:
-            continue
         recommended.append({**package, "criteria": matched})
     return recommended, linked_active
 
 
 def plan_goal_candidates(project_root: Path, goal_id: str, *, load_packets, top_n: int = 3,
-                         work_packages=(), direct_repair=None, _validated_goal_status=None) -> dict:
+                         work_packages=(), direct_repair=None, _validated_goal_status=None,
+                         _validated_acceptance=None) -> dict:
     """Build only a recommendation. No task, checkpoint, or snapshot is written."""
     root = Path(project_root)
     gov = root / ".governance"
@@ -240,20 +222,23 @@ def plan_goal_candidates(project_root: Path, goal_id: str, *, load_packets, top_
         return dict(output, state="HOLD", diagnostics=[
             "the goal bridge is disabled, so no current budget authority is available",
         ])
-    if goal["state"] != "RUNNING" or budget == "DANGER":
+    switch_pending = bool((goal.get("path_state") or {}).get("switch_pending"))
+    if goal["state"] != "RUNNING" or switch_pending:
         next_step = {
-            "DRAINING": "finish only in-flight work, then save the goal-bridge checkpoint",
-            "CHECKPOINTED": "await an authorized scope ruling" if goal.get("checkpoint_materialized")
-                            else "materialize the goal-bridge checkpoint before requesting a scope ruling",
-            "BLOCKED": "obtain an authorized resume ruling before starting work",
-        }.get(goal["state"], "the recorded budget reached its collection boundary; save a goal-bridge checkpoint")
+            "DRAINING": "旧记录收口中：不再等用户；用 goal-bridge --action path-switch 登记新路径恢复 RUNNING",
+            "CHECKPOINTED": "旧记录已收口：不再等用户范围裁决；用 goal-bridge --action path-switch 登记新路径恢复 RUNNING（无需 --authorized-by）",
+            "PARKED": "目标停放（PARKED）：交接见 handoff；用用户正文新信息或新证据经 goal-bridge --action path-switch 登记新路径恢复运行，其他目标照常推进",
+            "BLOCKED": "目标已阻断：仅用户经 goal-bridge --action ruling --authorized-by <用户> 授权后可恢复",
+        }.get(goal["state"],
+              "当前路径已结束：按换思路菜单用 goal-bridge --action path-switch 登记新路径（不要停下等用户）")
         return dict(output, state="HOLD", diagnostics=[next_step])
     if not goal.get("original_intent") or not goal.get("contract_sha256"):
         return dict(output, state="AWAIT_INTENT", diagnostics=["bind the original user intent and delivery contract"])
     if budget == "UNMEASURED":
         return dict(output, state="AWAIT_BUDGET", diagnostics=["record the observed budget with goal-bridge"])
 
-    acceptance = evaluate_delivery_acceptance(root, goal_id=goal_id)
+    acceptance = (_validated_acceptance if _validated_acceptance is not None
+                  else evaluate_delivery_acceptance(root, goal_id=goal_id))
     if not acceptance.get("contract_sha256"):
         return dict(output, state="AWAIT_CONTRACT", diagnostics=acceptance["issues"])
     if acceptance["contract_sha256"] != goal["contract_sha256"]:
@@ -269,9 +254,6 @@ def plan_goal_candidates(project_root: Path, goal_id: str, *, load_packets, top_
         ])
 
     output["criterion_gaps"] = gaps = _gap_report(acceptance)
-    rounds = zones.get("rounds")
-    remaining = rounds.get("remaining_until_danger") if rounds else None
-    warning = budget == "WARNING"
     goal["required_criteria"] = set(acceptance["required_criteria"])
     packets = None
     legacy_error = None
@@ -290,7 +272,7 @@ def plan_goal_candidates(project_root: Path, goal_id: str, *, load_packets, top_
                 if error:
                     raise ValueError(error)
                 selected, linked = _recommend_work_packages((package,) if package else (), packets, active,
-                                                             goal, direct_gaps, remaining, warning)
+                                                             goal, direct_gaps)
             except (OSError, ValueError, StoreError, RecursionError) as exc:
                 return dict(output, state="ERROR", diagnostics=[str(exc)])
             if selected and top_n > 0:
@@ -311,15 +293,14 @@ def plan_goal_candidates(project_root: Path, goal_id: str, *, load_packets, top_
         legacy_error = str(exc)
 
     if legacy_error is None:
-        eligible, in_flight, exclusions = _recommendations(report, packets, active, goal, gaps, remaining, warning)
+        eligible, in_flight, exclusions = _recommendations(report, packets, active, goal, gaps)
         diagnostics = acceptance["issues"] + demand_warnings + list(report.dependency_warnings) + exclusions
     else:
         eligible, in_flight = [], []
         diagnostics = acceptance["issues"] + [legacy_error]
     scoped_packages = []
     if work_packages:
-        scoped_packages, linked_active = _recommend_work_packages(work_packages, packets, active, goal, gaps,
-                                                                   remaining, warning)
+        scoped_packages, linked_active = _recommend_work_packages(work_packages, packets, active, goal, gaps)
         output["work_packages"] = scoped_packages[:max(0, top_n)]
         in_flight = sorted(set(in_flight).union(linked_active))
     if eligible or scoped_packages:

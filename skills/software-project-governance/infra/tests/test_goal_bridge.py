@@ -6,10 +6,9 @@ RPG session 实测 (报告 §3.1/§3.8): goal 60 轮 6h 撞线 blocked 后静默
   * RUNNING→DRAINING→CHECKPOINTED→BLOCKED state mapping (data table,
     grep-able) — the bridge MAPS harness goal signals onto governance
     states, it never replaces the harness goal (non_goal);
-  * multi-dimension budget danger-zone collection: 轮次/token/墙钟/成本
-    ANY dimension entering its danger zone triggers 收口 (DRAINING →
-    CHECKPOINTED) — the old 70%-rounds-only rule was necessary but NOT
-    sufficient (it watched ONE dimension);
+  * path-scoped budget lines (FIX-688): token/wall-clock lines are
+    disclosure only; accepted results continue, no-result lines and
+    stagnation require a path-switch, three empty paths park the goal;
   * checkpoint artifact schema: 账本 (authority-ledger summary) + 义务
     (open obligations) + 修订 (revision) + 规则版本 (rules_version —
     mixed-version resume can never be SILENT) + 预算消耗 (per-dimension
@@ -25,8 +24,8 @@ RPG session 实测 (报告 §3.1/§3.8): goal 60 轮 6h 撞线 blocked 后静默
     _TargetLock`` — cross-process contention refuses retryable
     (lock_contention) and a racing refuse can never erase a recorded
     user ruling (serialization regression pair);
-  * CHECKPOINTED presentation carries scope-ruling options (禁静默续跑:
-    ambition-infeasible MUST bring the scope ruling to the user);
+  * explicit checkpoints stay RUNNING and carry no ask contract (FIX-688:
+    budget/stagnation are not user rulings);
   * rollback switch ``GOVERNANCE_GOAL_BRIDGE=off`` restores legacy
     harness-goal behavior (passthrough gate).
 
@@ -87,6 +86,15 @@ class GoalBridgeTestCase(unittest.TestCase):
         path = self.gov / "goal-bridge" / ("{0}.json".format(goal))
         return json.loads(path.read_text(encoding="utf-8"))
 
+    def legacy_state(self, state, goal="goal-x", *, materialized=None):
+        path = self.gov / "goal-bridge" / ("{0}.json".format(goal))
+        artifact = json.loads(path.read_text(encoding="utf-8"))
+        artifact["state"] = state
+        if materialized is not None:
+            artifact["checkpoint_materialized"] = materialized
+        path.write_text(json.dumps(artifact), encoding="utf-8")
+        return artifact
+
     def assertRefused(self, result, code):
         self.assertTrue(result.get("error"), result)
         self.assertEqual(result.get("code"), code, result)
@@ -116,21 +124,21 @@ class mock_env:
 
 class BudgetDangerZoneTests(GoalBridgeTestCase):
     def test_any_dimension_danger_triggers_collection(self):
-        # 任一入危险区即收口: four independent fault injections — each
-        # dimension ALONE in its danger zone must recommend DRAINING.
+        # Budget lines are disclosure only (FIX-688): every dimension can
+        # be in its danger band, but no collection recommendation follows.
         cases = [
-            dict(rounds=48, tokens=100, seconds=100, cost=1.0),   # 80% rounds
-            dict(rounds=1, tokens=1_600_000, seconds=100, cost=1.0),  # 80% tok
-            dict(rounds=1, tokens=100, seconds=34_000, cost=1.0),  # 1.58x clock
-            dict(rounds=1, tokens=100, seconds=100, cost=180.0),   # 1.8x cost
+            dict(rounds=48, tokens=100, seconds=100, cost=1.0),
+            dict(rounds=1, tokens=1_600_000, seconds=100, cost=1.0),
+            dict(rounds=1, tokens=100, seconds=34_000, cost=1.0),
+            dict(rounds=1, tokens=100, seconds=100, cost=180.0),
         ]
         for usage in cases:
             judged = gb.judge_budget(**usage)
             danger_dims = [d for d, z in judged["zones"].items()
                            if z["zone"] == "danger"]
             self.assertEqual(len(danger_dims), 1, usage)
-            self.assertEqual(judged["recommended_transition"],
-                             ("RUNNING", "DRAINING"), usage)
+            self.assertTrue(judged["any_danger"], usage)
+            self.assertIsNone(judged["recommended_transition"], usage)
 
     def test_rounds_warning_alone_is_not_sufficient(self):
         # 70% 轮量 = necessary but NOT sufficient (the OLD single-dimension
@@ -142,35 +150,21 @@ class BudgetDangerZoneTests(GoalBridgeTestCase):
         self.assertFalse(judged["any_danger"])
         self.assertEqual(judged["recommended_transition"], None)
 
-    def test_rounds_at_exact_danger_boundary_collects(self):
-        # P2-4/P2-R1-E (review R0/R1): 42/60 = 0.70 EXACTLY — the
-        # ``share >= danger_ratio`` EQUALITY position must collect (a
-        # boundary round may not slip through as merely-warning).
+    def test_rounds_at_exact_danger_boundary_discloses_only(self):
         judged = gb.judge_budget(rounds=42, tokens=100, seconds=100,
                                  cost=1.0)
         self.assertEqual(judged["zones"]["rounds"]["share"], 0.7)
         self.assertEqual(judged["zones"]["rounds"]["zone"], "danger")
         self.assertTrue(judged["any_danger"])
-        self.assertEqual(judged["recommended_transition"],
-                         ("RUNNING", "DRAINING"))
+        self.assertIsNone(judged["recommended_transition"])
 
     def test_two_dimensions_danger_simultaneously(self):
-        # P2-4/P2-R1-E: rounds+tokens BOTH in their danger zones — the
-        # collection face must name BOTH dimensions (any_danger
-        # aggregates; no single-dimension shadowing).
         judged = gb.judge_budget(rounds=48, tokens=1_600_000,
                                  seconds=100, cost=1.0)
         danger = sorted(d for d, z in judged["zones"].items()
                         if z["zone"] == "danger")
         self.assertEqual(danger, ["rounds", "tokens"])
         self.assertTrue(judged["any_danger"])
-        # …and the record face reports the same pair on transition:
-        result = self.record(rounds=48, tokens=1_600_000, seconds=100,
-                             cost=1.0)
-        self.assertTrue(result["allowed"], result)
-        self.assertTrue(result["collected"], result)
-        self.assertEqual(result["danger_dimensions"],
-                         ["rounds", "tokens"])
 
     def test_all_safe_dimensions_stay_running(self):
         judged = gb.judge_budget(rounds=10, tokens=500_000, seconds=5_000,
@@ -216,50 +210,46 @@ class StateMappingTests(GoalBridgeTestCase):
         artifact = self.load_artifact()
         self.assertEqual(artifact["state"], "RUNNING")
 
-    def test_danger_on_record_auto_transitions_to_draining(self):
+    def test_budget_danger_on_record_no_longer_collects(self):
         result = self.record(rounds=50, tokens=100, seconds=10, cost=0.0)
-        self.assertTrue(result["allowed"])  # the triggering round finishes
+        self.assertTrue(result["allowed"])
+        self.assertFalse(result.get("collected"))
         artifact = self.load_artifact()
-        self.assertEqual(artifact["state"], "DRAINING")
-        self.assertEqual(artifact["transition_history"][-1]["trigger"],
-                         "danger_zone")
-        self.assertIn("rounds", artifact["transition_history"][-1]["note"])
+        self.assertEqual(artifact["state"], "RUNNING")
+        self.assertNotIn("CHECKPOINTED", {
+            row["to"] for row in artifact["transition_history"]})
 
     def test_draining_new_work_refused_in_flight_allowed(self):
-        self.record(rounds=50, tokens=100, seconds=10, cost=0.0)
+        self.record(rounds=10, tokens=100, seconds=10, cost=0.0)
+        self.legacy_state("DRAINING")
         new_work = self.record(rounds=51, tokens=100, seconds=10, cost=0.0)
         self.assertRefused(new_work, gb.CODE_DRAINING)
         in_flight = self.record(rounds=51, tokens=100, seconds=10,
                                 cost=0.0, in_flight=True)
         self.assertTrue(in_flight["allowed"])
+        self.assertEqual("DRAINING", self.load_artifact()["state"])
 
-    def test_persistent_danger_in_draining_checkpoints(self):
-        self.record(rounds=50, tokens=100, seconds=10, cost=0.0)
-        result = self.record(rounds=52, tokens=100, seconds=10, cost=0.0,
-                             in_flight=True)
+    def test_persistent_danger_in_draining_stays_draining(self):
+        self.record(rounds=10, tokens=100, seconds=10, cost=0.0)
+        self.legacy_state("DRAINING")
+        result = self.record(rounds=52, tokens=100, seconds=10,
+                             cost=0.0, in_flight=True)
         self.assertTrue(result["allowed"])
-        artifact = self.load_artifact()
-        self.assertEqual(artifact["state"], "CHECKPOINTED")
+        self.assertEqual("DRAINING", self.load_artifact()["state"])
 
-    def test_checkpoint_action_materializes_artifact(self):
+    def test_checkpoint_action_stays_running(self):
         self.record(rounds=10, tokens=1_000, seconds=10, cost=0.0)
         result = self.checkpoint(task_ref="FEAT-097")
         self.assertFalse(result.get("error"), result)
         artifact = self.load_artifact()
-        self.assertEqual(artifact["state"], "CHECKPOINTED")
-
-
-# ── ③ checkpoint 工件 schema ──────────────────────────────────────────
-
+        self.assertEqual(artifact["state"], "RUNNING")
+        self.assertNotIn("ask_contract", result)
+        self.assertNotIn("scope_ruling_options", result)
 
 class CheckpointArtifactTests(GoalBridgeTestCase):
     def test_schema_carries_all_five_faces(self):
         # 账本 + 义务 + 修订 + 规则版本 + 预算消耗 (acceptance ③).
         self.record(rounds=10, tokens=1_000, seconds=10, cost=0.0)
-        # P2-3/P2-R1-D (review R0/R1): seed a REAL authority-ledger so
-        # the ledger face is exercised on actual status() keys — the
-        # assertions below are unconditional (no idle conditional on
-        # available=False spinning empty).
         import authority_ledger as al
         writer = al.LedgerWriter(self.gov)
         seeded = writer.record_task(
@@ -272,10 +262,7 @@ class CheckpointArtifactTests(GoalBridgeTestCase):
         ])
         artifact = self.load_artifact()
         self.assertEqual(artifact["schema_version"], 1)
-        # 账本 (authority-ledger best-effort summary — absent ⇒ disclosed)
         self.assertIn("ledger", artifact)
-        # the seeded ledger makes available=True a FACT, so the real
-        # keys must carry real (non-null) values:
         self.assertIs(artifact["ledger"].get("available"), True,
                       artifact["ledger"])
         self.assertIsInstance(artifact["ledger"]["events_lines"], int)
@@ -284,25 +271,17 @@ class CheckpointArtifactTests(GoalBridgeTestCase):
         self.assertGreaterEqual(artifact["ledger"]["last_seq"], 1)
         self.assertIs(artifact["ledger"]["integrity_ok"], True,
                       artifact["ledger"])
-        # the R0 hallucinated constant-null key must not come back
         self.assertNotIn("events_total", artifact["ledger"])
-        # 义务
         self.assertEqual(artifact["obligations"][0]["obligation_id"],
                          "REVIEW-FEAT-097-R1")
-        # 修订 (monotone)
-        self.assertGreaterEqual(artifact["revision"], 1)
-        # 规则版本 (never silent on mixed versions — resolves from the
-        # plugin's own SKILL.md frontmatter, never fabricated "unknown")
+        self.assertGreaterEqual(artifact["revision"], 0)
         self.assertTrue(artifact["rules_version"])
         self.assertNotEqual(artifact["rules_version"], "unknown")
-        # 预算消耗 (per-dimension usage at checkpoint time)
         self.assertIn("rounds", artifact["budget_consumption"])
         self.assertEqual(artifact["budget_consumption"]["rounds"]["used"],
                          10)
 
     def test_checkpoint_recovery_idempotent(self):
-        # reliability: 重复恢复状态一致 — load→write→load leaves the
-        # artifact byte-stable on revision and state.
         self.record(rounds=10, tokens=1_000, seconds=10, cost=0.0)
         first = self.checkpoint(task_ref="FEAT-097")
         self.assertFalse(first.get("error"), first)
@@ -310,23 +289,19 @@ class CheckpointArtifactTests(GoalBridgeTestCase):
         self.assertFalse(again.get("error"), again)
         artifact = self.load_artifact()
         self.assertEqual(artifact["revision"], first["revision"])
-        self.assertEqual(artifact["state"], "CHECKPOINTED")
-        # the idempotent re-checkpoint added no duplicate history rows
-        checkpoints_seen = [h for h in artifact["transition_history"]
-                            if h["to"] == "CHECKPOINTED"]
-        self.assertEqual(len(checkpoints_seen), 1)
+        self.assertEqual(artifact["state"], "RUNNING")
+        self.assertFalse([h for h in artifact["transition_history"]
+                          if h["to"] == "CHECKPOINTED"])
 
     def test_resume_with_different_rules_version_is_loud(self):
-        # 禁混合版本静默升级: a resume under a DIFFERENT rules version
-        # proceeds only with an explicit disclosure + history row.
         self.record(rounds=10, tokens=1_000, seconds=10, cost=0.0)
         self.checkpoint(task_ref="FEAT-097")
+        self.legacy_state("CHECKPOINTED")
         result = self.ruling(decision="continue",
                              authorized_by="user",
                              rules_version="999.0.0-future")
         self.assertFalse(result.get("error"), result)
-        self.assertTrue(result.get("rules_version_changed"),
-                        result)
+        self.assertTrue(result.get("rules_version_changed"), result)
         artifact = self.load_artifact()
         mixed = [h for h in artifact["transition_history"]
                  if h.get("rules_version_changed")]
@@ -366,24 +341,13 @@ class CheckpointArtifactTests(GoalBridgeTestCase):
             len([h for h in artifact["transition_history"]
                  if h.get("rules_version_changed")]), 1)
 
-    def test_checkpointed_presentation_carries_scope_ruling_options(self):
-        # ux 阈值: CHECKPOINTED 呈现携带范围裁决选项 (禁静默续跑).
+    def test_checkpoint_presentation_has_no_ask_contract(self):
         self.record(rounds=10, tokens=1_000, seconds=10, cost=0.0)
         result = self.checkpoint(task_ref="FEAT-097")
-        options = result["scope_ruling_options"]
-        self.assertTrue(options)
-        labels = {option["id"] for option in options}
-        self.assertIn("reduce-scope", labels)
-        self.assertIn("extend-budget", labels)
-        self.assertIn("abort", labels)
-        for option in options:
-            self.assertTrue(option["description"].strip())
-        self.assertIn("MUST", json.dumps(result["ask_contract"],
-                                         ensure_ascii=False))
-
-
-# ── ④ blocked 后禁未授权续跑（故障注入） ─────────────────────────────
-
+        self.assertNotIn("ask_contract", result)
+        self.assertNotIn("scope_ruling_options", result)
+        self.assertIn("progress_summary", result)
+        self.assertIn("path_budget", result)
 
 class ResumeAuthorizationTests(GoalBridgeTestCase):
     def _drive_to_blocked(self):
@@ -398,23 +362,16 @@ class ResumeAuthorizationTests(GoalBridgeTestCase):
         self.checkpoint(task_ref="FEAT-097")
 
     def test_checkpointed_unauthorized_resume_refused_and_audited(self):
-        # P2-1/P2-R1-B (review R0/R1): authorization is SYMMETRIC — every
-        # RESUME-direction ruling from CHECKPOINTED (continue /
-        # extend-budget / reduce-scope) requires a non-empty
-        # authorized_by exactly as the BLOCKED face does (the option
-        # descriptions themselves promise user confirmation).  Each
-        # decision drives its OWN fresh goal artifact (subTest does not
-        # rebuild the fixture between iterations).
         for decision in ("continue", "extend-budget", "reduce-scope"):
             with self.subTest(decision=decision):
                 goal = "cpk-unauth-{0}".format(decision.replace("-", ""))
                 self.record(goal=goal, rounds=10, tokens=1_000,
                             seconds=10, cost=0.0)
                 self.checkpoint(goal=goal, task_ref="FEAT-097")
+                self.legacy_state("CHECKPOINTED", goal=goal)
                 refused = self.ruling(goal=goal, decision=decision)
                 self.assertRefused(refused, gb.CODE_UNAUTHORIZED_RESUME)
                 artifact = self.load_artifact(goal=goal)
-                # refused AND audited (kind=resume row), state unmoved:
                 self.assertEqual(artifact["state"], "CHECKPOINTED")
                 rows = artifact["unauthorized_attempts"]
                 self.assertEqual(len(rows), 1, artifact)
@@ -423,12 +380,8 @@ class ResumeAuthorizationTests(GoalBridgeTestCase):
                 self.assertEqual(rows[0]["state"], "CHECKPOINTED")
 
     def test_checkpointed_abort_without_authorization_is_safe_direction(self):
-        # P2-1: abort is EXEMPT — terminating is the safe direction, so
-        # an UNAUTHORIZED abort still lands BLOCKED (contrast: resuming
-        # FROM the block still needs authorization, see the BLOCKED
-        # face tests above).
         self._drive_to_checkpointed()
-        result = self.ruling(decision="abort")  # no authorized_by
+        result = self.ruling(decision="abort")
         self.assertFalse(result.get("error"), result)
         artifact = self.load_artifact()
         self.assertEqual(artifact["state"], "BLOCKED")
@@ -479,15 +432,16 @@ class ResumeAuthorizationTests(GoalBridgeTestCase):
     def test_checkpointed_execution_without_ruling_refused(self):
         self.record(rounds=10, tokens=1_000, seconds=10, cost=0.0)
         self.checkpoint(task_ref="FEAT-097")
+        self.legacy_state("CHECKPOINTED")
         refused = self.record(rounds=11, tokens=1_000, seconds=10,
                               cost=0.0)
         self.assertRefused(refused, gb.CODE_SCOPE_RULING_REQUIRED)
-        artifact = self.load_artifact()
-        self.assertEqual(artifact["state"], "CHECKPOINTED")
+        self.assertEqual("CHECKPOINTED", self.load_artifact()["state"])
 
     def test_checkpointed_with_ruling_resumes_running(self):
         self.record(rounds=10, tokens=1_000, seconds=10, cost=0.0)
         self.checkpoint(task_ref="FEAT-097")
+        self.legacy_state("CHECKPOINTED")
         ruled = self.ruling(decision="extend-budget",
                             authorized_by="user",
                             new_limits={"rounds": 100})
@@ -697,7 +651,6 @@ class RollbackSwitchAndPerformanceTests(GoalBridgeTestCase):
 
 class CliFaceTests(GoalBridgeTestCase):
     def test_module_cli_roundtrip(self):
-        import subprocess
         import sys as _sys
         base = [_sys.executable, str(_INFRA_DIR / "goal_bridge.py"),
                 "--project-root", str(self.tmp)]
@@ -711,14 +664,12 @@ class CliFaceTests(GoalBridgeTestCase):
         checked = run("goal-bridge", "--action", "checkpoint", "--goal",
                       "cli-goal", "--task", "FEAT-097")
         self.assertEqual(checked.returncode, 0)
-        # blocked gate via CLI: execution now refuses with exit 2
-        refused = run("goal-bridge", "--action", "record", "--goal",
-                      "cli-goal", "--rounds", "11", "--tokens", "1000",
-                      "--seconds", "10", "--cost", "0")
-        self.assertEqual(refused.returncode, 2)
+        continued = run("goal-bridge", "--action", "record", "--goal",
+                        "cli-goal", "--rounds", "11", "--tokens", "1000",
+                        "--seconds", "10", "--cost", "0")
+        self.assertEqual(continued.returncode, 0)
         artifact = self.load_artifact("cli-goal")
-        self.assertEqual(artifact["state"], "CHECKPOINTED")
-
+        self.assertEqual(artifact["state"], "RUNNING")
 
 class BoundIntentTests(GoalBridgeTestCase):
     INTENT = " Keep the original objective and validate it end to end.\n保留验收要求。 "
@@ -795,58 +746,50 @@ class BoundIntentTests(GoalBridgeTestCase):
         status = self.status()
         self.assertEqual("warning", status["budget_signal"])
         self.assertEqual(41, status["zones"]["rounds"]["used"])
-        self.assertEqual(1, status["zones"]["rounds"]["remaining_until_danger"])
+        self.assertNotIn("remaining_until_danger", status["zones"]["rounds"])
         self.assertEqual(10, status["zones"]["tokens"]["used"])
         self.assertEqual("FEAT-115", status["task_ref"])
 
     def test_refused_work_keeps_previous_usage_and_active_task_but_audits_attempts(self):
         self.bind()
-        self.assertEqual("DRAINING", self.record(rounds=42, task_ref="FEAT-115")["state"])
+        self.record(rounds=42, task_ref="FEAT-115")
+        self.checkpoint()
+        self.legacy_state("DRAINING")
         self.assertRefused(self.record(rounds=0, task_ref="FEAT-999"), gb.CODE_DRAINING)
         self.assertRefused(self.record(rounds=60, task_ref="FEAT-998"), gb.CODE_DRAINING)
-        self.checkpoint(obligations=[{"obligation_id": "normal-entry"}])
+        self.legacy_state("CHECKPOINTED")
         self.assertRefused(self.record(rounds=0, task_ref="FEAT-999"), gb.CODE_SCOPE_RULING_REQUIRED)
         status = self.status()
         self.assertEqual(42, status["zones"]["rounds"]["used"])
         self.assertEqual("FEAT-115", status["task_ref"])
-        self.assertEqual([{"obligation_id": "normal-entry"}], status["obligations"])
         self.assertEqual(3, status["open_unauthorized_attempts"])
 
-    def test_checkpoint_retry_is_read_only_and_rejects_scope_erasure(self):
+    def test_explicit_checkpoint_is_idempotent_while_running(self):
         self.bind()
         obligation = {"obligation_id": "normal-entry", "reason": "retest"}
-        initial = self.checkpoint(task_ref="FEAT-115", obligations=[obligation])
-        snapshot = self.snapshot()
-        self.assertEqual(initial, self.checkpoint())
-        self.assertEqual(initial, self.checkpoint(task_ref="FEAT-115", obligations=[obligation]))
-        self.assertRefused(self.checkpoint(obligations=[]), gb.CODE_SCOPE_RULING_REQUIRED)
-        self.assertRefused(self.checkpoint(task_ref="FEAT-999"), gb.CODE_SCOPE_RULING_REQUIRED)
-        self.assertEqual(snapshot, self.snapshot())
+        first = self.checkpoint(task_ref="FEAT-115", obligations=[obligation])
+        again = self.checkpoint(task_ref="FEAT-115", obligations=[obligation])
+        self.assertEqual(first["state"], again["state"])
+        self.assertEqual("RUNNING", again["state"])
         self.assertEqual([obligation], self.status()["obligations"])
+        cleared = self.checkpoint(obligations=[])
+        self.assertEqual("RUNNING", cleared["state"])
+        self.assertEqual([], self.status()["obligations"])
 
-    def test_automatic_checkpoint_collection_still_allows_first_obligation_snapshot(self):
+    def test_explicit_checkpoint_updates_obligations_without_leaving_running(self):
         self.bind()
-        self.assertEqual("DRAINING", self.record(rounds=42, task_ref="FEAT-115")["state"])
-        snapshot = self.snapshot()
-        attempt = self.record(rounds=43, in_flight=True, task_ref="FEAT-999")
-        self.assertRefused(attempt, gb.CODE_SCHEMA_VIOLATION)
-        self.assertEqual(snapshot, self.snapshot())
-        self.assertEqual("CHECKPOINTED", self.record(rounds=43, in_flight=True)["state"])
-        self.assertFalse(self.status()["checkpoint_materialized"])
-        self.assertRefused(self.ruling(decision="extend-budget", authorized_by="user",
-                                      new_limits={"rounds": 100}), gb.CODE_SCOPE_RULING_REQUIRED)
+        self.record(rounds=42, task_ref="FEAT-115")
         obligations = [{"obligation_id": "normal-entry"}]
         first = self.checkpoint(obligations=obligations)
-        self.assertEqual(1, first["revision"])
+        self.assertEqual(0, first["revision"])
         status = self.status()
-        self.assertTrue(status["checkpoint_materialized"])
+        self.assertEqual("RUNNING", status["state"])
+        self.assertFalse(status["checkpoint_materialized"])
         self.assertEqual(obligations, status["obligations"])
         self.assertEqual("FEAT-115", status["task_ref"])
-        snapshot = self.snapshot()
-        self.assertEqual(first, self.checkpoint(obligations=obligations))
-        self.assertEqual(snapshot, self.snapshot())
-        self.ruling(decision="extend-budget", authorized_by="user", new_limits={"rounds": 100})
-        self.assertFalse(self.status()["checkpoint_materialized"])
+        again = self.checkpoint(obligations=obligations)
+        self.assertEqual(first["state"], again["state"])
+        self.assertEqual(obligations, self.status()["obligations"])
 
     def test_abort_keeps_automatic_checkpoint_requirement_on_authorized_resume(self):
         self.bind()
@@ -862,17 +805,18 @@ class BoundIntentTests(GoalBridgeTestCase):
 
     def test_bind_preserves_a_materialized_legacy_checkpoint(self):
         self.checkpoint(task_ref="FEAT-115", obligations=[{"obligation_id": "normal-entry"}])
+        self.legacy_state("CHECKPOINTED", materialized=True)
         self.assertFalse(self.bind().get("error", False))
         status = self.status()
         self.assertTrue(status["checkpoint_materialized"])
         self.assertEqual("FEAT-115", status["task_ref"])
         self.assertEqual([{"obligation_id": "normal-entry"}], status["obligations"])
-        self.assertRefused(self.checkpoint(obligations=[]), gb.CODE_SCOPE_RULING_REQUIRED)
 
-    def test_only_authorized_extension_recomputes_danger_from_persisted_usage(self):
+    def test_only_authorized_extension_recomputes_zones_from_persisted_usage(self):
         self.bind()
         self.record(rounds=42)
         self.checkpoint()
+        self.legacy_state("CHECKPOINTED", materialized=True)
         self.assertRefused(self.ruling(decision="extend-budget", new_limits={"rounds": 100}),
                            gb.CODE_UNAUTHORIZED_RESUME)
         self.assertRefused(self.ruling(decision="reduce-scope", authorized_by="user"),
@@ -881,8 +825,11 @@ class BoundIntentTests(GoalBridgeTestCase):
         approved = self.ruling(decision="extend-budget", authorized_by="user", new_limits={"rounds": 100})
         self.assertEqual("RUNNING", approved["state"])
         zone = self.status()["zones"]["rounds"]
-        self.assertEqual({"used": 42, "limit": 100, "share": .42, "zone": "safe",
-                          "remaining_until_danger": 28}, zone)
+        self.assertEqual(42, zone["used"])
+        self.assertEqual(100, zone["limit"])
+        self.assertEqual(.42, zone["share"])
+        self.assertEqual("safe", zone["zone"])
+        self.assertNotIn("remaining_until_danger", zone)
         self.record(rounds=0)
         self.assertEqual(zone, self.status()["zones"]["rounds"])
 
@@ -897,7 +844,8 @@ class BoundIntentTests(GoalBridgeTestCase):
         self.checkpoint()
         snapshot = self.snapshot()
         self.assertRefused(self.ruling(decision="extend-budget", authorized_by="user",
-                                      new_limits={"rounds": float("nan")}), gb.CODE_SCHEMA_VIOLATION)
+                                      new_limits={"rounds": float("nan")}),
+                           gb.CODE_ILLEGAL_TRANSITION)
         self.assertEqual(snapshot, self.snapshot())
         damaged = self.load_artifact()
         damaged["original_intent"] += " changed"

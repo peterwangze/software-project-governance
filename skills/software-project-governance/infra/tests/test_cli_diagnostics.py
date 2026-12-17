@@ -586,7 +586,17 @@ class ExitLadderGoldenTableTest(unittest.TestCase):
             self.assertEqual(cd.exit_code_for("evidence-append", code), expected, code)
         self.assertEqual(cd.exit_code_for("decision-append", "lock_contention"), 3)
         self.assertEqual(cd.exit_code_for("evidence-append", "loop_binding"), 2)
-        self.assertEqual(set(GOLDEN_GOVERNANCE_STORE), set(ERROR_CODE_DISPOSITIONS))
+        # FIX-688 extends the closed L0 enum with seven bridge/adapter codes
+        # beyond the frozen 0.102.0 governance-store table (design v9a §6).
+        fix688_codes = {"path_switch_required", "goal_parked",
+                        "tree_tail_pending", "goal_artifact_too_large",
+                        "goal_round_limit_extension_cap",
+                        "tree_budget_stop_failed",
+                        "goal_recovery_api_unavailable"}
+        self.assertEqual(set(GOLDEN_GOVERNANCE_STORE) | fix688_codes,
+                         set(ERROR_CODE_DISPOSITIONS))
+        for code in fix688_codes:
+            self.assertNotIn(code, GOLDEN_GOVERNANCE_STORE)
 
     def test_governance_store_emit_returns_the_same_ladder(self):
         import governance_store as gs
@@ -1074,14 +1084,11 @@ class WriterFamilyEnvelopeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             proc = _run_cli(["goal-bridge", "--action", "judge",
                              "--rounds", "999"], cwd=tmp)
-            self.assertEqual(proc.returncode, 2, proc.stdout)
+            self.assertEqual(proc.returncode, 0, proc.stdout)
             payload = json.loads(proc.stdout)
             self.assertIs(payload["any_danger"], True)
             self.assertNotIn("error", payload)
-            self.assertEqual(payload["code"], "command_refused")
-            self.assertEqual(payload["disposition"], "validation")
-            self.assertEqual(payload["cause"], cd.VERDICT_CAUSE)
-            self.assertIn("goal-bridge --action status", payload["remedy"])
+            self.assertNotIn("code", payload)
 
     def test_goal_bridge_accept_and_completion_verdicts(self):
         """The other two verdict faces (in-process: the verdict payloads need

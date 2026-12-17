@@ -159,9 +159,17 @@ class GoalWorkTests(unittest.TestCase):
         locks.unlink()
         (self.root / RECEIPT).unlink()
         self.measure(40)
-        self.assertEqual([self.reproduce], self.plan()["work_packages"])
+        warning = self.plan()
+        self.assertEqual("READY", warning["state"])
+        self.assertEqual("warning", warning["budget_signal"])
+        self.assertEqual("SAFE", warning["budget_state"])
+        self.assertEqual([self.reproduce, self.build], warning["work_packages"])
         self.measure(42)
-        self.assertEqual([], self.plan()["work_packages"])
+        advised = self.plan()
+        self.assertEqual("READY", advised["state"])
+        self.assertEqual("danger", advised["budget_signal"])
+        self.assertEqual("SAFE", advised["budget_state"])
+        self.assertEqual([self.reproduce, self.build], advised["work_packages"])
 
     def test_real_leaf_keeps_work_after_restart_and_packet_rewrite_and_holds_profile_drift(self):
         self.write_json(self.gov / "dsh-goal.json", {

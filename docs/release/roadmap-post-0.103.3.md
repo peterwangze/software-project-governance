@@ -12,7 +12,7 @@
 ## 关联受控文档
 
 - 0.103.3（缺陷补丁）：[版本计划](version-plan-0.103.3.md)、[发布核对清单](release-checklist-0.103.3.md)、[发布签核](signoff-0.103.3.md)、[回退计划](rollback-plan-0.103.3.md)
-- 治理记录演进：[目标架构与切片设计](../architecture/governance-records-evolution-design.md)、[业界调研笔记](../research/governance-records-storage-retrieval-2026-12-14.md)（两份都与本路线图同批入库）
+- 治理记录演进：[目标架构与切片设计](../requirements/governance-records-evolution-design.md)、[业界调研笔记](../research/governance-records-storage-retrieval-2026-12-14.md)（两份都与本路线图同批入库）
 - [工作流的职责与演进方向](../governance/evolution.md)
 - [版本变更记录](../../project/CHANGELOG.md)
 
@@ -103,7 +103,7 @@
 
 ## 四、各版本完整事项清单（逐条归位，零遗漏）
 
-> 第 1 至 3 小节的切片、验收读数与回退边界以[目标架构与切片设计](../architecture/governance-records-evolution-design.md)为准；本节只列索引。第 4 至 7 小节是原路线图第四节第 3 至 5 小节的条目，整体后移三个版本位，只抽出由演进接手的三项。
+> 第 1 至 3 小节的切片、验收读数与回退边界以[目标架构与切片设计](../requirements/governance-records-evolution-design.md)为准；本节只列索引。第 4 至 7 小节是原路线图第四节第 3 至 5 小节的条目，整体后移三个版本位，只抽出由演进接手的三项。
 
 ### 1. v0.104.0（演进 · 治理记录一期：度量基线、只读检索、高密度读面与落盘瘦身；`D11` 可顺延到 0.105.0）
 

@@ -586,7 +586,17 @@ class ExitLadderGoldenTableTest(unittest.TestCase):
             self.assertEqual(cd.exit_code_for("evidence-append", code), expected, code)
         self.assertEqual(cd.exit_code_for("decision-append", "lock_contention"), 3)
         self.assertEqual(cd.exit_code_for("evidence-append", "loop_binding"), 2)
-        self.assertEqual(set(GOLDEN_GOVERNANCE_STORE), set(ERROR_CODE_DISPOSITIONS))
+        # FIX-688 extends the closed L0 enum with seven bridge/adapter codes
+        # beyond the frozen 0.102.0 governance-store table (design v9a §6).
+        fix688_codes = {"path_switch_required", "goal_parked",
+                        "tree_tail_pending", "goal_artifact_too_large",
+                        "goal_round_limit_extension_cap",
+                        "tree_budget_stop_failed",
+                        "goal_recovery_api_unavailable"}
+        self.assertEqual(set(GOLDEN_GOVERNANCE_STORE) | fix688_codes,
+                         set(ERROR_CODE_DISPOSITIONS))
+        for code in fix688_codes:
+            self.assertNotIn(code, GOLDEN_GOVERNANCE_STORE)
 
     def test_governance_store_emit_returns_the_same_ladder(self):
         import governance_store as gs
@@ -944,8 +954,8 @@ class ExistingExitBehaviourTest(unittest.TestCase):
 
     def test_enforcement_check_exit_ladder_end_to_end(self):
         def facts(boundary="dispatch-execute", obligations=None, ages=None,
-                  revision=1):
-            return {
+                  revision=1, limit=None, source=None):
+            payload = {
                 "boundary": boundary,
                 "action": {"task_id": "T-1", "revision": revision,
                            "channel": "normal", "wip_checkpoint": False,
@@ -960,17 +970,34 @@ class ExistingExitBehaviourTest(unittest.TestCase):
                                                  "tpa": 0, "risk": 0},
                 },
             }
+            if limit is not None:
+                payload["state"]["review_debt_budget_user_limit"] = limit
+            if source is not None:
+                payload["state"]["review_debt_budget_source"] = source
+            return payload
 
+        heavy = [{"id": "R2-T9", "severity": 5, "age_days": 25}]
         cases = [
             ("ALLOW", facts(), 0),
+            # DEC-592: the default line 100 only discloses; over-line
+            # admission still exits 0.
+            ("ALLOW", facts(obligations=heavy), 0),
             ("HARD_BLOCK", facts(revision=9), 2),
-            ("THROTTLE", facts(obligations=[{"id": "R2-T9", "severity": 5,
-                                             "age_days": 25}]), 3),
+            # A verified user limit at 50 (decision DEC-1) is the only
+            # hard admission stop.
+            ("THROTTLE", facts(obligations=heavy, limit=50,
+                               source="DEC-1"), 3),
             ("STALE_NOTICE", facts(boundary="accept-completion",
                                    ages={"gate": 9, "overview": 2, "tpa": 1,
                                          "risk": 0}), 4),
         ]
         with tempfile.TemporaryDirectory() as tmp:
+            gov = Path(tmp) / ".governance"
+            gov.mkdir()
+            (gov / "decision-log.md").write_text(
+                "# 决策记录\n\n"
+                "| DEC-1 | 2026-12-16 | 用户 | 用户上限 50 | 依据 |\n",
+                encoding="utf-8")
             for index, (decision, payload, expected) in enumerate(cases):
                 path = Path(tmp) / "facts-{0}.json".format(index)
                 path.write_text(json.dumps(payload), encoding="utf-8")
@@ -978,7 +1005,22 @@ class ExistingExitBehaviourTest(unittest.TestCase):
                                  "--record-dir", tmp], cwd=tmp)
                 self.assertEqual(proc.returncode, expected,
                                  (decision, proc.stdout, proc.stderr))
-                self.assertEqual(json.loads(proc.stdout)["decision"], decision)
+                parsed = json.loads(proc.stdout)
+                self.assertEqual(parsed["decision"], decision)
+                # Every judged decision carries the review_debt block
+                # (DEC-592 caliber); the CLI fills the streak before
+                # writing the log record.
+                self.assertIsInstance(parsed["review_debt"], dict)
+                self.assertIn("over_line_streak", parsed["review_debt"])
+                if decision == "THROTTLE":
+                    self.assertEqual(parsed["review_debt"]["limit_state"],
+                                     "set")
+                    self.assertEqual(parsed["review_debt"]["user_limit"], 50)
+                    self.assertEqual(parsed["review_debt"]["source"],
+                                     "DEC-1")
+                if expected == 0 and payload["state"]["review_obligations"]:
+                    self.assertTrue(parsed["review_debt"]["over"])
+                    self.assertTrue(parsed["review_debt"]["disclosure"])
 
     def test_gate_check_required_arguments_use_the_text_envelope(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1074,14 +1116,11 @@ class WriterFamilyEnvelopeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             proc = _run_cli(["goal-bridge", "--action", "judge",
                              "--rounds", "999"], cwd=tmp)
-            self.assertEqual(proc.returncode, 2, proc.stdout)
+            self.assertEqual(proc.returncode, 0, proc.stdout)
             payload = json.loads(proc.stdout)
             self.assertIs(payload["any_danger"], True)
             self.assertNotIn("error", payload)
-            self.assertEqual(payload["code"], "command_refused")
-            self.assertEqual(payload["disposition"], "validation")
-            self.assertEqual(payload["cause"], cd.VERDICT_CAUSE)
-            self.assertIn("goal-bridge --action status", payload["remedy"])
+            self.assertNotIn("code", payload)
 
     def test_goal_bridge_accept_and_completion_verdicts(self):
         """The other two verdict faces (in-process: the verdict payloads need

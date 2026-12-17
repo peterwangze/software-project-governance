@@ -2,7 +2,7 @@
 # commit-msg governance hook — installed by software-project-governance
 # Runs AFTER prepare-commit-msg, so $1 reliably contains the current commit message.
 # Handles message-dependent checks that pre-commit cannot do (architectural fix: FIX-047).
-# @version: 0.103.3
+# @version: 0.103.4
 
 set -e
 
@@ -1186,52 +1186,162 @@ if [ -n "$TASK_EVD_LINES" ]; then
     fi
 fi
 
-# ── Step 13: Breaking Change Migration Guide BLOCK (SYSGAP-024) ──
-# Only for product code changes. If 体验变化=是 and 迁移指南=不需要 → BLOCKED.
-# Also BLOCKED if migration guide path provided but does not exist.
+# ── Step 13: Breaking Change Migration Guide BLOCK (SYSGAP-024/FIX-689) ──
+# The read rule is shared with Check 17: per task, the LATEST evidence row
+# carrying a non-empty 用户影响: passage wins; guideword values (不需要/无需/
+# 无/暂不/暂无/不涉及/没有) go to the reason channel before path existence is
+# considered.  Decision table (v4 §1.1):
+#   rc=1 -> ALWAYS block (never allow because parsing failed);
+#   rc=0 + STATUS=BLOCK -> block; rc=0 + STATUS=ALLOW -> allow;
+#   helper missing / rc>=2 / rc=0 unparseable -> UNAVAILABLE warning + allow
+#   (DEC-596 (3); full Check 17 remains the backstop).
 if [ -f "$REPO_ROOT/.governance/evidence-log.md" ]; then
-    # Get the 用户影响: line for this task
-    USER_IMPACT_LINE=$(task_evidence_lines "$TASK_ID" | grep "用户影响[:：]" | head -1 || true)
-    if [ -n "$USER_IMPACT_LINE" ]; then
-        # Check: 体验变化=是 + 迁移指南=不需要
-        if echo "$USER_IMPACT_LINE" | grep -q "体验变化=是" && echo "$USER_IMPACT_LINE" | grep -q "迁移指南=不需要"; then
-            gov_diag_line
+    IMPACT_HELPER="$SPG_RESOLVED_HOME/infra/user_impact_check.py"
+    IMPACT_RC=0
+    IMPACT_OUT=""
+    IMPACT_UNAVAILABLE_REASON=""
+    if [ -f "$IMPACT_HELPER" ]; then
+        # Only stdout enters the parser; helper stderr passes through as-is.
+        IMPACT_OUT=$("$py" -X utf8 "$IMPACT_HELPER" \
+            --evidence "$REPO_ROOT/.governance/evidence-log.md" \
+            --task "$TASK_ID" \
+            --search-root "$REPO_ROOT" \
+            --search-root "$WORK_ROOT" \
+            --format tsv) || IMPACT_RC=$?
+    else
+        # P3-1: the panel names the actual cause, not the shell's 127.
+        IMPACT_RC=127
+        IMPACT_UNAVAILABLE_REASON="helper 文件缺失"
+    fi
+    IMPACT_PARSED=$(printf '%s\n' "$IMPACT_OUT" | tr -d '\r')
+    IMPACT_STATUS=$(printf '%s\n' "$IMPACT_PARSED" | awk -F'\t' '$1 == "STATUS" { print $2; exit }')
+    IMPACT_CODE=$(printf '%s\n' "$IMPACT_PARSED" | awk -F'\t' '$1 == "CODE" { print $2; exit }')
+    IMPACT_MESSAGE=$(printf '%s\n' "$IMPACT_PARSED" | awk -F'\t' '$1 == "MESSAGE" { print $2; exit }')
+    IMPACT_FIRST_LINE=$(printf '%s\n' "$IMPACT_PARSED" | head -n 1)
+
+    impact_unavailable() {
+        local reason="$1"
+        gov_diag_line
+        {
             echo ""
             echo "╔══════════════════════════════════════════════════════════════╗"
-            echo "║  BREAKING CHANGE BLOCKED: Task '$TASK_ID' declares        ║"
-            echo "║  体验变化=是 (breaking change) but 迁移指南=不需要.        ║"
+            echo "║  MIGRATION CHECK UNAVAILABLE                               ║"
+            echo "║  The migration-guide helper could not run ($reason).        ║"
+            echo "║  这是工具故障，不是证据有问题。                              ║"
+            echo "║  This is a tool failure, not an evidence problem.          ║"
             echo "║                                                            ║"
-            echo "║  Breaking changes MUST provide a migration guide.          ║"
-            echo "║  If truly no migration needed, explain why in the          ║"
-            echo "║  迁移指南= field with reasoning.                          ║"
+            echo "║  Self-check after fixing the installation:                  ║"
+            printf '║    cd "%s" && "%s" "%s" check-user-impact\n' \
+                "$REPO_ROOT" "$py" "$SPG_RESOLVED_HOME/infra/verify_workflow.py"
+            echo "║  修复后补跑上面的命令。                                      ║"
+            echo "║  Fix the installation, then re-run the command above.      ║"
             echo "║                                                            ║"
-            echo "║  Action: Update evidence-log to provide migration steps    ║"
-            echo "║          or explain why no migration is needed.            ║"
-            echo "║  Emergency bypass: git commit --no-verify                  ║"
+            echo "║  本次已放行，无需 --no-verify。                              ║"
+            echo "║  --no-verify skips ALL hooks (DEC-591/593); do not use it. ║"
             echo "╚══════════════════════════════════════════════════════════════╝"
             echo ""
-            exit 1
+        } >&2
+    }
+
+    impact_business_block() {
+        local code="$1"
+        local message="$2"
+        gov_diag_line
+        echo ""
+        echo "╔══════════════════════════════════════════════════════════════╗"
+        if [ "$code" = "PATH_MISSING" ]; then
+            echo "║  MIGRATION GUIDE MISSING: Task '$TASK_ID' references      ║"
+            echo "║  体验变化=是 but the migration guide path does not exist. ║"
+        else
+            echo "║  BREAKING CHANGE BLOCKED: Task '$TASK_ID' declares        ║"
+            echo "║  体验变化=是 (breaking change) with an unusable 迁移指南. ║"
         fi
-        # Check: 体验变化=是 + migration guide path that doesn't exist
-        if echo "$USER_IMPACT_LINE" | grep -q "体验变化=是"; then
-            MIGRATION_PATH=$(echo "$USER_IMPACT_LINE" | sed -n 's/.*迁移指南=\([^,，[:space:]]*\).*/\1/p' | head -1 || true)
-            if [ -n "$MIGRATION_PATH" ] && [ "$MIGRATION_PATH" != "不需要" ]; then
-                # FIX-658: accept the governance root, the linked worktree,
-                # and a path relative to the current directory.
-                if [ ! -f "$REPO_ROOT/$MIGRATION_PATH" ] && [ ! -f "$WORK_ROOT/$MIGRATION_PATH" ] && [ ! -f "$MIGRATION_PATH" ]; then
-                    gov_diag_line
-                    echo ""
-                    echo "╔══════════════════════════════════════════════════════════════╗"
-                    echo "║  MIGRATION GUIDE MISSING: Task '$TASK_ID' references      ║"
-                    echo "║  迁移指南=$MIGRATION_PATH but the file does not exist.     ║"
-                    echo "║                                                            ║"
-                    echo "║  Action: Create the migration guide file or fix the path.  ║"
-                    echo "║  Emergency bypass: git commit --no-verify                  ║"
-                    echo "╚══════════════════════════════════════════════════════════════╝"
-                    echo ""
-                    exit 1
-                fi
+        echo "║                                                            ║"
+        printf '║  %s\n' "$message"
+        echo "║                                                            ║"
+        echo "║  Action: Fix the evidence-log row, then retry.             ║"
+        echo "║  Emergency bypass: git commit --no-verify                  ║"
+        echo "╚══════════════════════════════════════════════════════════════╝"
+        echo ""
+        exit 1
+    }
+
+    impact_generic_block() {
+        local detail="$1"
+        gov_diag_line
+        echo ""
+        echo "╔══════════════════════════════════════════════════════════════╗"
+        echo "║  BREAKING CHANGE BLOCKED: Task '$TASK_ID' migration check  ║"
+        echo "║  reported a block that the hook could not classify.        ║"
+        echo "║                                                            ║"
+        printf '║  %s\n' "$detail"
+        echo "║                                                            ║"
+        echo "║  Action: Run the helper with --format tsv and fix the      ║"
+        echo "║          evidence row; rc=1 always blocks.                 ║"
+        echo "║  Emergency bypass: git commit --no-verify                  ║"
+        echo "╚══════════════════════════════════════════════════════════════╝"
+        echo ""
+        exit 1
+    }
+
+    if [ "$IMPACT_RC" -eq 1 ]; then
+        # v4 §1.1: rc=1 always blocks.  A business box is used only for the
+        # fully consistent shape STATUS=BLOCK + known CODE + MESSAGE; any
+        # inconsistency (STATUS=ALLOW/missing, unknown CODE, empty message)
+        # uses the generic block with the helper's first stdout line.
+        if [ "$IMPACT_STATUS" = "BLOCK" ] && [ -n "$IMPACT_MESSAGE" ]; then
+            case "$IMPACT_CODE" in
+                REASON_BARE|REASON_WEAK|PATH_MISSING)
+                    impact_business_block "$IMPACT_CODE" "$IMPACT_MESSAGE"
+                    ;;
+                *)
+                    if [ -n "$IMPACT_FIRST_LINE" ]; then
+                        impact_generic_block "helper output: $IMPACT_FIRST_LINE"
+                    else
+                        impact_generic_block "helper returned 1 without stdout"
+                    fi
+                    ;;
+            esac
+        else
+            if [ -n "$IMPACT_FIRST_LINE" ]; then
+                impact_generic_block "helper output: $IMPACT_FIRST_LINE"
+            else
+                impact_generic_block "helper returned 1 without stdout"
             fi
+        fi
+    elif [ "$IMPACT_RC" -eq 0 ]; then
+        if [ "$IMPACT_STATUS" = "BLOCK" ]; then
+            # P3-2 / v4 §1.1: rc=0 + STATUS=BLOCK is "the same as rc=1",
+            # i.e. a business box needs a non-empty MESSAGE; otherwise the
+            # generic block box is used (never an empty body line).
+            if [ -n "$IMPACT_MESSAGE" ]; then
+                case "$IMPACT_CODE" in
+                    REASON_BARE|REASON_WEAK|PATH_MISSING)
+                        impact_business_block "$IMPACT_CODE" "$IMPACT_MESSAGE"
+                        ;;
+                    *)
+                        if [ -n "$IMPACT_FIRST_LINE" ]; then
+                            impact_generic_block "helper output: $IMPACT_FIRST_LINE"
+                        else
+                            impact_generic_block "helper reported STATUS=BLOCK without a code"
+                        fi
+                        ;;
+                esac
+            elif [ -n "$IMPACT_FIRST_LINE" ]; then
+                impact_generic_block "helper output: $IMPACT_FIRST_LINE"
+            else
+                impact_generic_block "helper reported STATUS=BLOCK without a message"
+            fi
+        elif [ "$IMPACT_STATUS" = "ALLOW" ]; then
+            : # allow
+        else
+            impact_unavailable "output missing or unknown STATUS"
+        fi
+    else
+        if [ -n "$IMPACT_UNAVAILABLE_REASON" ]; then
+            impact_unavailable "$IMPACT_UNAVAILABLE_REASON"
+        else
+            impact_unavailable "rc=$IMPACT_RC"
         fi
     fi
 fi

@@ -100,11 +100,12 @@ def build_execution_packet(task, *, contracts=(), quality_dimensions=()):
             "mode": "critical-only: default execute routine reversible work and record assumptions when needed",
             "critical_triggers": [
                 "Ask the user when product intent is unclear.",
-                "Ask the user when acceptance standard or done criteria are unclear.",
+                "Ask the user when the product-level acceptance standard or done criteria are unclear (what counts as done / what the user will see). Do not ask for acceptance commands, expected outputs, demo evidence, or non-user-perceivable engineering thresholds; derive them and record assumptions.",
                 "Ask the user before irreversible, release, risk acceptance, external dependency, or mode change decisions.",
             ],
             "auto_execute": [
                 "Run routine execution, local validation, focused code edits, and governance record updates when scope is known and reversible.",
+                "Derive acceptance commands, expected outputs, demo evidence, and non-user-perceivable engineering thresholds from facts; record assumptions and submit them to independent review.",
                 "Commit or publish only within the authorization recorded for this delivery.",
             ],
             "assumption_record": {

@@ -76,6 +76,23 @@ class NativeGoalTests(unittest.TestCase):
     def state(self):
         return json.loads(self.state_path.read_text(encoding="utf-8"))
 
+    def make_progress_visible(self):
+        runtime_path = self.gov / "flow-unit-runtime.json"
+        runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
+        for unit in runtime["flow_units"]:
+            if unit["flow_unit_id"] == self.request["goal_id"]:
+                unit.setdefault("gate_history", []).append({
+                    "gate": "G9", "tier": "middle", "iteration": 1,
+                    "result": "NEEDS_CHANGE", "decision": "iterate",
+                    "actor": "reviewer", "cas_version": 0,
+                    "evidence_ref": "review.log"})
+                unit["gate_state"]["last_result"] = "NEEDS_CHANGE"
+                unit["loop_state"]["last_gate_result"] = "NEEDS_CHANGE"
+                break
+        else:
+            raise AssertionError("native goal unit missing")
+        self.write_json(runtime_path, runtime)
+
     def receipt(self, status="PASS"):
         artifact = self.root / self.template["artifact"]
         artifact.write_bytes(b"Product candidate")
@@ -148,10 +165,10 @@ class NativeGoalTests(unittest.TestCase):
 
     def test_first_admit_freezes_exact_intent_scope_and_contract(self):
         self.native("HOLD", "INTENT_MISMATCH", objective=self.objective.strip())
-        self.native("HOLD", "ROUND_LIMIT_MISMATCH", max_rounds=12)
         self.assertFalse((self.root / CONTRACT).exists())
-        admitted = self.native("ALLOW", "ADMITTED", usage={"rounds": 2})
+        self.native("ALLOW", "ADMITTED", max_rounds=12, usage={"rounds": 1})
         self.assertEqual(self.objective, self.state()["original_intent"])
+        admitted = self.native("ALLOW", "ADMITTED", usage={"rounds": 2})
         self.assertEqual(["tokens", "wall_clock"], admitted["budget"]["unmeasured_dimensions"])
         raw = (self.root / CONTRACT).read_bytes()
         self.assertEqual({**self.template, "schema_version": 1, "goal_id": self.request["goal_id"]}, json.loads(raw))
@@ -244,28 +261,27 @@ class NativeGoalTests(unittest.TestCase):
         (self.root / self.template["artifact"]).write_bytes(b"Changed after independent check")
         self.native("HOLD", "DELIVERY_ACCEPTANCE_FAILED", action="complete")
 
-    def test_measured_budget_checkpoints_and_manual_ruling_preserves_scope(self):
-        self.native("ALLOW", "ADMITTED", usage={"rounds": 5, "tokens": 700})
+    def test_measured_budget_with_accepted_work_reminds_and_continues(self):
+        self.native("ALLOW", "ADMITTED", usage={"rounds": 5, "tokens": 700, "seconds": 5})
         self.receipt()
-        verdict = self.native("HOLD", "BUDGET_LIMIT_REACHED", action="complete", revision=2,
-                              usage={"rounds": 6, "seconds": 60})
-        self.assertEqual("CHECKPOINTED", verdict["goal_state"])
-        self.assertTrue(verdict["checkpoint_materialized"])
-        self.native("HOLD", "AUTHORIZED_RESUME_REQUIRED", revision=3)
-        self.bridge("ruling", "--decision", "extend-budget", "--authorized-by", "fixture user",
-                    "--new-limit", "rounds=12,wall_clock=90")
-        self.assertEqual(3, self.state()["native_dsh"]["revision"])
-        self.native("HOLD", "ROUND_LIMIT_MISMATCH", revision=4)
-        self.native("ALLOW", "DELIVERY_ACCEPTED", action="complete", revision=4, max_rounds=12,
-                    usage={"rounds": 7, "seconds": 61})
-        self.budget["max_rounds"] = 12
-        self.write_json(self.root / PROFILE, self.profile)
-        self.native("HOLD", "PROFILE_CHANGED", revision=4, max_rounds=12)
+        observation = {"sessions": 2, "open_steps": 0, "missing_sessions": 0,
+                       "missing_usage": 0, "flush_failures": 0}
+        tree = {"id": "ab" * 16, "observation": observation}
+        reminded = self.native("ALLOW", "TREE_BUDGET_REMINDER", action="tree-stop",
+                               tree=tree,
+                               usage={"rounds": 6, "tokens": 900, "seconds": 60})
+        self.assertEqual("RUNNING", reminded["goal_state"])
+        self.assertNotIn("tree_stop", reminded)
+        self.assertFalse(reminded.get("checkpoint_materialized"))
+        self.assertTrue(self.state()["path_state"]["paths"][0]["budget_triggered"]["wall_clock"])
+        self.assertNotIn("ask_contract", json.dumps(reminded))
+        accepted = self.native("ALLOW", "DELIVERY_ACCEPTED", action="complete",
+                               revision=3, usage={"rounds": 7, "seconds": 61})
+        self.assertEqual("PASS", accepted["acceptance_state"])
 
-    def test_tree_stop_requires_current_proved_limit_and_tail_before_resuming(self):
+    def test_tree_stop_requires_path_switch_tail_and_new_revision_before_resuming(self):
         self.native("ALLOW", "ADMITTED", usage={"rounds": 1, "tokens": 600, "seconds": 5})
-        self.bridge("checkpoint", "--obligations", "verify-before-delivery")
-        self.bridge("ruling", "--decision", "continue", "--authorized-by", "fixture user")
+        self.make_progress_visible()
         observation = {"sessions": 2, "open_steps": 1, "missing_sessions": 0,
                        "missing_usage": 0, "flush_failures": 0}
         tree = {"id": "ab" * 16, "observation": observation}
@@ -275,30 +291,108 @@ class NativeGoalTests(unittest.TestCase):
         self.native("HOLD", "STALE_REVISION", action="tree-stop", tree=tree, revision=2,
                     usage={"rounds": 1, "tokens": 1_025, "seconds": 59})
         self.assertEqual(before, self.state_path.read_bytes())
-        stopped = self.native("HOLD", "TREE_BUDGET_STOPPED", action="tree-stop", tree=tree,
+        stopped = self.native("HOLD", "PATH_SWITCH_REQUIRED", action="tree-stop", tree=tree,
                               usage={"rounds": 1, "tokens": 1_025, "seconds": 59})
-        self.assertEqual("CHECKPOINTED", stopped["goal_state"])
+        self.assertEqual("RUNNING", stopped["goal_state"])
         self.assertEqual("PENDING", stopped["tree_stop"]["status"])
         self.assertEqual(["tokens"], stopped["tree_stop"]["dimensions"])
-        self.assertTrue(stopped["checkpoint_materialized"])
-        self.assertEqual(1, stopped["open_obligations"])
-        self.native("HOLD", "AUTHORIZED_RESUME_REQUIRED", revision=2)
-        self.bridge("ruling", "--decision", "extend-budget", "--authorized-by", "fixture user",
-                    "--new-limit", "tokens=1800", exit_code=2)
+        self.assertTrue(stopped["path_state"]["switch_pending"])
+        self.assertTrue(stopped["trigger_id"])
+        self.native("HOLD", "NATIVE_RESUME_REQUIRED", revision=1)
         tail = {**tree, "observation": {**observation, "open_steps": 0, "missing_usage": 1}}
         measured = {"rounds": 1, "tokens": 1_063, "seconds": 60}
-        self.native("HOLD", "TREE_STOP_MISMATCH", action="tree-settle", tree={**tail, "id": "12" * 16},
-                    usage=measured)
-        settled = self.native("HOLD", "TREE_TAIL_RECORDED", action="tree-settle", tree=tail, usage=measured)
+        self.native("HOLD", "TREE_STOP_MISMATCH", action="tree-settle",
+                    tree={**tail, "id": "12" * 16}, usage=measured)
+        settled = self.native("HOLD", "TREE_TAIL_RECORDED", action="tree-settle",
+                              tree=tail, usage=measured)
         self.assertEqual("INCOMPLETE", settled["tree_stop"]["status"])
         self.assertEqual(1_063, settled["budget"]["zones"]["tokens"]["used"])
-        self.assertEqual([{"obligation_id": "verify-before-delivery"}], self.state()["obligations"])
         before = self.state_path.read_bytes()
-        self.native("HOLD", "TREE_TAIL_RECORDED", action="tree-settle", tree=tail, usage=measured)
+        self.native("HOLD", "TREE_TAIL_RECORDED", action="tree-settle",
+                    tree=tail, usage=measured)
         self.assertEqual(before, self.state_path.read_bytes())
-        self.bridge("ruling", "--decision", "extend-budget", "--authorized-by", "fixture user",
-                    "--new-limit", "tokens=1800,wall_clock=90")
-        self.native("ALLOW", "ADMITTED", revision=3)
+        status = self.bridge("status")
+        token = status["path_state"]["pending_switch"]["trigger_id"]
+        self.bridge("path-switch", "--path-id", "path-2", "--switch-type", "probe-prototype",
+                    "--idea", "Probe the unknown with a prototype",
+                    "--stagnation-evidence", "trigger_id=" + token)
+        admitted = self.native("ALLOW", "ADMITTED", revision=3,
+                               usage={"rounds": 2, "tokens": 1_063, "seconds": 60})
+        self.assertEqual(3, admitted["tree_stop"]["resumed_revision"])
+        self.assertEqual("path-2", admitted["current_path_id"])
+        self.assertEqual(
+            1_063 + 1_000, admitted["path_budget"]["tokens"]["line"])
+
+    def test_tree_budget_invisible_progress_only_reminds(self):
+        self.native("ALLOW", "ADMITTED", usage={"rounds": 1, "tokens": 600, "seconds": 5})
+        observation = {"sessions": 2, "open_steps": 1, "missing_sessions": 0,
+                       "missing_usage": 0, "flush_failures": 0}
+        tree = {"id": "cd" * 16, "observation": observation}
+        reminded = self.native("ALLOW", "TREE_BUDGET_REMINDER", action="tree-stop",
+                               usage={"rounds": 2, "tokens": 1_025, "seconds": 59},
+                               tree=tree)
+        self.assertIn("PROGRESS_UNAVAILABLE_REMINDER_ONLY",
+                      reminded.get("disclosures", []))
+        self.assertNotIn("disclosure", reminded)
+        self.assertNotIn("tree_stop", reminded)
+        state = self.state()
+        self.assertNotIn("tree_stop", state)
+        self.assertTrue(state["path_state"]["paths"][0]["budget_triggered"]["tokens"])
+        self.assertFalse(state["path_state"]["switch_pending"])
+        self.assertFalse(state["path_state"]["parked"])
+
+    def test_authorized_resume_after_abort_clears_flags_and_admits(self):
+        self.native("ALLOW", "ADMITTED", usage={"rounds": 1, "tokens": 600, "seconds": 5})
+        self.make_progress_visible()
+        self.native("HOLD", "PATH_SWITCH_REQUIRED", revision=2,
+                    usage={"rounds": 2, "tokens": 1_025, "seconds": 10})
+        self.bridge("ruling", "--decision", "abort")
+        self.bridge("checkpoint")
+        resumed = self.bridge("ruling", "--decision", "continue",
+                              "--authorized-by", "fixture user")
+        self.assertEqual("RUNNING", resumed["state"])
+        admitted = self.native("ALLOW", "ADMITTED", revision=3,
+                               usage={"rounds": 3, "tokens": 1_025, "seconds": 10})
+        self.assertFalse(admitted["path_state"]["switch_pending"])
+        self.assertFalse(admitted["path_state"]["parked"])
+
+    def test_record_error_response_uses_disk_snapshot(self):
+        self.native("ALLOW", "ADMITTED", usage={"rounds": 1, "tokens": 600, "seconds": 5})
+        self.make_progress_visible()
+        observation = {"sessions": 2, "open_steps": 1, "missing_sessions": 0,
+                       "missing_usage": 0, "flush_failures": 0}
+        tree = {"id": "ef" * 16, "observation": observation}
+        self.native("HOLD", "PATH_SWITCH_REQUIRED", action="tree-stop", tree=tree,
+                    usage={"rounds": 1, "tokens": 1_025, "seconds": 59})
+        runtime_path = self.gov / "flow-unit-runtime.json"
+        runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
+        for unit in runtime["flow_units"]:
+            if unit["flow_unit_id"] == self.request["goal_id"]:
+                unit["gate_history"].append({
+                    "gate": "G9", "tier": "middle", "iteration": 2,
+                    "result": "APPROVED", "decision": "advance",
+                    "actor": "reviewer", "cas_version": 1,
+                    "evidence_ref": "review-2.log"})
+                unit["gate_state"]["last_result"] = "APPROVED"
+                unit["loop_state"]["last_gate_result"] = "APPROVED"
+                unit["loop_state"]["cas_version"] = 1
+        self.write_json(runtime_path, runtime)
+        artifact = self.state()
+        artifact["budget_config"].pop("tokens")
+        artifact["budget_consumption"].pop("tokens")
+        self.write_json(self.state_path, artifact)
+        before = self.state_path.read_bytes()
+        verdict = self.native("HOLD", "BUDGET_RECORD_INVALID", revision=2,
+                              usage={"rounds": 2, "tokens": 100})
+        self.assertEqual("RUNNING", verdict.get("goal_state"), verdict)
+        self.assertTrue(verdict["path_state"]["switch_pending"])
+        self.assertEqual(artifact["revision"], verdict["artifact_revision"])
+        self.assertEqual(before, self.state_path.read_bytes())
+
+    def test_snapshot_emits_progress_summary_once(self):
+        admitted = self.native("ALLOW", "ADMITTED")
+        self.assertIn("path_state", admitted)
+        self.assertNotIn("progress_summary", admitted)
 
     def test_open_obligations_and_goal_linked_locks_prevent_completion(self):
         self.native("ALLOW", "ADMITTED")
@@ -314,23 +408,18 @@ class NativeGoalTests(unittest.TestCase):
         locks.unlink()
         obligations = [{"obligation_id": "handoff-check"}]
         self.bridge("checkpoint", "--obligations", "handoff-check")
-        refused = self.bridge("checkpoint", "--clear-obligations", exit_code=2)
-        self.assertEqual("scope_ruling_required", refused["code"])
-        self.bridge("ruling", "--decision", "continue", "--authorized-by", "fixture user")
         result = self.native("HOLD", "OPEN_OBLIGATIONS", action="complete", revision=2)
         self.assertEqual(1, result["open_obligations"])
         self.assertNotIn("handoff-check", json.dumps(result))
         self.assertEqual(obligations, self.state()["obligations"])
         self.bridge("checkpoint", "--clear-obligations")
         self.assertEqual([], self.state()["obligations"])
-        self.native("HOLD", "AUTHORIZED_RESUME_REQUIRED", action="complete", revision=2)
-        self.bridge("ruling", "--decision", "continue", "--authorized-by", "fixture user")
         self.receipt("FAIL")
         self.native("HOLD", "DELIVERY_ACCEPTANCE_FAILED", action="complete", revision=2)
         self.receipt()
         self.native("ALLOW", "DELIVERY_ACCEPTED", action="complete", revision=2)
 
-    def test_native_plan_changes_with_verified_gaps_and_warning_budget(self):
+    def test_native_plan_keeps_estimates_after_budget_warning(self):
         admitted = self.native("ALLOW", "ADMITTED")
         self.receipt("FAIL")
         (self.gov / "plan-tracker.md").write_text(
@@ -348,9 +437,11 @@ class NativeGoalTests(unittest.TestCase):
         }})
         normal = self.native("ALLOW", "ADMITTED", usage={"rounds": 2})["plan"]
         self.assertEqual({"journey": "repair"}, normal["criterion_gaps"])
-        self.assertEqual("FIX-434", normal["recommendations"][0]["task_id"])
-        warning = self.native("ALLOW", "ADMITTED", usage={"rounds": 8})["plan"]
-        self.assertEqual(["FIX-435"], [task["task_id"] for task in warning["recommendations"]])
+        self.assertEqual({"FIX-434", "FIX-435"},
+                         {task["task_id"] for task in normal["recommendations"]})
+        warned = self.native("ALLOW", "ADMITTED", usage={"rounds": 8})["plan"]
+        self.assertEqual({"FIX-434", "FIX-435"},
+                         {task["task_id"] for task in warned["recommendations"]})
 
     def test_direct_repair_binds_first_failure_and_completion_still_needs_independent_receipt(self):
         hint = self.direct_repair()
@@ -423,12 +514,69 @@ class NativeGoalTests(unittest.TestCase):
         overlap = self.native("ALLOW", "ADMITTED", direct_repair=claim)
         self.assertNotIn("direct_repair", overlap["plan"])
         self.assertEqual(1, overlap["plan"]["in_flight_count"])
-        stop = self.native("HOLD", "BUDGET_LIMIT_REACHED", direct_repair=claim, usage={"rounds": 10})
+        runtime = json.loads((self.gov / "flow-unit-runtime.json").read_text(encoding="utf-8"))
+        for unit in runtime["flow_units"]:
+            if unit["flow_unit_id"] == self.request["goal_id"]:
+                unit.setdefault("gate_history", []).append({
+                    "gate": "G9", "result": "NEEDS_CHANGE", "decision": "iterate",
+                    "actor": "reviewer", "iteration": 1, "evidence_ref": "review.log"})
+        self.write_json(self.gov / "flow-unit-runtime.json", runtime)
+        stop = self.native("HOLD", "PATH_SWITCH_REQUIRED", direct_repair=claim,
+                           usage={"rounds": 10, "tokens": 1_200, "seconds": 20})
         self.assertNotIn("plan", stop)
+        self.assertTrue(stop["path_state"]["switch_pending"])
         status = self.bridge("status")
-        self.assertEqual("CHECKPOINTED", status["state"])
-        self.assertEqual(10, status["zones"]["rounds"]["used"])
+        self.assertEqual("RUNNING", status["state"])
+        self.assertEqual(1_200, status["zones"]["tokens"]["used"])
         self.assertEqual(hint["workPackageId"], status["execution_packet"]["work_package_id"])
+
+    def test_adapter_round_limit_edit_is_recorded_idempotently(self):
+        self.native("ALLOW", "ADMITTED", usage={"rounds": 1})
+        edit = {"old_max_rounds": 10, "new_max_rounds": 15,
+                "rounds_started": 10, "reason": "resume_after_rounds_exhausted"}
+        first = self.native("ALLOW", "ADMITTED", revision=2,
+                            usage={"rounds": 2},
+                            adapter_round_limit_edit=edit)
+        self.assertTrue(first["round_limit_extension_recorded"])
+        state = self.state()["path_state"]
+        self.assertEqual(1, len(state["paths"][0]["round_limit_extensions"]))
+        self.assertEqual(1, len(state["round_limit_extensions"]))
+        self.assertEqual(0, state["round_limit_extensions"][0]["artifact_revision"])
+        again = self.native("ALLOW", "ADMITTED", revision=3,
+                            usage={"rounds": 3},
+                            adapter_round_limit_edit=edit)
+        self.assertTrue(again["round_limit_extension_recorded"])
+        self.assertEqual(1, len(self.state()["path_state"]["round_limit_extensions"]))
+        changed = {**edit, "new_max_rounds": 23}
+        self.native("ALLOW", "ADMITTED", revision=4,
+                    usage={"rounds": 4},
+                    adapter_round_limit_edit=changed)
+        self.assertEqual(2, len(self.state()["path_state"]["round_limit_extensions"]))
+        bad = {**edit, "new_max_rounds": 5}
+        self.subprocess("dsh_goal_native.py", "--project-root", str(self.root),
+                        input=json.dumps({**self.request, "revision": 5,
+                                          "usage": {"rounds": 5},
+                                          "adapter_round_limit_edit": bad}).encode("utf-8"),
+                        exit_code=2)
+
+    def test_parked_goal_returns_goal_parked_with_handoff(self):
+        self.native("ALLOW", "ADMITTED", usage={"rounds": 1})
+        artifact = self.state()
+        artifact["state"] = "PARKED"
+        artifact["path_state"] = bridge_snapshot = {
+            "current_path_id": "path-1",
+            "paths": [{"path_id": "path-1", "switch_type": None,
+                       "idea": "", "accepted_results": 0, "work_rounds": 0}],
+            "parked": True,
+            "handoff": {"handoff_id": "h" * 16, "trigger_id": "t" * 12,
+                        "tried_paths": [], "needs_user_decision": None},
+            "switch_pending": False,
+        }
+        self.write_json(self.state_path, artifact)
+        verdict = self.native("HOLD", "GOAL_PARKED", revision=2)
+        self.assertEqual("PARKED", verdict["goal_state"])
+        self.assertEqual("h" * 16, verdict["handoff"]["handoff_id"])
+        self.assertIn("switch_menu", verdict)
 
     def test_invalid_direct_repair_evidence_keeps_ordinary_admission(self):
         hint = self.direct_repair()

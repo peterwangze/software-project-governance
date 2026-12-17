@@ -520,6 +520,11 @@ STATIC_PIN_EXEMPTIONS = {
         # pins register op-d513ec4cc17e49978db95f447e67d893 (FIX-462): machine-written exemption for a live scan hit
         (26, "0.102.1", "Historical S26 project adoption regression: fixed first applicable workflow version, independent of the installed release.", "<module>", "FIRST_S26 = \"0.102.1\""),
     ],
+    # pins register op-53eeaedf2ed74d31a7627384d762f6ba (FIX-462): new file-key block — the file had no exemptions yet
+    "skills/software-project-governance/infra/tests/test_fix687_question_authority.py": [
+        # pins register op-53eeaedf2ed74d31a7627384d762f6ba (FIX-462): machine-written exemption for a live scan hit
+        (82, "0.103.3", "历史提问原文的逐字引用（待裁决账本 Q-0040 第 1 问，2026-12-14 登记；按 2026-12-16 的登记处导出件逐字引用）作为规则 5 的测试夹具输入；版本号是引文里的场景内容，从不与当前版本比较；引文位置变化时用 pins re-anchor 迁移。", "<module>", "\"前一道已随 0.103.3 的发布完成，现在只差授权这一项。\""),
+    ],
 }
 
 

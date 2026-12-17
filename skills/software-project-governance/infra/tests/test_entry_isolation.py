@@ -59,6 +59,7 @@ ENTRIES = (
     "skills/software-project-governance/infra/resolve_entry.py",
     "skills/software-project-governance/infra/sync_entry_projection.py",
     "skills/software-project-governance/infra/task_row_update.py",
+    "skills/software-project-governance/infra/user_impact_check.py",
     "skills/software-project-governance/infra/verify_workflow.py",
     "adapters/claude/launch.py",
     "adapters/codex/launch.py",
@@ -245,10 +246,10 @@ class EntryIsolationTests(unittest.TestCase):
         )
 
     def test_entry_set_is_fully_accounted_for(self):
-        # The count pins the probe-1 A inventory (infra 28 + adapters 7); the
+        # The count pins the probe-1 A inventory (infra 29 + adapters 7); the
         # tree scan in test_entries_match_the_tree is what actually catches an
         # unlisted new entry.
-        self.assertEqual(len(ENTRIES), 35)
+        self.assertEqual(len(ENTRIES), 36)
         self.assertEqual(len(set(ENTRIES)), len(ENTRIES))
         self.assertEqual(set(TESTED) | set(IMPORT_ONLY_PROBES), set(ENTRIES))
         self.assertEqual(set(IMPORT_ONLY_PROBES), set(EXEMPT))

@@ -112,6 +112,72 @@ class StrategyProjectionShapeTests(unittest.TestCase):
         )
 
 
+# ── FIX-691 K4 — review-debt default line semantics ─────────────────────────
+
+class ReviewDebtSemanticsTests(unittest.TestCase):
+    """The projection states the DEC-592 caliber: the default line only
+    discloses; a verified user limit throttles.  The pure executor never
+    reads a self-reported limit without the CLI-verified keyword.
+    """
+
+    def _facts(self, **state_over):
+        facts = {
+            "boundary": "dispatch-execute",
+            "action": {"task_id": "T-1", "channel": "normal", "actor": "dev-1",
+                       "wip_checkpoint": False},
+            "state": {
+                "review_obligations": [
+                    {"id": "R2-T9", "severity": 5, "age_days": 25},
+                ],
+            },
+        }
+        facts["state"].update(state_over)
+        return facts
+
+    def test_projection_carries_review_debt_budget_semantics(self):
+        table = enf._strategy_public()
+        self.assertEqual(
+            table["review_debt_budget_semantics"],
+            {"default_line": "disclose_only", "user_limit": "throttle"},
+        )
+        # The 100 stays as the default disclosure line (DEC-592 caliber).
+        self.assertEqual(table["thresholds"]["review_debt_budget"], 100)
+
+    def test_default_line_over_threshold_discloses_instead_of_throttling(self):
+        payload = enf.decide(self._facts())
+        self.assertEqual(payload["decision"], "ALLOW")
+        view = payload["review_debt"]
+        self.assertTrue(view["over"])
+        self.assertEqual(view["limit_state"], "unset")
+        self.assertIsNone(view["user_limit"])
+        self.assertIsNone(view["source"])
+        self.assertTrue(view["disclosure"])
+
+    def test_direct_limit_bypass_fails_closed_with_the_field_named(self):
+        payload = enf.decide(self._facts(
+            review_debt_budget_user_limit=50,
+            review_debt_budget_source="DEC-1"))
+        self.assertEqual(payload["decision"], "HARD_BLOCK")
+        self.assertEqual(payload["reason_code"], "enforcement-fail-closed")
+        self.assertIn("state.review_debt_budget_user_limit", payload["reason"])
+        self.assertIn("state.review_debt_budget_user_limit", payload["remedy"])
+        self.assertIsNone(payload["review_debt"])
+
+    def test_verified_limit_keyword_throttles_at_the_line(self):
+        payload = enf.decide(
+            self._facts(review_debt_budget_user_limit=50,
+                        review_debt_budget_source="DEC-1"),
+            verified_user_limit=50)
+        self.assertEqual(payload["decision"], "THROTTLE")
+        view = payload["review_debt"]
+        self.assertEqual(view["limit_state"], "set")
+        self.assertEqual(view["user_limit"], 50)
+        self.assertEqual(view["source"], "DEC-1")
+        self.assertTrue(view["over"])
+        self.assertNotIn("raise", payload["remedy"])
+        self.assertNotIn("提额", payload["remedy"])
+
+
 # ── S1② JS×Python decision parity ───────────────────────────────────────────
 
 class GuardParityTests(unittest.TestCase):

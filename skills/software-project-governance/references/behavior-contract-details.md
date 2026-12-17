@@ -62,7 +62,7 @@
 
 ### C10
 
-10. **goal 预算必收口（FEAT-097，RPG §3.1/§3.8 意图断层修复）**：harness goal 续跑的每一轮经 `goal-bridge --action record` 采集预算信号——四维权（轮次/token/墙钟/成本）任一入危险区即收口（RUNNING→DRAINING→CHECKPOINTED；70% 轮量为必要不充分：仅危险区触发收口，warning 仅披露）；DRAINING 只允许在途任务收尾（`--in-flight`）；CHECKPOINTED MUST AskUserQuestion 带范围裁决选项（缩范围/扩预算/继续/终止）——**禁静默续跑**；BLOCKED 后未授权续跑/执行被拒并机器留痕（恢复仅经 `--action ruling --decision reduce-scope/extend-budget --authorized-by <用户>`）；checkpoint 工件（`.governance/goal-bridge/<goal_id>.json`）携账本/义务/修订/规则版本/预算消耗跨会话恢复（幂等；规则版本变化=响亮披露不静默——DEC-330 禁 mid-session 热升级）；映射表与危险区阈值为配置面数据（`goal-bridge --action thresholds/mapping --text` 可 grep；调整不动状态机）；`GOVERNANCE_GOAL_BRIDGE=off` 回退既有 goal 行为。
+10. **goal 预算与停滞是换路径的触发点（FEAT-097 / FIX-688，RPG §3.1/§3.8）**：harness goal 续跑经 `goal-bridge --action record` 记录用量与进展；预算（时间、token；默认线与用户自定上限同样）到线只提醒，不打断有被接受成果的工作；预算线按路径起点用量加配置额度计算；预算到线或连续若干工作轮没有可接受成果时触发路径复核——当前路径自开始/最近一次被接受成果以来有成果则提醒并继续（触发后成果到达可清待换路径继续原路径），没有成果或原地打转则立即换不同的思路和路径再试，不停下来等用户；换路径 MUST 经 `goal-bridge --action path-switch` 登记（新路径编号、换法类型、新思路一句话、含 `trigger_id` 的上一条路径停滞证据、已试路径清单；编号/思路对全部已试路径去重，换法类型在当前连续空路径段内去重），树尾部未结算先等宿主自动结算再登记，留痕并在进度摘要披露，旧路径在其后 `record` 被拒直到登记；连续若干条不同路径都没有被接受成果或本段换法类型用尽时目标停放（PARKED）并写交接（已试路径、证据、建议、恢复条件、可选 `needs_user_decision` 经 `handoff-note` 写入），PARKED 期间成果到达可清停放继续原路径，目标停放不是阻断——会话继续其他工作，进度摘要报告；用户正文给新信息或改目标（或协调者带新证据登记新路径）后经 `path-switch` 续跑；只有用户能裁决的事项才 AskUserQuestion，模型侧问题由工作流处理；`ruling --authorized-by <用户>` 保留为用户主动停/改目标入口，BLOCKED 仍须用户授权；用量未知只披露，不停；`rounds`/`cost` 只作消耗披露（宿主原生 `max_rounds` 上限按隔离实跑确认；DSH 原生轮数到上限会停为已知限制）；checkpoint 工件携账本/义务/修订/规则版本/用量/进展水位/路径记录跨会话恢复（幂等；规则变更响亮披露）；映射表/阈值/换思路菜单为配置面数据（`thresholds --text`、`mapping --text`、`render_switch_menu_text` 与 path-switch/status 可 grep；调整不动状态机）；`GOVERNANCE_GOAL_BRIDGE=off` 回退既有 goal 行为（回退 0.103.3 的 PARKED 与 `tree_stop PENDING+RUNNING` 不兼容按设计披露）。DSH 暂停只暂停目标，不扣留会话；协调者在同一会话登记 `path-switch`；树尾部未结算先重试。
 
 **交付目标完成前检查（FEAT-114）**：采用交付验收契约后，Coordinator 在将契约所绑定的宿主 goal 标为 `complete` 前，MUST 对同一未变更的候选制品运行 `verify_workflow.py goal-bridge --action check-completion --goal <goal_id>`。退出码 0 且 `state=PASS` 表示交付证据通过，保留既有预算和授权判断；退出码 2 时按 `issues` 补证或报告阻断，保持目标未完成。该命令只读，宿主原生 goal 状态由调用方更新。`GOVERNANCE_GOAL_BRIDGE=off` 控制预算桥，交付证据检查仍独立执行。契约和验收回执格式见 `skills/stage-release/SKILL.md` 的「采用交付验收契约」。
 
@@ -96,20 +96,20 @@
 
 | 边界 | 硬阻断（exit 2） | 限流升级（exit 3） | 提示重建（exit 4） |
 |---|---|---|---|
-| `dispatch-execute` 派发执行 | 四类零漏放（见下） | 审查债预算超阈 | 冷面过期提示 |
+| `dispatch-execute` 派发执行 | 四类零漏放（见下） | 默认线超阈只披露并排期补审；用户明示上限到线才限流 | 冷面过期提示 |
 | `dispatch-review` 派发审查 | 四类零漏放（修订错配的复审派发同样被拒——白名单不豁免错配） | — | 冷面过期提示 |
 | `accept-completion` 接受完成 | 四类零漏放 | —（无关任务不冻结——scoped 非全局） | 冷面过期提示 |
 | `merge` 合并 commit/组装 | 四类零漏放（**WIP checkpoint 豁免一切：`wip_checkpoint=true` 始终放行——commit 前不设卡**） | — | 冷面过期提示 |
 | `release` 发布 tag/push | 四类零漏放 | — | 冷面过期提示 |
-| `goal-resume` goal 续跑 | 四类零漏放 | 审查债预算超阈（21 轮静默续跑的执法补位） | 冷面过期提示 |
+| `goal-resume` goal 续跑 | 四类零漏放 | 默认线超阈只披露并排期补审；用户明示上限到线才限流（21 轮静默续跑的执法补位） | 冷面过期提示 |
 
 **四类硬阻断（零漏放）**：`revision-mismatch` 修订错配（派发目标修订 ≠ 治理期望修订）/ `unauthorized-write` 未授权写入（actor 不在 write 目标授权面）/ `duplicate-identity` 重复身份（actor 身份已 active）/ `unresolved-blocking-review` 相关阻塞复审未闭合（该 task 有未闭合阻塞审查——仅 `fix`/`re-review`/`forensics` 白名单通道豁免本规则，豁免是策略表数据 `allowlist_exempt`；白名单**不**豁免其余三类）。
 
-**审查债预算（限流层，reason_code=`review-debt-budget-exceeded`）**：`Σ min(severity,5) × min(age_days,30)`（未闭合义务按严重性×年龄），默认阈 100（表数据）；超阈 → 新工作准入边界（dispatch-execute / goal-resume）限流（exit 3），白名单通道不受冻。**冷面提示（第 3 层）**：gate/总览/TPA/风险 touch 时效超 7 天 → 非阻断提示重建（exit 4，动作仍放行）。
+**审查债预算（默认披露线 + 用户上限限流层，reason_code=`review-debt-budget-exceeded`）**：`Σ min(severity,5) × min(age_days,30)`（未闭合义务按严重性×年龄）；默认线 100（表数据）只披露并排期补审，不拦无关新工作；用户明示上限经命令行的决定记录核验（热文件加归档卷、只认以该决定编号开头的记录行、恰有一条）后，超上限 → 新工作准入边界（dispatch-execute / goal-resume）限流（exit 3），白名单通道不受冻。**冷面提示（第 3 层）**：gate/总览/TPA/风险 touch 时效超 7 天 → 非阻断提示重建（exit 4，动作仍放行）。
 
-**执法语义铁边界**：①scoped 语义（DEC-357）：硬阻断与未闭合复审按任务/通道 scoped；审查债预算是**全局新工作准入限流**（仅 dispatch-execute/goal-resume 两 admission 面），修复/复审/取证白名单通道与用户裁定额度逃生门保留；②commit 前不设卡（WIP checkpoint 始终放行）；③不改各 Check 判定语义（执法只消费检查输出 facts 投影）；④fail-closed（执法器自身异常/未知边界/非法开关值 → 保守阻断 exit 2 并披露，绝不静默放行）；⑤零漂移开关 `GOVERNANCE_ENFORCEMENT=off` → advisory 基线（一切放行、零记录、零副作用）；⑥每次判定留机器可读记录（`<record-dir>/enforcement-log.jsonl`，grep 锚点 `ENFORCEMENT-ACTION`，含 reason 与解除路径 remedy）。
+**执法语义铁边界**：①scoped 语义（DEC-357 口径，按 DEC-592 第 (2) 条修订默认线行为）：硬阻断与未闭合复审按任务/通道 scoped；审查债默认线只披露并排期补审，用户明示上限（经决定记录核验）到线才限流（仅 dispatch-execute/goal-resume 两 admission 面）；修复/复审/取证白名单通道与 WIP 豁免保留，提额裁决不再是解除路径；本版按 `DEC-592` 修订 `DEC-357` 的默认线口径；②commit 前不设卡（WIP checkpoint 始终放行）；③不改各 Check 判定语义（执法只消费检查输出 facts 投影）；④fail-closed（执法器自身异常/未知边界/非法开关值 → 保守阻断 exit 2 并披露，绝不静默放行）；⑤零漂移开关 `GOVERNANCE_ENFORCEMENT=off` → advisory 基线（一切放行、零记录、零副作用）；⑥每次判定留机器可读记录（`<record-dir>/enforcement-log.jsonl`，grep 锚点 `ENFORCEMENT-ACTION`，含 reason 与解除路径 remedy）。
 
-**Coordinator MUST 用法**：六边界动作前组装 facts JSON（boundary/action/state——修订号、channel、actor、write_paths、未闭合审查、义务账、冷面时效），运行 `python <plugin_home>/infra/verify_workflow.py enforcement-check --facts <path>`；exit 2 → 按 remedy 解除（重对齐修订/走授权写者/释放身份/闭合复审）后重试，禁止 `--facts` 造假绕行；exit 3 → 先闭合义务或经用户裁决提额；exit 4 → 重建展示面后继续（动作本身放行）。
+**Coordinator MUST 用法**：六边界动作前组装 facts JSON（boundary/action/state——修订号、channel、actor、write_paths、未闭合审查、义务账、冷面时效），运行 `python <plugin_home>/infra/verify_workflow.py enforcement-check --facts <path>`；exit 2 → 按 remedy 解除（重对齐修订/走授权写者/释放身份/闭合复审）后重试，禁止 `--facts` 造假绕行；exit 3 → 先闭合义务（审查债限流不再提供「提额裁决」解除路径；有用户明示上限时按该上限判断）；exit 4 → 重建展示面后继续（动作本身放行）。用户给项目定了上限并登记为决策人含「用户」、正文含该阿拉伯数字上限的决定记录后，协调者在两个准入边界（dispatch-execute / goal-resume）的 facts 里同时带上 `state.review_debt_budget_user_limit` 与 `state.review_debt_budget_source`（填 `DEC-n`）；没有用户上限时不带这两个字段。上限只在上限可以生效的动作上核验并限流：该边界行带审查债限流、非白名单通道；WIP 豁免只对策略表的 `wip_carve_out_boundary`（merge）生效，带 `wip_checkpoint: true` 的准入动作仍适用用户上限。其余动作不读决定台账、按默认线 100 判定；决定输出的布尔字段 `limit_applicable` 标明本次动作是否适用上限，M5.7 的上限与审查债两行取最近一次 `limit_applicable` 为真且 `review_debt` 非 null 的决定输出。
 
 <a id="bootstrap-health"></a>
 

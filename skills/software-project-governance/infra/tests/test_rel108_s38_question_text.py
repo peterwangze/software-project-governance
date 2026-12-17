@@ -40,6 +40,14 @@ class QuestionProtocolTests(unittest.TestCase):
             with self.subTest(rule=rule):
                 self.assertIn(rule, paragraph)
 
+    def test_technical_acceptance_details_stay_out_of_the_question_sheet(self):
+        questions = section(self.protocol, "M5.3 ")
+        technical, = [line for line in questions.splitlines() if line.startswith("**技术判断不是关键决策**")]
+        self.assertIn("验收命令、预期输出、非用户可察觉的工程阈值与 demo 证据的推导", technical)
+        sheet, = [line for line in questions.splitlines() if line.startswith("**提问单**")]
+        self.assertIn("技术性验收细节不因缺失进提问单", sheet)
+        self.assertIn("产品级完成定义或用户可察觉的质量目标有歧义才问", sheet)
+
     def test_templates_render_the_operator_question_rule(self):
         templates = load_canonical_templates(ROOT)
         templates["secondary-thin"] = render_thin_pointer(templates["secondary-thin"], "CLAUDE.md")

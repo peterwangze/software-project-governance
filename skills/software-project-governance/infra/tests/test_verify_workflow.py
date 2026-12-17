@@ -11015,16 +11015,21 @@ class FIX665CorrectionEntryTests(unittest.TestCase):
         expected = {
             "pass": True,
             "latest_wins_superseded": 0,
+            "latest_carrier_synthesized": 0,
+            "latest_carrier_evd": {"TASK-001": "EVD-001",
+                                   "TASK-002": "EVD-002"},
             "blocking": [],
             "historical_exempted": [],
             "entries": [
                 {"task_id": "TASK-001", "evd_id": "EVD-001",
                  "has_field": True, "obtain": "不需要", "perceive": "无需感知",
                  "exp_change": "否", "migration": "不需要", "status": "PASS",
+                 "code": None, "channel": None, "normalized_reason": "",
                  "issues": []},
                 {"task_id": "TASK-002", "evd_id": "EVD-002",
                  "has_field": True, "obtain": "不需要", "perceive": "无需感知",
                  "exp_change": "否", "migration": "不需要", "status": "PASS",
+                 "code": None, "channel": None, "normalized_reason": "",
                  "issues": []},
             ],
         }
@@ -11114,6 +11119,9 @@ class FIX665CorrectionEntryTests(unittest.TestCase):
         section_text = section_out.getvalue()
         self.assertIn("[CORRECTED] TASK-001 (EVD-001)", section_text)
         self.assertNotIn("[PASS] TASK-001 (EVD-001)", section_text)
+        self.assertIn("Latest-wins superseded (entries only): 0", section_text)
+        self.assertIn("Latest carriers synthesized (outside entries): 0",
+                      section_text)
         cli_out = io.StringIO()
         with redirect_stdout(cli_out):
             governance_fact_cli.cmd_check_user_impact(
@@ -11121,6 +11129,9 @@ class FIX665CorrectionEntryTests(unittest.TestCase):
         cli_text = cli_out.getvalue()
         self.assertIn("[CORRECTED] TASK-001 (EVD-001)", cli_text)
         self.assertNotIn("[PASS] TASK-001 (EVD-001)", cli_text)
+        self.assertIn("Latest-wins superseded (entries only): 0", cli_text)
+        self.assertIn("Latest carriers synthesized (outside entries): 0",
+                      cli_text)
 
     # ── F21: writer output must be readable by the read side ────
 
@@ -12947,6 +12958,36 @@ class InterruptionPolicyTests(unittest.TestCase):
         examples[0] = bad
         issues = vw._validate_interruption_policy_examples(examples)
         self.assertTrue(any("product-intent-ambiguity" in issue and "expected auto_execute" in issue for issue in issues))
+
+    def test_default_examples_cover_technical_acceptance_detail(self):
+        by_id = {example["id"]: example for example in vw.INTERRUPTION_POLICY_DEFAULT_EXAMPLES}
+        example = by_id["technical-acceptance-detail"]
+        self.assertEqual("record_assumption", example["expected_action"])
+        self.assertEqual("record_assumption", vw.classify_user_interruption(example["decision"]))
+        record = example["decision"]["assumption_record"]
+        for field in ("assumption", "basis", "reversibility", "validation", "rollback"):
+            with self.subTest(field=field):
+                self.assertGreaterEqual(len(record[field].strip()), 12)
+        self.assertEqual([], vw._validate_interruption_policy_examples(list(vw.INTERRUPTION_POLICY_DEFAULT_EXAMPLES)))
+
+    def test_default_examples_keep_product_level_acceptance_ambiguity(self):
+        by_id = {example["id"]: example for example in vw.INTERRUPTION_POLICY_DEFAULT_EXAMPLES}
+        example = by_id["acceptance-standard-ambiguity"]
+        self.assertEqual("ask_user", example["expected_action"])
+        self.assertEqual("ask_user", vw.classify_user_interruption(example["decision"]))
+
+    def test_template_splits_product_level_and_technical_acceptance(self):
+        text = vw.USER_INTERRUPTION_POLICY_TEMPLATE_PATH.read_text(encoding="utf-8")
+        self.assertIn("product-level acceptance standard or done criteria are unclear", text)
+        self.assertIn(
+            "Do not ask for acceptance commands, expected outputs, demo evidence, or "
+            "non-user-perceivable engineering thresholds; derive them and record assumptions.",
+            text,
+        )
+        self.assertIn("Derive acceptance commands, expected outputs, demo evidence", text)
+        self.assertIn("- product-level acceptance standard unclear -> `ask_user`", text)
+        self.assertIn("- technical acceptance detail missing -> `record_assumption`", text)
+        self.assertNotIn("- acceptance standard unclear -> `ask_user`", text)
 
     def test_packet_rejects_placeholder_assumption_record(self):
         with tempfile.TemporaryDirectory() as td:
@@ -25304,7 +25345,7 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
             payload = {"raw": buffer.getvalue()}
         return code, payload
 
-    def test_goal_bridge_engine_record_checkpoint_blocked_gate(self):
+    def test_goal_bridge_engine_record_checkpoint_and_legacy_draining_gate(self):
         # ①+④ through the engine face: seed → checkpoint → the blocked
         # (scope-ruling-required) execution refuses with exit 2 and the
         # artifact stays CHECKPOINTED (未授权新增执行 = 0).
@@ -25326,6 +25367,11 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
                     authorized_by="", new_limits="", rules_version="",
                     obligations="", text=False)
                 self.assertEqual(checked[0], 0, checked[1])
+                artifact_path = gov / "goal-bridge" / "wiring-goal.json"
+                artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+                self.assertEqual("RUNNING", artifact["state"])
+                artifact["state"] = "DRAINING"
+                artifact_path.write_text(json.dumps(artifact), encoding="utf-8")
                 refused = self._run_engine(
                     action="record", goal="wiring-goal",
                     task="", rounds=11, tokens=1000, seconds=10.0,
@@ -25333,13 +25379,11 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
                     authorized_by="", new_limits="", rules_version="",
                     obligations="", text=False)
             self.assertEqual(refused[0], 2)
-            self.assertEqual(refused[1]["code"], "scope_ruling_required")
-            artifact = json.loads(
-                (gov / "goal-bridge" / "wiring-goal.json")
-                .read_text(encoding="utf-8"))
-            self.assertEqual(artifact["state"], "CHECKPOINTED")
+            self.assertEqual(refused[1]["code"], "draining_new_work_refused")
+            artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+            self.assertEqual(artifact["state"], "DRAINING")
 
-    def test_goal_bridge_engine_judge_danger_exits_2(self):
+    def test_goal_bridge_engine_judge_danger_exits_0_when_enabled(self):
         with _governance_temp_dir(prefix="feat097-jg-") as td:
             root, gov = self._make_world(td)
             with patch.object(vw, "GOVERNANCE_DIR", gov):
@@ -25348,7 +25392,7 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
                     tokens=100, seconds=10.0, cost=0.0, in_flight=False,
                     decision="", authorized_by="", new_limits="",
                     rules_version="", obligations="", text=False)
-            self.assertEqual(code, 2)  # any_danger → gate verdict exit 2
+            self.assertEqual(code, 0)  # budget lines are disclosure only
             self.assertTrue(judged["any_danger"])
 
     def test_goal_bridge_checkpoint_artifact_five_faces(self):
@@ -25375,7 +25419,7 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
             self.assertIn("ledger", artifact)
             self.assertEqual(artifact["obligations"][0]["obligation_id"],
                              "REVIEW-FEAT-097-R1")
-            self.assertGreaterEqual(artifact["revision"], 1)
+            self.assertEqual(artifact["state"], "RUNNING")
             self.assertTrue(artifact["rules_version"])
             self.assertIn("rounds", artifact["budget_consumption"])
 
@@ -25387,10 +25431,13 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
         text = buf.getvalue()
         self.assertIn("dimension=rounds", text)
         self.assertIn("danger_ratio=", text)
+        self.assertIn("path_stagnation_rounds=3", text)
+        self.assertIn("switch_menu=narrow-step:", text)
         with redirect_stdout(io.StringIO()) as buf:
             rc = vw.main(["goal-bridge", "--action", "mapping", "--text"])
         self.assertEqual(rc, 0)
         self.assertIn("RUNNING --danger_zone--> DRAINING", buf.getvalue())
+        self.assertIn("RUNNING --path_switch--> RUNNING", buf.getvalue())
 
     def test_goal_bridge_module_shares_one_option_fact_source(self):
         # FEAT-047 P2-1 caliber (module side): the add_arguments face
@@ -25583,27 +25630,98 @@ class TestFeat095EnforcementBoundaries(unittest.TestCase):
         heavy = [{"id": "R2-T9", "severity": 5, "age_days": 25}]
         return self._facts(boundary, review_obligations=heavy, **over)
 
-    def test_enforcement_review_debt_budget_over_threshold_throttles(self):
+    def test_enforcement_review_debt_default_line_discloses_without_throttling(self):
+        # DEC-592 item (2): the default line 100 only discloses and
+        # schedules rework; over-line admission is not blocked.
         rc, payload, _ = self._run(self._debt_facts())
-        self.assertEqual(rc, self.enf.EXIT_THROTTLE)
-        self.assertEqual(payload["decision"], "THROTTLE")
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-budget-exceeded")
-        self.assertGreater(payload["debt_points"],
-                           self.enf.STRATEGY["thresholds"]
-                           ["review_debt_budget"])
+        self.assertEqual(rc, self.enf.EXIT_ALLOW)
+        self.assertEqual(payload["decision"], "ALLOW")
+        self.assertIsNone(payload["reason_code"])
+        view = payload["review_debt"]
+        self.assertEqual(view["line"], 100)
+        self.assertTrue(view["over"])
+        self.assertEqual(view["limit_state"], "unset")
+        self.assertIsNone(view["user_limit"])
+        self.assertIsNone(view["source"])
+        self.assertTrue(view["disclosure"])
+        self.assertIn("R2-T9", payload["remedy"])
+        self.assertGreater(payload["debt_points"], view["line"])
 
-    def test_enforcement_allowlist_channels_not_frozen_and_goal_resume_throttled(self):
+    def test_enforcement_allowlist_channels_and_goal_resume_default_line_allow(self):
         for channel in self.enf.ALLOWLIST_CHANNELS:
             rc, payload, _ = self._run(self._debt_facts(channel=channel))
             self.assertEqual(rc, self.enf.EXIT_ALLOW, f"channel={channel}")
             self.assertEqual(payload["decision"], "ALLOW")
-        # goal 续跑 is new-work admission too — 21-round silent resume
-        # (RPG §3.6) is exactly what this throttle face covers.
+        # goal 续跑 is new-work admission too — the default line discloses
+        # there as well (DEC-592); only a verified user limit throttles.
         rc_g, payload_g, _ = self._run(self._debt_facts("goal-resume"))
-        self.assertEqual(rc_g, self.enf.EXIT_THROTTLE)
-        self.assertEqual(payload_g["reason_code"],
+        self.assertEqual(rc_g, self.enf.EXIT_ALLOW)
+        self.assertEqual(payload_g["decision"], "ALLOW")
+        self.assertTrue(payload_g["review_debt"]["over"])
+
+    # ── FIX-691 K4: CLI user-limit verification + M5.7 display ────────
+
+    def _run_with_gov(self, facts, gov):
+        record_dir = tempfile.mkdtemp(prefix="enf095-govrec-",
+                                      dir=self.record_root)
+        facts_dir = tempfile.mkdtemp(prefix="enf095-govfacts-",
+                                     dir=self.record_root)
+        facts_path = Path(facts_dir) / "facts.json"
+        facts_path.write_text(json.dumps(facts), encoding="utf-8")
+        args = argparse.Namespace(
+            facts=str(facts_path), record_dir=record_dir,
+            switch_env=None, print_strategy=False)
+        out = io.StringIO()
+        with mock.patch.dict(
+                os.environ,
+                {self.enf.ENFORCEMENT_SWITCH_ENV: ""}, clear=False):
+            with redirect_stdout(out):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc = self.enf.cmd_enforcement_check(
+                        args, governance_dir=gov)
+        return rc, json.loads(out.getvalue())
+
+    def test_enforcement_cli_verifies_the_user_limit_decision_record(self):
+        gov = Path(tempfile.mkdtemp(prefix="enf095-gov-",
+                                    dir=self.record_root))
+        (gov / "decision-log.md").write_text(
+            "# 决策记录\n\n"
+            "| DEC-1 | 2026-12-16 | 用户 | 用户上限 50 | 依据 |\n",
+            encoding="utf-8")
+        facts = self._debt_facts()  # 125 > verified limit 50
+        facts["state"].update({
+            "review_debt_budget_user_limit": 50,
+            "review_debt_budget_source": "DEC-1"})
+        rc, payload = self._run_with_gov(facts, gov)
+        self.assertEqual(rc, self.enf.EXIT_THROTTLE)
+        self.assertEqual(payload["reason_code"],
                          "review-debt-budget-exceeded")
+        view = payload["review_debt"]
+        self.assertEqual(view["limit_state"], "set")
+        self.assertEqual(view["user_limit"], 50)
+        self.assertEqual(view["source"], "DEC-1")
+        # An unverifiable source fails closed (exit 2), not silently
+        # degraded to "no user limit".
+        facts_bad = self._debt_facts()
+        facts_bad["state"].update({
+            "review_debt_budget_user_limit": 50,
+            "review_debt_budget_source": "DEC-99"})
+        rc_bad, payload_bad = self._run_with_gov(facts_bad, gov)
+        self.assertEqual(rc_bad, self.enf.EXIT_HARD_BLOCK)
+        self.assertEqual(payload_bad["reason_code"],
+                         "review-debt-limit-unverified")
+        self.assertIn("state.review_debt_budget_user_limit",
+                      payload_bad["remedy"])
+
+    def test_enforcement_m57_review_debt_display_is_conditional(self):
+        protocol = (_INFRA_DIR.parent / "references"
+                    / "behavior-protocol.md").read_text(encoding="utf-8")
+        start = protocol.index("### M5.7 进度简报")
+        section = protocol[start:protocol.index("### M5.8", start)]
+        self.assertIn("用户上限：已设置 N（DEC-n）", section)
+        self.assertIn("审查债：N（默认线 100／用户上限 N）", section)
+        self.assertIn("未运行 `enforcement-check` 时", section)
+        self.assertIn("over_line_streak", section)
 
     def test_enforcement_accept_completion_non_admission_not_debt_throttled(self):
         # Actual verified surface (DEC-357 caliber): accept-completion is

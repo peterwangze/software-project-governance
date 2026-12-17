@@ -32,7 +32,7 @@ Claude 选 `CLAUDE.md`，Codex 和读取 AGENTS 指引的宿主选 `AGENTS.md`�
 ```markdown
 ## Governance Bootstrap（由 software-project-governance 插件注入）
 
-> @bootstrap-version: 0.103.3
+> @bootstrap-version: 0.103.4
 
 ### 每次会话第一动作
 
@@ -50,14 +50,14 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 
 关键行为契约第 5/6 条（完整规则 SKILL.md「关键行为契约」段）：5. **推荐必标需求源**：推荐与排序呈现逐项标注需求源（用户点名、活性缺陷、机器信号三选一标注），不标即违规；同优先级内 user-named 未闭合时 machine-signal 不得排前（DEC-286(7)）。6. **发现即闭环**：问题在触发点当场闭环（FAIL 即修/发现即改/风险即决/发布即结账）；「登记待以后」=违规；付不起闭环成本的动作不开始（DEC-286）。
 关键行为契约第 7~9 条（FEAT-090，完整规则 M7.8）：7. 并行优先派发——独立任务单步批量 spawn，等待期间禁 Start-Sleep/轮询。8. 健康检查事件化——全量深检仅会话首检/推进类动作前/异常三类触发。9. 热路径单源——热数据唯一读取路径 governance-bootstrap，直读热面文件=违规。
-关键行为契约第 10 条（FEAT-097）：goal 预算必收口（SKILL.md）。
+关键行为契约第 10 条（FEAT-097 / FIX-688）：goal 预算与停滞是换路径触发点（SKILL.md）。
 ```
 
 **standard profile 注入模板**：
 ```markdown
 ## Governance Bootstrap（强制 — 每次会话第一动作）
 
-> @bootstrap-version: 0.103.3
+> @bootstrap-version: 0.103.4
 
 **SELF-CHECK**：先核实根、工作单元、目标、父子关系、轮次和证据。缺少事实则标为待验证。需要用户取舍时使用 AskUserQuestion。
 
@@ -87,7 +87,7 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 
 关键行为契约第 5/6 条（完整规则 SKILL.md「关键行为契约」段）：5. **推荐必标需求源**：推荐与排序呈现逐项标注需求源（用户点名、活性缺陷、机器信号三选一标注），不标即违规；同优先级内 user-named 未闭合时 machine-signal 不得排前（DEC-286(7)）。6. **发现即闭环**：问题在触发点当场闭环（FAIL 即修/发现即改/风险即决/发布即结账）；「登记待以后」=违规；付不起闭环成本的动作不开始（DEC-286）。
 关键行为契约第 7~9 条（FEAT-090，完整规则 M7.8）：7. 并行优先派发——独立任务单步批量 spawn，等待期间禁 Start-Sleep/轮询。8. 健康检查事件化——全量深检仅会话首检/推进类动作前/异常三类触发。9. 热路径单源——热数据唯一读取路径 governance-bootstrap，直读热面文件=违规。
-关键行为契约第 10 条（FEAT-097）：goal 预算必收口（SKILL.md）。
+关键行为契约第 10 条（FEAT-097 / FIX-688）：goal 预算与停滞是换路径触发点（SKILL.md）。
 
 ## 干活前检查（每次收到任务时）
 
@@ -126,7 +126,7 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 ```markdown
 ## Governance Bootstrap（强制 — 每次会话第一动作 · 次要平台入口薄指针）
 
-> @bootstrap-version: 0.103.3
+> @bootstrap-version: 0.103.4
 
 主入口 `{PRIMARY_ENTRY}` 承接完整规则，或加载 `skills/software-project-governance/SKILL.md`。
 

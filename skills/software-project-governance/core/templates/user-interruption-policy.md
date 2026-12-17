@@ -7,10 +7,11 @@ interruption_policy:
   mode: "critical-only: default execute routine reversible work and record assumptions when needed"
   critical_triggers:
     - "Ask the user when product intent is unclear."
-    - "Ask the user when acceptance standard or done criteria are unclear."
+    - "Ask the user when the product-level acceptance standard or done criteria are unclear (what counts as done / what the user will see). Do not ask for acceptance commands, expected outputs, demo evidence, or non-user-perceivable engineering thresholds; derive them and record assumptions."
     - "Ask the user before irreversible, release, risk acceptance, new external dependency with cost, license, or long-term operations burden, incompatible data format or external interface change, or mode change decisions."
   auto_execute:
     - "Run routine execution, local validation, focused code edits, and governance record updates when scope is known and reversible."
+    - "Derive acceptance commands, expected outputs, demo evidence, and non-user-perceivable engineering thresholds from facts; record assumptions and submit them to independent review."
     - "Commit and push normal single-task changes when validation, evidence, and review gates are satisfied."
   assumption_record:
     assumption: "Default choice used for a reversible non-critical ambiguity."
@@ -24,7 +25,8 @@ interruption_policy:
 ## Classification Examples
 
 - product intent unclear -> `ask_user`
-- acceptance standard unclear -> `ask_user`
+- product-level acceptance standard unclear -> `ask_user`
+- technical acceptance detail missing -> `record_assumption`
 - irreversible destructive action -> `ask_user`
 - release go/no-go -> `ask_user`
 - new external dependency with cost, license, or long-term operations burden -> `ask_user`

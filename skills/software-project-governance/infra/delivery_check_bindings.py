@@ -99,7 +99,12 @@ def check_user_impact():
 
     from plan_impact import check_user_impact as run
     return run(product_root=paths.ROOT,
-               parse_impact_analysis_entries_with_exemptions=lambda: governance_checks.parse_impact_analysis_entries_with_exemptions())
+               parse_impact_analysis_entries_with_exemptions=lambda: governance_checks.parse_impact_analysis_entries_with_exemptions(),
+               evidence_path=paths.EVIDENCE_PATH,
+               split_governance_table_row=governance_checks._split_governance_table_row,
+               expand_task_ids=governance_checks.expand_task_ids,
+               migration_root=paths.HOST_PROJECT_ROOT,
+               migration_root_label="宿主项目根（.governance 所在项目）")
 
 
 def _current_release_impact_entries():

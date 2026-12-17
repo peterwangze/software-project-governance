@@ -195,6 +195,65 @@ FIXED_SHAPES = {
 }
 
 
+# The "why only the user can decide" reason is a top-level, question-numbered
+# mapping: it never travels inside a question object, so ask payloads stay
+# byte-identical to 0.103.3. F-02 has two questions and two reasons.
+FIXED_WHY_USER = {
+    "F-01": {
+        "1": {
+            "criterion": "what",
+            "consequence": "选「按现状收下」就保留这版交付，选修改或拒绝则这版要改或放弃，影响您是否收下这次成果。",
+        }
+    },
+    "F-02": {
+        "1": {
+            "criterion": "what",
+            "consequence": "您决定这项工作按您的方向改、拆小重做、降级收下还是撤回，影响能否交付以及还要投入多少时间。",
+        },
+        "2": {
+            "criterion": "risk",
+            "consequence": "接受降级会在没有独立审查通过记录的情况下收下改动，影响交付质量记录；不接受则继续返工。",
+        },
+    },
+    "F-03": {
+        "1": {
+            "criterion": "authorization",
+            "consequence": "您决定接下来继续推进、先暂停还是换次会话继续，影响这一步是否现在占用您的时间以及进度如何交接。",
+        }
+    },
+    "F-04": {
+        "1": {
+            "criterion": "what",
+            "consequence": "您决定缩小范围、增加投入、继续推进还是终止，影响最终能交付什么以及还要投入多少。",
+        }
+    },
+    "F-05": {
+        "1": {
+            "criterion": "what",
+            "consequence": "升级会采用安装版本的新能力并改变项目中的安装内容，保持现状则暂时用不到新能力，回退需要重新安装旧版本。",
+        }
+    },
+    "F-06": {
+        "1": {
+            "criterion": "irreversible",
+            "consequence": "现在发布后其他人可以取得本版且无法收回，暂缓则暂不对外提供。",
+        }
+    },
+    "F-07": {
+        "1": {
+            "criterion": "risk",
+            "consequence": "接受或延期意味着按现状推进并承担已说明的后果，先修复会占用修复时间并降低风险。",
+        }
+    },
+    "F-08": {
+        "1": {
+            "criterion": "what",
+            "consequence": "切换会按新目标交付并暂缓原目标，保持目标则新目标暂不启动。",
+        }
+    },
+}
+
+
 def build_sheet(shape, display_name="", refs=None):
     """Make an independent editable draft; identifying information stays in refs."""
     questions = copy.deepcopy(FIXED_SHAPES[shape]["questions"])
@@ -205,6 +264,7 @@ def build_sheet(shape, display_name="", refs=None):
         "source": "fixed",
         "questions": questions,
         "refs": copy.deepcopy(refs) if refs is not None else {},
+        "why_user": copy.deepcopy(FIXED_WHY_USER[shape]),
     }
 
 
@@ -224,6 +284,129 @@ _FORBIDDEN = re.compile(
     r"重钉|钉住|勘误|装配稿|受理件|工作树|集成分支|串行|止损|开工前核对|红绿|先红后绿|哈希"
 )
 _VERSION = re.compile(r"(?<![\w.-])\d+\.\d+\.\d+(?:-[\w.]+)?", re.ASCII)
+
+# Internal vocabulary: words a non-technical project owner cannot judge without
+# knowing the system's internals or output implementation. Every entry quotes
+# the registry export of 2026-12-16 (Q-0039..Q-0043) so the list stays
+# traceable. The two words whose recommendation-reason origin was mis-cited in
+# design v4 are cited from the question line only (review R3 P3-26).
+# Maintenance: edit this tuple and its comments under code review; the list is
+# not persisted and old items are not migrated.
+INTERNAL_TERMS = (
+    "追加式事件日志",  # Q-0039 第 1 问 :10「带完整内容的追加式事件日志」；Q-0042 第 1 问 :47
+    "只读检索索引",  # Q-0040 第 1 问 :32；Q-0042 第 1 问 :47；Q-0042 第 2 问 :55
+    "结构化数据",  # Q-0043 第 1 问 :71「给脚本读的结构化数据」
+    "落盘瘦身",  # Q-0042 第 2 问 :55「落盘瘦身（把大段正文挪出账本、减少重复回执）」
+    "正文外置",  # Q-0042 第 3 问 :62「把大段正文挪出热账本（下称正文外置）」
+    "外置正文",  # Q-0039 第 2 问 :17「挪出账本的大段正文（外置正文）」
+    "回执收敛",  # Q-0042 第 3 问 :62「减少重复回执（下称回执收敛）」
+    "锁类回执",  # Q-0042 第 3 问 :66「锁类回执与「没有发现问题」记录继续堆积」
+    "逐次落盘",  # Q-0042 第 3 问 :62「两类低后果的机器记录不再逐次落盘」
+    "精简参数",  # Q-0043 第 1 问 :71「只加一个可选的精简参数」
+    "状态输出",  # Q-0042 第 2 问 :55「更紧凑的状态输出」；Q-0043 第 1 问 header :69
+    "机器记录",  # Q-0042 第 3 问 :62「两类低后果的机器记录不再逐次落盘」
+    "热账本",  # Q-0039 第 3 问 :24「还没进入索引的热账本记录条数」；Q-0042 第 3 问 :62
+    "并存期",  # Q-0039 第 1 问 :10「文本账本在新旧版本并存期间照常完整写入」；Q-0042 第 1 问 :47
+    "封存",  # Q-0042 第 3 问 :62「归档或封存，不销毁」
+    "落盘",  # Q-0039 第 1 问 :10「落盘的份数由 2 份升到 3 份」；Q-0042 第 1 问 :47
+)
+_INTERNAL_TERMS = tuple(sorted(INTERNAL_TERMS, key=len, reverse=True))
+
+# Rule 4 vocabulary: words that decide technical choices. Sources: M5.3
+# 「技术判断不是关键决策」(behavior-protocol.md :368) for the category words,
+# design v4 §3.2 (P2-2) for the closed list, design v3 §3.2.2 / v4 §3.2 for the
+# expanded acceptance words (DEC-592 (4) and DEC-599 (3) rule which technical
+# details move out and keep user-perceivable quality goals product-level), and
+# the registry questions quoted below. Scope: rule 4 scans only
+# question, header and why_user.consequence (review R0 ruling on the §3.4
+# table). Option labels and descriptions are NOT scanned by rule 4; technical
+# wording there is left to Design Reviewer semantic review (DEC-599 (3)).
+# Maintenance: add a word only with its source and a regression case; keep out
+# generic computing nouns (排序, 命名, 框架, 接口, 数据库, 默认值) and
+# user-perceivable quality goals (性能, 准确率) that misfire on ordinary
+# consequence sentences ("导出清单按时间排序", "对外接口不兼容", "默认输出会变短");
+# edit under code review; the list is not persisted and old items are not
+# migrated.
+_TECH_CHOICE = tuple(
+    sorted(
+        (
+            "技术选型",  # M5.3 :368「技术栈与库的选型」
+            "技术路线",  # Q-0042 第 1 问 header :45
+            "技术栈",  # M5.3 :368「技术栈与库的选型」
+            "实现路径",  # M5.3 :368「实现路径」
+            "实现方式",  # M5.3 :368「实现路径」的同义泛化
+            "实现方案",  # 同上
+            "接口设计",  # M5.3 :368「接口与数据结构设计」
+            "数据结构",  # M5.3 :368「接口与数据结构设计」
+            "验收命令",  # DEC-592 (4) 验收技术细节由执行者推导；DEC-599 (3)
+            "预期输出",  # DEC-592 (4)；DEC-599 (3)
+            "质量阈值",  # DEC-599 (3) 加回；裸词是内部用语，用户语言的产品问题不会命中
+            "工程阈值",  # DEC-599 (3) 非用户可察觉的工程阈值由工作流自定
+            "测试阈值",  # 设计 v3 3.2.2（v4 3.2 沿用）工程阈值的展开
+            "验收脚本",  # 设计 v3 3.2.2（v4 3.2 沿用）验收技术细节的展开
+            "表结构",  # Q-0042 第 1 问选项说明 :50「字段位置由表结构定死」
+            "字段设计",  # M5.3 :368「接口与数据结构设计」的展开
+            "参数默认值",  # M5.3 :368「参数默认值」
+            "精简参数",  # Q-0043 第 1 问 :71
+            "结构化数据",  # Q-0043 第 1 问 :71
+            "状态输出",  # Q-0042 第 2 问 :55；Q-0043 第 1 问 header :69
+            "启动说明",  # Q-0043 第 1 问 :71
+            "模块划分",  # M5.3 :368「模块拆分」的同义写法
+            "模块拆分",  # M5.3 :368「模块拆分」
+            "存储方案",  # M5.3 :368 技术判断类别的展开（存储实现）
+            "数据库选型",  # M5.3 :368「技术栈与库的选型」的展开
+            "代码实现",  # M5.3 :368「实现路径」的展开
+            "代码风格",  # M5.3 :368「命名与风格」
+            "命名风格",  # M5.3 :368「命名与风格」
+            "命令行参数",  # M5.3 :368「参数默认值」的展开（CLI 面）
+        ),
+        key=len,
+        reverse=True,
+    )
+)
+
+# A bare "which one do you pick" is not a consequence sentence. Deliberately
+# no single-character 选/决定 patterns: the fixed-shape reasons do contain
+# "您决定" and "选「按现状收下」" as normal consequence statements.
+_CHOICE_REQUEST = re.compile(
+    r"请您(?:选择|选|决定|定夺)|请(?:您)?选择|请(?:您)?决定|"
+    r"由您(?:选择|决定)|看您(?:决定|选择)|"
+    r"两种(?:做法|方案)都能|都能达到目的|请定夺|您选哪个|选一个|二选一"
+)
+
+# Rule 3 reads only the recommended option's label, never a sentence inside
+# its description that merely describes the facts ("不改" in "第一步基本不改
+# 写入路径" must not downgrade a technical-choice question). Every entry is
+# quoted verbatim from design v4 §3.2 rule 3's label list (P2-8 / P3-21).
+# Maintenance: a new synonym only widens the disclose-only downgrade, never a
+# refusal; add it with a regression case; the list is not persisted.
+_STATUS_QUO_LABEL = (
+    "继续现状",  # design §3.2 rule 3 词表
+    "维持",  # 同上
+    "保持",  # 同上
+    "沿用",  # 同上
+    "照旧",  # 同上
+    "原样",  # 同上
+    "不动",  # 同上
+    "不改",  # 同上
+    "不变",  # 同上
+    "暂不",  # 同上
+    "暂缓",  # 同上
+)
+# Rule 3's gain-side new-consequence markers. Every alternative is quoted from
+# design v4 §3.2 rule 3's 补充口径 list. Maintenance: a word belongs here only
+# when it turns the gain side into a new user-visible consequence; prefer
+# concrete user-visible wording over generic intensifiers. 「有最小」 is a weak
+# legacy marker kept because the design list carries it and a regression uses
+# it; do not add more of that kind. The pattern is not persisted.
+_NEW_GAIN = re.compile(
+    "少读|节省|腾出|缩短|更短|更快|更少|更多|新增|提供|获得|看到|提前|推迟|不再|"
+    "失去|删除|不可恢复|改为|改用|变成|提高|降低|避免|支持|允许|多一个|少一个|"
+    "多一轮|少一轮|增加|减少|交接件|导出包|规程|备份|有最小"  # 弱标记，见上
+)
+# Only the display_name interpolated by build_sheet into the F-02 first
+# question is masked before scanning; a rewritten sentence is scanned whole.
+_F02_TEMPLATE = re.compile(r"「(?P<name>.*)」经多轮复审仍未通过，下一步怎么走？")
 
 
 def _normal(text):
@@ -385,3 +568,218 @@ def check_sheet(sheet, allowed_terms=()):
                 errors.append(f"{field}{issue}")
         issues.extend(f"第 {n} 问：{e}" for e in errors)
     return issues
+
+
+def trim_why_user(why_user, count):
+    """Keep the ``"1"``..``"count"`` keys and drop everything else.
+
+    Non-numeric keys and indices beyond ``count`` are dropped alike; extra keys
+    inside a kept reason are preserved verbatim and travel into the digest.
+    """
+    slots = {str(index) for index in range(1, count + 1)}
+    if not isinstance(why_user, dict):
+        return {}, []
+    kept = {
+        str(key): why_user[key]
+        for key in why_user
+        if isinstance(key, str) and key in slots
+    }
+    kept = {slot: kept[slot] for slot in sorted(slots, key=int) if slot in kept}
+    dropped = sorted(
+        str(key) for key in why_user if not (isinstance(key, str) and key in slots)
+    )
+    return kept, dropped
+
+
+def _expected_why_user(sheet):
+    if not isinstance(sheet, dict):
+        return None
+    shape = sheet.get("shape")
+    if isinstance(shape, str) and shape in FIXED_WHY_USER:
+        return copy.deepcopy(FIXED_WHY_USER[shape])
+    return None
+
+
+def _mask_f02_name(text):
+    """Replace only the display_name that build_sheet interpolated into F-02."""
+    match = _F02_TEMPLATE.fullmatch(text)
+    if not match:
+        return text
+    return "「」经多轮复审仍未通过，下一步怎么走？"
+
+
+def _term_in(text, vocabulary, approved_terms):
+    surface = _normal(text)
+    approved = _approved_spans(surface, approved_terms)
+    for term in vocabulary:
+        for match in re.finditer(re.escape(term), surface):
+            if not any(left <= match.start() and match.end() <= right for left, right in approved):
+                return term
+    return None
+
+
+def _why_user_issues(index, why_user):
+    if not isinstance(why_user, dict):
+        return [f"第 {index} 问：缺少或无效的 why_user"]
+    record = why_user.get(str(index))
+    if not isinstance(record, dict):
+        return [f"第 {index} 问：缺少或无效的 why_user"]
+    problems = []
+    criterion = record.get("criterion")
+    if not isinstance(criterion, str) or criterion not in CATEGORIES:
+        problems.append("why_user.criterion 须为 what/irreversible/risk/authorization 之一")
+    consequence = record.get("consequence")
+    if (
+        not isinstance(consequence, str)
+        or len(re.sub(r"\s+", "", _normal(consequence))) < 8
+        or _CHOICE_REQUEST.search(_normal(consequence))
+    ):
+        problems.append(
+            "why_user.consequence 须写明一句用户可见后果（至少 8 个字），不能只写选择请求或方案比较"
+        )
+    if not problems:
+        return []
+    return [f"第 {index} 问：" + "；".join(problems)]
+
+
+def _declaration_issue(index, question):
+    category = question.get("category")
+    declarations = question.get("declarations")
+    if not isinstance(declarations, dict):
+        return None
+    if category == "irreversible" and declarations.get("reversible") is not False:
+        return f"第 {index} 问：不可反悔类须声明 reversible=false"
+    if category == "authorization" and declarations.get("in_scope") is not False:
+        return f"第 {index} 问：授权类须声明 in_scope=false"
+    return None
+
+
+def _status_quo_disclosure(index, question):
+    """Rule 3: a status-quo recommendation without a new visible consequence."""
+    recommended = question.get("recommended")
+    if not isinstance(recommended, str):
+        return None
+    label = _normal(recommended)
+    if not any(word in label for word in _STATUS_QUO_LABEL):
+        return None
+    option = next(
+        (
+            candidate
+            for candidate in question.get("options") or []
+            if isinstance(candidate, dict) and candidate.get("label") == recommended
+        ),
+        None,
+    )
+    if option is None or not isinstance(option.get("description"), str):
+        return None
+    match = re.search(
+        r"得到\s*[:：]\s*(?P<gain>.*?)[；;]\s*失去\s*[:：]", _normal(option["description"])
+    )
+    if not match:
+        return None
+    if _NEW_GAIN.search(match.group("gain")):
+        return None
+    return {
+        "question": index,
+        "recommended": recommended,
+        "action": "disclose",
+        "reason": "status_quo_no_new_visible_consequence",
+    }
+
+
+def _why_user_consequence(index, why_user):
+    if not isinstance(why_user, dict):
+        return None
+    record = why_user.get(str(index))
+    if not isinstance(record, dict):
+        return None
+    consequence = record.get("consequence")
+    return consequence if isinstance(consequence, str) else None
+
+
+def _word_issue(index, question, sheet, why_user, approved_terms):
+    """Rules 4 and 5: technical-choice words first, then internal vocabulary."""
+    prompt = question.get("question")
+    if (
+        sheet.get("source") == "fixed"
+        and sheet.get("shape") == "F-02"
+        and index == 1
+        and isinstance(prompt, str)
+    ):
+        prompt = _mask_f02_name(prompt)
+    consequence = _why_user_consequence(index, why_user)
+    for field, text in (
+        ("问题", prompt),
+        ("标题", question.get("header")),
+        ("后果", consequence),
+    ):
+        if not isinstance(text, str):
+            continue
+        term = _term_in(text, _TECH_CHOICE, approved_terms)
+        if term:
+            return (
+                f"第 {index} 问：{field}含技术判断用词「{term}」；"
+                "属于技术选型、实现路径或参数默认值的问题应由负责角色决定并降为披露，"
+                "只有用户可见后果满足 M5.3 条件时才可升级"
+            )
+    surfaces = [("问题", prompt), ("标题", question.get("header"))]
+    for option in question.get("options") or []:
+        if isinstance(option, dict):
+            surfaces.append(("标签", option.get("label")))
+            surfaces.append(("说明", option.get("description")))
+    surfaces.append(("推荐理由", question.get("recommendation_reason")))
+    surfaces.append(("后果", consequence))
+    for field, text in surfaces:
+        if not isinstance(text, str):
+            continue
+        term = _term_in(text, _INTERNAL_TERMS, approved_terms)
+        if term:
+            return (
+                f"第 {index} 问：{field}含内部术语「{term}」；"
+                "改成非技术负责人能懂的说法，确属用户或项目自己的叫法时由协调者加入专名表并复核"
+            )
+    return None
+
+
+def review_registration(sheet, allowed_terms=()):
+    """Machine gate for M5.3: why_user, technical choices and internal vocabulary.
+
+    ``check_sheet`` stays the structural check; this runs after it and returns
+    ``issues`` (refusals), ``disclosures`` (status-quo questions demoted to a
+    disclosure), the complete ``expected_why_user`` preset for fixed shapes and
+    the ``trimmed_why_user_keys`` that fall outside ``1..n``.
+    """
+    result = {
+        "issues": [],
+        "disclosures": [],
+        "expected_why_user": _expected_why_user(sheet),
+        "trimmed_why_user_keys": [],
+    }
+    structural = check_sheet(sheet, allowed_terms)
+    if structural:
+        result["issues"] = structural
+        return result
+    questions = sheet["questions"]
+    why_user = sheet.get("why_user")
+    _, dropped = trim_why_user(why_user, len(questions))
+    result["trimmed_why_user_keys"] = dropped
+    approved_terms = sorted(
+        {_normal(term) for term in allowed_terms if _normal(term)}, key=len, reverse=True
+    )
+    for index, question in enumerate(questions, 1):
+        problems = _why_user_issues(index, why_user)
+        if problems:
+            result["issues"].extend(problems)
+            continue
+        problem = _declaration_issue(index, question)
+        if problem:
+            result["issues"].append(problem)
+            continue
+        disclosure = _status_quo_disclosure(index, question)
+        if disclosure:
+            result["disclosures"].append(disclosure)
+            continue
+        problem = _word_issue(index, question, sheet, why_user, approved_terms)
+        if problem:
+            result["issues"].append(problem)
+    return result

@@ -114,7 +114,11 @@ v0.100.0 从所选宿主的 `standard` 预设继承工具列表。对比 DSH 0.2
 
 宿主从本目标已开始的轮数扣除正在执行的预约轮，得到已结束轮数。支持原生树预算的宿主记录 `TREE_BUDGET_REGISTERED`，按目标轮中的派发目录递归计入已确认的本地子会话，排除 fork 继承前缀。token 采用已结算事件报告的 `totalTokens` 下界，时间是树内已观测执行时间区间的并集。并行在途调用、缺失用量、不可读子分支及外部代理可能使实际成本更高。
 
-达到 token 或时间阈值时，宿主拒绝关联会话的新模型请求及重试。策略先写入治理检查点，然后宿主暂停原生目标并中断关联子会话。尾部结算复核持久日志位置，缺失、尚未退出或刷新失败记录为 `INCOMPLETE`。重启后门禁读取同一 `tree_stop`，保持拒绝直到尾部结算结束、用户通过 `goal-bridge --action ruling` 作出裁决且较新原生轮通过准入。`goal-bridge --action status` 可查看 `tree_stop` 和已观测预算。
+达到 token 或时间阈值时，策略先做路径复核：当前路径自开始（或最近一次被接受成果）以来有被接受成果时只提醒并继续，不暂停；没有成果时结束当前路径——未到停放阈值且本段还有未用换法类型时写 `tree_stop` PENDING 与换路径要求（`PATH_SWITCH_REQUIRED`），达到停放阈值或本段换法类型用尽时目标停放并写交接（`GOAL_PARKED`）。适配器先 `goals.pause` 宿主原生目标，取消本次目标轮并中断关联子会话；**不扣留协调者会话**，只拒绝被暂停目标的后续目标轮/子会话步骤与完成请求。协调者仍在同一会话内通过 `goal-bridge --action path-switch` 登记；树尾部 PENDING 时按 `tree_tail_pending` 重试。共享监督状态在桥工件 `revision` 与 `last_recovery_revision` 超过暂停值后自动 `goals.resume`；轮数耗尽先 `edit` 提高当前 `maxGoalRounds` 一半（向上取整，至少 +1），重新读取 revision 再 resume，并在下一次 `admit` 请求带可选 `adapter_round_limit_edit` 记录到路径记录与进度摘要。缺 `resume`/`edit` 接口时记录 `GOAL_RECOVERY_API_UNAVAILABLE`，不恢复也不抛错。宿主不会自行恢复目标。**已知限制**：DSH 原生轮数到宿主上限会停（运行手册 §6 已核实由宿主执行），不是桥的预算线行为。
+
+**已知限制（会话内登记）**：会话内 `goal-bridge --action path-switch` 仍经宿主工具沙箱执行；在受限沙箱（例如 workspace-write）下，宿主工具调用需要用户当场批准。无人值守运行没有批准人，因此该调用会被拒绝。此时改用会话外的 `goal-bridge --action path-switch` 完成登记，或由用户批准权限提升后重试。不派生进程的会话内登记入口不在 0.103.4 范围内，登记为 0.103.5 后续项；本版未取得受限沙箱下会话内登记成功的读数。
+
+**宿主重启后的恢复步骤**：适配器从桥工件冷播种监督状态，但冷播种的扣留不拒绝目标轮，目标轮由桥判定：桥对未放行的修订号返回 `NATIVE_RESUME_REQUIRED`，适配器再暂停目标并披露恢复提示。实际恢复顺序：先在宿主里恢复目标（`/goal resume` 或界面按钮；这会提升宿主修订号）；若桥仍处于 `switch_pending`/PARKED，则先登记 `path-switch`（会话内需用户当场批准，被沙箱拒绝时改用会话外命令）；下一次 `ALLOW` 时桥写入 `resumed_revision`，适配器继续。重启后适配器不会自行调用 `goals.resume`（DEC-603），也不会把人工恢复拒绝在本地。
 
 策略进程在治理包目录启动，使用宿主 `PATH` 中项目目录之外的绝对 Python 路径，忽略 `PYTHON*` 设置和用户 site-packages。策略进程出错、超时或回复不匹配时，已启用的目标调用会报告具体阻断代码。回执及验收证据的写入由独立验收者或受保护 CI 控制。
 

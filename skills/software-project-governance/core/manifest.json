@@ -16,6 +16,7 @@
       "fixture-plan",
       "hook-pre-commit",
       "hook-commit-msg",
+      "fixture-hook-commit-msg",
       "hook-post-commit",
       "hook-prepare-commit-msg",
       "dsh-persona-body-version",

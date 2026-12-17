@@ -72,6 +72,10 @@ def section_17_user_impact(check_user_impact):
     ui_result = check_user_impact()
     ui_issues = 0
     print(f"│  Impact analysis entries: {len(ui_result['entries'])}")
+    print(f"│  Latest-wins superseded (entries only): "
+          f"{ui_result.get('latest_wins_superseded', 0)}")
+    print(f"│  Latest carriers synthesized (outside entries): "
+          f"{ui_result.get('latest_carrier_synthesized', 0)}")
     ui_exempted = ui_result.get("historical_exempted", [])
     print(f"│  Historical exempted (FIX-371/DEC-227 ✅-terminal + FIX-390 writer-committed, skipped): {len(ui_exempted)}")
     for row in ui_exempted[:8]:

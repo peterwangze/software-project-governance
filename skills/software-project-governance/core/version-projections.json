@@ -84,6 +84,12 @@
       "count": 1
     },
     {
+      "id": "fixture-hook-commit-msg",
+      "kind": "byte_copy",
+      "source": "skills/software-project-governance/infra/hooks/commit-msg",
+      "target": "project/e2e-test-project/skills/software-project-governance/infra/hooks/commit-msg"
+    },
+    {
       "id": "hook-post-commit",
       "kind": "transformed_text",
       "target": "skills/software-project-governance/infra/hooks/post-commit",
@@ -246,13 +252,6 @@
       "canonical": "skills/software-project-governance/infra/hooks/pre-commit",
       "scope": "RISK-039",
       "reason": "Legacy hook copy from the same snapshot generation. The fixture workspace carries its own `.git/`, so converging these hooks would change the fixture's commit-time behaviour — a fixture-behaviour decision, not a projection write. Declared so the divergence is a recorded fact."
-    },
-    {
-      "id": "fixture-hook-commit-msg",
-      "path": "project/e2e-test-project/skills/software-project-governance/infra/hooks/commit-msg",
-      "canonical": "skills/software-project-governance/infra/hooks/commit-msg",
-      "scope": "RISK-039",
-      "reason": "Legacy hook copy (see fixture-hook-pre-commit): declared, not converged, for the same reason."
     },
     {
       "id": "fixture-hook-post-commit",

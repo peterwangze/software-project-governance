@@ -23,3 +23,8 @@
 # `git add --renormalize` is deliberately NOT run because it would stage the
 # FIX-445 work-in-progress infra/hooks/commit-msg (preserved untouched).
 skills/software-project-governance/infra/hooks/* text eol=lf
+# FIX-689: the fixture commit-msg is a byte_copy projection of the source
+# hook (version-projections.json).  byte_copy compares exact bytes, so a
+# CRLF checkout of this one mirror would fail check-projection-sync on
+# Windows.  Lock it to LF like its source.
+project/e2e-test-project/skills/software-project-governance/infra/hooks/commit-msg text eol=lf

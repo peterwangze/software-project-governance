@@ -11015,16 +11015,21 @@ class FIX665CorrectionEntryTests(unittest.TestCase):
         expected = {
             "pass": True,
             "latest_wins_superseded": 0,
+            "latest_carrier_synthesized": 0,
+            "latest_carrier_evd": {"TASK-001": "EVD-001",
+                                   "TASK-002": "EVD-002"},
             "blocking": [],
             "historical_exempted": [],
             "entries": [
                 {"task_id": "TASK-001", "evd_id": "EVD-001",
                  "has_field": True, "obtain": "不需要", "perceive": "无需感知",
                  "exp_change": "否", "migration": "不需要", "status": "PASS",
+                 "code": None, "channel": None, "normalized_reason": "",
                  "issues": []},
                 {"task_id": "TASK-002", "evd_id": "EVD-002",
                  "has_field": True, "obtain": "不需要", "perceive": "无需感知",
                  "exp_change": "否", "migration": "不需要", "status": "PASS",
+                 "code": None, "channel": None, "normalized_reason": "",
                  "issues": []},
             ],
         }
@@ -11114,6 +11119,9 @@ class FIX665CorrectionEntryTests(unittest.TestCase):
         section_text = section_out.getvalue()
         self.assertIn("[CORRECTED] TASK-001 (EVD-001)", section_text)
         self.assertNotIn("[PASS] TASK-001 (EVD-001)", section_text)
+        self.assertIn("Latest-wins superseded (entries only): 0", section_text)
+        self.assertIn("Latest carriers synthesized (outside entries): 0",
+                      section_text)
         cli_out = io.StringIO()
         with redirect_stdout(cli_out):
             governance_fact_cli.cmd_check_user_impact(
@@ -11121,6 +11129,9 @@ class FIX665CorrectionEntryTests(unittest.TestCase):
         cli_text = cli_out.getvalue()
         self.assertIn("[CORRECTED] TASK-001 (EVD-001)", cli_text)
         self.assertNotIn("[PASS] TASK-001 (EVD-001)", cli_text)
+        self.assertIn("Latest-wins superseded (entries only): 0", cli_text)
+        self.assertIn("Latest carriers synthesized (outside entries): 0",
+                      cli_text)
 
     # ── F21: writer output must be readable by the read side ────
 

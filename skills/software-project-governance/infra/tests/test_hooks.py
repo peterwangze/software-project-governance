@@ -1433,10 +1433,35 @@ def _fix658_env(base):
     return env
 
 
+# FIX-689: the hook's Step 13 helper runs in a subprocess against the
+# installed package.  The fixture must carry its import closure (the real
+# helper, the shared parser and their function-level imports) so the
+# FIX-658 positive path exercises the shipped module, not a missing-helper
+# fallback.  tests/ and __pycache__ are intentionally excluded; the DEC-563
+# missing-helper test depends on fact_grounding_notes.py staying absent.
+_FIX689_HELPER_CLOSURE = (
+    "user_impact_check.py",
+    "plan_impact.py",
+    "governance_store.py",
+    "contracts.py",
+    "task_priority.py",
+    "plan_task_selection.py",
+    "hot_governance_facts.py",
+    "governance_archive_data.py",
+    "governance_readers.py",
+    "checks/__init__.py",
+    "checks/evidence_domain.py",
+)
+
+
 def _fix658_plugin(base):
     plugin = base / "plugin"
     (plugin / "infra" / "hooks").mkdir(parents=True)
     (plugin / "SKILL.md").write_text("fixture skill\n", encoding="utf-8")
+    for relative in _FIX689_HELPER_CLOSURE:
+        target = plugin / "infra" / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(_INFRA_DIR / relative, target)
     for name in ("pre-commit", "commit-msg", "post-commit"):
         target = plugin / "infra" / "hooks" / name
         shutil.copyfile(_HOOKS_DIR / name, target)
@@ -2195,6 +2220,307 @@ class FactGroundingNoteHookTests(unittest.TestCase):
         self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
         self.assertIn("FACT GROUNDING: exempt EVD-2788 per DEC-563 "
                       "(historical wording)", proc.stderr)
+
+
+# ── FIX-689: Step 13 reads the latest carrier through the shared helper ─────
+
+def _fix689_row(evd, task, migration, exp_change="是", evd_type="影响分析",
+                fact="事实依据：fixture 命令输出与测试日志"):
+    description = (
+        "目标对齐：FIX-689 钩子取行回归用例，长度满足三十字符门槛。"
+        f"用户影响：获得=plugin update；感知=会话启动时可见；"
+        f"体验变化={exp_change}；迁移指南={migration}")
+    return (f"| {evd} | {task} | {evd_type} | {description} | {fact} | "
+            f"— | Developer | 2026-01-01 | G5 | ok |")
+
+
+@unittest.skipUnless(_BASH and shutil.which("git") and _BASH_PYTHON,
+                     "requires Git with a functional bash + python")
+class Fix689HookUserImpactTests(unittest.TestCase):
+    """FIX-689 D2: Step 13 parses only the helper's stdout, blocks on
+    ``rc=1`` regardless of parseability, and warns + allows (exit 0) for a
+    tool-failure UNAVAILABLE panel on stderr."""
+
+    def setUp(self):
+        self._td = tempfile.TemporaryDirectory(prefix="fix689-hook-")
+        self.addCleanup(self._td.cleanup)
+        self.base = Path(self._td.name)
+        self.env = _fix658_env(self.base)
+        self.disabled_hooks = self.base / "no-hooks"
+        self.disabled_hooks.mkdir()
+        self.repo = self.base / "repo"
+        (self.repo / ".governance").mkdir(parents=True)
+        (self.repo / ".gitignore").write_text(".governance/\n", encoding="utf-8")
+        self.plugin = _fix658_plugin(self.base)
+        (self.plugin / "infra" / "commit_review.py").write_text(
+            "import sys\nsys.exit(0)\n", encoding="utf-8")
+        self._git("init", "-q", cwd=self.repo)
+        self._git("config", "user.email", "fixture@example.invalid", cwd=self.repo)
+        self._git("config", "user.name", "Fixture", cwd=self.repo)
+        (self.repo / "file.txt").write_text("base\n", encoding="utf-8")
+        self._git("add", ".gitignore", "file.txt", cwd=self.repo)
+        self._git("commit", "-qm", "base", cwd=self.repo)
+        (self.repo / "file.txt").write_text("staged\n", encoding="utf-8")
+        self._git("add", "file.txt", cwd=self.repo)
+        hooks_dir = self.repo / ".git" / "hooks"
+        hooks_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(_HOOKS_DIR / "commit-msg", hooks_dir / "commit-msg")
+        (hooks_dir / "commit-msg").chmod(0o755)
+        self.message = self.base / "message.txt"
+        self.message.write_text("FIX-500: fixture\n", encoding="utf-8")
+
+    def _git(self, *args, cwd):
+        return subprocess.run(
+            ["git", "-c", "core.hooksPath=" + self.disabled_hooks.as_posix(),
+             *args], cwd=str(cwd), env=self.env, capture_output=True,
+            text=True, encoding="utf-8", errors="replace", check=True,
+            timeout=60).stdout.strip()
+
+    def _write_ledger(self, rows):
+        (self.repo / ".governance" / "evidence-log.md").write_text(
+            "\n".join(rows) + "\n", encoding="utf-8")
+
+    def _run(self):
+        env = dict(self.env)
+        env["SOFTWARE_PROJECT_GOVERNANCE_HOME"] = self.plugin.as_posix()
+        return subprocess.run(
+            [_BASH, (self.repo / ".git" / "hooks" / "commit-msg").as_posix(),
+             self.message.as_posix()],
+            cwd=str(self.repo), env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180, check=False)
+
+    def _write_helper(self, source):
+        (self.plugin / "infra" / "user_impact_check.py").write_text(
+            source, encoding="utf-8")
+
+    def test_latest_reason_row_passes(self):
+        self._write_ledger([
+            _fix689_row("EVD-9001", "FIX-500", "不需要"),
+            _fix689_row("EVD-9002", "FIX-500", "不需要（存量数据不迁移）",
+                        evd_type="代码审查"),
+        ])
+        proc = self._run()
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertNotIn("BREAKING CHANGE BLOCKED", proc.stdout)
+
+    def test_bare_reason_blocks(self):
+        self._write_ledger([_fix689_row("EVD-9001", "FIX-500", "不需要")])
+        proc = self._run()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("BREAKING CHANGE BLOCKED", proc.stdout)
+        self.assertIn("必须写明理由", proc.stdout)
+
+    def test_weak_placeholder_blocks(self):
+        self._write_ledger([
+            _fix689_row("EVD-9001", "FIX-500", "不需要（附说明）")])
+        proc = self._run()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("BREAKING CHANGE BLOCKED", proc.stdout)
+        self.assertIn("理由不足", proc.stdout)
+
+    def test_missing_path_blocks_with_three_roots(self):
+        self._write_ledger([
+            _fix689_row("EVD-9001", "FIX-500", "docs/no such guide.md")])
+        proc = self._run()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("MIGRATION GUIDE MISSING", proc.stdout)
+        self.assertIn("已查仓库根、独立工作目录、当前目录", proc.stdout)
+        self.assertIn(self.repo.resolve().as_posix(), proc.stdout)
+
+    def test_path_in_repo_root_passes(self):
+        guide = self.repo / "docs" / "migration.md"
+        guide.parent.mkdir(parents=True)
+        guide.write_text("# migration\n", encoding="utf-8")
+        self._write_ledger([
+            _fix689_row("EVD-9001", "FIX-500", "docs/migration.md")])
+        proc = self._run()
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+
+    def test_helper_missing_warns_on_stderr_and_allows(self):
+        (self.plugin / "infra" / "user_impact_check.py").unlink()
+        self._write_ledger([_fix689_row("EVD-9001", "FIX-500", "不需要")])
+        proc = self._run()
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("MIGRATION CHECK UNAVAILABLE", proc.stderr)
+        self.assertNotIn("MIGRATION CHECK UNAVAILABLE", proc.stdout)
+        self.assertIn("这是工具故障，不是证据有问题", proc.stderr)
+        self.assertIn("本次已放行，无需 --no-verify", proc.stderr)
+        self.assertIn("check-user-impact", proc.stderr)
+        self.assertIn("helper 文件缺失", proc.stderr)
+        self.assertNotIn("$py", proc.stderr)
+        self.assertNotIn("BREAKING CHANGE BLOCKED", proc.stdout)
+
+    def test_helper_rc2_warns_and_allows(self):
+        self._write_helper("import sys\nsys.exit(2)\n")
+        self._write_ledger([_fix689_row("EVD-9001", "FIX-500", "不需要")])
+        proc = self._run()
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("MIGRATION CHECK UNAVAILABLE", proc.stderr)
+
+    def test_helper_import_failure_is_unavailable_and_allows(self):
+        # R0 P1-1: an ImportError inside the helper is a TOOL failure.  The
+        # helper must exit 2 (not an uncaught traceback with rc=1), so the
+        # hook shows UNAVAILABLE and allows.  The bare 不需要 row proves the
+        # failure is not misreported as a business block.
+        missing = self.plugin / "infra" / "plan_task_selection.py"
+        self.assertTrue(missing.is_file())
+        missing.unlink()
+        self._write_ledger([_fix689_row("EVD-9001", "FIX-500", "不需要")])
+        proc = self._run()
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("MIGRATION CHECK UNAVAILABLE", proc.stderr)
+        self.assertIn("plan_task_selection", proc.stderr)
+        self.assertNotIn("BREAKING CHANGE BLOCKED", proc.stdout)
+
+    def test_helper_dependency_exit_is_unavailable_and_allows(self):
+        # R2 P3-C: a dependency that calls sys.exit(1) at import time is a
+        # tool failure.  main() maps every non-zero SystemExit to 2, so the
+        # hook shows UNAVAILABLE and allows instead of a business block.
+        (self.plugin / "infra" / "plan_task_selection.py").write_text(
+            "import sys\nsys.exit(1)\n", encoding="utf-8")
+        self._write_ledger([_fix689_row("EVD-9001", "FIX-500", "不需要")])
+        proc = self._run()
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("MIGRATION CHECK UNAVAILABLE", proc.stderr)
+        self.assertNotIn("BREAKING CHANGE BLOCKED", proc.stdout)
+
+    def test_empty_migration_field_blocks(self):
+        # R0 P2-4(a) / v3 §6: 体验变化=是 with an empty (or absent) 迁移指南
+        # is a block; previously the helper allowed it (NO_MIGRATION_FIELD).
+        description = (
+            "目标对齐：FIX-689 空迁移字段回归用例，长度满足三十字符门槛。"
+            "用户影响：获得=plugin update；感知=会话启动时可见；体验变化=是")
+        rows = (
+            # Field present but empty.
+            _fix689_row("EVD-9001", "FIX-500", ""),
+            # Field absent entirely.
+            "| EVD-9001 | FIX-500 | 影响分析 | " + description + " | "
+            "事实依据：fixture 命令输出与测试日志 | — | Developer | "
+            "2026-01-01 | G5 | ok |",
+        )
+        for row in rows:
+            with self.subTest(row=row):
+                self._write_ledger([row])
+                proc = self._run()
+                self.assertEqual(1, proc.returncode,
+                                 proc.stdout + proc.stderr)
+                self.assertIn("BREAKING CHANGE BLOCKED", proc.stdout)
+                self.assertIn("迁移指南 为空", proc.stdout)
+
+    def test_bad_correction_row_blocks_even_when_carrier_is_good(self):
+        # R0 P2-4(b) / v3 §2.1/§2.2/§2.4/§6: correction rows never compete
+        # for the latest carrier, but the hook judges each one intrinsically;
+        # a bad correction row blocks on its own.
+        correction_basis = (
+            "事实依据：fixture （机器写入：governance-store evidence-append "
+            "op-0123456789abcdef0123456789abcdef；schema v1；"
+            "corrects=EVD-9001）")
+        self._write_ledger([
+            _fix689_row("EVD-9001", "FIX-500", "不需要（存量数据不迁移）"),
+            _fix689_row("EVD-9002", "FIX-500", "不需要",
+                        fact=correction_basis),
+        ])
+        proc = self._run()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("BREAKING CHANGE BLOCKED", proc.stdout)
+        self.assertIn("更正行 EVD-9002", proc.stdout)
+
+    def test_sentence_punctuation_after_path_is_allowed(self):
+        # DEC-593: a path followed by a sentence period is the named edge.
+        (self.repo / "project").mkdir()
+        (self.repo / "project" / "CHANGELOG.md").write_text(
+            "log\n", encoding="utf-8")
+        (self.repo / "docs").mkdir()
+        (self.repo / "docs" / "my guide.md").write_text(
+            "guide\n", encoding="utf-8")
+        for value in ("project/CHANGELOG.md。", "docs/my guide.md。"):
+            with self.subTest(value=value):
+                self._write_ledger([
+                    _fix689_row("EVD-9001", "FIX-500", value)])
+                proc = self._run()
+                self.assertEqual(0, proc.returncode,
+                                 proc.stdout + proc.stderr)
+
+    def test_rc0_block_with_empty_message_blocks_generically(self):
+        # R0 P3-2 / v4 §1.1: rc=0 + STATUS=BLOCK is handled like rc=1 — a
+        # business box requires a non-empty MESSAGE, otherwise generic block.
+        self._write_helper(
+            'print("STATUS\\tBLOCK")\nprint("CODE\\tREASON_BARE")\n'
+            'print("EVD\\tEVD-1")\nprint("MESSAGE\\t")\n')
+        self._write_ledger([_fix689_row("EVD-9001", "FIX-500", "不需要")])
+        proc = self._run()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("BREAKING CHANGE BLOCKED", proc.stdout)
+        # Generic block box (rc=1-equivalent), not the business box with an
+        # empty body line.
+        self.assertIn("could not classify", proc.stdout)
+        self.assertIn("helper output:", proc.stdout)
+
+    def test_unparseable_stdout_with_rc0_warns_and_allows(self):
+        self._write_helper('print("not a tsv status payload")\n')
+        self._write_ledger([_fix689_row("EVD-9001", "FIX-500", "不需要")])
+        proc = self._run()
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("MIGRATION CHECK UNAVAILABLE", proc.stderr)
+
+    def test_rc1_unknown_code_blocks_generically(self):
+        self._write_helper(
+            'print("STATUS\\tBLOCK")\nprint("CODE\\tSOMETHING_NEW")\n'
+            "import sys\nsys.exit(1)\n")
+        self._write_ledger([_fix689_row("EVD-9001", "FIX-500", "不需要")])
+        proc = self._run()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("BREAKING CHANGE BLOCKED", proc.stdout)
+        self.assertIn("STATUS", proc.stdout)
+
+    def test_rc1_without_stdout_blocks(self):
+        self._write_helper("import sys\nsys.exit(1)\n")
+        self._write_ledger([_fix689_row("EVD-9001", "FIX-500", "不需要")])
+        proc = self._run()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("BREAKING CHANGE BLOCKED", proc.stdout)
+        self.assertIn("helper returned 1 without stdout", proc.stdout)
+
+    def test_rc1_status_allow_is_treated_as_inconsistent_and_blocks(self):
+        self._write_helper(
+            'print("STATUS\\tALLOW")\nprint("CODE\\tREASON_BARE")\n'
+            'print("MESSAGE\\tbare")\nimport sys\nsys.exit(1)\n')
+        self._write_ledger([_fix689_row("EVD-9001", "FIX-500", "不需要")])
+        proc = self._run()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("BREAKING CHANGE BLOCKED", proc.stdout)
+        self.assertIn("STATUS\tALLOW", proc.stdout)
+
+    def test_rc1_block_without_message_blocks_generically(self):
+        self._write_helper(
+            'print("STATUS\\tBLOCK")\nprint("CODE\\tREASON_BARE")\n'
+            "import sys\nsys.exit(1)\n")
+        self._write_ledger([_fix689_row("EVD-9001", "FIX-500", "不需要")])
+        proc = self._run()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("BREAKING CHANGE BLOCKED", proc.stdout)
+        self.assertIn("helper output:", proc.stdout)
+
+    def test_rc0_status_block_blocks(self):
+        self._write_helper(
+            'print("STATUS\\tBLOCK")\nprint("CODE\\tREASON_BARE")\n'
+            'print("EVD\\tEVD-1")\nprint("MESSAGE\\tbare")\n')
+        self._write_ledger([_fix689_row("EVD-9001", "FIX-500", "不需要")])
+        proc = self._run()
+        self.assertEqual(1, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("BREAKING CHANGE BLOCKED", proc.stdout)
+
+    def test_only_stdout_enters_parsing(self):
+        self._write_helper(
+            'import sys\n'
+            'print("STATUS\\tALLOW")\nprint("CODE\\tNO_CARRIER")\n'
+            'print("STATUS\\tBLOCK", file=sys.stderr)\n'
+            'print("CODE\\tREASON_BARE", file=sys.stderr)\n')
+        self._write_ledger([_fix689_row("EVD-9001", "FIX-500", "不需要")])
+        proc = self._run()
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        self.assertIn("STATUS\tBLOCK", proc.stderr)
+        self.assertNotIn("BREAKING CHANGE BLOCKED", proc.stdout)
 
 
 if __name__ == "__main__":

@@ -48,12 +48,12 @@
           "end": "     不得自行\"拍板通过\"。"
         },
         "line_span": [
-          568,
-          645
+          570,
+          647
         ],
         "content_sha256": "1657c3958a0b3832092686a9843611d363d7941f92e1609ac9879d63b3bc8bb8",
-        "file_sha256": "5537af40c3239eb92d41b7a7db768a3581f8f4dfcd017ad84bff179c3ec41d7f",
-        "source_blob": "a1f813df7d623d8e6c62086928b0af5152931e4d"
+        "file_sha256": "596df2171bd642bc8608ef0ec140dd5307c42dac4764cf7966af04d80bb046ba",
+        "source_blob": "757953927bac5a58a9d95f79c71cebfb5a96aa4d"
       },
       {
         "path": "skills/software-project-governance/SKILL.md",
@@ -64,16 +64,16 @@
           169
         ],
         "content_sha256": "ca20c350377b3f0e8aa9c0e90b530ce135d2775df541ebea318e3398197912dd",
-        "file_sha256": "2cd529bb59496b2ea1322d9926009c5349cc4f4b771650e6537e02aeb6bb44ce",
-        "source_blob": "775a6b208a689010e16629341efa80a52bd296e4"
+        "file_sha256": "73521b3254bfbc8165c8d6ec517dada3418ab15d5b727a59ab585695bcbbc8c9",
+        "source_blob": "8425788ef5b1ae917f460d02245aa87be0070e0c"
       }
     ],
     "rebaseline": {
       "last": {
         "at": "2026-12-17",
-        "task": "REL-115",
-        "authorization": "DEC-610 第 (2) 项（集成时统一重钉契约清单）与 DEC-611 第 (1)、(3) 项（集成步骤的重钉记录）",
-        "scope": "集成第 1 步把 FIX-688（提交 d6b9d2bc2c1617c51519be6e54be92aa27d19eef）cherry-pick 到发布分支 f43beff875f6c03b72f13adde44afcad5ac63f91；behavior-protocol.md 顶钉从合并后的文件重算：line_span 由 [562, 639] 下移为 [568, 645]（FIX-688 在 M6 前插入小节所致），file_sha256 与 source_blob 更新为合并后文件的值，content_sha256 不变（1657c395…）；SKILL.md 顶钉沿用 FIX-688 记录的值，未变；五个夹具与其他字段未动。",
+        "task": "FIX-691",
+        "authorization": "DEC-610（协调者授权在本工作目录按清单自带规则重钉）；FIX-691 第 2 轮审查返工工单",
+        "scope": "仅 SKILL.md 动作级执法条文压缩（关键行为契约注入节预算，条文 1192→990 字节；C1–C11 pin 区间 155–169 行未变，content_sha256 保持）；e2e 镜像同文；其余契约与夹具未变",
         "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
         "prior": [
           {
@@ -84,12 +84,12 @@
               "end": "     不得自行\"拍板通过\"。"
             },
             "line_span": [
-              562,
-              639
+              568,
+              645
             ],
             "content_sha256": "1657c3958a0b3832092686a9843611d363d7941f92e1609ac9879d63b3bc8bb8",
-            "file_sha256": "06f53409f8e3274f04da951e6f6b653e6075df021342c672c0bc9746e44fa64f",
-            "source_blob": "5fa7e5307800129ebd17bab3385c3076b866069f"
+            "file_sha256": "5537af40c3239eb92d41b7a7db768a3581f8f4dfcd017ad84bff179c3ec41d7f",
+            "source_blob": "a1f813df7d623d8e6c62086928b0af5152931e4d"
           },
           {
             "path": "skills/software-project-governance/SKILL.md",
@@ -105,8 +105,8 @@
           }
         ],
         "source_blobs": {
-          "skills/software-project-governance/references/behavior-protocol.md": "a1f813df7d623d8e6c62086928b0af5152931e4d",
-          "skills/software-project-governance/SKILL.md": "775a6b208a689010e16629341efa80a52bd296e4"
+          "skills/software-project-governance/references/behavior-protocol.md": "757953927bac5a58a9d95f79c71cebfb5a96aa4d",
+          "skills/software-project-governance/SKILL.md": "8425788ef5b1ae917f460d02245aa87be0070e0c"
         }
       },
       "history": [
@@ -565,6 +565,46 @@
             }
           ],
           "source_blobs": {
+            "skills/software-project-governance/SKILL.md": "775a6b208a689010e16629341efa80a52bd296e4"
+          }
+        },
+        {
+          "at": "2026-12-17",
+          "task": "REL-115",
+          "authorization": "DEC-610 第 (2) 项（集成时统一重钉契约清单）与 DEC-611 第 (1)、(3) 项（集成步骤的重钉记录）",
+          "scope": "集成第 1 步把 FIX-688（提交 d6b9d2bc2c1617c51519be6e54be92aa27d19eef）cherry-pick 到发布分支 f43beff875f6c03b72f13adde44afcad5ac63f91；behavior-protocol.md 顶钉从合并后的文件重算：line_span 由 [562, 639] 下移为 [568, 645]（FIX-688 在 M6 前插入小节所致），file_sha256 与 source_blob 更新为合并后文件的值，content_sha256 不变（1657c395…）；SKILL.md 顶钉沿用 FIX-688 记录的值，未变；五个夹具与其他字段未动。",
+          "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
+          "prior": [
+            {
+              "path": "skills/software-project-governance/references/behavior-protocol.md",
+              "section": "M7.4 step 4.6 Review 闭环状态机（MANDATORY）——含转移表 + 强制条款 C1~C8（C8 含 FEAT-091 --scope/--delta-base 记录）+ FIX-253/REQ-112 最小契约投影 + FIX-224 确定性触发器 T1~T4（T1 含 FEAT-091 R2 复审注入面 delta 语义）",
+              "markers": {
+                "start": "4.6 **Review 闭环状态机（MANDATORY）** ——",
+                "end": "     不得自行\"拍板通过\"。"
+              },
+              "line_span": [
+                562,
+                639
+              ],
+              "content_sha256": "1657c3958a0b3832092686a9843611d363d7941f92e1609ac9879d63b3bc8bb8",
+              "file_sha256": "06f53409f8e3274f04da951e6f6b653e6075df021342c672c0bc9746e44fa64f",
+              "source_blob": "5fa7e5307800129ebd17bab3385c3076b866069f"
+            },
+            {
+              "path": "skills/software-project-governance/SKILL.md",
+              "section": "关键行为契约完整注入节（C1–C11）——含完整细则必读与不可读停止边界；FIX-450 已审正文迁移",
+              "heading": "### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）",
+              "line_span": [
+                155,
+                169
+              ],
+              "content_sha256": "ca20c350377b3f0e8aa9c0e90b530ce135d2775df541ebea318e3398197912dd",
+              "file_sha256": "2cd529bb59496b2ea1322d9926009c5349cc4f4b771650e6537e02aeb6bb44ce",
+              "source_blob": "775a6b208a689010e16629341efa80a52bd296e4"
+            }
+          ],
+          "source_blobs": {
+            "skills/software-project-governance/references/behavior-protocol.md": "a1f813df7d623d8e6c62086928b0af5152931e4d",
             "skills/software-project-governance/SKILL.md": "775a6b208a689010e16629341efa80a52bd296e4"
           }
         }

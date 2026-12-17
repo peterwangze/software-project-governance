@@ -25619,27 +25619,98 @@ class TestFeat095EnforcementBoundaries(unittest.TestCase):
         heavy = [{"id": "R2-T9", "severity": 5, "age_days": 25}]
         return self._facts(boundary, review_obligations=heavy, **over)
 
-    def test_enforcement_review_debt_budget_over_threshold_throttles(self):
+    def test_enforcement_review_debt_default_line_discloses_without_throttling(self):
+        # DEC-592 item (2): the default line 100 only discloses and
+        # schedules rework; over-line admission is not blocked.
         rc, payload, _ = self._run(self._debt_facts())
-        self.assertEqual(rc, self.enf.EXIT_THROTTLE)
-        self.assertEqual(payload["decision"], "THROTTLE")
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-budget-exceeded")
-        self.assertGreater(payload["debt_points"],
-                           self.enf.STRATEGY["thresholds"]
-                           ["review_debt_budget"])
+        self.assertEqual(rc, self.enf.EXIT_ALLOW)
+        self.assertEqual(payload["decision"], "ALLOW")
+        self.assertIsNone(payload["reason_code"])
+        view = payload["review_debt"]
+        self.assertEqual(view["line"], 100)
+        self.assertTrue(view["over"])
+        self.assertEqual(view["limit_state"], "unset")
+        self.assertIsNone(view["user_limit"])
+        self.assertIsNone(view["source"])
+        self.assertTrue(view["disclosure"])
+        self.assertIn("R2-T9", payload["remedy"])
+        self.assertGreater(payload["debt_points"], view["line"])
 
-    def test_enforcement_allowlist_channels_not_frozen_and_goal_resume_throttled(self):
+    def test_enforcement_allowlist_channels_and_goal_resume_default_line_allow(self):
         for channel in self.enf.ALLOWLIST_CHANNELS:
             rc, payload, _ = self._run(self._debt_facts(channel=channel))
             self.assertEqual(rc, self.enf.EXIT_ALLOW, f"channel={channel}")
             self.assertEqual(payload["decision"], "ALLOW")
-        # goal 续跑 is new-work admission too — 21-round silent resume
-        # (RPG §3.6) is exactly what this throttle face covers.
+        # goal 续跑 is new-work admission too — the default line discloses
+        # there as well (DEC-592); only a verified user limit throttles.
         rc_g, payload_g, _ = self._run(self._debt_facts("goal-resume"))
-        self.assertEqual(rc_g, self.enf.EXIT_THROTTLE)
-        self.assertEqual(payload_g["reason_code"],
+        self.assertEqual(rc_g, self.enf.EXIT_ALLOW)
+        self.assertEqual(payload_g["decision"], "ALLOW")
+        self.assertTrue(payload_g["review_debt"]["over"])
+
+    # ── FIX-691 K4: CLI user-limit verification + M5.7 display ────────
+
+    def _run_with_gov(self, facts, gov):
+        record_dir = tempfile.mkdtemp(prefix="enf095-govrec-",
+                                      dir=self.record_root)
+        facts_dir = tempfile.mkdtemp(prefix="enf095-govfacts-",
+                                     dir=self.record_root)
+        facts_path = Path(facts_dir) / "facts.json"
+        facts_path.write_text(json.dumps(facts), encoding="utf-8")
+        args = argparse.Namespace(
+            facts=str(facts_path), record_dir=record_dir,
+            switch_env=None, print_strategy=False)
+        out = io.StringIO()
+        with mock.patch.dict(
+                os.environ,
+                {self.enf.ENFORCEMENT_SWITCH_ENV: ""}, clear=False):
+            with redirect_stdout(out):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc = self.enf.cmd_enforcement_check(
+                        args, governance_dir=gov)
+        return rc, json.loads(out.getvalue())
+
+    def test_enforcement_cli_verifies_the_user_limit_decision_record(self):
+        gov = Path(tempfile.mkdtemp(prefix="enf095-gov-",
+                                    dir=self.record_root))
+        (gov / "decision-log.md").write_text(
+            "# 决策记录\n\n"
+            "| DEC-1 | 2026-12-16 | 用户 | 用户上限 50 | 依据 |\n",
+            encoding="utf-8")
+        facts = self._debt_facts()  # 125 > verified limit 50
+        facts["state"].update({
+            "review_debt_budget_user_limit": 50,
+            "review_debt_budget_source": "DEC-1"})
+        rc, payload = self._run_with_gov(facts, gov)
+        self.assertEqual(rc, self.enf.EXIT_THROTTLE)
+        self.assertEqual(payload["reason_code"],
                          "review-debt-budget-exceeded")
+        view = payload["review_debt"]
+        self.assertEqual(view["limit_state"], "set")
+        self.assertEqual(view["user_limit"], 50)
+        self.assertEqual(view["source"], "DEC-1")
+        # An unverifiable source fails closed (exit 2), not silently
+        # degraded to "no user limit".
+        facts_bad = self._debt_facts()
+        facts_bad["state"].update({
+            "review_debt_budget_user_limit": 50,
+            "review_debt_budget_source": "DEC-99"})
+        rc_bad, payload_bad = self._run_with_gov(facts_bad, gov)
+        self.assertEqual(rc_bad, self.enf.EXIT_HARD_BLOCK)
+        self.assertEqual(payload_bad["reason_code"],
+                         "review-debt-limit-unverified")
+        self.assertIn("state.review_debt_budget_user_limit",
+                      payload_bad["remedy"])
+
+    def test_enforcement_m57_review_debt_display_is_conditional(self):
+        protocol = (_INFRA_DIR.parent / "references"
+                    / "behavior-protocol.md").read_text(encoding="utf-8")
+        start = protocol.index("### M5.7 进度简报")
+        section = protocol[start:protocol.index("### M5.8", start)]
+        self.assertIn("用户上限：已设置 N（DEC-n）", section)
+        self.assertIn("审查债：N（默认线 100／用户上限 N）", section)
+        self.assertIn("未运行 `enforcement-check` 时", section)
+        self.assertIn("over_line_streak", section)
 
     def test_enforcement_accept_completion_non_admission_not_debt_throttled(self):
         # Actual verified surface (DEC-357 caliber): accept-completion is

@@ -96,20 +96,20 @@
 
 | 边界 | 硬阻断（exit 2） | 限流升级（exit 3） | 提示重建（exit 4） |
 |---|---|---|---|
-| `dispatch-execute` 派发执行 | 四类零漏放（见下） | 审查债预算超阈 | 冷面过期提示 |
+| `dispatch-execute` 派发执行 | 四类零漏放（见下） | 默认线超阈只披露并排期补审；用户明示上限到线才限流 | 冷面过期提示 |
 | `dispatch-review` 派发审查 | 四类零漏放（修订错配的复审派发同样被拒——白名单不豁免错配） | — | 冷面过期提示 |
 | `accept-completion` 接受完成 | 四类零漏放 | —（无关任务不冻结——scoped 非全局） | 冷面过期提示 |
 | `merge` 合并 commit/组装 | 四类零漏放（**WIP checkpoint 豁免一切：`wip_checkpoint=true` 始终放行——commit 前不设卡**） | — | 冷面过期提示 |
 | `release` 发布 tag/push | 四类零漏放 | — | 冷面过期提示 |
-| `goal-resume` goal 续跑 | 四类零漏放 | 审查债预算超阈（21 轮静默续跑的执法补位） | 冷面过期提示 |
+| `goal-resume` goal 续跑 | 四类零漏放 | 默认线超阈只披露并排期补审；用户明示上限到线才限流（21 轮静默续跑的执法补位） | 冷面过期提示 |
 
 **四类硬阻断（零漏放）**：`revision-mismatch` 修订错配（派发目标修订 ≠ 治理期望修订）/ `unauthorized-write` 未授权写入（actor 不在 write 目标授权面）/ `duplicate-identity` 重复身份（actor 身份已 active）/ `unresolved-blocking-review` 相关阻塞复审未闭合（该 task 有未闭合阻塞审查——仅 `fix`/`re-review`/`forensics` 白名单通道豁免本规则，豁免是策略表数据 `allowlist_exempt`；白名单**不**豁免其余三类）。
 
-**审查债预算（限流层，reason_code=`review-debt-budget-exceeded`）**：`Σ min(severity,5) × min(age_days,30)`（未闭合义务按严重性×年龄），默认阈 100（表数据）；超阈 → 新工作准入边界（dispatch-execute / goal-resume）限流（exit 3），白名单通道不受冻。**冷面提示（第 3 层）**：gate/总览/TPA/风险 touch 时效超 7 天 → 非阻断提示重建（exit 4，动作仍放行）。
+**审查债预算（默认披露线 + 用户上限限流层，reason_code=`review-debt-budget-exceeded`）**：`Σ min(severity,5) × min(age_days,30)`（未闭合义务按严重性×年龄）；默认线 100（表数据）只披露并排期补审，不拦无关新工作；用户明示上限经命令行的决定记录核验（热文件加归档卷、只认以该决定编号开头的记录行、恰有一条）后，超上限 → 新工作准入边界（dispatch-execute / goal-resume）限流（exit 3），白名单通道不受冻。**冷面提示（第 3 层）**：gate/总览/TPA/风险 touch 时效超 7 天 → 非阻断提示重建（exit 4，动作仍放行）。
 
-**执法语义铁边界**：①scoped 语义（DEC-357）：硬阻断与未闭合复审按任务/通道 scoped；审查债预算是**全局新工作准入限流**（仅 dispatch-execute/goal-resume 两 admission 面），修复/复审/取证白名单通道与用户裁定额度逃生门保留；②commit 前不设卡（WIP checkpoint 始终放行）；③不改各 Check 判定语义（执法只消费检查输出 facts 投影）；④fail-closed（执法器自身异常/未知边界/非法开关值 → 保守阻断 exit 2 并披露，绝不静默放行）；⑤零漂移开关 `GOVERNANCE_ENFORCEMENT=off` → advisory 基线（一切放行、零记录、零副作用）；⑥每次判定留机器可读记录（`<record-dir>/enforcement-log.jsonl`，grep 锚点 `ENFORCEMENT-ACTION`，含 reason 与解除路径 remedy）。
+**执法语义铁边界**：①scoped 语义（DEC-357 口径，按 DEC-592 第 (2) 条修订默认线行为）：硬阻断与未闭合复审按任务/通道 scoped；审查债默认线只披露并排期补审，用户明示上限（经决定记录核验）到线才限流（仅 dispatch-execute/goal-resume 两 admission 面）；修复/复审/取证白名单通道与 WIP 豁免保留，提额裁决不再是解除路径；本版按 `DEC-592` 修订 `DEC-357` 的默认线口径；②commit 前不设卡（WIP checkpoint 始终放行）；③不改各 Check 判定语义（执法只消费检查输出 facts 投影）；④fail-closed（执法器自身异常/未知边界/非法开关值 → 保守阻断 exit 2 并披露，绝不静默放行）；⑤零漂移开关 `GOVERNANCE_ENFORCEMENT=off` → advisory 基线（一切放行、零记录、零副作用）；⑥每次判定留机器可读记录（`<record-dir>/enforcement-log.jsonl`，grep 锚点 `ENFORCEMENT-ACTION`，含 reason 与解除路径 remedy）。
 
-**Coordinator MUST 用法**：六边界动作前组装 facts JSON（boundary/action/state——修订号、channel、actor、write_paths、未闭合审查、义务账、冷面时效），运行 `python <plugin_home>/infra/verify_workflow.py enforcement-check --facts <path>`；exit 2 → 按 remedy 解除（重对齐修订/走授权写者/释放身份/闭合复审）后重试，禁止 `--facts` 造假绕行；exit 3 → 先闭合义务或经用户裁决提额；exit 4 → 重建展示面后继续（动作本身放行）。
+**Coordinator MUST 用法**：六边界动作前组装 facts JSON（boundary/action/state——修订号、channel、actor、write_paths、未闭合审查、义务账、冷面时效），运行 `python <plugin_home>/infra/verify_workflow.py enforcement-check --facts <path>`；exit 2 → 按 remedy 解除（重对齐修订/走授权写者/释放身份/闭合复审）后重试，禁止 `--facts` 造假绕行；exit 3 → 先闭合义务（审查债限流不再提供「提额裁决」解除路径；有用户明示上限时按该上限判断）；exit 4 → 重建展示面后继续（动作本身放行）。用户给项目定了上限并登记为决策人含「用户」、正文含该阿拉伯数字上限的决定记录后，协调者在两个准入边界（dispatch-execute / goal-resume）的 facts 里同时带上 `state.review_debt_budget_user_limit` 与 `state.review_debt_budget_source`（填 `DEC-n`）；没有用户上限时不带这两个字段。上限只在上限可以生效的动作上核验并限流：该边界行带审查债限流、非白名单通道；WIP 豁免只对策略表的 `wip_carve_out_boundary`（merge）生效，带 `wip_checkpoint: true` 的准入动作仍适用用户上限。其余动作不读决定台账、按默认线 100 判定；决定输出的布尔字段 `limit_applicable` 标明本次动作是否适用上限，M5.7 的上限与审查债两行取最近一次 `limit_applicable` 为真的决定输出。
 
 <a id="bootstrap-health"></a>
 

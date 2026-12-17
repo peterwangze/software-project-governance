@@ -297,6 +297,7 @@ class LimitApplicabilityTests(_CliTestCase):
         rc, payload, _ = self._run_cli(facts, gov=gov)
         self.assertEqual(rc, enf.EXIT_THROTTLE)
         self.assertEqual(payload["decision"], "THROTTLE")
+        self.assertIs(payload["limit_applicable"], True)
         self.assertEqual(payload["review_debt"]["limit_state"], "set")
         self.assertTrue(payload["review_debt"]["over"])
 
@@ -310,6 +311,7 @@ class LimitApplicabilityTests(_CliTestCase):
         self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
         self.assertEqual(payload["reason_code"],
                          "review-debt-limit-unverified")
+        self.assertIs(payload["limit_applicable"], True)
 
     def test_limit_applicability_comes_from_the_strategy_table(self):
         # N4: one definition — the active table decides throttle/allowlist/
@@ -412,7 +414,56 @@ class LimitApplicabilityTests(_CliTestCase):
             env_extra={"GOVERNANCE_ENFORCEMENT": "off"})
         self.assertEqual(rc, enf.EXIT_ALLOW)
         self.assertEqual(payload["mode"], "advisory-baseline")
+        self.assertIs(payload["limit_applicable"], False)
         self.assertFalse(_log_path(record_dir).exists())
+
+    def test_cli_level_envelopes_carry_limit_applicable_false(self):
+        # P3-2: DEC-609 item (3) — every decision output carries the flag;
+        # in these envelopes no user limit took effect.
+        rc, payload, _ = self._run_cli(
+            _facts(obligations=_LIGHT),
+            env_extra={"GOVERNANCE_ENFORCEMENT": "bogus"})
+        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
+        self.assertEqual(payload["reason_code"], "enforcement-switch-invalid")
+        self.assertIs(payload["limit_applicable"], False)
+
+        out = io.StringIO()
+        args = argparse.Namespace(
+            facts=None, record_dir=str(self.tmp / "records-nofacts"),
+            switch_env=None, print_strategy=False)
+        with mock.patch.dict(os.environ, {"GOVERNANCE_ENFORCEMENT": ""}):
+            with contextlib.redirect_stdout(out), \
+                    contextlib.redirect_stderr(io.StringIO()):
+                rc = enf.cmd_enforcement_check(args)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
+        self.assertEqual(payload["reason_code"], "enforcement-fail-closed")
+        self.assertIs(payload["limit_applicable"], False)
+
+    def test_fail_closed_uses_the_callers_strategy_table_for_limit_applicable(self):
+        # P3-1: the fail-closed template must classify the facts with the
+        # caller's table, not the module default.
+        facts = _facts(obligations=_LIGHT)
+        facts["state"].update(_limits(limit=50, source="DEC-1"))
+        facts["state"]["review_obligations"] = "broken"
+        moved = copy.deepcopy(enf.STRATEGY)
+        moved["boundaries"]["dispatch-execute"]["throttle"] = None
+        payload = enf.decide(facts, strategy=moved)
+        self.assertEqual(payload["decision"], enf.DECISION_HARD_BLOCK)
+        self.assertEqual(payload["reason_code"], "enforcement-fail-closed")
+        self.assertIs(payload["limit_applicable"], False)
+
+    def test_direct_decide_with_wip_marker_and_unverified_fields_fails_closed(self):
+        # P3-3: the bypass guard covers the admission+WIP-marker shape, not
+        # just the plain admission shape.
+        facts = _facts(obligations=_LIGHT)
+        facts["action"]["wip_checkpoint"] = True
+        facts["state"].update(_limits(limit=50, source="DEC-1"))
+        payload = enf.decide(facts)  # bypasses CLI verification on purpose
+        self.assertEqual(payload["decision"], enf.DECISION_HARD_BLOCK)
+        self.assertEqual(payload["reason_code"], "enforcement-fail-closed")
+        self.assertIn("no CLI-verified limit", payload["reason"])
+        self.assertIs(payload["limit_applicable"], True)
 
 
 class LimitBoundaryTests(_CliTestCase):
@@ -988,6 +1039,7 @@ class AntiBacklogTests(_CliTestCase):
         self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
         self.assertEqual(payload["reason_code"],
                          "unresolved-blocking-review")
+        self.assertIs(payload["limit_applicable"], True)
         # The same-shaped row inside review_obligations does NOT trigger
         # the layer-1 rule (enforcement.py: state.unresolved_reviews only).
         obligation = [{"id": "R2-T9", "severity": 5, "age_days": 0,
@@ -1047,6 +1099,15 @@ class M57DisplayTests(unittest.TestCase):
         # DEC-609 item (3): M5.7 takes the latest limit-applicable output.
         self.assertIn("limit_applicable", section)
         self.assertIn("上限适用动作", section)
+        # P2-A: a null review_debt never refreshes the two lines, and the
+        # resume instruction uses the same take-rule.
+        self.assertIn("`review_debt` 为 null 的输出", section)
+        self.assertIn("不刷新这两行", section)
+        self.assertIn("第一次上限适用动作", section)
+        self.assertIn("按上面的取数规则取值", section)
+        # P3-8: declarative wording, not "请写".
+        self.assertIn("已设上限时写该用户上限", section)
+        self.assertNotIn("请写", section)
         self.assertIn("未运行 `enforcement-check` 时", section)
         self.assertIn("不显示", section)
         # P3-5: record_error is carried by the decision output, not written
@@ -1070,6 +1131,7 @@ class ContractDocumentationTests(unittest.TestCase):
         self.assertIn("决定记录", paragraph)
         self.assertIn("两个准入边界", paragraph)
         self.assertIn("limit_applicable", paragraph)
+        self.assertIn("`review_debt` 非 null", paragraph)
         self.assertIn("WIP 豁免只对", paragraph)
         # P3-a: the old misleading "非 WIP" bracket must be gone.
         self.assertNotIn("非白名单通道、非 WIP", paragraph)

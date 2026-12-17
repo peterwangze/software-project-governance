@@ -305,7 +305,7 @@ def decide(facts, strategy=None, verified_user_limit=None):
                       "(facts/strategy shape) or report the enforcer "
                       "fault; do not retry the blocked action as-is")
         try:
-            limit_applicable = _limit_applies_to(facts)
+            limit_applicable = _limit_applies_to(facts, table)
         except Exception:
             limit_applicable = True  # unclassifiable facts stay fail-closed
         return {
@@ -1329,6 +1329,8 @@ def cmd_enforcement_check(args, governance_dir=None, repo_root=None):
             "reason": f"invalid {ENFORCEMENT_SWITCH_ENV}={value!r} — "
                       "fail-closed conservative block (非法值不猜)",
             "remedy": f"set {ENFORCEMENT_SWITCH_ENV} to on/off or unset it",
+            # No user limit can take effect under an invalid switch.
+            "limit_applicable": False,
             "debt_points": None,
             "stale_surfaces": [],
             "mode": _MODE_ENFORCED,
@@ -1350,6 +1352,8 @@ def cmd_enforcement_check(args, governance_dir=None, repo_root=None):
                       "(zero enforcement side effects)",
             "remedy": "unset the switch (or set on) to re-enable layered "
                       "enforcement",
+            # Advisory baseline: no user limit takes effect.
+            "limit_applicable": False,
             "debt_points": None,
             "stale_surfaces": [],
             "mode": _MODE_ADVISORY,
@@ -1365,6 +1369,8 @@ def cmd_enforcement_check(args, governance_dir=None, repo_root=None):
             "reason_code": "enforcement-fail-closed",
             "reason": "--facts <path> is required unless --print-strategy",
             "remedy": "pass --facts with the boundary-action facts JSON",
+            # Without facts no user limit was verified or applied.
+            "limit_applicable": False,
             "mode": _MODE_ENFORCED,
         }))
         return EXIT_HARD_BLOCK

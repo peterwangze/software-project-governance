@@ -170,7 +170,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 ### 动作级执法（FEAT-095）——六边界分层阻断
 
-执行前 MUST 读 [执法完整细则](references/behavior-contract-details.md) §enforcement。六边界：dispatch-execute/dispatch-review/accept-completion/merge/release/goal-resume。exit 2 硬阻断（fail-closed），3 限流，4 重建提示（动作放行）。四类硬阻断按 task/channel scoped；fix/re-review/forensics 仅豁免相关阻塞复审。review-debt 默认线只披露并排期补审；用户明示上限经决定记录核验后到线才限流（仅两个准入面），提额裁决不再是解除路径；白名单与 WIP checkpoint 豁免优先。未知/异常不静默放行；GOVERNANCE_ENFORCEMENT=off 一切放行、零记录零副作用。逐次留机器记录，检查语义不变。执法分层：dsh 宿主级 guard 已接线（FEAT-099 PoC 实证，隔离验证，活体未测如实披露）；其余平台协议+CLI 级。契约 goal 完成前 MUST `goal-bridge --action check-completion`。重排/续跑 MUST `next-candidates --goal <id>`（C10）。
+执行前 MUST 读 [执法完整细则](references/behavior-contract-details.md) §enforcement。六边界：dispatch-execute/dispatch-review/accept-completion/merge/release/goal-resume。exit 2 硬阻断（fail-closed），3 限流，4 重建提示（动作放行）。四类硬阻断按 task/channel scoped；fix/re-review/forensics 豁免相关阻塞复审、补审与修复通道不受限。review-debt 默认线只披露并排期补审；用户明示上限经决定记录核验后到线才限流（仅执行派发/goal续跑两个准入面），提额裁决不再是解除路径；白名单与 WIP checkpoint 豁免优先。未知/异常不静默放行；GOVERNANCE_ENFORCEMENT=off 一切放行、零记录零副作用。逐次留机器记录，检查语义不变。执法分层：dsh 宿主级 guard 已接线（FEAT-099 PoC 实证，隔离验证，活体未测如实披露）；其余平台协议+CLI 级。契约 goal 完成前 MUST `goal-bridge --action check-completion`。重排/续跑 MUST `next-candidates --goal <id>`（C10）。
 
 ### 产品代码 vs 治理记录边界
 

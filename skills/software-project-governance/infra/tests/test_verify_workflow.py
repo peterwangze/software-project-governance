@@ -12869,7 +12869,7 @@ class InterruptionPolicyTests(unittest.TestCase):
                 "validation": "Run check-interruption-policy with fail-on-issues to classify examples and packet fields.",
                 "rollback": "Revert the focused policy field if validation or review finds the assumption wrong.",
             },
-            "interruption_budget": "At most one user interruption per work unit unless a new critical trigger appears.",
+            "interruption_budget": "Orchestration guidance only: ask at most three questions in one batch; a question that passes the B3 three gates is never deferred because of the count.",
         }
 
     def _write_fixture(self, td, policy=None):

@@ -56,15 +56,20 @@ class UnansweredProtocolTests(unittest.TestCase):
                     self.assertIn(phrase, actions[index])
 
     def test_delivery_review_links_to_the_two_decision_rules(self):
+        # FIX-708 R2 (design §3.3; DEC-638/P11): step 4 now has one product
+        # trigger and defers on no answer; the governance-critical list moved
+        # to a definition note used by step 3/D1, not by user delivery review.
         body = escalation._find_section(escalation._read(escalation._BEHAVIOR), "M7.4 任务完成协议", 3)
         step = escalation._unique_line(body, "4. **交付物审查")
         self.assertEqual(step, escalation.M74_STEP4_EXPECTED)
-        for phrase in ("提问无应答按 M5.6 处置", "按 M5.6 第 6 条沿用，不再问",
-                       "主技能目录（skills/software-project-governance/）下 references/、core/ 与 infra/hooks/ 的全部文件",
-                       "adapters/ 下各适配器的 adapter-manifest.json、host-contract.json、*.template 与 skill-shims/",
+        for phrase in ("无应答按 M5.6 暂行", "按 M5.6 第 6 条沿用，不再问",
                        "原因只写事实"):
             self.assertIn(phrase, step)
-        self.assertNotIn("hooks/pre-commit", step)
+        note = escalation._unique_line(body, "> 治理关键文件清单")
+        for phrase in ("主技能目录（skills/software-project-governance/）下 references/、core/ 与 infra/hooks/ 的全部文件",
+                       "adapters/ 下各适配器的 adapter-manifest.json、host-contract.json、*.template 与 skill-shims/"):
+            self.assertIn(phrase, note)
+        self.assertNotIn("hooks/pre-commit", note)
 
     def test_config_and_execution_packet(self):
         import yaml
@@ -81,15 +86,25 @@ class UnansweredProtocolTests(unittest.TestCase):
         block, = re.findall(r"^```yaml\n(.*?)\n```$", template, flags=re.MULTILINE | re.DOTALL)
         packet = yaml.safe_load(block)
         budget = packet["interruption_policy"]["interruption_budget"]
+        # FIX-708 R1 rework (addendum-1 item 47; DEC-639/P11): the machine
+        # field is orchestration guidance only; the B3 gates decide when to ask.
+        self.assertIn("Orchestration guidance only", budget)
         self.assertIn("re-asking unanswered questions when the user returns does not count", budget)
+        self.assertIn("B3 three gates", budget)
+        self.assertIn("When to ask is governed by the main skill's B3 three gates", template)
         self.assertNotIn('unless a new critical trigger appears."', template)
         self.assertEqual(_validate_packet_interruption_policy(packet, "DOC-010", _interruption_policy()), [])
 
     def test_interruption_budget_and_automatic_push(self):
         lines = escalation._read(escalation._BOUNDARY)
         budget = escalation._find_section(lines, "interruption_budget", 3)
-        self.assertIn("按 M5.6 第 5 条在用户回来后重问未决问题，不计入这次数",
-                      escalation._unique_line(budget, "每个工作单元最多打断用户一次"))
+        # FIX-708 R1 (design §2 item 9; DEC-639/P11): the per-unit "最多打断
+        # 一次" limit is no longer a condition for asking; the three-question
+        # cap is guidance only and must not defer an authorized chain.
+        text = "\n".join(budget)
+        self.assertIn("一次合计不超过三问只作编排指引，不作推迟发问的理由", text)
+        self.assertIn("不得用「要不要继续」打断已授权执行链", text)
+        self.assertIn("按 M5.6 第 5 条在用户回来后重问未决问题，不计入这次数", text)
         batch = escalation._find_section(lines, "批量交互原则", 2)
         instruction = escalation._unique_line(batch, "1. **收集后批量呈现**")
         self.assertIn("最多 3 个问题", instruction)

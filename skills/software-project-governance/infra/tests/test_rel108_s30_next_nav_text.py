@@ -25,11 +25,15 @@ class NextNavigationTextTests(unittest.TestCase):
 
         notice = protocol._unique_line(body, "**呈现与确认**")
         for phrase in ("每处静止点 MUST 发一条导航简报", "同一时刻只发这一份",
-                       "静止点的确认不计入", "M5.6 第 5 条的重问不计入"):
+                       "静止点的确认与 M5.6 第 5 条的重问只作编排指引",
+                       "interruption_budget 三问之和"):
             self.assertIn(phrase, notice)
+        # FIX-708 R1/R2 (§3.1; DEC-639/P11): default-confirm 不再无条件确认下一步。
         confirm = protocol._unique_line(body, "- **default-confirm**")
-        self.assertIn("MUST 用 AskUserQuestion 确认下一步", confirm)
-        self.assertIn("确认无应答时按 M5.6 处置", confirm)
+        self.assertIn("下一步在已确认的计划与授权内就直接做并通知", confirm)
+        self.assertIn("只有下一步需要新授权", confirm)
+        self.assertIn("无真选择时不发问", confirm)
+        self.assertIn("确认无应答按 M5.6 处置", confirm)
         autonomous = protocol._unique_line(body, "- **maximum-autonomy")
         for phrase in ("没有真选择时不提问", "有真选择时提问并等答复", "建议收工时不提问"):
             self.assertIn(phrase, autonomous)
@@ -44,20 +48,21 @@ class NextNavigationTextTests(unittest.TestCase):
             contract = protocol._unique_line(source, "2. **完成必推荐")
             self.assertIn("task-priority-analysis --evidence-task", contract)
             self.assertIn("fail-closed", contract)
-            self.assertRegex(
-                contract,
-                r"default-confirm\s*(?:模式\s*)?下[\s，,：:]*"
-                r"(?:(?:MUST|须|必须|应当)\s*)?(?:用|使用|通过)\s*AskUserQuestion\s*"
-                r"(?:来\s*|(?:请|请求)\s*用户\s*)?确认\s*下一步",
-            )
-            self.assertIn("maximum-autonomy 下有真选择才问", contract)
+            # FIX-708 R2 (§3.4; DEC-639/P11): 已授权的下一步直接做并通知；
+            # 只有需要新授权才问，不再按 default-confirm/maximum-autonomy 分叉。
+            self.assertTrue(
+                "需要新授权才问" in contract
+                or ("需要新授权" in contract and "才按 B3 问" in contract),
+                contract)
+            self.assertNotIn("default-confirm 下用 AskUserQuestion 确认下一步", contract)
+            self.assertNotIn("maximum-autonomy 下有真选择才问", contract)
             self.assertIn("三要素推荐卡", contract)
         boundary = protocol._read(protocol._BOUNDARY)
         for row_name in ("| 任务排序 | 已确认方向的下一步做什么 |", '| 任务完成后停下来问"接下来做什么"'):
             row = protocol._unique_line(boundary, row_name)
-            self.assertIn("静止点", row)
-            self.assertIn("default-confirm 下用 AskUserQuestion 确认", row)
-            self.assertIn("maximum-autonomy 下有真选择才问", row)
+            self.assertIn("需要新授权", row)
+            self.assertNotIn("default-confirm 下用 AskUserQuestion 确认", row)
+            self.assertNotIn("maximum-autonomy 下有真选择才问", row)
 
     def test_coordinator_owns_navigation_within_the_session(self):
         evolution = Path(__file__).resolve().parents[4] / "docs/governance/evolution.md"

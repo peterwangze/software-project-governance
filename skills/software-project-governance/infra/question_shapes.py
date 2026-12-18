@@ -92,19 +92,23 @@ FIXED_SHAPES = {
             ),
         ],
     },
+    # F-03 is generated only when the next step truly needs new authorization.
+    # An already-authorized step must not be wrapped in this shape.
     "F-03": {
-        "name": "静止点的下一步确认",
+        "name": "需要新授权的下一步",
         "questions": [
             _question(
                 "authorization",
-                "接下来",
-                "下一步做哪一件，还是先暂停？",
+                "授权确认",
+                "下一步需要您另行授权，您选哪一项，还是先暂停？",
                 [
-                    ("按建议继续", "按已说明的下一步推进", "其他候选这次不做"),
+                    ("授权并继续", "按已说明的范围授权这一步并继续", "授权范围内不再回来问"),
                     ("先暂停", "留出决定的时间", "工作稍后继续"),
                     ("换次会话继续", "保留进度并交接", "下次需要恢复上下文"),
                 ],
-                "按建议继续",
+                "授权并继续",
+                "推荐项按当前候选定；理由写明这次授权的范围与后果。",
+                no_answer=WAIT,
                 reversible=True,
                 in_scope=False,
             )
@@ -218,7 +222,7 @@ FIXED_WHY_USER = {
     "F-03": {
         "1": {
             "criterion": "authorization",
-            "consequence": "您决定接下来继续推进、先暂停还是换次会话继续，影响这一步是否现在占用您的时间以及进度如何交接。",
+            "consequence": "您决定是否为这一步另行授权并继续、先暂停还是换次会话继续，影响这一步是否现在占用您的时间以及进度如何交接。",
         }
     },
     "F-04": {
@@ -466,15 +470,6 @@ def _shape_matches(shape, questions):
         return False
     for actual, template in zip(questions, expected):
         category, action = actual.get("category"), actual.get("no_answer")
-        if shape == "F-03":
-            declarations = actual.get("declarations")
-            if not isinstance(declarations, dict):
-                return False
-            authorized = declarations.get("in_scope") is True
-            reversible = declarations.get("reversible") is True
-            if not authorized:
-                return category == "authorization" and action == WAIT
-            return category == "what" and action == (PROCEED if reversible else WAIT)
         if shape == "F-08":
             return category == "what" and action in (WAIT, PROCEED)
         if (category, action) != (template["category"], template["no_answer"]):

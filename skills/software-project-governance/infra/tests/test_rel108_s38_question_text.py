@@ -27,7 +27,10 @@ class QuestionProtocolTests(unittest.TestCase):
     def setUpClass(cls):
         cls.protocol = (ROOT / "skills/software-project-governance/references/behavior-protocol.md").read_text(encoding="utf-8")
 
-    def test_questions_follow_the_live_shape_table_and_review_rules(self):
+    def test_questions_follow_the_live_shape_table_and_machine_checks(self):
+        # FIX-708 R1 (design §4.1; DEC-640/P11): the per-question Design
+        # Reviewer wording review is cancelled. Every sheet goes through one
+        # machine check; necessity is decided by B3, not by this paragraph.
         questions = section(self.protocol, "M5.3 ")
         paragraph, = [line for line in questions.splitlines() if line.startswith("**提问单**")]
         actual = re.search(r"八种（([^）]+)）", paragraph)
@@ -35,10 +38,13 @@ class QuestionProtocolTests(unittest.TestCase):
         self.assertEqual(actual[1].split("、"), [shape["name"] for shape in FIXED_SHAPES.values()])
         for rule in ("每问属于四类之一", "要什么、哪些结果不可反悔、愿不愿担风险、给不给授权",
                      "两个声明：可逆、在已授权范围内", "不可反悔、担风险两类不答时等到用户的答复",
-                     "两个声明都为真才可以", "复核要求跟事项走、不跟批次走", "当轮登记",
-                     "都不改变提问通道", "命令不可用、清单损坏", "等不到复核人"):
+                     "两个声明都为真才可以", "当轮登记",
+                     "都不改变提问通道", "命令不可用或清单损坏",
+                     "是否需要问由 B3 三关判定", "不再设人工措辞复核"):
             with self.subTest(rule=rule):
                 self.assertIn(rule, paragraph)
+        self.assertNotIn("复核要求跟事项走", paragraph)
+        self.assertNotIn("等不到复核人", paragraph)
 
     def test_technical_acceptance_details_stay_out_of_the_question_sheet(self):
         questions = section(self.protocol, "M5.3 ")
@@ -48,17 +54,21 @@ class QuestionProtocolTests(unittest.TestCase):
         self.assertIn("技术性验收细节不因缺失进提问单", sheet)
         self.assertIn("产品级完成定义或用户可察觉的质量目标有歧义才问", sheet)
 
-    def test_templates_render_the_operator_question_rule(self):
+    def test_templates_render_the_b3_pointer(self):
+        # FIX-708 R1 (design §1.3/§2 items 28-31/37/38): entry templates and
+        # the DSH thin pointer stop copying the four categories; they point
+        # at SKILL.md B3 and keep question-batch check as the machine entry.
         templates = load_canonical_templates(ROOT)
         templates["secondary-thin"] = render_thin_pointer(templates["secondary-thin"], "CLAUDE.md")
         for profile in ("lightweight", "standard", "strict", "secondary-thin"):
             with self.subTest(profile=profile):
-                self.assertIn("要什么、哪些结果不可反悔、愿不愿担风险、给不给授权四类", templates[profile])
-                self.assertIn("每问带推荐与得失", templates[profile])
+                self.assertIn("提问按主技能 B3", templates[profile])
+                self.assertIn("默认不停、不问", templates[profile])
                 self.assertIn("question-batch check", templates[profile])
+                self.assertNotIn("要什么、哪些结果不可反悔、愿不愿担风险、给不给授权四类事项", templates[profile])
         dsh = (ROOT / "adapters/dsh/AGENTS.md.template").read_text(encoding="utf-8")
         choices, = [line for line in section(dsh, "第一动作").splitlines() if line.startswith("3. ")]
-        for rule in ("要什么、不可反悔、担风险、授权四类", "事实开放题以外说明推荐与得失", "question-batch check"):
+        for rule in ("提问按主技能 B3 三关", "默认不停、不问", "question-batch check"):
             self.assertIn(rule, choices)
 
     def test_notifications_escalation_and_lease_boundaries(self):

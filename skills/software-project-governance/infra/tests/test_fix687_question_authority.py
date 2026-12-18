@@ -410,7 +410,13 @@ class QuestionAuthorityTests(unittest.TestCase):
                         [option["label"] for option in actual["options"]],
                         [option["label"] for option in template["options"]],
                     )
+        # FIX-708 R2 (design §3.2; DEC-638/P11): F-03 is now only the
+        # "next step needs new authorization" question. An already-authorized
+        # step must not be wrapped in F-03, so the old authorized branches
+        # (category=what, in_scope=true) are refused instead of accepted.
         template = build_sheet("F-03", refs={"case": "f03-template"})
+        self.assertEqual(template["questions"][0]["question"],
+                         "下一步需要您另行授权，您选哪一项，还是先暂停？")
         self.ok("new", sheet=template)
         authorized = build_sheet("F-03", refs={"case": "f03-authorized-reversible"})
         authorized["questions"][0].update(
@@ -418,13 +424,13 @@ class QuestionAuthorityTests(unittest.TestCase):
             no_answer="proceed_by_recommendation",
             declarations={"reversible": True, "in_scope": True},
         )
-        self.ok("new", sheet=authorized)
+        self.refuse("new", sheet=authorized)
         irreversible = build_sheet("F-03", refs={"case": "f03-authorized-wait"})
         irreversible["questions"][0].update(
             category="what",
             declarations={"reversible": False, "in_scope": True},
         )
-        self.ok("new", sheet=irreversible)
+        self.refuse("new", sheet=irreversible)
 
     def test_why_user_required_missing_and_invalid(self):
         missing = self.base_sheet()
@@ -1695,15 +1701,18 @@ class QuestionAuthorityTests(unittest.TestCase):
         protocol = (
             ROOT / "skills/software-project-governance/references/behavior-protocol.md"
         ).read_text(encoding="utf-8")
+        # FIX-708 R1 (design §4.1; DEC-640/P11): the per-question reviewer
+        # wording review is cancelled, so "等不到复核人" is gone; the
+        # channel-failure clause now reads "命令不可用或清单损坏".
         for rule in (
             "每问属于四类之一",
             "两个声明：可逆、在已授权范围内",
-            "命令不可用、清单损坏",
-            "等不到复核人",
+            "命令不可用或清单损坏",
             "还机检三件事",
             "`why_user` 按问号键控",
             "机检提示降为披露",
             "理由字段（`why_user`）写成技术选型、实现路径",
+            "不再设人工措辞复核",
         ):
             with self.subTest(rule=rule):
                 self.assertIn(rule, protocol)

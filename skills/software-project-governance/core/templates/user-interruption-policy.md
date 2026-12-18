@@ -2,6 +2,8 @@
 
 Use this template inside an execution packet when a task needs explicit user-interruption boundaries.
 
+When to ask is governed by the main skill's B3 three gates; this template only carries the machine fields.
+
 ```yaml
 interruption_policy:
   mode: "critical-only: default execute routine reversible work and record assumptions when needed"
@@ -19,7 +21,7 @@ interruption_policy:
     reversibility: "Why the choice can be changed without product damage."
     validation: "Command or demo that will verify the assumption."
     rollback: "How to revert if the assumption is wrong."
-  interruption_budget: "At most one user interruption per work unit unless a new critical trigger appears; re-asking unanswered questions when the user returns does not count."
+  interruption_budget: "Orchestration guidance only: ask at most three questions in one batch; a question that passes the B3 three gates is never deferred because of the count; re-asking unanswered questions when the user returns does not count."
 ```
 
 ## Classification Examples

@@ -1045,6 +1045,71 @@ class NativeWorkflowTest(unittest.TestCase):
         after = self.cli("loop", "start", "--unit", "feedback", "--tier", "outer", "--after", "greeting")
         self.assertEqual(("Display the requested greeting", ["greeting"]), (after["goal"], after["dependencies"]))
 
+    def test_verify_long_running_command_discloses_instead_of_killing_at_120(self):
+        # FIX-708 R8 (design L5; DEC-587 R5/P11): the fallback is 1800 seconds;
+        # crossing the old 120-second mark only discloses progress.
+        from unittest.mock import patch
+        self._acceptance_probe()
+        completed = subprocess.CompletedProcess(["actual-check.py"], 0, b"certified\n", b"")
+        with patch.object(loop_workflow.subprocess, "run", return_value=completed) as run, \
+             patch.object(loop_workflow.time, "monotonic", side_effect=[100.0, 230.0]):
+            result = loop_workflow.verify_command(self.root, "probe")
+        self.assertEqual(result["decision"], "exit")
+        self.assertEqual(run.call_args.kwargs["timeout"], 1800)
+        ref = self.state("probe")["gate_history"][-1]["evidence_ref"]
+        observation = json.loads((self.root / ".governance" / ref).read_text(encoding="utf-8"))
+        self.assertEqual(observation["elapsed_seconds"], 130.0)
+        self.assertEqual(observation["disclosure"], "仍在运行、已用时 130 秒")
+        self.assertEqual(result["disclosure"], observation["disclosure"])
+
+    def test_verify_uses_the_1800_second_fallback_and_records_it_on_timeout(self):
+        # FIX-708 R8 (design L5; DEC-587 R5/P11): no explicit timeout uses the
+        # 1800-second fallback; the observation names it and keeps elapsed time.
+        from unittest.mock import patch
+        self._acceptance_probe()
+        expired = subprocess.TimeoutExpired(["actual-check.py"], 1800)
+        with patch.object(loop_workflow.subprocess, "run", side_effect=expired) as run, \
+             patch.object(loop_workflow.time, "monotonic", side_effect=[100.0, 1900.0]):
+            result = loop_workflow.verify_command(self.root, "probe")
+        self.assertEqual(result["decision"], "iterate")
+        self.assertEqual(run.call_args.kwargs["timeout"], 1800)
+        ref = self.state("probe")["gate_history"][-1]["evidence_ref"]
+        observation = json.loads((self.root / ".governance" / ref).read_text(encoding="utf-8"))
+        self.assertEqual(observation["elapsed_seconds"], 1800.0)
+        self.assertEqual(observation["timeout_seconds"], 1800)
+        self.assertEqual(observation["timeout_source"], "fallback")
+        self.assertEqual(observation["disclosure"], "仍在运行、已用时 1800 秒；超时判定使用兜底值 1800 秒")
+        self.assertEqual(result["timeout_source"], "fallback")
+
+    def test_verify_explicit_timeout_controls_the_deadline(self):
+        # FIX-708 R8 (design L5; DEC-587 R5/P11): an explicit --timeout value
+        # replaces the fallback and the observation names that source.
+        from unittest.mock import patch
+        self._acceptance_probe()
+        expired = subprocess.TimeoutExpired(["actual-check.py"], 5)
+        with patch.object(loop_workflow.subprocess, "run", side_effect=expired) as run, \
+             patch.object(loop_workflow.time, "monotonic", side_effect=[100.0, 105.0]):
+            result = loop_workflow.verify_command(self.root, "probe", timeout_seconds=5)
+        self.assertEqual(result["decision"], "iterate")
+        self.assertEqual(run.call_args.kwargs["timeout"], 5)
+        ref = self.state("probe")["gate_history"][-1]["evidence_ref"]
+        observation = json.loads((self.root / ".governance" / ref).read_text(encoding="utf-8"))
+        self.assertEqual(observation["timeout_seconds"], 5)
+        self.assertEqual(observation["timeout_source"], "cli")
+        self.assertIn("--timeout 5 秒", observation["disclosure"])
+
+    def test_verify_timeout_option_reaches_verify_command(self):
+        # FIX-708 R8 (design L5): loop verify --timeout is an option of the
+        # existing command and is passed through as timeout_seconds.
+        import argparse
+        from unittest.mock import patch
+        parser = argparse.ArgumentParser()
+        loop_workflow.add_arguments(parser)
+        args = parser.parse_args(["verify", "--unit", "probe", "--timeout", "5"])
+        with patch.object(loop_workflow, "verify_command", return_value={"decision": "exit"}) as command:
+            self.assertEqual(loop_workflow.run(self.root, args), {"decision": "exit"})
+        command.assert_called_once_with(self.root, "probe", timeout_seconds=5)
+
     def test_amount_requires_complete_stdout_in_command_and_receipt(self):
         from checks.loop_receipts import verify_attempt
         emitter = self.root / "invoice.py"

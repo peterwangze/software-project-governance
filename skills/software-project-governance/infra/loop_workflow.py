@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import subprocess
+import time
 import re
 from contextlib import contextmanager
 from copy import deepcopy
@@ -836,8 +837,12 @@ def add_arguments(parser):
     reopen.add_argument("--unit", required=True, help="Blocked work unit to resume")
     reopen.add_argument("--evidence", required=True, help="Project-relative resolution evidence file")
     reopen.add_argument("--actor", required=True, help="Person or executor recording the resolution")
-    verify = actions.add_parser("verify", help="Run the predeclared acceptance check from the project root")
+    verify = actions.add_parser(
+        "verify", help="Run the predeclared acceptance check from the project root (fallback timeout 1800s)")
     verify.add_argument("--unit", required=True, help="Work unit whose declared command is to be verified")
+    verify.add_argument(
+        "--timeout", type=int, default=None, metavar="SECONDS",
+        help="Explicit timeout in seconds; defaults to the 1800-second fallback")
     accept = actions.add_parser("accept", help="Apply the independent product receipt to an ordinary delivery")
     accept.add_argument("--unit", required=True, help="Delivery work unit whose receipt is to be applied")
     read = actions.add_parser("status", help="Resume from current results and evidence")
@@ -918,7 +923,7 @@ def _run(root, args):
         remedy = task_lock_remedy(unit.get("task_id"), registered_lock_tasks(root))
         return dict(unit, note="task_locks_not_held", remedy=remedy) if remedy else unit
     if args.action == "verify":
-        return verify_command(root, args.unit)
+        return verify_command(root, args.unit, timeout_seconds=args.timeout)
     if args.action == "accept":
         return accept_delivery(root, args.unit, ordinary_only=True)
     if args.action == "step":
@@ -1662,9 +1667,13 @@ def _verify_inputs(root, state, unit):
             "proof": loop_revalidation.snapshot(root, unit, loop_revalidation.owner_for(state, unit))}
 
 
-def verify_command(root, unit_id):
+def verify_command(root, unit_id, timeout_seconds=None):
     from checks.loop_receipts import command_observation_passes
 
+    if timeout_seconds is not None and (type(timeout_seconds) is not int or timeout_seconds <= 0):
+        raise ValueError("verify timeout must be a positive integer number of seconds")
+    effective_timeout = 1800 if timeout_seconds is None else timeout_seconds
+    timeout_source = "fallback" if timeout_seconds is None else "cli"
     path = runtime_path(root)
     actor = "acceptance-command"
     if not path.exists():
@@ -1676,8 +1685,11 @@ def verify_command(root, unit_id):
     # Independent units may run after this real admission while the external check executes.
     command = inputs["command"]
     with _after_acceptance_start(receipt):
+        started_at = time.monotonic()
         try:
-            run = subprocess.run(command, cwd=root, shell=False, capture_output=True, timeout=120)
+            run = subprocess.run(command, cwd=root, shell=False, capture_output=True,
+                                 timeout=effective_timeout)
+            elapsed = time.monotonic() - started_at
             observation = {"command": command, "returncode": run.returncode,
                            "stderr": run.stderr.decode("utf-8", errors="replace")}
             try:
@@ -1685,7 +1697,19 @@ def verify_command(root, unit_id):
             except UnicodeDecodeError as exc:
                 observation["error"] = f"stdout is not valid UTF-8: {exc}"
         except (OSError, subprocess.TimeoutExpired) as exc:
+            elapsed = time.monotonic() - started_at
             observation = {"command": command, "error": str(exc)}
+            if isinstance(exc, subprocess.TimeoutExpired):
+                observation.update(timed_out=True, timeout_seconds=effective_timeout,
+                                   timeout_source=timeout_source)
+        observation["elapsed_seconds"] = round(elapsed, 3)
+        if elapsed > 120:
+            observation["disclosure"] = f"仍在运行、已用时 {int(round(elapsed))} 秒"
+        if observation.get("timed_out"):
+            limit = ("兜底值 1800 秒" if timeout_source == "fallback"
+                     else f"--timeout {effective_timeout} 秒")
+            observation["disclosure"] = (
+                f"仍在运行、已用时 {int(round(elapsed))} 秒；超时判定使用{limit}")
         observation["expected_output"] = inputs["expected_output"]
         with loop_event_log._cross_process_lock(path):
             with loop_paro_engine._commit_lock(path):
@@ -1701,7 +1725,14 @@ def verify_command(root, unit_id):
                     observation["outcome_check"] = inputs["proof"]
                 name = _observation(path, unit, observation)
             result = "APPROVED" if command_observation_passes(observation) else "NEEDS_CHANGE"
-            return _apply_receipt(path, unit, result, name, actor, acceptance=True)
+            receipt = _apply_receipt(path, unit, result, name, actor, acceptance=True)
+            if "disclosure" in observation:
+                receipt["disclosure"] = observation["disclosure"]
+                receipt["elapsed_seconds"] = observation["elapsed_seconds"]
+            if observation.get("timed_out"):
+                receipt["timeout_seconds"] = observation["timeout_seconds"]
+                receipt["timeout_source"] = observation["timeout_source"]
+            return receipt
 
 
 def _delivery_inputs(root, state, unit, ordinary_only):

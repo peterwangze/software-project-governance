@@ -1,6 +1,7 @@
 """Full governance report sections for governance records, references, and host health."""
 
 from governance_check_cli import emit_health_issue
+import release_scope
 
 
 def section_1_evidence_completeness(emit_evidence_completeness, check_evidence_completeness):
@@ -8,7 +9,7 @@ def section_1_evidence_completeness(emit_evidence_completeness, check_evidence_c
     print("\n┌─ Check 1: Evidence Completeness ─────────────────────┐")
     issue_count += emit_evidence_completeness(check_evidence_completeness())
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("1", issue_count)
 
 
 def section_2_risk_staleness(emit_risk_staleness, check_risk_staleness):
@@ -16,7 +17,7 @@ def section_2_risk_staleness(emit_risk_staleness, check_risk_staleness):
     print("\n┌─ Check 2: Risk Staleness (>7 days) ──────────────────┐")
     issue_count += emit_risk_staleness(check_risk_staleness())
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("2", issue_count)
 
 
 def section_2b_decision_premises(check_decision_premise):
@@ -51,7 +52,7 @@ def section_2b_decision_premises(check_decision_premise):
         issue_count += 1
         emit_health_issue("2b", "WARN", f"premise face unreadable: {_premise_exc}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("2b", issue_count)
 
 
 def section_3_gate_consistency(check_gate_consistency):
@@ -83,7 +84,7 @@ def section_3_gate_consistency(check_gate_consistency):
     else:
         print("│  [PASS] Gate status and evidence are consistent.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("3", issue_count)
 
 
 def section_4_evidence_quality(emit_evidence_quality, check_evidence_quality):
@@ -91,7 +92,7 @@ def section_4_evidence_quality(emit_evidence_quality, check_evidence_quality):
     print("\n┌─ Check 4: Evidence Quality ─────────────────────────┐")
     issue_count += emit_evidence_quality(check_evidence_quality())
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("4", issue_count)
 
 
 def section_5_protocol_compliance(check_protocol_compliance):
@@ -130,7 +131,7 @@ def section_5_protocol_compliance(check_protocol_compliance):
 
     issue_count += pc_count
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("5", issue_count)
 
 
 def section_6_tier_audits(check_tier_audit_completeness):
@@ -176,7 +177,7 @@ def section_6_tier_audits(check_tier_audit_completeness):
                 print(f"│  [PASS] No completed Tiers without audit evidence.")
 
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("6", issue_count)
 
 
 def section_8_risk_escalation(emit_risk_escalation, check_risk_escalation):
@@ -184,7 +185,7 @@ def section_8_risk_escalation(emit_risk_escalation, check_risk_escalation):
     print("\n┌─ Check 8: Risk Escalation Deadline ──────────────────┐")
     issue_count += emit_risk_escalation(check_risk_escalation())
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("8", issue_count)
 
 
 def section_9_task_deadlines(check_task_deadline):
@@ -206,7 +207,7 @@ def section_9_task_deadlines(check_task_deadline):
         print(f"│  [PASS] {td_result.get('reason') or 'No active tasks with passed plan-complete dates.'}")
     print(f"│  Total active tasks checked: {td_result['total_active']}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("9", issue_count)
 
 
 def section_12_cross_references(
@@ -223,7 +224,7 @@ def section_12_cross_references(
         if xr_result["dangling"]:
             xr_issues += len(xr_result["dangling"])
             issue_count += len(xr_result["dangling"])
-            emit_health_issue("12", "WARN", f"{len(xr_result['dangling'])} dangling reference(s):")
+            emit_health_issue("12", "FAIL", f"{len(xr_result['dangling'])} dangling reference(s):")
             for d in xr_result["dangling"][:10]:
                 print(f"│    - {d['source']}:{d['line']} -> {d['target']}")
             if len(xr_result["dangling"]) > 10:
@@ -233,7 +234,7 @@ def section_12_cross_references(
         if xr_result["deprecated"]:
             xr_issues += len(xr_result["deprecated"])
             issue_count += len(xr_result["deprecated"])
-            emit_health_issue("12", "WARN", f"{len(xr_result['deprecated'])} deprecated path(s):")
+            emit_health_issue("12", "FAIL", f"{len(xr_result['deprecated'])} deprecated path(s):")
             for d in xr_result["deprecated"][:10]:
                 print(f"│    - {d['source']}:{d['line']}: {d['target']} ({d['deprecated_pattern']})")
             if len(xr_result["deprecated"]) > 10:
@@ -243,7 +244,7 @@ def section_12_cross_references(
         if xr_result["cycles"]:
             xr_issues += len(xr_result["cycles"])
             issue_count += len(xr_result["cycles"])
-            emit_health_issue("12", "WARN", f"{len(xr_result['cycles'])} circular reference(s):")
+            emit_health_issue("12", "FAIL", f"{len(xr_result['cycles'])} circular reference(s):")
             for cycle in xr_result["cycles"]:
                 print(f"│    - {' -> '.join(cycle)}")
         else:
@@ -255,7 +256,7 @@ def section_12_cross_references(
         if xr_quote:
             xr_issues += len(xr_quote)
             issue_count += len(xr_quote)
-            emit_health_issue("12", "WARN", f"{len(xr_quote)} quote-sync issue(s):")
+            emit_health_issue("12", "FAIL", f"{len(xr_quote)} quote-sync issue(s):")
             for issue in xr_quote[:10]:
                 print(f"│    - {issue}")
             if len(xr_quote) > 10:
@@ -295,7 +296,7 @@ def section_12_cross_references(
     else:
         _print_product_gate_skipped("Check 12")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("12", issue_count)
 
 
 def section_13_sequential_ids(check_sequential_ids, _print_sequential_id_check):
@@ -304,7 +305,7 @@ def section_13_sequential_ids(check_sequential_ids, _print_sequential_id_check):
     si_result = check_sequential_ids()
     issue_count += _print_sequential_id_check(si_result)
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("13", issue_count)
 
 
 def section_14_structural_validity(check_structural_validity, blocking_structural_issues):
@@ -336,7 +337,7 @@ def section_14_structural_validity(check_structural_validity, blocking_structura
     else:
         print(f"│  [PASS] All governance files have valid structure.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("14", issue_count)
 
 
 def section_25_untracked_files(check_untracked_files):
@@ -352,7 +353,11 @@ def section_25_untracked_files(check_untracked_files):
         actionable_entry_files = uf_result.get("actionable_entry_files", [])
         issue_count += len(actionable_entry_files)
         if actionable_entry_files:
-            emit_health_issue("25", "WARN", f"{count} untracked file(s) detected "
+            # FIX-709 (design 4.2): the entry-surface face is the one guard
+            # against "entry file on disk but never committed" — a release
+            # content fact, so it counts as FAIL.  Ordinary scratch files
+            # stay a non-counted WARN in the branch below.
+            emit_health_issue("25", "FAIL", f"{count} untracked file(s) detected "
                   f"({len(actionable_entry_files)} actionable entry surface file(s)):")
         else:
             emit_health_issue("25", "WARN", f"{count} untracked file(s) detected (ordinary scratch/non-blocking):")
@@ -384,7 +389,7 @@ def section_25_untracked_files(check_untracked_files):
             for f in uf_result["suggest_manual"]:
                 print(f"│    - {f}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("25", issue_count)
 
 
 def section_26_locks(check_agent_lock_consistency, lock_issue_is_blocking):
@@ -410,7 +415,7 @@ def section_26_locks(check_agent_lock_consistency, lock_issue_is_blocking):
             print(f"│  State: {al_result['active_task_count']} active task(s), "
                   f"{al_result['file_lock_count']} file lock(s).")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("26", issue_count)
 
 
 def section_27_archives(check_archive_integrity):
@@ -436,7 +441,7 @@ def section_27_archives(check_archive_integrity):
         )
         print(f"│  [PASS] Archive integrity verified — {archive_detail}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("27", issue_count)
 
 
 def section_28c_hot_facts(check_hot_fact_source_consistency, _host_plugin_roots_divergent):
@@ -458,7 +463,7 @@ def section_28c_hot_facts(check_hot_fact_source_consistency, _host_plugin_roots_
     else:
         print("│  [PASS] Project configuration, release and requirement records are aligned.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28c", issue_count)
 
 
 def section_28g_governance_context(check_governance_context):
@@ -475,7 +480,7 @@ def section_28g_governance_context(check_governance_context):
     else:
         print("│  [PASS] Governance context discovery is fact-based and not-found safe.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28g", issue_count)
 
 
 def section_28s_data_size(
@@ -509,7 +514,7 @@ def section_28s_data_size(
         if (s["errors"] or s["warnings"]):
             print("│  (advisory — fatal_on_error=false; does not block release)")
     print("└──────────────────────────────────────────────────────┘")
-    return 0
+    return release_scope.finalise("28s", 0)
 
 
 def section_35_snapshot_freshness(check_snapshot_freshness):
@@ -545,7 +550,7 @@ def section_35_snapshot_freshness(check_snapshot_freshness):
     else:
         print(f"│  [{cr35['verdict']}] {cr35['reason']}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("35", issue_count)
 
 
 def section_36_risk_mitigation(
@@ -555,7 +560,7 @@ def section_36_risk_mitigation(
     print("\n┌─ Check 36: Risk Mitigation Closure (FIX-265) ───────┐")
     issue_count += emit_risk_mitigation_closure(check_risk_mitigation_closure_with_archive())
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("36", issue_count)
 
 
 def section_43_question_channel(root, args):
@@ -563,7 +568,7 @@ def section_43_question_channel(root, args):
     if getattr(args, "quick", False):
         print("│  [SKIP] Check 43 仅在完整检查运行")
         print("└──────────────────────────────────────────────────────┘")
-        return 0
+        return release_scope.finalise("43", 0)
 
     from checks.question_checks import check_question_channel
 
@@ -577,4 +582,4 @@ def section_43_question_channel(root, args):
     if not failures and not warnings:
         print("│  [PASS] 待裁决事项及决定回指符合检查条件")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("43", issue_count)

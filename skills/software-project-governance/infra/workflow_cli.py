@@ -165,6 +165,10 @@ def register_governance(subparsers, quality_dimensions):
                               "runs the registry quick face with the four-state "
                               "summary; 'full' (default) keeps full-engine output "
                               "byte-identical — gates/census stay full")
+    check_p.add_argument("--release-scope", default=None, metavar="X.Y.Z",
+                         help="Internal (FIX-709): judge B-class checks for this "
+                              "release's tasks only and zero C-class counts; injected "
+                              "by check-release, not written by users")
 
     # execution-packet
     xp_p = subparsers.add_parser(
@@ -442,6 +446,19 @@ def main(argv=None):
         _apply_project_root_override(explicit_project_root)
         if args.command == "governance-bootstrap":
             args._validated_host_root = paths.HOST_PROJECT_ROOT
+
+    # FIX-709: the release gate's check-governance run carries its scope.
+    # Activated here because the full-check selector/command shapes are a
+    # frozen contract (full_check_sources) with no other statement slot.
+    # Imported only when the option is present: the daily cold-start import
+    # face (R6) must not grow for a path that never needs the scope.  A
+    # second in-process dispatch reuses the already-imported module to clear
+    # a scope the previous dispatch left behind.
+    if getattr(args, "release_scope", None):
+        import release_scope
+        release_scope.activate(release_scope.from_args(args))
+    elif "release_scope" in sys.modules:
+        sys.modules["release_scope"].activate(None)
 
     import registry
     return registry.load_handler(args.command or "verify", parsed_args=True)(args)

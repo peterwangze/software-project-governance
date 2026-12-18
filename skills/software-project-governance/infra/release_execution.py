@@ -90,19 +90,27 @@ def _run_release_validation_command(label, command, timeout=None, *, package_roo
     }
 
 
-def run_release_execution_gates(runner=_run_release_validation_command, timeout=None, *, package_root=None):
+def run_release_execution_gates(runner=_run_release_validation_command, timeout=None, *, package_root=None,
+                                release_version=None):
     """Run command-backed release gates that must be green before publishing.
 
     timeout: optional explicit seconds forwarded to the runner. When omitted,
     the runner resolves its own timeout (SPG_RELEASE_GATE_TIMEOUT env var,
     module default — FIX-234, recalibrated by FIX-400). Custom two-arg
     runners keep working unchanged.
+
+    release_version: FIX-709 (design 2.3) — the release gate's governance
+    health run is the one ``check-governance`` invocation that carries its
+    release scope (``--release-scope``); the daily run stays unscoped.
     """
     package_root = package_root if package_root is not None else _package_root()
     verify_script = package_root / "skills/software-project-governance/infra/verify_workflow.py"
+    governance_health = [sys.executable, str(verify_script), "check-governance", "--fail-on-issues"]
+    if release_version:
+        governance_health.extend(["--release-scope", str(release_version)])
     commands = [
         ("verify", [sys.executable, str(verify_script), "verify"]),
-        ("governance health", [sys.executable, str(verify_script), "check-governance", "--fail-on-issues"]),
+        ("governance health", governance_health),
         ("e2e check", [sys.executable, str(verify_script), "e2e-check"]),
         ("unit tests", [sys.executable, "-m", "unittest", "skills/software-project-governance/infra/tests/test_verify_workflow.py", "-v"]),
     ]

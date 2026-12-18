@@ -1,6 +1,7 @@
 """Full governance report sections for delivery contracts, evidence, and acceptance."""
 
 from governance_check_cli import emit_health_issue
+import release_scope
 
 
 def _report_task_contract(check, result, count_label, ready, empty, passed):
@@ -63,7 +64,7 @@ def section_16_goal_alignment(check_goal_alignment):
         print(f"│  [PASS] Goal alignment check passed.")
     issue_count += ga_issues
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("16", issue_count)
 
 
 def section_17_user_impact(check_user_impact):
@@ -124,7 +125,7 @@ def section_17_user_impact(check_user_impact):
     # loop above; adding ``ui_issues`` again doubled the section total.
     # ``ui_issues`` remains the [PASS] text predicate only.
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("17", issue_count)
 
 
 def section_18_fact_grounding(check_fact_grounding):
@@ -147,7 +148,7 @@ def section_18_fact_grounding(check_fact_grounding):
         print("│  [PASS] Fact grounding check passed.")
     issue_count += fg_issues
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("18", issue_count)
 
 
 def section_18b_structured_evidence(check_structured_evidence):
@@ -171,7 +172,7 @@ def section_18b_structured_evidence(check_structured_evidence):
         print("│  [PASS] Structured evidence check passed.")
     issue_count += se_issues
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("18b", issue_count)
 
 
 def section_18c_execution_packets(check_execution_packets):
@@ -181,7 +182,7 @@ def section_18c_execution_packets(check_execution_packets):
         "No active P0/P1 tasks require execution packets.", "Execution packet check passed.",
     )
     print("└──────────────────────────────────────────────────────┘")
-    return issues
+    return release_scope.finalise("18c", issues)
 
 
 def section_18d_product_outcomes(check_product_success_contracts, render_rb2_goal_contract_block):
@@ -192,7 +193,7 @@ def section_18d_product_outcomes(check_product_success_contracts, render_rb2_goa
     )
     print("└──────────────────────────────────────────────────────┘")
     render_rb2_goal_contract_block()
-    return issues
+    return release_scope.finalise("18d", issues)
 
 
 def section_18e_acceptance(check_acceptance_contracts):
@@ -202,7 +203,7 @@ def section_18e_acceptance(check_acceptance_contracts):
         "No active P0/P1 tasks require acceptance contracts.", "Executable acceptance contract check passed.",
     )
     print("└──────────────────────────────────────────────────────┘")
-    return issues
+    return release_scope.finalise("18e", issues)
 
 
 def section_18f_quality_budget(check_quality_budget):
@@ -212,7 +213,7 @@ def section_18f_quality_budget(check_quality_budget):
         "No active P0/P1 tasks require quality budgets.", "Quality budget check passed.",
     )
     print("└──────────────────────────────────────────────────────┘")
-    return issues
+    return release_scope.finalise("18f", issues)
 
 
 def section_18g_vertical_slices(check_vertical_slices):
@@ -222,7 +223,7 @@ def section_18g_vertical_slices(check_vertical_slices):
         "No active P0/P1 tasks require vertical slices.", "Vertical slice check passed.",
     )
     print("└──────────────────────────────────────────────────────┘")
-    return issues
+    return release_scope.finalise("18g", issues)
 
 
 def section_18h_scaffolds(check_deterministic_scaffolds):
@@ -243,7 +244,7 @@ def section_18h_scaffolds(check_deterministic_scaffolds):
         print("│  [PASS] Deterministic scaffold check passed.")
     issue_count += scaffold_issues
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("18h", issue_count)
 
 
 def section_18i_interruption_policy(check_interruption_policy):
@@ -271,7 +272,7 @@ def section_18i_interruption_policy(check_interruption_policy):
         print("│  [PASS] User interruption policy check passed.")
     issue_count += interruption_issues
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("18i", issue_count)
 
 
 def section_32_change_triage(check_change_triage):
@@ -296,7 +297,7 @@ def section_32_change_triage(check_change_triage):
         print("│  [PASS] change-triage wiring + record validity + "
               "intake enforcement OK.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("32", issue_count)
 
 
 def section_34_completion_recommendations(check_completion_recommendation):
@@ -324,7 +325,7 @@ def section_34_completion_recommendations(check_completion_recommendation):
     else:
         print(f"│  [{cr34['verdict']}] {cr34['reason']}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("34", issue_count)
 
 
 def section_37_release_gates(release_unit_issues, HOST_PROJECT_ROOT):
@@ -347,7 +348,7 @@ def section_37_release_gates(release_unit_issues, HOST_PROJECT_ROOT):
         print("│  [PASS] No unsupported release certification")
     issue_count += len(violations)
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("37", issue_count)
 
 
 def section_38_ci_evidence(check_ci_evidence):
@@ -391,4 +392,4 @@ def section_38_ci_evidence(check_ci_evidence):
         print(f"│  [{cr38['verdict']}] {cr38['reason']}")
     issue_count += len(cr38["violations"]) + len(cr38["warnings"])
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("38", issue_count)

@@ -91,9 +91,9 @@ def _run_release_validation_command(label, command, timeout=None):
     )
 
 
-def run_release_execution_gates(runner=_run_release_validation_command, timeout=None):
+def run_release_execution_gates(runner=_run_release_validation_command, timeout=None, *, release_version=None):
     from release_execution import run_release_execution_gates as run
-    return run(runner, timeout, package_root=paths.ROOT)
+    return run(runner, timeout, package_root=paths.ROOT, release_version=release_version)
 
 
 def _release_docs_line_has_guard_context(label, line):
@@ -314,7 +314,8 @@ def check_release_readiness(
     if plugin_release:
         gate.release_blockers(details, issues, version, check_one_dot_zero_release_blockers() if version == "1.0.0" else [])
         gate.execution_gates(details, issues, run_execution_gates,
-                             run_release_execution_gates(runner=execution_gate_runner) if run_execution_gates else [])
+                             run_release_execution_gates(runner=execution_gate_runner, release_version=version)
+                             if run_execution_gates else [])
     else:
         gate.project_ci(details, issues, check_ci_evidence(repo_root=paths.HOST_PROJECT_ROOT))
     gate.dsh_upgrade(details, issues, plugin_release, run_execution_gates, lineage_mode,

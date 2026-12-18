@@ -1,6 +1,7 @@
 """Full governance report sections for review, agent execution, and working policy."""
 
 from governance_check_cli import emit_health_issue
+import release_scope
 
 
 def section_10_user_questions(
@@ -53,7 +54,7 @@ def section_10_user_questions(
     else:
         _print_product_gate_skipped("Check 10")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("10", issue_count)
 
 
 def review_scope_unverified(result):
@@ -110,7 +111,7 @@ def section_19_team_review(check_agent_team_review):
         else:
             print(f"│  [PASS] No product-code tasks to review.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("19", issue_count)
 
 
 def section_20_agent_activation(check_agent_activation):
@@ -140,7 +141,7 @@ def section_20_agent_activation(check_agent_activation):
     else:
         print(f"│  [PASS] {aa_result['reason']}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("20", issue_count)
 
 
 def section_21_review_debt(check_review_debt, DEGRADED_FUSE_THRESHOLD):
@@ -168,7 +169,7 @@ def section_21_review_debt(check_review_debt, DEGRADED_FUSE_THRESHOLD):
         else:
             print(f"│  [PASS] No product-code tasks to check.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("21", issue_count)
 
 
 def section_22_review_coverage(check_review_coverage):
@@ -189,7 +190,7 @@ def section_22_review_coverage(check_review_coverage):
         else:
             print(f"│  [PASS] No product-code tasks to check.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("22", issue_count)
 
 
 def section_23_profile(check_profile_consistency):
@@ -205,7 +206,7 @@ def section_23_profile(check_profile_consistency):
     else:
         print(f"│  [PASS] Profile declaration matches actual structure.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("23", issue_count)
 
 
 def section_28_review_fallback(check_governance_review_fallback_policy):
@@ -226,7 +227,7 @@ def section_28_review_fallback(check_governance_review_fallback_policy):
         print("│  [PASS] Reviewer unavailable path blocks or records degraded evidence only.")
         print("│  [PASS] Coordinator self-review fallback is not allowed.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28", issue_count)
 
 
 def section_29_runtime_triggers(check_m5_runtime_triggers):
@@ -249,7 +250,7 @@ def section_29_runtime_triggers(check_m5_runtime_triggers):
     else:
         print(f"│  [{m5rt['verdict']}] {m5rt['reason']}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("29", issue_count)
 
 
 def section_30_review_closure(check_review_closure):
@@ -298,7 +299,7 @@ def section_30_review_closure(check_review_closure):
     if not rc30["violations"] and not rc30["warnings"] and not _disclosures:
         print(f"│  [{rc30['verdict']}] {rc30['reason']}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("30", issue_count)
 
 
 def section_30c_review_provenance(check_review_machine_provenance):
@@ -369,7 +370,7 @@ def section_30c_review_provenance(check_review_machine_provenance):
     if not mp30c.get("violations") and not mp30c["warnings"]:
         print(f"│  [{mp30c['verdict']}] {mp30c['reason']}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("30c", issue_count)
 
 
 def section_30b_loop_wiring(product_gate_active, check_loop_wiring_call_sites):
@@ -381,7 +382,7 @@ def section_30b_loop_wiring(product_gate_active, check_loop_wiring_call_sites):
         print(f"│  [{wiring_calls['verdict']}] Check 30b native receipt routing: {wiring_calls['reason']}")
     else:
         print("│  [SKIP] Check 30b native receipt routing; enable with --product-gates")
-    return issue_count
+    return release_scope.finalise("30b", issue_count)
 
 
 def section_39_completion_gate(check_r1_completion_gate):
@@ -415,7 +416,7 @@ def section_39_completion_gate(check_r1_completion_gate):
     else:
         print(f"│  [{cr39['verdict']}] {cr39['reason']}")
     print("└──────────────────────────────────────────────────────┘")
-    return 0
+    return release_scope.finalise("39", 0)
 
 
 def section_41_priority_inversion(_provenance_rows_for_governance):
@@ -453,7 +454,7 @@ def section_41_priority_inversion(_provenance_rows_for_governance):
             if inv41["status"] != "SKIP":
                 emit_health_issue("41", "WARN", f"{warning}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("41", issue_count)
 
 
 def section_42_discovery_closure(_collect_session_closure_events, _DEFERRED_LEDGER_FILENAME):
@@ -510,4 +511,4 @@ def section_42_discovery_closure(_collect_session_closure_events, _DEFERRED_LEDG
                       f".governance/{_DEFERRED_LEDGER_FILENAME}"
                       "（三键台账，词集/窗口经 RT-5 数据回流调优）")
     print("└──────────────────────────────────────────────────────┘")
-    return 0
+    return release_scope.finalise("42", 0)

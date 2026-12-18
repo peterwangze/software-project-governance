@@ -943,7 +943,7 @@ def version_literal_findings(facts: ContractFacts,
 
 
 def _release_scope_active() -> bool:
-    """Whether this run is the scoped release gate (design 5.4).
+    """Whether this run is the scoped release gate (design section 5, item 4).
 
     ``workflow_cli.main`` activates the release scope for ``check-governance
     --release-scope`` (the accessor is ``release_scope.active``,
@@ -971,7 +971,7 @@ def k7_version_evidence(facts: ContractFacts, subject: Subject,
 
     A *recorded* value that has aged out is a FAIL on the daily path: a stale
     "runtime-verified" claim is exactly what C-20 forbids.  In the scoped
-    release-gate run (design 5.4) the time condition is REPORT-ONLY: the aged
+    release-gate run (design section 5, item 4) the time condition is REPORT-ONLY: the aged
     claim is disclosed in the reason/details and the verdict is decided by the
     other two clauses, so an otherwise-consistent contract does not fail the
     release gate merely because its evidence aged past the TTL.
@@ -994,7 +994,7 @@ def k7_version_evidence(facts: ContractFacts, subject: Subject,
                                 findings=[str(error)])
     findings = _manifest_evidence_findings(manifest, facts)
     stale = ttl_findings(verified_on, ttl, today)
-    # FIX-709 (design 5.4): in the scoped release gate the time condition is
+    # FIX-709 (design section 5, item 4): in the scoped release gate the time condition is
     # report-only — the stale finding is disclosed, never folded into the
     # failing findings.  The daily path and the standalone CLI/doctor keep
     # the old FAIL.
@@ -1008,8 +1008,14 @@ def k7_version_evidence(facts: ContractFacts, subject: Subject,
     literals = version_literal_findings(facts, subject)
     findings.extend(literals)
     if findings:
+        # Review R6 N-1: when a scoped run fails on another clause, the TTL
+        # disclosure must still be visible in the text (the section renders
+        # reason + findings, not details).
+        reason = f"{len(findings)} evidence disagreement(s)"
+        if scoped:
+            reason += f"; TTL 已过期，只报告：{'; '.join(stale)}"
         return criterion_result("K-7", "FAIL",
-                                f"{len(findings)} evidence disagreement(s)",
+                                reason,
                                 findings=findings,
                                 details=stale if scoped else None)
     if verified_on is None:
@@ -1543,8 +1549,15 @@ def rehearsal_findings(baseline: Dict[str, Any], candidate: Dict[str, Any],
         ``baseline.captured_at``;
       * either record past its TTL → ``[EVIDENCE-STALE]`` and FAIL (R1 N-6
         fixed the consequence: stale evidence is a FAIL, not an advisory).
+
+    Review R6 N-2 / addendum G-5: in the scoped release-gate run the TTL is
+    the same report-only time condition as K-7's — it is disclosed on stdout
+    and not returned as a failing precondition; the no-op and time-order
+    findings keep failing.  Daily runs and the standalone doctor are
+    unchanged (no scope is active there).
     """
     findings: List[str] = []
+    stale: List[str] = []
     base = load_factsheet_from(baseline)
     cand = load_factsheet_from(candidate)
     today = today or datetime.now(timezone.utc).date()
@@ -1564,9 +1577,13 @@ def rehearsal_findings(baseline: Dict[str, Any], candidate: Dict[str, Any],
             continue
         age = (today - record.captured_at.date()).days
         if age > ttl_days:
-            findings.append(
+            stale.append(
                 f"[EVIDENCE-STALE] {label} fixture is {age} day(s) old "
                 f"(ttl {ttl_days}) — re-record it before reading the rehearsal")
+    if stale and _release_scope_active():
+        print("TTL 已过期，只报告：" + "; ".join(stale))
+    else:
+        findings.extend(stale)
     return findings
 
 
@@ -1605,6 +1622,7 @@ def k13_rehearsal_baseline(subject: Subject, facts: ContractFacts,
     today = today or datetime.now(timezone.utc).date()
     details: List[str] = []
     findings: List[str] = []
+    stale: List[str] = []
     for path in paths:
         record = load_factsheet(path)
         findings.extend(record.findings)
@@ -1616,12 +1634,28 @@ def k13_rehearsal_baseline(subject: Subject, facts: ContractFacts,
                        f"captured {record.captured_at.date().isoformat()} "
                        f"({age} day(s) old)")
         if age > ttl_days:
-            findings.append(f"[EVIDENCE-STALE] {path.name} is {age} day(s) old "
-                            f"(ttl {ttl_days})")
+            stale.append(f"[EVIDENCE-STALE] {path.name} is {age} day(s) old "
+                         f"(ttl {ttl_days})")
+    # Review R6 N-2 / addendum G-5: the baseline TTL is the same kind of time
+    # condition as K-7's — report-only in the scoped release gate, still FAIL
+    # on the daily path and the standalone command.  Shape and time-order
+    # problems are content findings and keep failing.
+    scoped = bool(stale) and _release_scope_active()
+    if stale and not scoped:
+        findings.extend(stale)
     if findings:
-        return criterion_result("K-13", "FAIL",
-                                f"{len(findings)} baseline problem(s)",
-                                findings=findings, details=details)
+        reason = f"{len(findings)} baseline problem(s)"
+        if scoped:
+            reason += f"; TTL 已过期，只报告：{'; '.join(stale)}"
+        return criterion_result("K-13", "FAIL", reason,
+                                findings=findings,
+                                details=details + (stale if scoped else []))
+    if scoped:
+        return criterion_result(
+            "K-13", "PASS",
+            f"{len(paths)} host-facts baseline(s) present and shaped; "
+            f"TTL 已过期，只报告：{'; '.join(stale)}",
+            details=details + stale)
     return criterion_result(
         "K-13", "PASS",
         f"{len(paths)} host-facts baseline(s) present, shaped and within the "

@@ -46,8 +46,13 @@ def cmd_check_release(args, *, check_release_readiness, write_cli_json):
             # FIX-709: `release_warnings` is a list of admission warnings
             # (release_readiness.admission); treating it as a gate detail
             # raised AttributeError on .get().  Render it as warnings and
-            # move on.
-            for warning in detail:
+            # move on.  Review R6 N-9: only a list/tuple is a warning
+            # sequence — any other non-dict value (None, a number, a bare
+            # string) is rendered once or skipped, never iterated blindly.
+            if detail is None:
+                continue
+            warnings = detail if isinstance(detail, (list, tuple)) else [detail]
+            for warning in warnings:
                 print(f"  [WARN] {label.replace('_', ' ')} — {warning}")
             continue
         if detail.get("skipped"):

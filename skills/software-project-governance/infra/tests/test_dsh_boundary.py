@@ -806,8 +806,11 @@ class K7ScopedTtlReportOnlyTests(RepoCase):
         joined = "\n".join(criterion.findings)
         self.assertIn("manifest evidence drift", joined)
         # The TTL stays report-only: it is not a failure finding even when
-        # another clause fails.
+        # another clause fails …
         self.assertNotIn("evidence stale", joined)
+        # … but review R6 N-1: the text output must still carry it, and the
+        # section renders reason + findings (not details).
+        self.assertIn("TTL 已过期，只报告", criterion.reason)
 
     def test_positive_scoped_unrecorded_evidence_stays_not_run(self):
         subject = self.real_subject()
@@ -1408,6 +1411,105 @@ class K13RehearsalBaselineTests(RepoCase):
             criterion = boundary.k13_rehearsal_baseline(subject,
                                                        self.contract_facts(subject))
         self.assertFails(criterion, "not valid JSON")
+
+
+# ══════════════════════════════════════════════════════════════════════════
+# K-13 (continued) — review R6 N-2 / addendum G-5: the rehearsal baseline
+# TTL and the `--rehearse` TTL findings are report-only under the scope.
+# ══════════════════════════════════════════════════════════════════════════
+
+
+class K13ScopedTtlReportOnlyTests(RepoCase):
+    _TODAY = date(2026, 12, 19)
+    _STALE = "2020-01-01T00:00:00+00:00"
+    _FRESH = "2026-12-01T00:00:00+00:00"
+
+    def _activate_scope(self):
+        import release_scope
+
+        release_scope.activate(release_scope.ReleaseScope(version="0.103.4"))
+        self.addCleanup(release_scope.activate, None)
+
+    def _subject(self, tmp, document):
+        fixture = Path(tmp) / "host-facts-0.9.9.json"
+        fixture.write_text(json.dumps(document), encoding="utf-8")
+        return boundary.Subject(
+            _PACKAGE_ROOT, factsheet_glob=Path(tmp) / "host-facts-*.json")
+
+    @staticmethod
+    def _document(captured_at):
+        return {"schema_version": 1, "dsh_version": "0.9.9",
+                "captured_at": captured_at, "synthetic": False,
+                "provenance": "test", "plane": {"source": "test"}}
+
+    def test_negative_scoped_stale_baseline_is_disclosed_not_failed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            subject = self._subject(tmp, self._document(self._STALE))
+            self._activate_scope()
+            criterion = boundary.k13_rehearsal_baseline(
+                subject, self.contract_facts(subject), today=self._TODAY)
+        self.assertEqual(criterion.verdict, "PASS", criterion.reason)
+        self.assertIn("TTL 已过期，只报告", criterion.reason)
+        self.assertTrue(any("EVIDENCE-STALE" in detail
+                            for detail in criterion.details))
+
+    def test_negative_scoped_stale_plus_shape_problem_still_fails(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            document = self._document(self._STALE)
+            del document["dsh_version"]
+            subject = self._subject(tmp, document)
+            self._activate_scope()
+            criterion = boundary.k13_rehearsal_baseline(
+                subject, self.contract_facts(subject), today=self._TODAY)
+        self.assertEqual(criterion.verdict, "FAIL", criterion.reason)
+        joined = "\n".join(criterion.findings)
+        self.assertIn("missing `dsh_version`", joined)
+        self.assertNotIn("EVIDENCE-STALE", joined)
+        self.assertIn("TTL 已过期，只报告", criterion.reason)
+
+    def test_negative_daily_stale_baseline_still_fails(self):
+        import release_scope
+
+        release_scope.activate(None)
+        with tempfile.TemporaryDirectory() as tmp:
+            subject = self._subject(tmp, self._document(self._STALE))
+            criterion = boundary.k13_rehearsal_baseline(
+                subject, self.contract_facts(subject), today=self._TODAY)
+        self.assertEqual(criterion.verdict, "FAIL", criterion.reason)
+        self.assertIn("EVIDENCE-STALE", "\n".join(criterion.findings))
+
+    def test_negative_scoped_rehearsal_ttl_is_disclosed_not_returned(self):
+        import io
+        from contextlib import redirect_stdout
+
+        self._activate_scope()
+        with redirect_stdout(io.StringIO()) as out:
+            findings = boundary.rehearsal_findings(
+                {"captured_at": self._STALE, "dsh_version": "0.9.8"},
+                {"captured_at": self._FRESH, "dsh_version": "0.9.9"},
+                ttl_days=180, today=self._TODAY)
+        self.assertEqual(findings, [])
+        self.assertIn("TTL 已过期，只报告", out.getvalue())
+
+    def test_negative_scoped_rehearsal_structure_still_fails(self):
+        self._activate_scope()
+        findings = boundary.rehearsal_findings(
+            {"captured_at": self._FRESH, "dsh_version": "0.9.9"},
+            {"captured_at": self._FRESH, "dsh_version": "0.9.9"},
+            ttl_days=180, today=self._TODAY)
+        joined = "\n".join(findings)
+        self.assertIn("rehearsal no-op", joined)
+        self.assertIn("time order", joined)
+
+    def test_negative_daily_rehearsal_ttl_still_fails(self):
+        import release_scope
+
+        release_scope.activate(None)
+        findings = boundary.rehearsal_findings(
+            {"captured_at": self._STALE, "dsh_version": "0.9.8"},
+            {"captured_at": self._FRESH, "dsh_version": "0.9.9"},
+            ttl_days=180, today=self._TODAY)
+        self.assertIn("EVIDENCE-STALE", "\n".join(findings))
 
 
 # ══════════════════════════════════════════════════════════════════════════

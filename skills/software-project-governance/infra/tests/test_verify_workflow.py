@@ -5970,12 +5970,12 @@ class Fix442Check28uConcurrentWriteToleranceTests(unittest.TestCase):
             "\n".join(script) + "\n", encoding="utf-8")
 
     def test_absent_host_is_disclosed_and_other_failures_still_block(self):
-        """FIX-709 (P11, design 6.3 / acceptance reading 5): a genuinely
-        absent host plane is NOT_RUN and must be a disclosed skip like Check
-        28u — the old assertion that it produces a release issue encoded the
-        superseded "upgrade regression always requires a run" rule.  A plane
-        that exists but is unusable, and a launcher that exits 1, remain
-        content failures and still block."""
+        """FIX-709 (DEC-639, DEC-640, P11, design 6.3 / acceptance reading 5):
+        a genuinely absent host plane is NOT_RUN and must be a disclosed skip
+        like Check 28u — the old assertion that it produces a release issue
+        encoded the superseded "upgrade regression always requires a run"
+        rule.  A plane that exists but is unusable, and a launcher that exits
+        1, remain content failures and still block."""
         for code, diagnostic, verdict, blocks in [
                 (2, "[SMOKE] Result: NOT_RUN (exit 2) HOST_PLANE_ABSENT: no host", "NOT_RUN", False),
                 (2, "[SMOKE] Result: NOT_RUN (exit 2) PLANE_UNUSABLE: bad desktop", "FAIL", True),
@@ -27772,7 +27772,9 @@ class FIX709EnvironmentTierTests(unittest.TestCase):
 
     def test_release_text_renders_non_dict_details_instead_of_crashing(self):
         """Coordinator extra (pre-existing defect): `release_warnings` is a
-        list; the text renderer called `.get()` on it and raised."""
+        list; the text renderer called `.get()` on it and raised.  Review R6
+        N-9: every other non-dict value (None, a number, a bare string) must
+        also render or be skipped — never be iterated blindly."""
         from types import SimpleNamespace
 
         import release_validation_cli
@@ -27781,6 +27783,9 @@ class FIX709EnvironmentTierTests(unittest.TestCase):
             "pass": True, "issues": [],
             "details": {
                 "release_warnings": ["admission warning"],
+                "some_none": None,
+                "some_count": 3,
+                "some_text": "a single note",
                 "agent_adapters": {"pass": True, "issues": [], "boundary": "b"},
             },
         }
@@ -27796,7 +27801,13 @@ class FIX709EnvironmentTierTests(unittest.TestCase):
                 args, check_release_readiness=lambda **kwargs: result,
                 write_cli_json=lambda *a, **k: None)
         self.assertIsNone(code)
-        self.assertIn("[WARN] release warnings — admission warning", out.getvalue())
+        text = out.getvalue()
+        self.assertIn("[WARN] release warnings — admission warning", text)
+        self.assertIn("[WARN] some count — 3", text)
+        self.assertIn("[WARN] some text — a single note", text)
+        self.assertNotIn("some none", text)
+        # A bare string is one item, not one character per line.
+        self.assertEqual(text.count("[WARN] some text —"), 1)
 
 
 if __name__ == "__main__":

@@ -191,7 +191,7 @@ def run_dsh_upgrade_regression_gates(
     }
     return {
         "results": [gate],
-        "issues": [] if not_run else ([gate["issue"]] if gate["issue"] else []),
+        "issues": [gate["issue"]] if gate["issue"] else [],
         # FIX-709 (design 6.3): a host plane that is not installed is the
         # same "not applicable"口径 as Check 28u — disclosed, not a release
         # failure; a real smoke failure still blocks.

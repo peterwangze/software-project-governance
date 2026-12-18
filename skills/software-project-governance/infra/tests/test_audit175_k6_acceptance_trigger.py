@@ -36,10 +36,7 @@ from interruption_contracts import (
     validate_assumption_record,
 )
 from question_shapes import (
-    CATEGORIES,
     FIXED_SHAPES,
-    FIXED_WHY_USER,
-    INTERNAL_TERMS,
     _TECH_CHOICE,
     build_sheet,
     review_registration,
@@ -460,35 +457,45 @@ class TechnicalAcceptanceWordTests(unittest.TestCase):
 
 
 class FixedShapeRegressionTests(unittest.TestCase):
-    """Eight fixed shapes and all nine presets still pass review_registration."""
+    """Eight fixed shapes carry no preset reason and share the machine gate."""
 
-    def test_eight_shapes_and_nine_presets(self):
-        presets = [(shape, key) for shape, mapping in FIXED_WHY_USER.items() for key in mapping]
+    @staticmethod
+    def supplied(shape):
+        return {
+            str(index): {
+                "criterion": "what",
+                "consequence": "这一问会影响您最终看到的交付结果。",
+            }
+            for index in range(1, len(FIXED_SHAPES[shape]["questions"]) + 1)
+        }
+
+    def test_eight_shapes_and_no_presets(self):
+        import question_shapes
+
         self.assertEqual(8, len(FIXED_SHAPES))
-        self.assertEqual(9, len(presets))
+        self.assertFalse(hasattr(question_shapes, "FIXED_WHY_USER"))
+        for shape in FIXED_SHAPES:
+            with self.subTest(shape=shape):
+                draft = build_sheet(shape, display_name="交付示例" if shape == "F-02" else "")
+                self.assertNotIn("why_user", draft)
 
-    def test_every_fixed_sheet_passes_registration(self):
+    def test_every_fixed_sheet_requires_its_own_why_user(self):
         for shape in FIXED_SHAPES:
             with self.subTest(shape=shape):
                 sheet = build_sheet(shape, display_name="交付示例" if shape == "F-02" else "")
+                missing = review_registration(sheet)
+                self.assertTrue(
+                    any("缺少或无效的 why_user" in issue for issue in missing["issues"]), missing
+                )
+                self.assertNotIn("expected_why_user", missing)
+                sheet["why_user"] = self.supplied(shape)
                 result = review_registration(sheet)
                 self.assertEqual([], result["issues"], result["issues"])
-                self.assertEqual(FIXED_WHY_USER[shape], result["expected_why_user"])
+                self.assertNotIn("expected_why_user", result)
                 self.assertEqual([], result["trimmed_why_user_keys"])
                 # None of the fixed recommendations is a status-quo label, so the
                 # status-quo disclosure rule must stay silent for all eight shapes.
                 self.assertEqual([], result["disclosures"], result["disclosures"])
-
-    def test_every_preset_text_is_plain_language(self):
-        for shape, mapping in FIXED_WHY_USER.items():
-            for key, record in mapping.items():
-                with self.subTest(shape=shape, key=key):
-                    self.assertIn(record["criterion"], CATEGORIES)
-                    consequence = record["consequence"]
-                    self.assertGreaterEqual(len(re.sub(r"\s+", "", consequence)), 8)
-                    for vocabulary in (_TECH_CHOICE, INTERNAL_TERMS):
-                        for term in vocabulary:
-                            self.assertNotIn(term, consequence)
 
 
 class ExampleTableTests(unittest.TestCase):

@@ -52,7 +52,10 @@ def _register_question_actions(parser):
     listing.add_argument("--json", action="store_true", help="Emit the JSON report (also the default)")
     listing.add_argument("--state", help="Only list items in this state")
 
-    record = actions.add_parser("record", help="Persist the outcome, review or disposition")
+    record = actions.add_parser(
+        "record",
+        help="Persist the outcome or disposition; per-question review is cancelled (DEC-640)",
+    )
     results = record.add_subparsers(dest="result", required=True)
     for result in ("review", "provisional", "answered", "conflicting", "unanswered", "host_cannot_ask",
                    "not_sent", "ratified", "parked", "withdrawn", "batch"):
@@ -157,7 +160,7 @@ def run_question_batch(args, *, root, plan_path):
 
 
 def register_task_review(subparsers):
-    questions = subparsers.add_parser("question-batch", help="Check, review and record questions for the user")
+    questions = subparsers.add_parser("question-batch", help="Check and record questions for the user")
     _register_question_actions(questions)
 
     # task-priority-analysis (FIX-226 / AUDIT-141 / DEC-134)

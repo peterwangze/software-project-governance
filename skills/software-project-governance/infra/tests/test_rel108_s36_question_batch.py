@@ -1,7 +1,6 @@
 """Domain contracts for S36 question drafts and the project-local pending register."""
 
 import copy
-import hashlib
 import json
 import sys
 import tempfile
@@ -16,6 +15,18 @@ if str(INFRA) not in sys.path:
 
 from question_batch import question_batch
 from question_shapes import build_sheet, check_sheet
+
+
+def why_user(count=1):
+    # FIX-708 R3: fixed shapes no longer carry preset reasons; every sheet
+    # supplies its own why_user and goes through the same machine gate.
+    return {
+        str(index): {
+            "criterion": "what",
+            "consequence": "这一问会影响您最终看到的交付结果。",
+        }
+        for index in range(1, count + 1)
+    }
 
 
 class BatchTests(unittest.TestCase):
@@ -52,6 +63,7 @@ class BatchTests(unittest.TestCase):
 
     def draft(self, shape="F-01", source="fixed", ref="sample"):
         sheet = build_sheet(shape, refs={"unit": ref})
+        sheet["why_user"] = why_user(len(sheet["questions"]))
         sheet["source"] = source
         if source == "ad_hoc":
             sheet["shape"] = None
@@ -139,27 +151,14 @@ class BatchTests(unittest.TestCase):
         asked = self.ok("ask", ids=[item])
         self.assertNotEqual(asked["questions"][0]["question"], "改后的草稿")
 
-    def test_review_is_per_item_and_per_question_with_atomic_batch(self):
-        self.root.joinpath("opinion.md").write_text("Reviewed the words and tradeoffs.", encoding="utf-8")
+    def test_all_sheets_ask_directly_without_review(self):
         fixed = self.new(self.draft("F-03", "navigation"))
         adhoc = self.draft("F-02", "ad_hoc")
         item = self.new(adhoc)
-        self.refuse("ask", ids=[fixed, item])
-        self.refuse("record", id=item, result="review", review="opinion.md", conclusions={1: "通过"})
-        checked = self.ok(
-            "record", id=item, result="review", review="opinion.md", conclusions={1: "通过", 2: "需修改"}
-        )["item"]
-        self.assertEqual(
-            checked["review"]["sha256"],
-            hashlib.sha256((self.root / "opinion.md").read_bytes()).hexdigest(),
-        )
-        self.assertIn("2", str(self.refuse("ask", ids=[fixed, item])))
         self.ok("revise", id=item, sheet=adhoc, allowed_terms=["名词"])
-        self.refuse("ask", ids=[item])
-        self.ok(
-            "record", id=item, result="review", review="opinion.md", conclusions={1: "通过", 2: "通过"}
-        )
         self.ok("ask", ids=[fixed, item])
+        self.ok("record", id=fixed, result="withdrawn")
+        self.refuse("ask", ids=[fixed, item])
 
     def test_duplicates_checksum_results_and_ghost(self):
         sheet = self.draft("F-02")
@@ -190,7 +189,7 @@ class BatchTests(unittest.TestCase):
         self.refuse("ask", ids=[item])
 
     def test_two_real_conflicts_escalate_without_selecting_a_direction(self):
-        item = self.new(build_sheet("F-02"))
+        item = self.new(build_sheet("F-02", why_user=why_user(2)))
         for pick, risk in [("您介入定方向", "接受降级"), ("按降级收下、不再返工", "不接受")]:
             self.ok("ask", ids=[item])
             v = self.ok(
@@ -223,9 +222,10 @@ class BatchTests(unittest.TestCase):
         self.ok("record", id=item, result="ratified", raw_reply=" 可按此继续 ")
         self.refuse("record", id=item, result="withdrawn")
 
-    def test_zero_write_on_invalid_receipt_and_storage_failure(self):
+    def test_zero_write_on_cancelled_review_and_storage_failure(self):
         item = self.new(self.draft(source="ad_hoc"))
-        self.refuse("record", id=item, result="review", review="../outside.md", conclusions={1: "通过"})
+        cancelled = self.refuse("record", id=item, result="review", review="../outside.md")
+        self.assertEqual(cancelled["details"]["cause_key"], "question_review_cancelled")
         with patch("question_batch._atomic_write_bytes", side_effect=OSError("disk unavailable")):
             self.refuse("new", sheet=self.draft(ref="another"))
 
@@ -254,30 +254,21 @@ class BatchTests(unittest.TestCase):
         )
         self.refuse("record", records=received, raw_reply=raw)
 
-    def test_reviewer_return_withdrawal_revision_and_second_round_escalation(self):
-        receipt = self.root / "review.md"
-        receipt.write_text("Reviewed the scope.", encoding="utf-8")
+    def test_revision_and_withdrawal_without_review_rounds(self):
         sheet = self.draft("F-02", "ad_hoc")
         qid = self.new(sheet, blocking=True)
-        self.ok(
-            "record",
-            id=qid,
-            result="review",
-            review="review.md",
-            conclusions={1: "属技术取法", 2: "需修改"},
-        )
-        self.refuse("ask", ids=[qid])
-        self.refuse("revise", id=qid, sheet=sheet)
         revised = copy.deepcopy(sheet)
         revised["questions"].pop(0)
+        for index, question in enumerate(revised["questions"], 1):
+            revised["why_user"][str(index)] = revised["why_user"].pop(str(index + 1))
         revised["questions"][0]["header"] = "由app-suite决定"
         changed = self.ok("revise", id=qid, sheet=revised, allowed_terms=["app-suite"])
         self.assertEqual(changed["review_sheet"]["allowed_terms"], ["app-suite"])
         self.assertIsNone(changed["item"]["review"])
-        self.ok("record", id=qid, result="review", review="review.md", conclusions={1: "需修改"})
-        self.assertIn("Architect", str(self.refuse("ask", ids=[qid])))
+        self.assertEqual(changed["item"]["review_round"], 1)
+        self.ok("ask", ids=[qid])
         self.refuse("revise", id=qid, sheet=revised)
-        self.assertTrue(self.ok("list", state="registered")["items"][0]["blocking"])
+        self.assertTrue(self.ok("list", state="asked")["items"][0]["blocking"])
         self.ok("record", id=qid, result="withdrawn")
 
     def test_pure_checks_selection_language_and_open_input(self):
@@ -302,18 +293,16 @@ class BatchTests(unittest.TestCase):
         self.ok("check", sheet=sheet, allowed_terms=["app-suite"])
         self.assertFalse(self.path.exists())
 
-    def test_checked_receipt_bound_to_actual_bytes_and_list_order(self):
+    def test_checked_sheet_bound_to_actual_bytes_and_list_order(self):
         late = self.new(self.draft(source="ad_hoc", ref="later"), blocking=True)
         self.date -= timedelta(days=1)
         early = self.new(self.draft(ref="earlier"))
         self.assertEqual([i["id"] for i in self.ok("list")["items"]], [early, late])
-        receipt = self.root / "review.md"
-        receipt.write_bytes(b"first opinion")
-        self.ok("record", id=late, result="review", review=receipt.name, conclusions={1: "通过"})
-        receipt.write_bytes(b"different opinion")
-        self.refuse("ask", ids=[early, late])
-        receipt.write_bytes(b"first opinion")
         self.ok("ask", ids=[early, late])
+        register = json.loads(self.path.read_bytes())
+        register["items"][0]["questions"][0]["question"] += "多的一句"
+        self.path.write_text(json.dumps(register), encoding="utf-8")
+        self.refuse("ask", ids=[early, late])
 
     def test_host_marker_and_all_assumption_fields_before_progress(self):
         must_wait = self.new(self.draft("F-06"))
@@ -470,7 +459,7 @@ class QuestionBatchCliTests(unittest.TestCase):
         return json.loads(process.stdout) if process.stdout and "--help" not in args else None
 
     def test_public_draft_file_stdin_and_ask_use_the_same_frozen_sheet(self):
-        draft = build_sheet("F-02", display_name="支付页", refs={"unit": "invoice"})
+        draft = build_sheet("F-02", display_name="支付页", refs={"unit": "invoice"}, why_user=why_user(2))
         raw = json.dumps(draft, ensure_ascii=False).encode("utf-8")
         self.assertEqual(self.call("check", input_bytes=raw)["issues"], [])
         invalid = self.call("check", input_bytes=b'{"questions": [], "questions": []}', expect=2)
@@ -493,16 +482,12 @@ class QuestionBatchCliTests(unittest.TestCase):
         self.assertEqual((final["state"], final["raw_reply"], final["answers"]), ("answered", reply, answers))
         self.assertEqual(self.call("list", "--json", "--state", "answered")["items"][0]["id"], qid)
 
-    def test_every_review_conclusion_must_be_unique_and_bound_to_a_receipt(self):
-        draft = build_sheet("F-02", refs={})
-        draft.update(shape=None, source="ad_hoc")
-        for question in draft["questions"]:
-            question["declarations"]["in_scope"] = False
+    def test_record_review_cli_is_cancelled_with_the_named_error(self):
+        draft = build_sheet("F-02", refs={}, why_user=why_user(2))
         qid = self.call("new", input_bytes=json.dumps(draft).encode())["item"]["id"]
-        self.call("ask", "--id", qid, expect=2)
-        (self.root / "review.md").write_text("逐问复核", encoding="utf-8")
-        review = ("record", "review", "--id", qid, "--review", "review.md")
-        self.call(*review, "--conclusion", "1=通过", "--conclusion", "1=通过", expect=2)
-        saved = self.call(*review, "--conclusion", "1=通过", "--conclusion", "2=需修改")
-        self.assertEqual(set(saved["item"]["review"]["conclusions"]), {"1", "2"})
-        self.call("ask", "--id", qid, expect=2)
+        failed = self.call(
+            "record", "review", "--id", qid, "--review", "review.md",
+            "--conclusion", "1=通过", expect=2,
+        )
+        self.assertEqual(failed["details"]["cause_key"], "question_review_cancelled")
+        self.assertIn("逐问复核已取消（DEC-640）；请直接 ask", failed["error"])

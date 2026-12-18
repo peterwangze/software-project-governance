@@ -199,77 +199,25 @@ FIXED_SHAPES = {
 }
 
 
-# The "why only the user can decide" reason is a top-level, question-numbered
-# mapping: it never travels inside a question object, so ask payloads stay
-# byte-identical to 0.103.3. F-02 has two questions and two reasons.
-FIXED_WHY_USER = {
-    "F-01": {
-        "1": {
-            "criterion": "what",
-            "consequence": "选「按现状收下」就保留这版交付，选修改或拒绝则这版要改或放弃，影响您是否收下这次成果。",
-        }
-    },
-    "F-02": {
-        "1": {
-            "criterion": "what",
-            "consequence": "您决定这项工作按您的方向改、拆小重做、降级收下还是撤回，影响能否交付以及还要投入多少时间。",
-        },
-        "2": {
-            "criterion": "risk",
-            "consequence": "接受降级会在没有独立审查通过记录的情况下收下改动，影响交付质量记录；不接受则继续返工。",
-        },
-    },
-    "F-03": {
-        "1": {
-            "criterion": "authorization",
-            "consequence": "您决定是否为这一步另行授权并继续、先暂停还是换次会话继续，影响这一步是否现在占用您的时间以及进度如何交接。",
-        }
-    },
-    "F-04": {
-        "1": {
-            "criterion": "what",
-            "consequence": "您决定缩小范围、增加投入、继续推进还是终止，影响最终能交付什么以及还要投入多少。",
-        }
-    },
-    "F-05": {
-        "1": {
-            "criterion": "what",
-            "consequence": "升级会采用安装版本的新能力并改变项目中的安装内容，保持现状则暂时用不到新能力，回退需要重新安装旧版本。",
-        }
-    },
-    "F-06": {
-        "1": {
-            "criterion": "irreversible",
-            "consequence": "现在发布后其他人可以取得本版且无法收回，暂缓则暂不对外提供。",
-        }
-    },
-    "F-07": {
-        "1": {
-            "criterion": "risk",
-            "consequence": "接受或延期意味着按现状推进并承担已说明的后果，先修复会占用修复时间并降低风险。",
-        }
-    },
-    "F-08": {
-        "1": {
-            "criterion": "what",
-            "consequence": "切换会按新目标交付并暂缓原目标，保持目标则新目标暂不启动。",
-        }
-    },
-}
+def build_sheet(shape, display_name="", refs=None, why_user=None):
+    """Make an independent editable draft; identifying information stays in refs.
 
-
-def build_sheet(shape, display_name="", refs=None):
-    """Make an independent editable draft; identifying information stays in refs."""
+    FIX-708 R3: fixed shapes no longer carry a preset ``why_user``. The caller
+    must supply the per-question reason (or fill it in the draft) so the same
+    machine rules apply to fixed and ad-hoc sheets (design §4.3).
+    """
     questions = copy.deepcopy(FIXED_SHAPES[shape]["questions"])
     if shape == "F-02" and display_name.strip():
         questions[0]["question"] = f"「{display_name}」经多轮复审仍未通过，下一步怎么走？"
-    return {
+    sheet = {
         "shape": shape,
         "source": "fixed",
         "questions": questions,
         "refs": copy.deepcopy(refs) if refs is not None else {},
-        "why_user": copy.deepcopy(FIXED_WHY_USER[shape]),
     }
+    if why_user is not None:
+        sheet["why_user"] = copy.deepcopy(why_user)
+    return sheet
 
 
 _LEDGER = (
@@ -586,15 +534,6 @@ def trim_why_user(why_user, count):
     return kept, dropped
 
 
-def _expected_why_user(sheet):
-    if not isinstance(sheet, dict):
-        return None
-    shape = sheet.get("shape")
-    if isinstance(shape, str) and shape in FIXED_WHY_USER:
-        return copy.deepcopy(FIXED_WHY_USER[shape])
-    return None
-
-
 def _mask_f02_name(text):
     """Replace only the display_name that build_sheet interpolated into F-02."""
     match = _F02_TEMPLATE.fullmatch(text)
@@ -741,13 +680,12 @@ def review_registration(sheet, allowed_terms=()):
 
     ``check_sheet`` stays the structural check; this runs after it and returns
     ``issues`` (refusals), ``disclosures`` (status-quo questions demoted to a
-    disclosure), the complete ``expected_why_user`` preset for fixed shapes and
-    the ``trimmed_why_user_keys`` that fall outside ``1..n``.
+    disclosure) and the ``trimmed_why_user_keys`` that fall outside ``1..n``.
+    Fixed shapes have no preset reasons and use the same rules (design §4.3).
     """
     result = {
         "issues": [],
         "disclosures": [],
-        "expected_why_user": _expected_why_user(sheet),
         "trimmed_why_user_keys": [],
     }
     structural = check_sheet(sheet, allowed_terms)

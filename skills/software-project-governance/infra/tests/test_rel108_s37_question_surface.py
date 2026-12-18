@@ -17,6 +17,17 @@ from bootstrap_aggregate import MAX_JSON_BYTES, _enforce_projection_budget, _pay
 from question_shapes import build_sheet
 
 
+def why_user(count):
+    # FIX-708 R3: fixed shapes no longer carry preset reasons.
+    return {
+        str(index): {
+            "criterion": "what",
+            "consequence": "这一问会影响您最终看到的交付结果。",
+        }
+        for index in range(1, count + 1)
+    }
+
+
 class QuestionSurfaceTests(unittest.TestCase):
     def setUp(self):
         project = tempfile.TemporaryDirectory()
@@ -45,7 +56,12 @@ class QuestionSurfaceTests(unittest.TestCase):
         return result.stdout.decode("utf-8").replace("\r\n", "\n")
 
     def _new(self, ref, *, shape="F-01", blocking=False, ad_hoc=False):
-        draft = build_sheet(shape, display_name="验收排程", refs={"case": ref})
+        draft = build_sheet(
+            shape,
+            display_name="验收排程",
+            refs={"case": ref},
+            why_user=why_user(len(build_sheet(shape)["questions"])),
+        )
         if ad_hoc:
             draft.update(shape=None, source="ad_hoc")
         flags = ["--blocking"] if blocking else []
@@ -160,10 +176,8 @@ class QuestionSurfaceTests(unittest.TestCase):
             self.assertIn(marker, note)
         self.assertLessEqual(_payload_bytes(out), 8000)
 
-    def test_question_integrity_and_actual_independent_review_receipt(self):
+    def test_question_integrity_and_checked_bytes(self):
         qid = self._new("ad-hoc", ad_hoc=True)
-        (self.root / "review.md").write_text("核过范围和用户语言后通过。", encoding="utf-8")
-        self._record("review", qid, "--review", "review.md", "--conclusion", "1=通过")
         self._ask(qid)
         self.assertNotIn("[FAIL]", self._full()[0])
         saved = self.ledger.read_bytes()
@@ -177,7 +191,6 @@ class QuestionSurfaceTests(unittest.TestCase):
         cases = (
             (lambda item: item.update(question_sha256="0" * 64), "清单损坏"),
             (inconsistent_sheet, "清单损坏"),
-            (lambda item: item.update(review=None), "没有通过的本轮复核"),
         )
         for edit, finding in cases:
             with self.subTest(finding=finding):
@@ -187,8 +200,6 @@ class QuestionSurfaceTests(unittest.TestCase):
                 self.assertIn(qid, result)
                 self.assertIn(finding, result)
                 self.ledger.write_bytes(saved)
-        (self.root / "review.md").write_text("同路径另一个字节版本。", encoding="utf-8")
-        self.assertIn(f"{qid} 已问但没有通过的本轮复核", self._full()[0])
 
     def test_overdue_warns_consistently_with_native_ghost_and_keeps_forecasts_clean(self):
         registered = self._new("must ask", blocking=True)

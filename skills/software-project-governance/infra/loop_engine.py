@@ -383,10 +383,24 @@ def escalation_payload(flow_unit_id, tier, current_round, last_result, max_round
     the loop does NOT grant itself one more automatic pass — the human must
     choose how to proceed.
     """
+    # FIX-708 R3: build_sheet no longer presets why_user. This deprecated
+    # fuse-escalation path passes its two reasons explicitly; K2 removes the
+    # whole F-02 path later.
+    why_user = {
+        "1": {
+            "criterion": "what",
+            "consequence": "您决定这项工作按您的方向改、拆小重做、降级收下还是撤回，影响能否交付以及还要投入多少时间。",
+        },
+        "2": {
+            "criterion": "risk",
+            "consequence": "接受降级会在没有独立审查通过记录的情况下收下改动，影响交付质量记录；不接受则继续返工。",
+        },
+    }
     return question_shapes.build_sheet(
         "F-02", display_name=display_name or "",
         refs={"flow_unit_id": flow_unit_id, "tier": tier, "round": current_round,
               "last_result": last_result, "max_rounds": max_rounds},
+        why_user=why_user,
     )
 
 

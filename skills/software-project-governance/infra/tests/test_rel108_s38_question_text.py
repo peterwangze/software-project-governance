@@ -87,15 +87,18 @@ class QuestionProtocolTests(unittest.TestCase):
         self.assertIn("决策人写用户", locks)
 
     def test_reviewer_role_and_inter_agent_communication(self):
+        # FIX-708 R3 (design §4.1-§4.2; DEC-640/P11): the Design Reviewer no
+        # longer reviews question sheets per question; its section and trigger
+        # are gone, while the independent design review remains.
         skill = (ROOT / "skills/design-review/SKILL.md").read_text(encoding="utf-8")
-        review = section(skill, "提问单复核")
-        for rule in ("不看内部背景能读懂", "两个声明（可逆、在已授权范围内）属实",
-                     "不答会怎样与 M5.6 相容", "升级 Architect"):
-            self.assertIn(rule, review)
+        self.assertNotIn("提问单复核", skill)
+        for rule in ("独立验证边界与失败条件", "用真实样本挑战最可能造成后果的假设"):
+            self.assertIn(rule, skill)
         role = (ROOT / "agents/design-reviewer.md").read_text(encoding="utf-8")
         row, = [line for line in role.splitlines() if line.startswith("| design-review |")]
-        self.assertIn("ADR 独立审查；提问单复核", row)
-        self.assertIn("或送审提问单时", row)
+        self.assertIn("ADR 独立审查", row)
+        self.assertNotIn("提问单复核", row)
+        self.assertNotIn("或送审提问单时", role)
         communication = (ROOT / "skills/software-project-governance/references/agent-communication-protocol.md").read_text(encoding="utf-8")
         for rule in ("escalation 上下文区分（两种触发源）", "题面以行为协议 M7.4 第 4.6 步的两问为准",
                      "只有要取消任务时才按 M5.3「提问单」问用户"):

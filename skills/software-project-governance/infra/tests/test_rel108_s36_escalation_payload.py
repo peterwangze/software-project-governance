@@ -39,7 +39,17 @@ class FuseQuestionSheetTests(unittest.TestCase):
                 self.assertTrue(outcome.fuse_tripped)
                 refs = {"flow_unit_id": unit_id, "tier": "inner", "round": 5,
                         "max_rounds": 3, "last_result": "NEEDS_CHANGE"}
-                expected = build_sheet("F-02", display_name=display, refs=refs)
+                why_user = {
+                    "1": {
+                        "criterion": "what",
+                        "consequence": "您决定这项工作按您的方向改、拆小重做、降级收下还是撤回，影响能否交付以及还要投入多少时间。",
+                    },
+                    "2": {
+                        "criterion": "risk",
+                        "consequence": "接受降级会在没有独立审查通过记录的情况下收下改动，影响交付质量记录；不接受则继续返工。",
+                    },
+                }
+                expected = build_sheet("F-02", display_name=display, refs=refs, why_user=why_user)
                 self.assertEqual(outcome.escalation_payload, expected)
                 self.assertEqual(json.loads(path.read_bytes())["flow_units"][0]["runtime_status"], "blocked")
                 result = subprocess.run(

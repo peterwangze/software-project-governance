@@ -91,7 +91,7 @@ def review_scope_messages(result, historical_gap):
 def section_19_team_review(check_agent_team_review):
     issue_count = 0
     print("\n┌─ Check 19: Agent Team Review ────────────────────────┐")
-    atr_result = check_agent_team_review()
+    atr_result = release_scope.narrow("19", check_agent_team_review())
     for message in review_task_count_lines(atr_result):
         print(f"│  {message}")
     if atr_result.get("ignored_review_entries"):
@@ -117,7 +117,7 @@ def section_19_team_review(check_agent_team_review):
 def section_20_agent_activation(check_agent_activation):
     issue_count = 0
     print("\n┌─ Check 20: Agent Activation (Analyst/Architect) ─────┐")
-    aa_result = check_agent_activation()
+    aa_result = release_scope.narrow("20", check_agent_activation())
     if not aa_result.get("scope_date_error"):  # An inapplicable check already prints the original reason.
         for message in review_scope_messages(aa_result, ("out_of_scope_analyst_bypassed", "缺 Analyst")):
             print(f"│  [INFO] {message}")
@@ -147,7 +147,7 @@ def section_20_agent_activation(check_agent_activation):
 def section_21_review_debt(check_review_debt, DEGRADED_FUSE_THRESHOLD):
     issue_count = 0
     print("\n┌─ Check 21: Review Debt / Spawn Gap (FIX-174) ───────┐")
-    rd_result = check_review_debt()
+    rd_result = release_scope.narrow("21", check_review_debt())
     print(f"│  Product-code tasks (all, with evidence): {rd_result['total_tasks']}")
     print(f"│  Review debt (have execution evidence, no review): {rd_result['review_debt_count']}")
     # FIX-174 (DEC-094): spawn-gap (M7.4 step 4.5b) + degraded-fuse (step 4.6).
@@ -175,12 +175,12 @@ def section_21_review_debt(check_review_debt, DEGRADED_FUSE_THRESHOLD):
 def section_22_review_coverage(check_review_coverage):
     issue_count = 0
     print("\n┌─ Check 22: Review Coverage (FIX-037) ────────────────┐")
-    rc_result = check_review_coverage()
+    rc_result = release_scope.narrow("22", check_review_coverage())
     print(f"│  Product code tasks: {rc_result['total_tasks']}")
     print(f"│  Tasks with review evidence: {rc_result['reviewed']}")
     print(f"│  Coverage: {rc_result['coverage_pct']}%")
     if rc_result["unreviewed"] > 0:
-        issue_count += rc_result["unreviewed"]
+        issue_count += release_scope.fail_only("22", "WARN", rc_result["unreviewed"])
         emit_health_issue("22", "WARN", f"{rc_result['unreviewed']} unreviewed product-code task(s):")
         for tid in rc_result["unreviewed_tasks"]:
             print(f"│    - {tid}")
@@ -262,7 +262,9 @@ def section_30_review_closure(check_review_closure):
     # (WARN, incl. V3H stock disclosures) and disclosures (ADVISORY) no
     # longer swallow each other; a stats line reports the fuse face.
     print("\n┌─ Check 30: Review Closure State Machine (FIX-174) ──┐")
-    rc30 = check_review_closure()
+    _scope_task_ids = release_scope.active_task_ids()
+    rc30 = (check_review_closure() if _scope_task_ids is None
+            else check_review_closure(scope_task_ids=_scope_task_ids))
     # Ruling R1 item 3 / addendum-4 §3: the stats line is the FIRST content
     # line of the section, right after the header.
     _stats = rc30.get("stats") or {}
@@ -314,7 +316,7 @@ def section_30c_review_provenance(check_review_machine_provenance):
     # exemption list (hash mismatch → FAIL, fail-closed). The escalation
     # decision face (coverage × releases) is recomputable from the stats.
     print("\n┌─ Check 30c: Review Machine Provenance (FIX-260) ────┐")
-    mp30c = check_review_machine_provenance()
+    mp30c = release_scope.narrow("30c", check_review_machine_provenance())
     _esc30c = mp30c["stats"].get("escalation", {})
     print(f"│  Rows judged: {mp30c['stats']['rows_judged']} "
           f"(machine {mp30c['stats']['rows_machine']}, "

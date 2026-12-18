@@ -79,6 +79,44 @@ def _details_keys_written(*module_names):
     return keys
 
 
+class SectionFinaliseIdTests(unittest.TestCase):
+    """Review note 1: every section passes its OWN id to ``finalise``."""
+
+    SECTION_MODULES = (
+        "health_governance_sections", "health_delivery_sections",
+        "health_review_sections", "health_product_sections",
+    )
+
+    def test_section_finalise_ids_match_the_section_number(self):
+        import re
+
+        seen = set()
+        for module_name in self.SECTION_MODULES:
+            tree = ast.parse((INFRA / f"{module_name}.py").read_text(encoding="utf-8"))
+            for node in tree.body:
+                if not (isinstance(node, ast.FunctionDef)
+                        and re.match(r"section_([0-9]+[a-z]?)_", node.name)):
+                    continue
+                check_id = re.match(r"section_([0-9]+[a-z]?)_", node.name).group(1)
+                returns = [item for item in ast.walk(node)
+                           if isinstance(item, ast.Return)]
+                self.assertTrue(returns, f"{node.name}: no return to finalise")
+                for returned in returns:
+                    value = returned.value
+                    self.assertIsInstance(
+                        value, ast.Call,
+                        f"{node.name}: return is not release_scope.finalise")
+                    self.assertEqual(ast.unparse(value.func), "release_scope.finalise")
+                    self.assertEqual(len(value.args), 2)
+                    self.assertIsInstance(value.args[0], ast.Constant)
+                    self.assertEqual(
+                        value.args[0].value, check_id,
+                        f"{node.name}: finalise id {value.args[0].value!r} "
+                        f"!= section id {check_id!r}")
+                seen.add(check_id)
+        self.assertEqual(len(seen), 73)
+
+
 class CheckClassRegistryTests(unittest.TestCase):
     def test_check_classes_cover_every_registry_segment(self):
         segment_ids = {segment for segment, _ in registry._SEGMENT_LOADERS}
@@ -111,13 +149,17 @@ class CheckClassRegistryTests(unittest.TestCase):
     def test_face_classes_are_registered_details_and_fail_closed(self):
         faces = release_gate_classes.FACE_CLASSES
         written = _details_keys_written("release_check_bindings", "release_readiness")
-        self.assertLessEqual(set(faces), written)
-        # The disclosure block is not a judged face (design 6.7).
-        self.assertNotIn("governance_exceptions", faces)
-        self.assertNotIn("release_warnings", faces)
-        # The faces are A or C (design 6.1: no B face today); a future B face
-        # would still be legal here, so the set membership is the invariant.
+        # Bidirectional (review note 2): every judged details key is
+        # registered and every registered key is actually written.  The two
+        # disclosure keys are not judged faces (design 6.7) and are excluded
+        # from both sides.
+        self.assertIn("governance_exceptions", written)
+        self.assertIn("release_warnings", written)
+        judged = written - {"governance_exceptions", "release_warnings"}
+        self.assertEqual(set(faces), judged)
         self.assertLessEqual({value for value in faces.values()}, {"A", "B", "C"})
+        # Design 6.1: the faces are A or C; there is no B face.
+        self.assertEqual({value for value in faces.values()}, {"A", "C"})
         self.assertEqual(release_gate_classes.class_of_face("archive_integrity"), "C")
         self.assertEqual(release_gate_classes.class_of_face("decision_projection"), "C")
         self.assertEqual(release_gate_classes.class_of_face("project_ci_evidence"), "C")
@@ -179,6 +221,7 @@ class ReleaseScopeTests(unittest.TestCase):
         import workflow_cli
         from unittest.mock import patch
 
+        self.addCleanup(release_scope.activate, None)
         observed = {}
 
         def handler(args):
@@ -197,8 +240,13 @@ class ReleaseScopeTests(unittest.TestCase):
 
     def test_narrow_requires_a_registered_adapter(self):
         scope = release_scope.ReleaseScope(version="0.103.4")
+        # G2: every B-class check except 30 (which takes ``scope_task_ids``
+        # as its own scan parameter, design 3) has one adapter registered.
+        b_ids = {check_id for check_id, value
+                 in release_gate_classes.CHECK_CLASSES.items() if value == "B"}
+        self.assertEqual(b_ids - {"30"}, set(release_scope._NARROWERS))
         with self.assertRaises(AssertionError):
-            scope.narrow("25", {"issues": []})
+            scope.narrow("not_a_check", {"issues": []})
 
     def test_module_finalise_is_identity_without_an_active_scope(self):
         release_scope.activate(None)
@@ -230,13 +278,24 @@ class ReleaseScopeTests(unittest.TestCase):
         self.assertEqual(scope.task_ids, frozenset({"FIX-901", "FIX-903"}))
         self.assertEqual(scope.source["task_source"], "task_table")
         self.assertEqual(scope.source["unreadable"], [])
-        self.assertEqual(scope.preconditions(), [])
+        # The fixture has no runtime ledger: the empty unit set is its own
+        # explicit discovery, but no task-set precondition is raised.
+        self.assertTrue(any("G9" in reason for reason in scope.source["empty_units"]))
+        self.assertFalse(any("目标版本" in finding
+                             for finding in scope.preconditions()))
 
     def test_build_marks_an_unreadable_task_table_explicitly(self):
+        """P11 basis: before the design 2.2 fallback existed this test used
+        the release version itself and expected an unreadable-ledger ERROR.
+        With the fallback wired, an unreadable table PLUS the matching
+        active version is a usable source (2.2) and must NOT raise a
+        precondition ERROR; the ERROR belongs to the not-applicable case
+        (2.4).  The fixture therefore uses a version the configured active
+        version cannot equal."""
         with tempfile.TemporaryDirectory() as tmp:
             governance_dir = Path(tmp) / ".governance"
             governance_dir.mkdir()
-            scope = release_scope.build("0.103.4", governance_dir=governance_dir)
+            scope = release_scope.build("9.9.9", governance_dir=governance_dir)
         self.assertEqual(scope.task_ids, frozenset())
         self.assertTrue(scope.source["unreadable"])
         preconditions = scope.preconditions()
@@ -244,7 +303,78 @@ class ReleaseScopeTests(unittest.TestCase):
         self.assertIn("本版任务集不可读", preconditions[0])
         self.assertIn("按没有结论处理", preconditions[0])
 
+    def test_build_falls_back_to_the_active_version_when_it_matches(self):
+        """Design 2.2: unreadable table + active version == scope means
+        every task is in scope (strict direction), with no ERROR."""
+        from resolve_entry import read_active_version
+
+        active = read_active_version()
+        if not active or active.count(".") != 2:
+            self.skipTest(f"no semver active version configured ({active!r})")
+        with tempfile.TemporaryDirectory() as tmp:
+            governance_dir = Path(tmp) / ".governance"
+            governance_dir.mkdir()
+            scope = release_scope.build(active, governance_dir=governance_dir)
+        self.assertEqual(scope.source["task_source"], "active_version")
+        self.assertEqual(scope.source["task_scope"], "all_tasks")
+        self.assertTrue(scope.includes_task("ANY-TASK-1"))
+        # The fallback is a usable task source: no task-set ERROR.  The
+        # fixture has no runtime ledger, so the separate empty-unit
+        # discovery still fires (and only that one).
+        findings = scope.preconditions()
+        self.assertFalse(any("不可读" in finding for finding in findings))
+        self.assertFalse(any("目标版本" in finding for finding in findings))
+        self.assertTrue(any("G9" in finding for finding in findings))
+
+    def test_build_marks_an_empty_task_set_explicitly(self):
+        """Review note 4 (design 2.1 / analysis 4.2): a readable table with
+        zero rows targeting this version must not become a silent empty set."""
+        with tempfile.TemporaryDirectory() as tmp:
+            governance_dir = Path(tmp) / ".governance"
+            governance_dir.mkdir()
+            (governance_dir / "plan-tracker.md").write_text(
+                "# Plan\n\n### 优先级一览\n\n"
+                "| 优先级 | ID | 事项 | 依赖 | 目标版本 | 闭环路径 | 状态 |\n"
+                "|---|---|---|---|---|---|---|\n"
+                "| P0 | FIX-901 | a | — | 0.102.0 | — | 进行中 |\n",
+                encoding="utf-8",
+            )
+            scope = release_scope.build("0.103.4", governance_dir=governance_dir)
+        self.assertEqual(scope.task_ids, frozenset())
+        self.assertTrue(any("目标版本" in reason for reason in scope.source["empty"]))
+        self.assertTrue(any("本版任务集为空" in finding
+                            for finding in scope.preconditions()))
+
+    def test_empty_unit_set_uses_its_own_wording(self):
+        """N-3: the empty-unit discovery names the G9 unit set, not the task
+        set, so the reader does not have to parse the reason."""
+        with tempfile.TemporaryDirectory() as tmp:
+            governance_dir = Path(tmp) / ".governance"
+            governance_dir.mkdir()
+            (governance_dir / "plan-tracker.md").write_text(
+                "# Plan\n\n### 优先级一览\n\n"
+                "| 优先级 | ID | 事项 | 依赖 | 目标版本 | 闭环路径 | 状态 |\n"
+                "|---|---|---|---|---|---|---|\n"
+                "| P0 | FIX-901 | a | — | 0.103.4 | — | 进行中 |\n",
+                encoding="utf-8",
+            )
+            scope = release_scope.build("0.103.4", governance_dir=governance_dir)
+        self.assertEqual(scope.task_ids, frozenset({"FIX-901"}))
+        self.assertEqual(scope.source["empty"], [])
+        self.assertTrue(scope.source["empty_units"])
+        findings = scope.preconditions()
+        self.assertTrue(any(finding.startswith("本版发布单元集为空")
+                            for finding in findings))
+        self.assertFalse(any(finding.startswith("本版任务集为空")
+                             for finding in findings))
+
     def test_build_marks_a_table_without_a_target_version_column(self):
+        """P11 basis (review note 12): this fixture version moved from the
+        project's release version to 9.9.9 because the design 2.2 fallback
+        would otherwise treat the unreadable table as usable (active version
+        == scope).  The case under test is the NOT-applicable branch, so the
+        fixture must use a version the configured active version cannot
+        match; the assertion itself is unchanged."""
         with tempfile.TemporaryDirectory() as tmp:
             governance_dir = Path(tmp) / ".governance"
             governance_dir.mkdir()
@@ -255,7 +385,7 @@ class ReleaseScopeTests(unittest.TestCase):
                 "| P0 | FIX-901 | a | — | — | 进行中 |\n",
                 encoding="utf-8",
             )
-            scope = release_scope.build("0.103.4", governance_dir=governance_dir)
+            scope = release_scope.build("9.9.9", governance_dir=governance_dir)
         self.assertEqual(scope.task_ids, frozenset())
         self.assertTrue(any("目标版本" in reason for reason in scope.source["unreadable"]))
 
@@ -274,6 +404,601 @@ class ReleaseScopeTests(unittest.TestCase):
             release_scope._release_unit_ids(units, "0.103.4"),
             frozenset({"REL-1", "REL-0", "REL-1.child"}),
         )
+
+
+class ReleaseScopeTaskFilterTests(unittest.TestCase):
+    """G2 (design 3 / 9.2 reading 1): B-class findings narrow to this version."""
+
+    @staticmethod
+    def _goal_entry(task_id, status="FAIL"):
+        return {"task_id": task_id, "evd_id": f"EVD-{task_id}",
+                "status": status, "issues": ["missing 目标对齐"],
+                "has_goal": False, "goal_len": 0}
+
+    def _goal_result(self):
+        return {
+            "has_project_goal": True, "project_goal": "goal",
+            "entries": [self._goal_entry("FIX-900"),
+                        self._goal_entry("FIX-901")],
+            "duplicates": [], "historical_exempted": [],
+        }
+
+    def test_other_tasks_findings_do_not_count_under_a_release_scope(self):
+        import health_delivery_sections
+        import io
+        from contextlib import redirect_stdout
+
+        release_scope.activate(release_scope.ReleaseScope(
+            version="0.103.4", task_ids=frozenset({"FIX-901"})))
+        try:
+            with redirect_stdout(io.StringIO()) as out:
+                count = health_delivery_sections.section_16_goal_alignment(
+                    self._goal_result)
+        finally:
+            release_scope.activate(None)
+        self.assertEqual(count, 1)
+        self.assertIn("FIX-901", out.getvalue())
+        self.assertNotIn("FIX-900", out.getvalue())
+
+    def test_this_releases_findings_still_count_under_the_scope(self):
+        import health_delivery_sections
+
+        release_scope.activate(release_scope.ReleaseScope(
+            version="0.103.4", task_ids=frozenset({"FIX-901"})))
+        try:
+            count = health_delivery_sections.section_16_goal_alignment(
+                self._goal_result)
+        finally:
+            release_scope.activate(None)
+        self.assertEqual(count, 1)
+
+    def test_check30_scope_task_ids_only_narrows_the_scan(self):
+        from checks.review_domain import check_review_closure
+
+        # N-11: the in-scope task violates by the same rule as the out-of-scope
+        # one, so the equality assertion below actually distinguishes a rule
+        # change (both lists are non-empty and must match).
+        sequence = [
+            {"id": "REVIEW-FIX-900-R0", "task_ref": "FIX-900",
+             "conclusion": "NEEDS_CHANGE", "date": "2026-12-01",
+             "source_format": "machine"},
+            {"id": "REVIEW-FIX-901-R0", "task_ref": "FIX-901",
+             "conclusion": "NEEDS_CHANGE", "date": "2026-12-01",
+             "source_format": "machine"},
+        ]
+        completed = {"FIX-900": True, "FIX-901": True}
+        daily = check_review_closure(
+            review_sequence=sequence, plan_tracker_completed=completed)
+        scoped = check_review_closure(
+            review_sequence=sequence, plan_tracker_completed=completed,
+            scope_task_ids=frozenset({"FIX-901"}))
+        self.assertTrue(any(v.get("task_id") == "FIX-900"
+                            for v in daily["violations"]))
+        self.assertFalse(any(v.get("task_id") == "FIX-900"
+                             for v in scoped["violations"]))
+        self.assertEqual(scoped["tasks_checked"], 1)
+        # The same in-scope task is still judged by the same rules.
+        daily_rules = [v["rule"] for v in daily["violations"]
+                       if v.get("task_id") == "FIX-901"]
+        scoped_rules = [v["rule"] for v in scoped["violations"]
+                        if v.get("task_id") == "FIX-901"]
+        self.assertTrue(daily_rules and scoped_rules)
+        self.assertEqual(daily_rules, scoped_rules)
+
+
+class ReleaseScopeDisclosureTests(unittest.TestCase):
+    """Review note 1 (N-1): a scoped run tells the reader where its task set
+    came from and how large it is."""
+
+    def setUp(self):
+        self.addCleanup(release_scope.activate, None)
+
+    def test_summary_line_names_task_source_and_sizes(self):
+        release_scope.activate(release_scope.ReleaseScope(
+            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            unit_ids=frozenset({"REL-1"}),
+            source={"task_source": "task_table", "task_count": 1,
+                    "unit_count": 1}))
+        self.assertEqual(
+            release_scope.summary_line(),
+            "release scope 0.103.4: 任务集来源=任务表，任务数=1，发布单元=1")
+
+    def test_summary_line_marks_the_active_version_fallback(self):
+        release_scope.activate(release_scope.ReleaseScope(
+            version="0.103.4",
+            source={"task_source": "active_version", "task_count": 0,
+                    "unit_count": 2}))
+        line = release_scope.summary_line()
+        self.assertIn("任务集来源=活动版本（任务表不可读）", line)
+        self.assertIn("任务数=0", line)
+        self.assertIn("发布单元=2", line)
+
+    def test_summary_line_is_empty_without_a_scope(self):
+        release_scope.activate(None)
+        self.assertEqual(release_scope.summary_line(), "")
+
+    def test_section_1_prints_the_summary_line_first(self):
+        import health_governance_sections
+        import io
+        from contextlib import redirect_stdout
+        from checks.evidence_domain import emit_evidence_completeness
+
+        release_scope.activate(release_scope.ReleaseScope(
+            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            source={"task_source": "task_table", "task_count": 1,
+                    "unit_count": 0}))
+
+        def check():
+            return {"completed_count": 0, "evidenced_count": 0,
+                    "missing_evidence": [], "historical_missing_evidence": [],
+                    "parse_warnings": []}
+
+        with redirect_stdout(io.StringIO()) as out:
+            health_governance_sections.section_1_evidence_completeness(
+                emit_evidence_completeness, check)
+        text = out.getvalue()
+        self.assertTrue(text.startswith("[INFO] release scope 0.103.4"))
+        self.assertLess(text.index("release scope"), text.index("Check 1"))
+
+
+class ReleaseScopeCheck3ReceiptTests(unittest.TestCase):
+    """Review must-fix 1 / N-15: both receipt shapes attribute by unit and a
+    global ledger failure is kept as an explicit no-conclusion."""
+
+    def setUp(self):
+        self.scope = release_scope.ReleaseScope(
+            version="0.103.4", unit_ids=frozenset({"REL-1"}),
+            source={"task_source": "task_table"})
+        self.addCleanup(release_scope.activate, None)
+
+    def test_both_receipt_shapes_attribute_by_unit(self):
+        result = [
+            {"type": "loop_receipt",
+             "detail": "REL-1: missing completion receipt"},
+            {"type": "loop_receipt",
+             "detail": "REL-2: missing completion receipt"},
+            {"type": "loop_receipt",
+             "detail": "REL-1 G9 #0: review belongs to another attempt"},
+            {"type": "loop_receipt",
+             "detail": "REL-2 G9 #0: review belongs to another attempt"},
+        ]
+        narrowed = self.scope.narrow("3", result)
+        self.assertEqual(
+            [issue["detail"] for issue in narrowed],
+            ["REL-1: missing completion receipt",
+             "REL-1 G9 #0: review belongs to another attempt"])
+
+    def test_global_ledger_failure_is_kept_as_no_conclusion(self):
+        result = [{"type": "loop_receipt",
+                   "detail": "[Errno 2] No such file or directory: "
+                             "'flow-unit-runtime.json'"}]
+        narrowed = self.scope.narrow("3", result)
+        self.assertEqual(len(narrowed), 1)
+        self.assertTrue(narrowed[0]["no_conclusion"])
+
+    def test_section_3_renders_the_global_failure_as_no_conclusion_error(self):
+        import health_governance_sections
+        import io
+        from contextlib import redirect_stdout
+
+        release_scope.activate(self.scope)
+
+        def check():
+            return [{"type": "loop_receipt",
+                     "detail": "[Errno 2] No such file or directory: "
+                               "'flow-unit-runtime.json'"}]
+
+        with redirect_stdout(io.StringIO()) as out:
+            count = health_governance_sections.section_3_gate_consistency(check)
+        self.assertEqual(count, 1)
+        self.assertIn("no conclusion — environment", out.getvalue())
+        self.assertIn("[ERROR]", out.getvalue())
+
+
+class ReleaseScopeCheck32TriageTests(unittest.TestCase):
+    """Review must-fix 2: the aggregate "no triage record" line is rebuilt
+    from the FILTERED task set, never attributed by its first task token."""
+
+    def setUp(self):
+        self.scope = release_scope.ReleaseScope(
+            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            source={"task_source": "task_table"})
+
+    def test_aggregate_line_is_rebuilt_from_the_filtered_task_set(self):
+        result = {
+            "tasks_without_record": ["AUDIT-100", "FIX-901"],
+            "issues": [
+                "product-code task(s) with post-normalization evidence but "
+                "no triage record: AUDIT-100, FIX-901 (MUST run "
+                "change-triage before creating the task — FIX-237.4 "
+                "fail-closed)",
+                "AUDIT-100: triage record points at an unrunnable verification",
+                "FIX-901: triage record points at an unrunnable verification",
+                "change-triage CLI wiring missing: reason",
+            ],
+        }
+        narrowed = self.scope.narrow("32", result)
+        self.assertEqual(narrowed["tasks_without_record"], ["FIX-901"])
+        self.assertEqual(len(narrowed["issues"]), 3)
+        self.assertIn("no triage record: FIX-901 (MUST", narrowed["issues"][0])
+        self.assertNotIn("AUDIT-100", narrowed["issues"][0])
+        self.assertIn("FIX-901: triage record points",
+                      narrowed["issues"][1])
+        self.assertIn("change-triage CLI wiring",
+                      narrowed["issues"][2])
+
+    def test_aggregate_line_is_dropped_when_nothing_in_scope_remains(self):
+        result = {
+            "tasks_without_record": ["AUDIT-100"],
+            "issues": [
+                "product-code task(s) with post-normalization evidence but "
+                "no triage record: AUDIT-100 (MUST run change-triage before "
+                "creating the task — FIX-237.4 fail-closed)",
+            ],
+        }
+        narrowed = self.scope.narrow("32", result)
+        self.assertEqual(narrowed["tasks_without_record"], [])
+        self.assertEqual(narrowed["issues"], [])
+
+
+class ReleaseScopeFailureOnlyCountTests(unittest.TestCase):
+    """Review must-fix 3 and addendum G-1/G-2/G-3: WARN arms are displayed
+    but do not count under a scope; failure-level arms still count."""
+
+    def setUp(self):
+        self.addCleanup(release_scope.activate, None)
+
+    def _activate(self, unit_ids=()):
+        release_scope.activate(release_scope.ReleaseScope(
+            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            unit_ids=frozenset(unit_ids),
+            source={"task_source": "task_table"}))
+
+    def test_check1_missing_evidence_warn_arm_is_not_counted_under_scope(self):
+        import io
+        from contextlib import redirect_stdout
+        from checks.evidence_domain import emit_evidence_completeness
+
+        result = {"completed_count": 3, "evidenced_count": 1,
+                  "missing_evidence": ["FIX-900", "FIX-901"],
+                  "historical_missing_evidence": [],
+                  "parse_warnings": []}
+        release_scope.activate(None)
+        with redirect_stdout(io.StringIO()):
+            daily = emit_evidence_completeness(dict(result))
+        self._activate()
+        with redirect_stdout(io.StringIO()) as out:
+            scoped = emit_evidence_completeness(dict(result))
+        self.assertEqual(daily, 2)
+        self.assertEqual(scoped, 0)
+        self.assertIn("[WARN]", out.getvalue())
+
+    def test_check1_parse_warning_error_still_counts_under_scope(self):
+        import io
+        from contextlib import redirect_stdout
+        from checks.evidence_domain import emit_evidence_completeness
+
+        result = {"completed_count": 0, "evidenced_count": 0,
+                  "missing_evidence": [],
+                  "historical_missing_evidence": [],
+                  "parse_warnings": ["task table header not recognized"]}
+        release_scope.activate(None)
+        with redirect_stdout(io.StringIO()):
+            daily = emit_evidence_completeness(dict(result))
+        self._activate()
+        with redirect_stdout(io.StringIO()) as out:
+            scoped = emit_evidence_completeness(dict(result))
+        self.assertEqual(daily, 1)
+        self.assertEqual(scoped, 1)
+        self.assertIn("[ERROR]", out.getvalue())
+
+    def test_check4_warn_arms_are_not_counted_under_scope(self):
+        import io
+        from contextlib import redirect_stdout
+        from checks.evidence_domain import emit_evidence_quality
+
+        result = {"session_context": ["EVD-1"], "circular_refs": ["EVD-2"],
+                  "empty_output": ["EVD-3"]}
+        release_scope.activate(None)
+        with redirect_stdout(io.StringIO()):
+            daily = emit_evidence_quality(dict(result))
+        self._activate()
+        with redirect_stdout(io.StringIO()) as out:
+            scoped = emit_evidence_quality(dict(result))
+        self.assertEqual(daily, 3)
+        self.assertEqual(scoped, 0)
+        self.assertIn("[WARN]", out.getvalue())
+
+    def test_check5_unattributed_entries_are_disclosed_not_counted(self):
+        import health_governance_sections
+        import io
+        from contextlib import redirect_stdout
+
+        self._activate()
+
+        def check():
+            return {"dri_applicable": True, "dri_reason": "",
+                    "dri_violations": [],
+                    "evidence_format": ["EVD-8: missing fields — Date"],
+                    "evidence_format_tasks": [""],
+                    "unattributed": []}
+
+        with redirect_stdout(io.StringIO()) as out:
+            count = health_governance_sections.section_5_protocol_compliance(
+                check)
+        self.assertEqual(count, 0)
+        self.assertIn("[INFO] unattributed evidence-format entry", out.getvalue())
+        self.assertIn("EVD-8", out.getvalue())
+
+    @staticmethod
+    def _sequential_result():
+        return {
+            "baseline_diagnostics": [],
+            "baseline": None,
+            "gap_changes": {"TASK": {"new": ["FIX-900"],
+                                     "stock": [], "prune": []}},
+            "task_table_parse_error": None,
+            "completed_missing_evidence": ["FIX-900", "FIX-901"],
+            "historical_completed_missing_evidence": [],
+            "reference_changes": {"orphan_task": {}, "unregistered": {}},
+            "reference_classes": {"other": {"tokens": 0, "locations": 0}},
+        }
+
+    def test_check13_gap_and_evidence_warn_arms_do_not_count_under_scope(self):
+        import health_governance_sections
+        import ledger_identifiers
+        import io
+        from contextlib import redirect_stdout
+
+        release_scope.activate(None)
+        with redirect_stdout(io.StringIO()):
+            daily = health_governance_sections.section_13_sequential_ids(
+                self._sequential_result,
+                ledger_identifiers._print_sequential_id_check)
+        self._activate()
+        with redirect_stdout(io.StringIO()) as out:
+            scoped = health_governance_sections.section_13_sequential_ids(
+                self._sequential_result,
+                ledger_identifiers._print_sequential_id_check)
+        self.assertEqual(daily, 3)      # 1 gap + 2 evidence findings
+        self.assertEqual(scoped, 0)
+        # The display stays WARN: the scope filters the count, not the label.
+        # (The task-scoped adapter has already narrowed the evidence arm, so
+        # the scoped display names this release's one task.)
+        self.assertIn("[WARN] TASK-ID gaps", out.getvalue())
+        self.assertIn("[WARN] 1 completed task(s) without evidence",
+                      out.getvalue())
+
+    def test_check13_residual_failure_arm_still_counts_under_scope(self):
+        import health_governance_sections
+        import io
+        from contextlib import redirect_stdout
+
+        def check():
+            return {"gap_issue_count": 1, "evidence_issue_count": 1,
+                    "completed_missing_evidence": []}
+
+        def fake_print(si_result):
+            return 5          # e.g. a future FAIL arm; only WARN arms filter
+
+        release_scope.activate(None)
+        with redirect_stdout(io.StringIO()):
+            daily = health_governance_sections.section_13_sequential_ids(
+                check, fake_print)
+        self._activate()
+        with redirect_stdout(io.StringIO()):
+            scoped = health_governance_sections.section_13_sequential_ids(
+                check, fake_print)
+        self.assertEqual(daily, 5)
+        self.assertEqual(scoped, 3)     # 5 - 2 WARN arms; residual still counts
+
+    def test_check3_completed_task_warn_arm_is_not_counted_under_scope(self):
+        import health_governance_sections
+        import io
+        from contextlib import redirect_stdout
+
+        def check():
+            return [{"type": "completed_tasks_missing_evidence",
+                     "detail": ["FIX-900", "FIX-901"]}]
+
+        release_scope.activate(None)
+        with redirect_stdout(io.StringIO()):
+            daily = health_governance_sections.section_3_gate_consistency(check)
+        self._activate()
+        with redirect_stdout(io.StringIO()):
+            scoped = health_governance_sections.section_3_gate_consistency(check)
+        self.assertEqual(daily, 2)
+        self.assertEqual(scoped, 0)
+
+
+class ReleaseScopeAdapterMatrixTests(unittest.TestCase):
+    """Review note 10: every registered adapter is exercised with the scope
+    active — other-task findings are filtered, this release's findings are
+    kept, and unattributable entries are disclosed instead of dropped."""
+
+    def setUp(self):
+        self.scope = release_scope.ReleaseScope(
+            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            unit_ids=frozenset({"REL-1"}),
+            source={"task_source": "task_table"})
+
+    @staticmethod
+    def _entries(*task_ids):
+        return [{"task_id": task_id} for task_id in task_ids]
+
+    def test_every_adapter_filters_keeps_and_discloses(self):
+        cases = []
+
+        def case(check_id, result, verify):
+            cases.append((check_id, result, verify))
+
+        case("1", {"missing_evidence": ["FIX-900", "FIX-901"]},
+             lambda n: self.assertEqual(n["missing_evidence"], ["FIX-901"]))
+        case("3", [
+                {"type": "completed_tasks_missing_evidence",
+                 "detail": ["FIX-900", "FIX-901"]},
+                {"type": "loop_receipt",
+                 "detail": "REL-1: missing completion receipt"},
+                {"type": "loop_receipt",
+                 "detail": "REL-2 G9 #0: gate result differs from its evidence"},
+             ],
+             lambda n: self.assertEqual(
+                 [issue.get("detail") for issue in n],
+                 [["FIX-901"], "REL-1: missing completion receipt"]))
+        case("4", {
+                "session_context": ["EVD-1 (line 2): 会话上下文"],
+                "circular_refs": ["EVD-2 (line 3): self-referencing"],
+                "empty_output": [],
+                "task_by_evidence": {"EVD-1": "FIX-900", "EVD-2": "FIX-901"},
+             },
+             lambda n: (self.assertEqual(n["session_context"], []),
+                        self.assertEqual(n["circular_refs"],
+                                         ["EVD-2 (line 3): self-referencing"])))
+        case("5", {
+                "dri_violations": self._entries("FIX-900", "FIX-901"),
+                "evidence_format": ["EVD-1: missing fields — Date",
+                                    "EVD-2: missing fields — Date"],
+                "evidence_format_tasks": ["FIX-900", "FIX-901"],
+             },
+             lambda n: (self.assertEqual(
+                            [v["task_id"] for v in n["dri_violations"]],
+                            ["FIX-901"]),
+                        self.assertEqual(n["evidence_format"],
+                                         ["EVD-2: missing fields — Date"])))
+        case("13", {"completed_missing_evidence": ["FIX-900", "FIX-901"]},
+             lambda n: self.assertEqual(n["completed_missing_evidence"],
+                                        ["FIX-901"]))
+        case("14", [{"task_id": "FIX-900", "type": "row"},
+                    {"task_id": "FIX-901", "type": "row"},
+                    {"type": "header", "detail": "file-level"}],
+             lambda n: (self.assertEqual(len(n), 2),
+                        self.assertNotIn("FIX-900",
+                                         [i.get("task_id") for i in n]),
+                        self.assertIn("file-level", [i.get("detail") for i in n])))
+        for check_id in ("16", "17", "18i", "19", "20", "21", "22"):
+            if check_id == "16":
+                result = {"entries": self._entries("FIX-900", "FIX-901")}
+            elif check_id == "17":
+                result = {"entries": self._entries("FIX-900", "FIX-901")}
+            elif check_id == "18i":
+                result = {"entries": self._entries("FIX-900", "FIX-901")}
+            elif check_id == "19":
+                result = {"review_gap_tasks": ["FIX-900", "FIX-901"],
+                          "unreviewed": 2}
+            elif check_id == "20":
+                result = {"bypassed_tasks": ["FIX-900", "FIX-901"],
+                          "analyst_bypassed": 2}
+            elif check_id == "21":
+                result = {"review_debt_tasks": ["FIX-900", "FIX-901"],
+                          "review_debt_count": 2,
+                          "degraded_fuse_tasks": ["FIX-900", "FIX-901"]}
+            else:
+                result = {"unreviewed_tasks": ["FIX-900", "FIX-901"],
+                          "unreviewed": 2}
+            if check_id in ("16", "17", "18i"):
+                verify = lambda n: self.assertEqual(
+                    [e["task_id"] for e in n["entries"]], ["FIX-901"])
+            elif check_id == "19":
+                verify = lambda n: (self.assertEqual(n["review_gap_tasks"],
+                                                     ["FIX-901"]),
+                                    self.assertEqual(n["unreviewed"], 1))
+            elif check_id == "20":
+                verify = lambda n: (self.assertEqual(n["bypassed_tasks"],
+                                                     ["FIX-901"]),
+                                    self.assertEqual(n["analyst_bypassed"], 1))
+            elif check_id == "21":
+                verify = lambda n: (self.assertEqual(n["review_debt_tasks"],
+                                                     ["FIX-901"]),
+                                    self.assertEqual(n["review_debt_count"], 1),
+                                    self.assertEqual(n["degraded_fuse_tasks"],
+                                                     ["FIX-901"]))
+            else:
+                verify = lambda n: (self.assertEqual(n["unreviewed_tasks"],
+                                                     ["FIX-901"]),
+                                    self.assertEqual(n["unreviewed"], 1))
+            case(check_id, result, verify)
+        for check_id in ("18c", "18d", "18e", "18f", "18g"):
+            case(check_id, {
+                    "required_tasks": ["FIX-900", "FIX-901"],
+                    "entries": self._entries("FIX-900", "FIX-901"),
+                    "issues": ["package-level issue"],
+                 },
+                 lambda n: (self.assertEqual(n["required_tasks"], ["FIX-901"]),
+                            self.assertEqual([e["task_id"] for e in n["entries"]],
+                                             ["FIX-901"]),
+                            self.assertEqual(n["issues"],
+                                             ["package-level issue"])))
+        case("25", {"pass": False, "untracked_count": 2,
+                    "actionable_entry_files": [".governance/x.md"]},
+             lambda n: (self.assertFalse(n["pass"]),
+                        self.assertEqual(n["untracked_count"], 2)))
+        case("30c", {
+                "violations": self._entries("FIX-900", "FIX-901")
+                              + [{"rule": "global"}],
+                "warnings": self._entries("FIX-900", "FIX-901")
+                            + [{"rule": "global-w"}],
+             },
+             lambda n: (self.assertEqual(
+                            [v.get("task_id") for v in n["violations"]],
+                            ["FIX-901", None]),
+                        self.assertEqual(
+                            [w.get("task_id") for w in n["warnings"]],
+                            ["FIX-901", None])))
+        case("32", {
+                "tasks_without_record": ["AUDIT-100", "FIX-901"],
+                "issues": ["no triage record: AUDIT-100, FIX-901 (MUST run)"],
+             },
+             lambda n: (self.assertEqual(n["tasks_without_record"],
+                                         ["FIX-901"]),
+                        self.assertEqual(n["issues"],
+                                         ["no triage record: FIX-901 (MUST run)"])))
+        case("34", {
+                "violations": self._entries("FIX-900", "FIX-901")
+                              + [{"rule": "global"}],
+                "warnings": self._entries("FIX-900", "FIX-901")
+                            + [{"rule": "global-w"}],
+             },
+             lambda n: (self.assertEqual(
+                            [v.get("task_id") for v in n["violations"]],
+                            ["FIX-901", None]),
+                        self.assertEqual(
+                            [w.get("task_id") for w in n["warnings"]],
+                            ["FIX-901", None])))
+        case("36", {
+                "violations": [
+                    {"risk_id": "R-1", "rule": "R2",
+                     "task_refs": ["FIX-900"], "reason": "x"},
+                    {"risk_id": "R-2", "rule": "R2",
+                     "task_refs": ["FIX-901"], "reason": "y"},
+                    {"risk_id": "R-3", "rule": "R2", "reason": "no refs"},
+                ],
+                "warnings": [
+                    {"risk_id": "R-4", "rule": "R1",
+                     "reason": "task_status_map 无法验证 — task-priority "
+                               "unavailable"},
+                    {"risk_id": "R-5", "rule": "R2",
+                     "task_refs": ["FIX-900"], "reason": "z"},
+                    {"risk_id": "R-6", "rule": "R2", "reason": "no refs warn"},
+                ],
+             },
+             lambda n: (self.assertEqual([v["risk_id"] for v in n["violations"]],
+                                         ["R-2"]),
+                        self.assertEqual(n["warnings"], []),
+                        self.assertEqual([v["risk_id"] for v in n["no_conclusion"]],
+                                         ["R-4"]),
+                        self.assertEqual([v["risk_id"] for v in n["unattributed"]],
+                                         ["R-3", "R-6"])))
+
+        self.assertEqual(set(release_scope._NARROWERS),
+                         {check_id for check_id, _, _ in cases})
+        for check_id, result, verify in cases:
+            with self.subTest(check=check_id):
+                verify(self.scope.narrow(check_id, result))
+
+    def test_check25_adapter_is_the_documented_identity(self):
+        result = {"pass": False, "untracked_count": 2,
+                  "actionable_entry_files": [".governance/x.md"]}
+        self.assertIs(self.scope.narrow("25", result), result)
 
 
 if __name__ == "__main__":

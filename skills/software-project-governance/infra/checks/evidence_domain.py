@@ -378,10 +378,13 @@ def check_evidence_quality():
         "session_context": [],      # 会话上下文 references
         "circular_refs": [],        # 循环引用
         "empty_output": [],         # 空输出声明
+        "task_by_evidence": {},     # EVD id -> task_id (FIX-709 release scope)
     }
 
     if not evidence_path.is_file():
         return issues
+
+    from governance_archive_data import expand_task_ids
 
     content = evidence_path.read_text(encoding="utf-8")
     lines = content.split("\n")
@@ -397,6 +400,10 @@ def check_evidence_quality():
 
         evd_id = parts[1].strip()
         evidence_location = parts[6].strip() if len(parts) > 6 else ""
+        task_cell = parts[2].strip() if len(parts) > 2 else ""
+        if task_cell:
+            expanded = expand_task_ids(task_cell) or [task_cell]
+            issues["task_by_evidence"][evd_id] = expanded[0]
 
         # Check 1: 会话上下文 references (non-persistent)
         if "会话上下文" in evidence_location:
@@ -421,6 +428,7 @@ def check_evidence_quality():
 def emit_evidence_completeness(result):
     """Print Check 1 findings and count current gaps and parse warnings."""
     from governance_check_cli import emit_health_issue
+    import release_scope
 
     issue_count = 0
     print(f"│  Completed tasks: {result['completed_count']}")
@@ -428,11 +436,17 @@ def emit_evidence_completeness(result):
     # completed-count face NOT_RUN — WARN, never a silent 0-completed PASS.
     for _shape_warn in result.get("parse_warnings", []):
         issue_count += 1
-        emit_health_issue("1", "WARN", f"{_shape_warn}")
+        # FIX-709 (design 3/4.2): a task-table shape the parser cannot read is
+        # a no-conclusion condition, not advice — it must survive the B-class
+        # failure-level filter, so it is reported as ERROR.
+        emit_health_issue("1", "ERROR", f"{_shape_warn}")
     print(f"│  Tasks with evidence: {result['evidenced_count']}")
     missing = result["missing_evidence"]
     if missing:
-        issue_count += len(missing)
+        # FIX-709 addendum G-1 (design 4.1: B class counts failure levels
+        # only): the daily path counts this WARN; a scoped release gate does
+        # not.  The label stays WARN.
+        issue_count += release_scope.fail_only("1", "WARN", len(missing))
         emit_health_issue("1", "WARN", f"{len(missing)} completed task(s) without evidence:")
         for tid in missing:
             print(f"│    - {tid}")
@@ -452,29 +466,35 @@ def emit_evidence_completeness(result):
 def emit_evidence_quality(result):
     """Print Check 4 reference findings and return their issue count."""
     from governance_check_cli import emit_health_issue
+    import release_scope
 
     issue_count = 0
     if result["session_context"]:
-        issue_count += len(result["session_context"])
+        issue_count += release_scope.fail_only(
+            "4", "WARN", len(result["session_context"]))
         emit_health_issue("4", "WARN", f"{len(result['session_context'])} evidence with '会话上下文' reference:")
         for item in result["session_context"]:
             print(f"│    - {item}")
     else:
         print(f"│  [PASS] No '会话上下文' references found.")
     if result["circular_refs"]:
-        issue_count += len(result["circular_refs"])
+        issue_count += release_scope.fail_only(
+            "4", "WARN", len(result["circular_refs"]))
         emit_health_issue("4", "WARN", f"{len(result['circular_refs'])} circular reference(s):")
         for item in result["circular_refs"]:
             print(f"│    - {item}")
     else:
         print(f"│  [PASS] No circular references found.")
     if result["empty_output"]:
-        issue_count += len(result["empty_output"])
+        issue_count += release_scope.fail_only(
+            "4", "WARN", len(result["empty_output"]))
         emit_health_issue("4", "WARN", f"{len(result['empty_output'])} empty/incomplete evidence location(s):")
         for item in result["empty_output"]:
             print(f"│    - {item}")
     else:
         print(f"│  [PASS] No empty evidence locations found.")
+    for finding in result.get("unattributed") or ():
+        print(f"│  [INFO] unattributed evidence row (not counted): {finding}")
     return issue_count
 
 

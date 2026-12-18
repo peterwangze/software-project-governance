@@ -707,6 +707,7 @@ def check_risk_mitigation_closure_with_archive(
 def emit_risk_mitigation_closure(result):
     """Print Check 36 findings and count violations and warnings."""
     from governance_check_cli import emit_health_issue
+    import release_scope
 
     stats = result["stats"]
     print(f"│  Risks scanned: {stats['risks_scanned']} "
@@ -714,14 +715,28 @@ def emit_risk_mitigation_closure(result):
           f"ragged: {stats['ragged_skipped']}, judged: {stats['judged']}, "
           f"pass: {stats['pass']})")
     print(f"│  Verdict: {result['verdict']}")
+    issue_count = 0
     if result["violations"]:
+        issue_count += len(result["violations"])
         emit_health_issue("36", "FAIL", f"{len(result['violations'])} violation(s):")
         for v in result["violations"][:8]:
             print(f"│    - [{v['rule']}] {v['risk_id']}: {v['reason']}")
     if result["warnings"]:
+        # FIX-709 (design 4.2): WARN never counts in a scoped release gate
+        # (identity on the daily path).
+        issue_count += release_scope.fail_only(
+            "36", "WARN", len(result["warnings"]))
         emit_health_issue("36", "WARN", f"{len(result['warnings'])} warning(s):")
         for w in result["warnings"][:8]:
             print(f"│    - [{w['rule']}] {w['risk_id']}: {w['reason']}")
+    for item in result.get("no_conclusion") or ():
+        # FIX-709 (design 3/36): an unreadable task-status map is a
+        # no-conclusion ERROR, never a silent WARN.
+        issue_count += 1
+        emit_health_issue("36", "ERROR", f"{item['risk_id']}: {item['reason']}")
+    for item in result.get("unattributed") or ():
+        print(f"│  [INFO] unattributed risk finding (not counted): "
+              f"[{item['rule']}] {item['risk_id']}: {item['reason']}")
     if not result["violations"] and not result["warnings"]:
         print(f"│  [{result['verdict']}] {result['reason']}")
     if result.get("archived_exemptions"):
@@ -731,4 +746,4 @@ def emit_risk_mitigation_closure(result):
             via = (f" (family range {e['token']})"
                    if e.get("via") == "range" else "")
             print(f"│    - {e['risk_id']}: {e['task_id']} resolved via archive: {e['source']}{via}")
-    return len(result["violations"]) + len(result["warnings"])
+    return issue_count

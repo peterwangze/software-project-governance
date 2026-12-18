@@ -10,7 +10,8 @@ release-readiness face belongs to:
   C — report only: printed, never counted in the issue total.
 
 Why a machine-readable registry (registered exception under DEC-606 (2) /
-DEC-594 (4), see design 7.4): without it the same 73 + face decisions would
+DEC-594 (4); see section 7.4 of the analysis document): without it the same
+73 + face decisions would
 be scattered across four ``health_*_sections`` modules and
 ``release_readiness``, and no machine check could tell whether a behaviour
 change stayed inside its class.  Both lookups are fail-closed (``KeyError``

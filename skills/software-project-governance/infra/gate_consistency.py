@@ -324,6 +324,7 @@ def check_protocol_compliance(
     issues = {
         "dri_violations": [],       # Tasks without unique DRI
         "evidence_format": [],      # Evidence entries with missing required fields
+        "evidence_format_tasks": [],  # Parallel task attribution (FIX-709)
         "conditional_pass": [],     # passed-with-conditions without corrective tasks
         "dri_applicable": True,
         "dri_reason": "",
@@ -423,12 +424,17 @@ def check_protocol_compliance(
                 scan, disagreement = scan_ledger_row(line)
                 if disagreement:
                     issues["evidence_format"].append(_evidence_split_warning(scan.code_span_cells[0], disagreement))
+                    issues["evidence_format_tasks"].append(
+                        (scan.readback_cells[1].strip()
+                         if len(scan.readback_cells) > 1 else ""))
                     continue
                 cells = scan.readback_cells
             if len(cells) < 9:
                 issues["evidence_format"].append(
                     f"{cells[0] if cells else '???'}: only {len(cells)} data fields (expected ≥9)"
                 )
+                issues["evidence_format_tasks"].append(
+                    cells[1].strip() if len(cells) > 1 else "")
                 continue
 
             evd_id = cells[0]
@@ -508,6 +514,15 @@ def check_protocol_compliance(
                 issues["evidence_format"].append(
                     f"{evd_id}: missing fields — {', '.join(missing)}"
                 )
+                # FIX-709: the row's own TaskID cell (live layout index 1).
+                issues["evidence_format_tasks"].append(
+                    cells[1].strip() if len(cells) > 1 else "")
+
+    # FIX-709 (N-7): every evidence_format finding carries exactly one task
+    # cell; the two parallel lists must stay aligned so scoped attribution
+    # cannot silently drift from the reported findings.
+    assert len(issues["evidence_format"]) == len(issues["evidence_format_tasks"]), (
+        "evidence_format and evidence_format_tasks diverged")
 
     return issues
 

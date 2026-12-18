@@ -27,11 +27,11 @@ def _report_task_contract(check, result, count_label, ready, empty, passed):
 def section_16_goal_alignment(check_goal_alignment):
     issue_count = 0
     print("\n┌─ Check 16: Goal Alignment ───────────────────────────┐")
-    ga_result = check_goal_alignment()
+    ga_result = release_scope.narrow("16", check_goal_alignment())
     ga_issues = 0
     if not ga_result["has_project_goal"]:
         emit_health_issue("16", "WARN", f"plan-tracker missing 项目目标 field.")
-        ga_issues += 1
+        ga_issues += release_scope.fail_only("16", "WARN", 1)
     else:
         project_goal_short = ga_result["project_goal"][:60]
         print(f"│  [INFO] 项目目标: {project_goal_short}...")
@@ -70,7 +70,7 @@ def section_16_goal_alignment(check_goal_alignment):
 def section_17_user_impact(check_user_impact):
     issue_count = 0
     print("\n┌─ Check 17: User Impact ──────────────────────────────┐")
-    ui_result = check_user_impact()
+    ui_result = release_scope.narrow("17", check_user_impact())
     ui_issues = 0
     print(f"│  Impact analysis entries: {len(ui_result['entries'])}")
     print(f"│  Latest-wins superseded (entries only): "
@@ -178,7 +178,7 @@ def section_18b_structured_evidence(check_structured_evidence):
 def section_18c_execution_packets(check_execution_packets):
     print("\n┌─ Check 18c: AI Execution Packet (FIX-084) ───────────┐")
     issues = _report_task_contract(
-        "18c", check_execution_packets(), "Required active P0/P1 packet(s)", "execution packet ready",
+        "18c", release_scope.narrow("18c", check_execution_packets()), "Required active P0/P1 packet(s)", "execution packet ready",
         "No active P0/P1 tasks require execution packets.", "Execution packet check passed.",
     )
     print("└──────────────────────────────────────────────────────┘")
@@ -188,7 +188,7 @@ def section_18c_execution_packets(check_execution_packets):
 def section_18d_product_outcomes(check_product_success_contracts, render_rb2_goal_contract_block):
     print("\n┌─ Check 18d: Product Success Contract (FIX-088) ──────┐")
     issues = _report_task_contract(
-        "18d", check_product_success_contracts(), "Required active P0/P1 contract(s)", "product success contract ready",
+        "18d", release_scope.narrow("18d", check_product_success_contracts()), "Required active P0/P1 contract(s)", "product success contract ready",
         "No active P0/P1 tasks require product success contracts.", "Product success contract check passed.",
     )
     print("└──────────────────────────────────────────────────────┘")
@@ -199,7 +199,7 @@ def section_18d_product_outcomes(check_product_success_contracts, render_rb2_goa
 def section_18e_acceptance(check_acceptance_contracts):
     print("\n┌─ Check 18e: Executable Acceptance Contract (FIX-089) ┐")
     issues = _report_task_contract(
-        "18e", check_acceptance_contracts(), "Required active P0/P1 acceptance contract(s)", "acceptance contract ready",
+        "18e", release_scope.narrow("18e", check_acceptance_contracts()), "Required active P0/P1 acceptance contract(s)", "acceptance contract ready",
         "No active P0/P1 tasks require acceptance contracts.", "Executable acceptance contract check passed.",
     )
     print("└──────────────────────────────────────────────────────┘")
@@ -209,7 +209,7 @@ def section_18e_acceptance(check_acceptance_contracts):
 def section_18f_quality_budget(check_quality_budget):
     print("\n┌─ Check 18f: Quality Budget Gate (FIX-090) ───────────┐")
     issues = _report_task_contract(
-        "18f", check_quality_budget(), "Required active P0/P1 quality budget(s)", "quality budget ready",
+        "18f", release_scope.narrow("18f", check_quality_budget()), "Required active P0/P1 quality budget(s)", "quality budget ready",
         "No active P0/P1 tasks require quality budgets.", "Quality budget check passed.",
     )
     print("└──────────────────────────────────────────────────────┘")
@@ -219,7 +219,7 @@ def section_18f_quality_budget(check_quality_budget):
 def section_18g_vertical_slices(check_vertical_slices):
     print("\n┌─ Check 18g: Vertical Slice Delivery Packets (FIX-091) ┐")
     issues = _report_task_contract(
-        "18g", check_vertical_slices(), "Required active P0/P1 vertical slice(s)", "vertical slice ready",
+        "18g", release_scope.narrow("18g", check_vertical_slices()), "Required active P0/P1 vertical slice(s)", "vertical slice ready",
         "No active P0/P1 tasks require vertical slices.", "Vertical slice check passed.",
     )
     print("└──────────────────────────────────────────────────────┘")
@@ -250,7 +250,7 @@ def section_18h_scaffolds(check_deterministic_scaffolds):
 def section_18i_interruption_policy(check_interruption_policy):
     issue_count = 0
     print("\n┌─ Check 18i: User Interruption Policy v2 (FIX-093) ───┐")
-    interruption_result = check_interruption_policy()
+    interruption_result = release_scope.narrow("18i", check_interruption_policy())
     interruption_issues = len(interruption_result["issues"])
     print(f"│  Policy example(s): {len(interruption_result['examples'])}")
     print(f"│  Active packet policy field(s): {len(interruption_result['required_tasks'])}")
@@ -282,7 +282,7 @@ def section_32_change_triage(check_change_triage):
     # product-code task with post-normalization evidence but NO triage
     # record FAILs (fail-closed — the task must not have been created).
     print("\n┌─ Check 32: Change-Control Triage (FIX-237.4) ────────┐")
-    ct32 = check_change_triage()
+    ct32 = release_scope.narrow("32", check_change_triage())
     print(f"│  CLI wiring: {ct32['wiring']['reason']}")
     print(f"│  Records checked: {ct32['records_checked']}; "
           f"invalid: {ct32['records_invalid']}")
@@ -307,7 +307,7 @@ def section_34_completion_recommendations(check_completion_recommendation):
     # 下次会话优先级 without a snapshot id reference → WARN (gradual). S3:
     # dangling snapshot reference → FAIL.
     print("\n┌─ Check 34: Completion Recommendation (FIX-262) ─────┐")
-    cr34 = check_completion_recommendation()
+    cr34 = release_scope.narrow("34", check_completion_recommendation())
     st = cr34["stats"]
     print(f"│  Completions judged: {st['completions_judged']} "
           f"(snapshots: {st['snapshots_machine']} machine + "

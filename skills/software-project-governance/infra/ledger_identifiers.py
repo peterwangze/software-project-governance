@@ -455,6 +455,8 @@ def _sequential_report(result, *, standalone):
 
     indent = "  " if standalone else "│  "
     issues = 0
+    gap_issues = 0
+    evidence_issues = 0
     failed = False
     for message in result["baseline_diagnostics"]:
         level = "INFO" if result["baseline"] else "WARN"
@@ -465,6 +467,7 @@ def _sequential_report(result, *, standalone):
             failed = True
             if family != "EVD":
                 issues += 1
+                gap_issues += 1
             level = "FAIL" if standalone else ("INFO" if family == "EVD" else "WARN")
             emit_health_issue("13", level, f"{family}-ID gaps: missing {new}", prefix=indent)
         if change["stock"]:
@@ -484,6 +487,7 @@ def _sequential_report(result, *, standalone):
         missing = result["completed_missing_evidence"]
         if missing:
             issues += len(missing)
+            evidence_issues += len(missing)
             level = "FAIL" if standalone else "WARN"
             emit_health_issue("13", level, f"{len(missing)} completed task(s) without evidence: {missing if standalone else missing[:10]}", prefix=indent)
         else:
@@ -494,6 +498,11 @@ def _sequential_report(result, *, standalone):
     if historical and not standalone:
         print(f"{indent}[INFO] {len(historical)} archived completed task(s) without evidence "
               f"(historical residue): {historical[:10]}")
+    # FIX-709 (design 3 row 13 / addendum G-3): the two WARN arms are counted
+    # separately so the aggregate section can pass them through
+    # ``fail_only`` while the standalone command keeps its full count.
+    result["gap_issue_count"] = gap_issues
+    result["evidence_issue_count"] = evidence_issues
     return issues, failed
 
 
@@ -756,11 +765,20 @@ def check_structural_validity(*, governance_dir, skill_file, manifest_file, extr
                 continue
 
             if current_header_cols is not None and cols != current_header_cols:
+                # FIX-709: a row-level finding carries the task it belongs to
+                # (the first bare task-id cell); header/file findings do not.
+                row_cells = split_markdown_table_row(line)
+                task_id = next(
+                    (cell.strip().strip("*`") for cell in row_cells
+                     if re.fullmatch(r"[A-Z]+-\d+", cell.strip().strip("*`"))),
+                    None,
+                )
                 issues.append({
                     "type": "table_column_mismatch",
                     "file": ".governance/plan-tracker.md",
                     "line": i,
                     "detail": f"Row has {cols} columns, header (line {current_header_line}) has {current_header_cols}",
+                    "task_id": task_id,
                 })
     else:
         issues.append({
@@ -791,6 +809,8 @@ def check_structural_validity(*, governance_dir, skill_file, manifest_file, extr
                     "file": ".governance/evidence-log.md",
                     "line": i,
                     "detail": f"{evd_id}: {cols} columns (expected {standard_cols})",
+                    # FIX-709: the row's TaskID cell (live layout index 1).
+                    "task_id": parts[1].strip() if len(parts) > 1 else None,
                 })
     else:
         issues.append({

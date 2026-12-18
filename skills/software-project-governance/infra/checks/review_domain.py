@@ -3090,7 +3090,7 @@ def _verified_gate_sequence(governance_dir, task, entries, missing):
 @_task_type_scope()
 def check_review_closure(review_sequence=None, plan_tracker_completed=None,
                          routing_table=None, legacy_files=None,
-                         escalation_records=None):
+                         escalation_records=None, scope_task_ids=None):
     """FIX-174 (DEC-094): Check 30 — review closure state-machine validation.
 
     Implements behavior-protocol.md M7.4 step 4.6 (C1-C7) + DEC-090 degraded
@@ -3134,6 +3134,11 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
     if review_sequence is not None:
         sequences = _build_review_sequence(review_sequence,
                                            legacy_files=legacy_files)
+        if scope_task_ids is not None:
+            # FIX-709: release gate narrows the SCAN, never a rule.
+            sequences = {task_id: sequence
+                         for task_id, sequence in sequences.items()
+                         if task_id in scope_task_ids}
         completed = set((plan_tracker_completed or {}).keys())
         # Fixture path: the completed set is the caller's explicit parameter —
         # never widened with live archive data (test isolation).
@@ -3146,6 +3151,15 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
         # Live scan: gather REVIEW-{id}[-R{n}] evidence rows + review-*.md files.
         sequences, completed, raw_entries, roots_differ = \
             _collect_live_review_sequences_full()
+        if scope_task_ids is not None:
+            # FIX-709: narrow both the V1/V4 sequences and the raw entries
+            # BEFORE the fuse face groups them; completed/closed stay full
+            # (they only explain the retained tasks' historical shape).
+            sequences = {task_id: sequence
+                         for task_id, sequence in sequences.items()
+                         if task_id in scope_task_ids}
+            raw_entries = [entry for entry in raw_entries
+                           if str(entry.get("task_ref") or "") in scope_task_ids]
         _governance_dir = _sources.governance_dir()
         _review_fuse = _review_fuse_module()
         live_reviews = _group_fuse_entries(raw_entries)

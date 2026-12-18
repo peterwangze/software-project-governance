@@ -20856,13 +20856,18 @@ class Fix294Check36ArchiveResolutionTests(unittest.TestCase):
 
 class EvidencePanelTests(unittest.TestCase):
     def test_completeness_counts_hot_findings_and_limits_historical_detail(self):
+        """FIX-709 (P11): the unreadable task-table shape is reported as
+        ERROR, not WARN — design 3 row 1 / 4.2: a shape the parser cannot
+        read is a no-conclusion condition and must survive the B-class
+        failure-level filter.  The count is unchanged (ERROR is a failure
+        level); only the label is corrected."""
         result = {"completed_count": 14, "evidenced_count": 1,
                   "missing_evidence": ["HOT-1", "HOT-2"], "parse_warnings": ["bad table"],
                   "historical_missing_evidence": [f"OLD-{i}" for i in range(11)]}
         with redirect_stdout(io.StringIO()) as stdout:
             self.assertEqual(vw.emit_evidence_completeness(result), 3)
         panel = stdout.getvalue()
-        self.assertIn("[WARN] bad table", panel)
+        self.assertIn("[ERROR] bad table", panel)
         self.assertIn("[WARN] 2 completed task(s) without evidence:", panel)
         self.assertIn("[INFO] 11 archived completed", panel)
         self.assertIn("OLD-9", panel)

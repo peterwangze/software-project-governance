@@ -384,7 +384,7 @@ def check_evidence_quality():
     if not evidence_path.is_file():
         return issues
 
-    from governance_archive_data import expand_task_ids
+    import release_scope
 
     content = evidence_path.read_text(encoding="utf-8")
     lines = content.split("\n")
@@ -401,9 +401,13 @@ def check_evidence_quality():
         evd_id = parts[1].strip()
         evidence_location = parts[6].strip() if len(parts) > 6 else ""
         task_cell = parts[2].strip() if len(parts) > 2 else ""
-        if task_cell:
-            expanded = expand_task_ids(task_cell) or [task_cell]
-            issues["task_by_evidence"][evd_id] = expanded[0]
+        # FIX-709 (review R5 N-5): only a single bare task id attributes; a
+        # placeholder, range or multi-task cell leaves the row unattributable
+        # so its findings are disclosed rather than dropped by another
+        # release's scope.
+        task_id = release_scope.task_id_of_cell(task_cell)
+        if task_id:
+            issues["task_by_evidence"][evd_id] = task_id
 
         # Check 1: 会话上下文 references (non-persistent)
         if "会话上下文" in evidence_location:

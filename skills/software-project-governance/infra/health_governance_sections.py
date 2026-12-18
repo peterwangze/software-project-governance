@@ -80,13 +80,16 @@ def section_3_gate_consistency(check_gate_consistency):
             if issue["type"] == "loop_receipt":
                 issue_count += 1
                 if issue.get("no_conclusion"):
-                    # Design 3 row 3 / N-15: a receipt entry that cannot name
-                    # a unit is a global ledger failure — explicit no
-                    # conclusion, never silently dropped.
+                    # Design 3 row 3 / N-15; wording aligned in review R5
+                    # N-4: the machine marker is ``no_conclusion`` and the
+                    # text names the actual cause (the runtime ledger could
+                    # not be read — not the execution gates' environment
+                    # sentence) plus the way out.
                     emit_health_issue(
                         "3", "ERROR",
-                        "no conclusion — environment; rerun after excluding "
-                        f"it: {issue['detail']}")
+                        "no_conclusion — 运行台账读不了（flow-unit-runtime）："
+                        "重跑，或先修运行台账后再运行发布门："
+                        f"{issue['detail']}")
                 else:
                     emit_health_issue("3", "FAIL", f"{issue['detail']}")
             elif issue["type"] == "completed_tasks_missing_evidence":
@@ -146,6 +149,7 @@ def section_5_protocol_compliance(check_protocol_compliance):
 
 
 
+    unattributed = pc_issues.get("unattributed") or []
     if pc_issues["evidence_format"]:
         pc_count += release_scope.fail_only(
             "5", "WARN", len(pc_issues["evidence_format"]))
@@ -154,11 +158,14 @@ def section_5_protocol_compliance(check_protocol_compliance):
             print(f"│    - {v}")
         if len(pc_issues["evidence_format"]) > 10:
             print(f"│    ... and {len(pc_issues['evidence_format']) - 10} more")
-    else:
+    elif not unattributed:
+        # N-2 (review R5): when every remaining finding is unattributable,
+        # "All evidence entries have required fields" would contradict the
+        # INFO lines below — the PASS sentence is printed only when nothing
+        # remains to disclose.
         print(f"│  [PASS] All evidence entries have required fields.")
     # N-4: unattributable evidence-format rows are disclosed, never silently
     # dropped (they are not counted under a scope).
-    unattributed = pc_issues.get("unattributed") or []
     for entry in unattributed[:10]:
         print(f"│  [INFO] unattributed evidence-format entry (not counted): {entry}")
     if len(unattributed) > 10:
@@ -341,11 +348,12 @@ def section_13_sequential_ids(check_sequential_ids, _print_sequential_id_check):
     printed = _print_sequential_id_check(si_result)
     # FIX-709 (design 3 row 13 / addendum G-3): the gap arm and the evidence
     # arm are WARN-level B findings; a scoped release gate counts neither
-    # (fail_only), while the display stays WARN.  Any other printed count
-    # (a new arm) keeps counting unchanged.
-    warn_arm = (si_result.get("gap_issue_count", 0)
-                + si_result.get("evidence_issue_count", 0))
-    issue_count += (printed - warn_arm
+    # (fail_only), while the display stays WARN.  The split rides on the
+    # printer's int-compatible return value (review R5 N-5: no input
+    # mutation).  Any other printed count (a new arm) keeps counting.
+    warn_arm = (getattr(printed, "gap_issues", 0)
+                + getattr(printed, "evidence_issues", 0))
+    issue_count += (int(printed) - warn_arm
                     + release_scope.fail_only("13", "WARN", warn_arm))
     print("└──────────────────────────────────────────────────────┘")
     return release_scope.finalise("13", issue_count)

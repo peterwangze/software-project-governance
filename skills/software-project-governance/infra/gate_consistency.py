@@ -331,6 +331,8 @@ def check_protocol_compliance(
         "task_rows_read": 0,
     }
 
+    import release_scope
+
     plan_content = plan_path.read_text(encoding="utf-8")
 
     # ── DRI Check: tasks with missing/multi-valued/ambiguous Owner ──
@@ -425,8 +427,10 @@ def check_protocol_compliance(
                 if disagreement:
                     issues["evidence_format"].append(_evidence_split_warning(scan.code_span_cells[0], disagreement))
                     issues["evidence_format_tasks"].append(
-                        (scan.readback_cells[1].strip()
-                         if len(scan.readback_cells) > 1 else ""))
+                        release_scope.task_id_of_cell(
+                            scan.readback_cells[1]
+                            if len(scan.readback_cells) > 1 else "")
+                        or "")
                     continue
                 cells = scan.readback_cells
             if len(cells) < 9:
@@ -434,7 +438,8 @@ def check_protocol_compliance(
                     f"{cells[0] if cells else '???'}: only {len(cells)} data fields (expected ≥9)"
                 )
                 issues["evidence_format_tasks"].append(
-                    cells[1].strip() if len(cells) > 1 else "")
+                    release_scope.task_id_of_cell(
+                        cells[1] if len(cells) > 1 else "") or "")
                 continue
 
             evd_id = cells[0]
@@ -514,9 +519,11 @@ def check_protocol_compliance(
                 issues["evidence_format"].append(
                     f"{evd_id}: missing fields — {', '.join(missing)}"
                 )
-                # FIX-709: the row's own TaskID cell (live layout index 1).
+                # FIX-709: the row's own TaskID cell (live layout index 1);
+                # only a single bare task id attributes (review R5 N-5).
                 issues["evidence_format_tasks"].append(
-                    cells[1].strip() if len(cells) > 1 else "")
+                    release_scope.task_id_of_cell(
+                        cells[1] if len(cells) > 1 else "") or "")
 
     # FIX-709 (N-7): every evidence_format finding carries exactly one task
     # cell; the two parallel lists must stay aligned so scoped attribution

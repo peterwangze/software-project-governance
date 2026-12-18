@@ -498,18 +498,34 @@ def _sequential_report(result, *, standalone):
     if historical and not standalone:
         print(f"{indent}[INFO] {len(historical)} archived completed task(s) without evidence "
               f"(historical residue): {historical[:10]}")
-    # FIX-709 (design 3 row 13 / addendum G-3): the two WARN arms are counted
-    # separately so the aggregate section can pass them through
-    # ``fail_only`` while the standalone command keeps its full count.
-    result["gap_issue_count"] = gap_issues
-    result["evidence_issue_count"] = evidence_issues
-    return issues, failed
+    # FIX-709 (design 3 row 13 / addendum G-3, R5 N-5): the two WARN arms are
+    # RETURNED with the totals — the report never mutates its input, so a
+    # caller that re-reads the result sees exactly what the producer wrote.
+    return issues, failed, gap_issues, evidence_issues
+
+
+class _SequentialIssueCount(int):
+    """The printed issue count plus its WARN-arm split (FIX-709).
+
+    Int-compatible on purpose: every existing caller treats the printer's
+    return value as a number (tests and the standalone exit path).  The two
+    arm attributes are what the aggregate section passes through
+    ``fail_only`` — the counts travel with the return value instead of being
+    written into the input result (review R5 N-5).
+    """
+
+    gap_issues = 0
+    evidence_issues = 0
 
 
 def _print_sequential_id_check(si_result):
     """Print Check 13 details and return its existing blocking issue count."""
-    issues, _ = _sequential_report(si_result, standalone=False)
-    return issues
+    issues, _, gap_issues, evidence_issues = _sequential_report(
+        si_result, standalone=False)
+    count = _SequentialIssueCount(issues)
+    count.gap_issues = gap_issues
+    count.evidence_issues = evidence_issues
+    return count
 
 
 
@@ -727,6 +743,7 @@ def check_structural_validity(*, governance_dir, skill_file, manifest_file, extr
        files — WARN-level disclosure via _scan_unicode_line_separators()
     """
     import json as _json
+    import release_scope
     issues = []
 
     # ── 1. plan-tracker.md table column consistency ──
@@ -809,8 +826,10 @@ def check_structural_validity(*, governance_dir, skill_file, manifest_file, extr
                     "file": ".governance/evidence-log.md",
                     "line": i,
                     "detail": f"{evd_id}: {cols} columns (expected {standard_cols})",
-                    # FIX-709: the row's TaskID cell (live layout index 1).
-                    "task_id": parts[1].strip() if len(parts) > 1 else None,
+                    # FIX-709: the row's TaskID cell (live layout index 1);
+                    # only a single bare task id attributes (review R5 N-5).
+                    "task_id": release_scope.task_id_of_cell(
+                        parts[1] if len(parts) > 1 else ""),
                 })
     else:
         issues.append({

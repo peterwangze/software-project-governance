@@ -714,7 +714,15 @@ def emit_risk_mitigation_closure(result):
           f"(closed: {stats['closed_skipped']}, exempted: {stats['exempted_skipped']}, "
           f"ragged: {stats['ragged_skipped']}, judged: {stats['judged']}, "
           f"pass: {stats['pass']})")
-    print(f"│  Verdict: {result['verdict']}")
+    # Review R5 N-8: when the scope leaves only disclosed (no-conclusion /
+    # unattributable) items, the full-run verdict line would restate counts
+    # that do not belong to this scope — the per-item disclosure below is the
+    # conclusion for what remains.
+    disclosed_only = (
+        not result["violations"] and not result["warnings"]
+        and bool(result.get("no_conclusion") or result.get("unattributed")))
+    if not disclosed_only:
+        print(f"│  Verdict: {result['verdict']}")
     issue_count = 0
     if result["violations"]:
         issue_count += len(result["violations"])
@@ -731,14 +739,22 @@ def emit_risk_mitigation_closure(result):
             print(f"│    - [{w['rule']}] {w['risk_id']}: {w['reason']}")
     for item in result.get("no_conclusion") or ():
         # FIX-709 (design 3/36): an unreadable task-status map is a
-        # no-conclusion ERROR, never a silent WARN.
+        # no-conclusion ERROR, never a silent WARN.  Review R5 N-4: the
+        # machine marker ``no_conclusion`` is uniform with the other two
+        # no-conclusion renderings; the reason names the unreadable source.
         issue_count += 1
-        emit_health_issue("36", "ERROR", f"{item['risk_id']}: {item['reason']}")
+        emit_health_issue(
+            "36", "ERROR",
+            f"no_conclusion — {item['risk_id']}: {item['reason']}")
     for item in result.get("unattributed") or ():
         print(f"│  [INFO] unattributed risk finding (not counted): "
               f"[{item['rule']}] {item['risk_id']}: {item['reason']}")
     if not result["violations"] and not result["warnings"]:
-        print(f"│  [{result['verdict']}] {result['reason']}")
+        if disclosed_only:
+            print("│  [INFO] no in-scope risk violation/warning remains — "
+                  "see the disclosed item(s) above.")
+        else:
+            print(f"│  [{result['verdict']}] {result['reason']}")
     if result.get("archived_exemptions"):
         print(f"│  [EXEMPT] {len(result['archived_exemptions'])} archived-ref "
               f"exemption(s) — DEC-151 disclosure, not counted:")

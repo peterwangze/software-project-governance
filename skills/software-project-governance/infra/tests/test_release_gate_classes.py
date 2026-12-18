@@ -12,6 +12,7 @@ check or face that is not classified fails the suite (fail-closed, the
 from __future__ import annotations
 
 import ast
+import json
 import sys
 import tempfile
 import unittest
@@ -301,7 +302,11 @@ class ReleaseScopeTests(unittest.TestCase):
         preconditions = scope.preconditions()
         self.assertTrue(preconditions)
         self.assertIn("本版任务集不可读", preconditions[0])
-        self.assertIn("按没有结论处理", preconditions[0])
+        # Review R5 N-4: the uniform machine marker plus the actual cause
+        # and way out — not the execution gates' environment sentence.
+        self.assertTrue(preconditions[0].startswith("no_conclusion"))
+        self.assertIn("账本读不了", preconditions[0])
+        self.assertNotIn("environment", preconditions[0])
 
     def test_build_falls_back_to_the_active_version_when_it_matches(self):
         """Design 2.2: unreadable table + active version == scope means
@@ -363,7 +368,8 @@ class ReleaseScopeTests(unittest.TestCase):
         self.assertEqual(scope.source["empty"], [])
         self.assertTrue(scope.source["empty_units"])
         findings = scope.preconditions()
-        self.assertTrue(any(finding.startswith("本版发布单元集为空")
+        self.assertTrue(any(finding.startswith(
+                                "no_conclusion — 本版发布单元集为空")
                             for finding in findings))
         self.assertFalse(any(finding.startswith("本版任务集为空")
                              for finding in findings))
@@ -504,13 +510,16 @@ class ReleaseScopeDisclosureTests(unittest.TestCase):
             "release scope 0.103.4: 任务集来源=任务表，任务数=1，发布单元=1")
 
     def test_summary_line_marks_the_active_version_fallback(self):
+        """Review R5 N-1: the fallback judges ALL tasks, so the line names the
+        range instead of printing the empty table's size as "任务数=0"."""
         release_scope.activate(release_scope.ReleaseScope(
             version="0.103.4",
             source={"task_source": "active_version", "task_count": 0,
                     "unit_count": 2}))
         line = release_scope.summary_line()
         self.assertIn("任务集来源=活动版本（任务表不可读）", line)
-        self.assertIn("任务数=0", line)
+        self.assertIn("任务范围=全部任务", line)
+        self.assertNotIn("任务数=", line)
         self.assertIn("发布单元=2", line)
 
     def test_summary_line_is_empty_without_a_scope(self):
@@ -591,7 +600,10 @@ class ReleaseScopeCheck3ReceiptTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             count = health_governance_sections.section_3_gate_consistency(check)
         self.assertEqual(count, 1)
-        self.assertIn("no conclusion — environment", out.getvalue())
+        # Review R5 N-4: uniform machine marker + the actual cause (runtime
+        # ledger unreadable), not the execution gates' environment sentence.
+        self.assertIn("no_conclusion — 运行台账读不了", out.getvalue())
+        self.assertNotIn("environment", out.getvalue())
         self.assertIn("[ERROR]", out.getvalue())
 
 
@@ -729,6 +741,11 @@ class ReleaseScopeFailureOnlyCountTests(unittest.TestCase):
         self.assertEqual(count, 0)
         self.assertIn("[INFO] unattributed evidence-format entry", out.getvalue())
         self.assertIn("EVD-8", out.getvalue())
+        # Review R5 N-2: with only unattributable findings remaining, the
+        # "All evidence entries have required fields" PASS sentence would
+        # contradict the INFO disclosure — it must not be printed.
+        self.assertNotIn("All evidence entries have required fields",
+                         out.getvalue())
 
     @staticmethod
     def _sequential_result():
@@ -755,13 +772,18 @@ class ReleaseScopeFailureOnlyCountTests(unittest.TestCase):
             daily = health_governance_sections.section_13_sequential_ids(
                 self._sequential_result,
                 ledger_identifiers._print_sequential_id_check)
+        scoped_input = self._sequential_result()
         self._activate()
         with redirect_stdout(io.StringIO()) as out:
             scoped = health_governance_sections.section_13_sequential_ids(
-                self._sequential_result,
+                lambda: scoped_input,
                 ledger_identifiers._print_sequential_id_check)
         self.assertEqual(daily, 3)      # 1 gap + 2 evidence findings
         self.assertEqual(scoped, 0)
+        # R5 N-5: the report no longer mutates its input; the arm counts
+        # ride on the printer's return value instead.
+        self.assertNotIn("gap_issue_count", scoped_input)
+        self.assertNotIn("evidence_issue_count", scoped_input)
         # The display stays WARN: the scope filters the count, not the label.
         # (The task-scoped adapter has already narrowed the evidence arm, so
         # the scoped display names this release's one task.)
@@ -771,15 +793,20 @@ class ReleaseScopeFailureOnlyCountTests(unittest.TestCase):
 
     def test_check13_residual_failure_arm_still_counts_under_scope(self):
         import health_governance_sections
+        import ledger_identifiers
         import io
         from contextlib import redirect_stdout
 
         def check():
-            return {"gap_issue_count": 1, "evidence_issue_count": 1,
-                    "completed_missing_evidence": []}
+            return {"completed_missing_evidence": []}
 
         def fake_print(si_result):
-            return 5          # e.g. a future FAIL arm; only WARN arms filter
+            # e.g. a future FAIL arm; only the two WARN arms filter.  The
+            # split travels with the return value (R5 N-5).
+            printed = ledger_identifiers._SequentialIssueCount(5)
+            printed.gap_issues = 1
+            printed.evidence_issues = 1
+            return printed
 
         release_scope.activate(None)
         with redirect_stdout(io.StringIO()):
@@ -848,12 +875,17 @@ class ReleaseScopeAdapterMatrixTests(unittest.TestCase):
         case("4", {
                 "session_context": ["EVD-1 (line 2): 会话上下文"],
                 "circular_refs": ["EVD-2 (line 3): self-referencing"],
-                "empty_output": [],
+                "empty_output": ["EVD-3 (line 4): empty evidence location"],
+                # EVD-3 has no task mapping (placeholder/range/multi-task
+                # cell) → disclosed, never dropped (review R5 N-3).
                 "task_by_evidence": {"EVD-1": "FIX-900", "EVD-2": "FIX-901"},
              },
              lambda n: (self.assertEqual(n["session_context"], []),
                         self.assertEqual(n["circular_refs"],
-                                         ["EVD-2 (line 3): self-referencing"])))
+                                         ["EVD-2 (line 3): self-referencing"]),
+                        self.assertEqual(n["empty_output"], []),
+                        self.assertEqual(n["unattributed"],
+                                         ["EVD-3 (line 4): empty evidence location"])))
         case("5", {
                 "dri_violations": self._entries("FIX-900", "FIX-901"),
                 "evidence_format": ["EVD-1: missing fields — Date",
@@ -999,6 +1031,292 @@ class ReleaseScopeAdapterMatrixTests(unittest.TestCase):
         result = {"pass": False, "untracked_count": 2,
                   "actionable_entry_files": [".governance/x.md"]}
         self.assertIs(self.scope.narrow("25", result), result)
+
+
+class ReleaseScopeAttributionBoundaryTests(unittest.TestCase):
+    """Review R5 N-5 (previous round): attribution is written only for ONE
+    bare task id; ranges, lists, placeholders and prose stay unattributable so
+    their findings are disclosed instead of dropped by another scope."""
+
+    def test_task_id_of_cell_accepts_only_a_single_bare_id(self):
+        self.assertEqual(release_scope.task_id_of_cell("FIX-901"), "FIX-901")
+        self.assertEqual(release_scope.task_id_of_cell(" `FIX-901` "), "FIX-901")
+        for cell in ("FIX-900, FIX-901", "FIX-900~902", "FIX-901（备注）",
+                     "待补", "", None, "—"):
+            with self.subTest(cell=cell):
+                self.assertIsNone(release_scope.task_id_of_cell(cell))
+
+    def test_check4_multi_task_cell_is_not_attributed_and_is_disclosed(self):
+        from unittest.mock import patch
+        from checks import evidence_domain
+
+        with tempfile.TemporaryDirectory() as tmp:
+            governance_dir = Path(tmp) / ".governance"
+            governance_dir.mkdir()
+            (governance_dir / "evidence-log.md").write_text(
+                "| EVD | TaskID | Type | Description | Basis | Location | "
+                "EntryMethod | Date | Gate | Notes |\n"
+                "|---|---|---|---|---|---|---|---|---|---|\n"
+                "| EVD-1 | FIX-901 | 实现 | d | f | skills/x.py | manual | "
+                "2026-09-01 | G6 | n |\n"
+                "| EVD-2 | FIX-900, FIX-901 | 实现 | d | f | 会话上下文 | "
+                "manual | 2026-09-01 | G6 | n |\n",
+                encoding="utf-8")
+            with patch.object(evidence_domain, "_governance_directory",
+                              return_value=governance_dir):
+                issues = evidence_domain.check_evidence_quality()
+        self.assertEqual(issues["task_by_evidence"], {"EVD-1": "FIX-901"})
+        self.assertEqual(len(issues["session_context"]), 1)
+        scope = release_scope.ReleaseScope(
+            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            source={"task_source": "task_table"})
+        narrowed = scope.narrow("4", issues)
+        self.assertEqual(narrowed["session_context"], [])
+        self.assertEqual(narrowed["unattributed"], issues["session_context"])
+
+    def test_check5_multi_task_cell_is_not_attributed_and_is_disclosed(self):
+        from types import SimpleNamespace
+        from governance_readers import markdown_table_cells
+        from gate_consistency import check_protocol_compliance
+
+        with tempfile.TemporaryDirectory() as tmp:
+            governance_dir = Path(tmp) / ".governance"
+            governance_dir.mkdir()
+            (governance_dir / "evidence-log.md").write_text(
+                "| EVD-1 | FIX-900, FIX-901 | 实现 | d | f |  | manual | "
+                "2026-09-01 | G6 | n |\n",
+                encoding="utf-8")
+            plan_path = governance_dir / "plan-tracker.md"
+            plan_path.write_text("# Plan\n", encoding="utf-8")
+            issues = check_protocol_compliance(
+                governance_dir=governance_dir, plan_path=plan_path,
+                date_shape=lambda value: False,
+                governance_table_cells=markdown_table_cells,
+                status_is_terminal_cell=lambda value: False,
+                read_task_rows=lambda text: SimpleNamespace(
+                    rows=[], table_rows_read=0, header_text=lambda: "",
+                    notes=lambda: []))
+        self.assertEqual(len(issues["evidence_format"]), 1)
+        self.assertEqual(issues["evidence_format_tasks"], [""])
+        scope = release_scope.ReleaseScope(
+            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            source={"task_source": "task_table"})
+        narrowed = scope.narrow("5", issues)
+        self.assertEqual(narrowed["evidence_format"], [])
+        self.assertEqual(narrowed["unattributed"],
+                         issues["evidence_format"])
+
+    def test_check14_multi_task_cell_is_not_attributed_and_is_disclosed(self):
+        from checks.version import extract_skill_version
+        from governance_readers import markdown_table_cells
+        from ledger_identifiers import check_structural_validity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            governance_dir = Path(tmp) / ".governance"
+            governance_dir.mkdir()
+            (governance_dir / "plan-tracker.md").write_text(
+                "# Plan\n", encoding="utf-8")
+            (governance_dir / "evidence-log.md").write_text(
+                "| EVD-1 | FIX-901 | 实现 | d | f | skills/x.py | manual | "
+                "2026-09-01 | G6 | n |\n"
+                "| EVD-2 | FIX-900, FIX-901 | 实现 | d | f | skills/x.py | "
+                "manual | 2026-09-01 | G6 | n | extra |\n",
+                encoding="utf-8")
+            issues = check_structural_validity(
+                governance_dir=governance_dir,
+                skill_file=lambda: INFRA.parent / "SKILL.md",
+                manifest_file=lambda: INFRA.parent / "core" / "manifest.json",
+                extract_skill_version=extract_skill_version,
+                split_markdown_table_row=markdown_table_cells)
+        row_issues = [issue for issue in issues
+                      if issue.get("type") == "evidence_col_mismatch"]
+        self.assertEqual(len(row_issues), 1)
+        self.assertIsNone(row_issues[0].get("task_id"))
+        scope = release_scope.ReleaseScope(
+            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            source={"task_source": "task_table"})
+        self.assertEqual(scope.narrow("14", row_issues), row_issues)
+
+
+class ReleaseScopeDisclosureR5Tests(unittest.TestCase):
+    """Review R5 N-4 and the check 4 / check 36 disclosure legs."""
+
+    def setUp(self):
+        release_scope.activate(release_scope.ReleaseScope(
+            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            source={"task_source": "task_table"}))
+        self.addCleanup(release_scope.activate, None)
+
+    def test_check4_unattributed_finding_is_disclosed_and_not_counted(self):
+        import io
+        from contextlib import redirect_stdout
+        from checks.evidence_domain import emit_evidence_quality
+
+        result = {"session_context": ["EVD-3 (line 4): 会话上下文"],
+                  "circular_refs": [], "empty_output": [],
+                  "task_by_evidence": {}}
+        narrowed = release_scope.narrow("4", result)
+        with redirect_stdout(io.StringIO()) as out:
+            count = emit_evidence_quality(narrowed)
+        self.assertEqual(count, 0)
+        self.assertIn("unattributed evidence row (not counted)",
+                      out.getvalue())
+        self.assertIn("EVD-3", out.getvalue())
+
+    def test_check36_no_conclusion_marker_and_no_full_verdict(self):
+        import io
+        from contextlib import redirect_stdout
+        from checks.risk_domain import emit_risk_mitigation_closure
+
+        result = {
+            "violations": [{"risk_id": "R-2", "rule": "R2",
+                            "task_refs": ["FIX-900"],
+                            "reason": "out-of-scope violation"}],
+            "warnings": [{"risk_id": "R-1", "rule": "R1",
+                          "reason": "task_status_map 无法验证 — task-priority "
+                                    "unavailable"}],
+            "no_conclusion": [], "unattributed": [],
+            "stats": {"risks_scanned": 2, "closed_skipped": 0,
+                      "exempted_skipped": 0, "ragged_skipped": 0,
+                      "judged": 2, "pass": 0},
+            "verdict": "FAIL", "reason": "2 violation(s)",
+        }
+        narrowed = release_scope.narrow("36", result)
+        with redirect_stdout(io.StringIO()) as out:
+            count = emit_risk_mitigation_closure(narrowed)
+        text = out.getvalue()
+        self.assertEqual(count, 1)          # the no-conclusion ERROR counts
+        self.assertIn("no_conclusion — R-1", text)
+        # R5 N-8: the full-run verdict/statistics lines do not sit next to
+        # the disclosed item when nothing in scope remains.
+        self.assertNotIn("Verdict: FAIL", text)
+        self.assertNotIn("[FAIL] 2 violation(s)", text)
+        self.assertIn("no in-scope risk violation/warning remains", text)
+
+
+class ReleaseScopeRealProducerTests(unittest.TestCase):
+    """Review R5 N-6: the text coupling is pinned against the REAL producers.
+
+    Hand-written strings stay in the other classes; these two run the actual
+    upstream functions on temp fixtures, so a wording change upstream turns
+    red instead of silently falling back to first-token attribution.
+    """
+
+    def _scope(self, task_ids=("FIX-901",), unit_ids=()):
+        return release_scope.ReleaseScope(
+            version="0.103.4", task_ids=frozenset(task_ids),
+            unit_ids=frozenset(unit_ids),
+            source={"task_source": "task_table"})
+
+    def test_real_check_change_triage_aggregate_is_rebuilt_for_this_release(self):
+        from checks import triage_domain as td
+
+        with tempfile.TemporaryDirectory() as tmp:
+            governance_dir = Path(tmp) / ".governance"
+            governance_dir.mkdir()
+            (governance_dir / "plan-tracker.md").write_text(
+                "# Plan\n\n### 优先级一览\n\n"
+                "| 优先级 | ID | 事项 | 依赖 |\n"
+                "|---|---|---|---|\n"
+                "| P1 | AUDIT-100 | a | — |\n"
+                "| P1 | FIX-901 | b | — |\n",
+                encoding="utf-8")
+            (governance_dir / "evidence-log.md").write_text(
+                "# Evidence\n\n"
+                "| EVD | TaskID | Type | Description | Basis | Location | "
+                "EntryMethod | Date | Gate | Notes |\n"
+                "|---|---|---|---|---|---|---|---|---|---|\n"
+                "| EVD-1 | AUDIT-100 | 实现 | d | f | skills/x.py | manual | "
+                "2026-09-01 | G1 | n |\n"
+                "| EVD-2 | FIX-901 | 实现 | d | f | skills/y.py | manual | "
+                "2026-09-01 | G1 | n |\n",
+                encoding="utf-8")
+            result = td.check_change_triage(
+                root=tmp, governance_dir=governance_dir,
+                verify_path=INFRA / "verify_workflow.py")
+        self.assertEqual(result["tasks_without_record"],
+                         ["AUDIT-100", "FIX-901"])
+        raw = [issue for issue in result["issues"]
+               if "no triage record: " in issue]
+        self.assertEqual(len(raw), 1)
+        self.assertIn("AUDIT-100, FIX-901", raw[0])
+        narrowed = self._scope().narrow("32", result)
+        rebuilt = [issue for issue in narrowed["issues"]
+                   if "no triage record: " in issue]
+        self.assertEqual(len(rebuilt), 1)
+        self.assertIn("no triage record: FIX-901 (MUST", rebuilt[0])
+        self.assertNotIn("AUDIT-100", rebuilt[0])
+
+    def _valid_units_with_bad_observation(self):
+        import loop_workflow
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        governance_dir = root / ".governance"
+        governance_dir.mkdir()
+        for unit_id in ("REL-A", "REL-B"):
+            loop_workflow.start(root, unit_id=unit_id, goal="g",
+                                 acceptance="a", tier="inner")
+        runtime = governance_dir / "flow-unit-runtime.json"
+        state = json.loads(runtime.read_text(encoding="utf-8"))
+        for unit in state["flow_units"]:
+            if unit["flow_unit_id"] != "REL-B":
+                continue
+            unit["gate_history"] = [{
+                "gate": "G6", "tier": "inner", "iteration": 0,
+                "result": "APPROVED",
+                "evidence_ref": "loop-evidence/not-a-hash.json",
+                "actor": "acceptance-command", "cas_version": 0,
+                "decision": "advance",
+            }]
+            unit["gate_state"]["last_result"] = "APPROVED"
+            unit["loop_state"]["last_gate_result"] = "APPROVED"
+        runtime.write_text(json.dumps(state, ensure_ascii=False, indent=4)
+                           + "\n", encoding="utf-8")
+        return root
+
+    def test_real_receipt_issues_unit_shape_is_attributed_by_unit(self):
+        from checks.loop_receipts import receipt_issues
+
+        root = self._valid_units_with_bad_observation()
+        details = [{"type": "loop_receipt", "detail": issue}
+                   for issue in receipt_issues(root)]
+        self.assertEqual(len(details), 1)
+        self.assertTrue(details[0]["detail"].startswith("REL-B G6 #0: "),
+                        details)
+        kept = self._scope(unit_ids=("REL-B",)).narrow("3", details)
+        self.assertEqual(len(kept), 1)
+        self.assertEqual(kept[0]["detail"], details[0]["detail"])
+        dropped = self._scope(unit_ids=("REL-A",)).narrow("3", details)
+        self.assertEqual(dropped, [])
+
+    def test_real_receipt_issues_global_failure_stays_no_conclusion(self):
+        import loop_workflow
+        from checks.loop_receipts import receipt_issues
+
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        governance_dir = root / ".governance"
+        governance_dir.mkdir()
+        loop_workflow.start(root, unit_id="REL-A", goal="g",
+                            acceptance="a", tier="inner")
+        runtime = governance_dir / "flow-unit-runtime.json"
+        state = json.loads(runtime.read_text(encoding="utf-8"))
+        # Completed without an evidenced exit: the v2 validator refuses the
+        # payload, so receipt_issues returns its global failure string — the
+        # real producer of the "cannot name a unit" entry.
+        state["flow_units"][0]["runtime_status"] = "completed"
+        runtime.write_text(json.dumps(state, ensure_ascii=False, indent=4)
+                           + "\n", encoding="utf-8")
+        raw = receipt_issues(root)
+        self.assertEqual(len(raw), 1)
+        self.assertIn("completion requires an evidenced exit", raw[0])
+        details = [{"type": "loop_receipt", "detail": issue} for issue in raw]
+        narrowed = self._scope(unit_ids=("REL-A",)).narrow("3", details)
+        self.assertEqual(len(narrowed), 1)
+        self.assertTrue(narrowed[0].get("no_conclusion"))
 
 
 if __name__ == "__main__":

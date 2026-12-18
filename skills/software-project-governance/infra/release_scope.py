@@ -29,6 +29,22 @@ import release_gate_classes
 #: Severities that block a release (design 4.1); everything else is advice.
 _FAILING_SEVERITIES = frozenset({"FAIL", "BLOCKING", "ERROR", "FATAL"})
 
+#: A task id in its bare form (``FIX-901``); unit ids may carry dots but task
+#: ids do not, and a cell is only attributable when it is ONE such id.
+_TASK_ID_CELL = re.compile(r"[A-Z]+-\d+")
+
+
+def task_id_of_cell(cell):
+    """The ONE task id a table cell names, or ``None`` (review R5 N-5).
+
+    Attribution is written only when the cell is a single bare task id.
+    Placeholders, ranges and multi-task cells stay unattributable, so their
+    findings are disclosed instead of being pinned to whichever id happened to
+    come first (and then silently dropped when that id is another release's).
+    """
+    text = str(cell or "").strip().strip("*`")
+    return text if _TASK_ID_CELL.fullmatch(text) else None
+
 
 def _keep_task_ids(scope, ids):
     return [tid for tid in ids or () if isinstance(tid, str) and scope.includes_task(tid)]
@@ -322,17 +338,22 @@ class ReleaseScope:
         return task_id in self.task_ids
 
     def preconditions(self):
-        """Explicit no-conclusion findings for unreadable OR empty scope sets."""
+        """Explicit no-conclusion findings for unreadable OR empty scope sets.
+
+        Review R5 N-4: every no-conclusion rendering carries the same machine
+        marker (``no_conclusion``) and names the actual cause plus the way
+        out; none borrows the execution gates' environment sentence.
+        """
         findings = [
-            f"本版任务集不可读——按没有结论处理，重跑或先修账本：{reason}"
+            f"no_conclusion — 本版任务集不可读（账本读不了），重跑或先修账本：{reason}"
             for reason in self.source.get("unreadable", ())
         ]
         findings.extend(
-            f"本版任务集为空——按没有结论处理，重跑或先修账本：{reason}"
+            f"no_conclusion — 本版任务集为空，重跑或先修账本：{reason}"
             for reason in self.source.get("empty", ())
         )
         findings.extend(
-            f"本版发布单元集为空——按没有结论处理，重跑或先修账本：{reason}"
+            f"no_conclusion — 本版发布单元集为空，重跑或先修运行台账：{reason}"
             for reason in self.source.get("empty_units", ())
         )
         return findings
@@ -441,17 +462,23 @@ def preconditions():
 
 
 def summary_line():
-    """One-line disclosure of the active scope's source and set sizes (N-1)."""
+    """One-line disclosure of the active scope's source and set sizes (N-1).
+
+    In the active-version fallback the task set is *all* tasks, so a count
+    from the empty table would read as "nothing is judged" — the line names
+    the range instead (review R5 note 1).
+    """
     scope = _ACTIVE_SCOPE.get()
     if scope is None:
         return ""
-    source = scope.source.get("task_source")
-    label = ("活动版本（任务表不可读）" if source == "active_version"
-             else "任务表")
+    units = scope.source.get("unit_count", 0)
+    if scope.source.get("task_source") == "active_version":
+        return (
+            f"release scope {scope.version}: 任务集来源=活动版本（任务表不可读），"
+            f"任务范围=全部任务，发布单元={units}")
     return (
-        f"release scope {scope.version}: 任务集来源={label}，"
-        f"任务数={scope.source.get('task_count', 0)}，"
-        f"发布单元={scope.source.get('unit_count', 0)}")
+        f"release scope {scope.version}: 任务集来源=任务表，"
+        f"任务数={scope.source.get('task_count', 0)}，发布单元={units}")
 
 
 def finalise(check_id, count):

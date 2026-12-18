@@ -42,6 +42,14 @@ def cmd_check_release(args, *, check_release_readiness, write_cli_json):
     print(f"  Execution gates: {'skipped' if skip_execution_gates else 'enabled'}")
     print(f"  Lineage mode: {lineage_mode}")
     for label, detail in result["details"].items():
+        if not isinstance(detail, dict):
+            # FIX-709: `release_warnings` is a list of admission warnings
+            # (release_readiness.admission); treating it as a gate detail
+            # raised AttributeError on .get().  Render it as warnings and
+            # move on.
+            for warning in detail:
+                print(f"  [WARN] {label.replace('_', ' ')} — {warning}")
+            continue
         if detail.get("skipped"):
             # FEAT-016 / RISK-049 ③: an intentionally not-run gate must be
             # disclosed with its reason (WARN semantics) — never a silent

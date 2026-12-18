@@ -168,16 +168,18 @@ def run_dsh_upgrade_regression_gates(
         os.environ.get(release_gate_timeout_env, ""))
     smoke = smoke_runner(timeout=timeout)
     launcher = plugin_root / "adapters" / "dsh" / "launch.py"
+    not_run = smoke["verdict"] == "NOT_RUN"
     passed = smoke["verdict"] == "PASS"
     gate = {
         "label": dsh_upgrade_regression_label,
-        "pass": passed,
+        "pass": None if not_run else passed,
         "exit_code": smoke["exit_code"],
-        "issue": None if passed else (
+        "issue": None if (passed or not_run) else (
             f"{dsh_upgrade_regression_label}: {smoke['reason']}"),
         "command": (
             f"{sys.executable} {launcher.as_posix()} --smoke"
             " (temp DSH_HOME redirection, real home zero-write)"),
+        "skipped": "host plane absent" if not_run else None,
     }
     isolation = {
         "temp_dsh_home": smoke["isolation"].get("temp_home"),
@@ -189,7 +191,13 @@ def run_dsh_upgrade_regression_gates(
     }
     return {
         "results": [gate],
-        "issues": [gate["issue"]] if gate["issue"] else [],
+        "issues": [] if not_run else ([gate["issue"]] if gate["issue"] else []),
+        # FIX-709 (design 6.3): a host plane that is not installed is the
+        # same "not applicable"口径 as Check 28u — disclosed, not a release
+        # failure; a real smoke failure still blocks.
+        "skip_reason": (
+            "host plane absent — no installed DSH host plane for the "
+            "isolated upgrade smoke" if not_run else None),
         "isolation": isolation,
     }
 

@@ -942,6 +942,21 @@ def version_literal_findings(facts: ContractFacts,
     return findings
 
 
+def _release_scope_active() -> bool:
+    """Whether this run is the scoped release gate (design 5.4).
+
+    ``workflow_cli.main`` activates the release scope for ``check-governance
+    --release-scope`` (the accessor is ``release_scope.active``,
+    ``release_scope.py:406-408``); the standalone ``check-dsh-boundary`` CLI
+    and the doctor that consumes the same report never activate one, so their
+    behaviour is unchanged.  The import is lazy: the check module stays
+    import-free and the daily path does not add a startup dependency.
+    """
+    import release_scope  # noqa: PLC0415 — deliberate, lazy, one-way
+
+    return release_scope.active() is not None
+
+
 def k7_version_evidence(facts: ContractFacts, subject: Subject,
                         *, today: Optional[date] = None) -> Criterion:
     """K-7 — version evidence consistency and TTL, consumed (never recomputed).
@@ -954,8 +969,12 @@ def k7_version_evidence(facts: ContractFacts, subject: Subject,
     never treated as expired or as passing") — the third is judged regardless,
     because it is a statement about *our* files, not about the host plane.
 
-    A *recorded* value that has aged out is a FAIL: a stale "runtime-verified"
-    claim is exactly what C-20 forbids.
+    A *recorded* value that has aged out is a FAIL on the daily path: a stale
+    "runtime-verified" claim is exactly what C-20 forbids.  In the scoped
+    release-gate run (design 5.4) the time condition is REPORT-ONLY: the aged
+    claim is disclosed in the reason/details and the verdict is decided by the
+    other two clauses, so an otherwise-consistent contract does not fail the
+    release gate merely because its evidence aged past the TTL.
     """
     if not facts.ok:
         return criterion_result("K-7", "FAIL",
@@ -975,7 +994,13 @@ def k7_version_evidence(facts: ContractFacts, subject: Subject,
                                 findings=[str(error)])
     findings = _manifest_evidence_findings(manifest, facts)
     stale = ttl_findings(verified_on, ttl, today)
-    findings.extend(stale)
+    # FIX-709 (design 5.4): in the scoped release gate the time condition is
+    # report-only — the stale finding is disclosed, never folded into the
+    # failing findings.  The daily path and the standalone CLI/doctor keep
+    # the old FAIL.
+    scoped = bool(stale) and _release_scope_active()
+    if stale and not scoped:
+        findings.extend(stale)
     # The third clause is judged even while the evidence is unrecorded: it is a
     # statement about our own files, so the host plane's absence cannot excuse
     # it (and this is the clause whose absence let the reviewer's injected
@@ -985,7 +1010,8 @@ def k7_version_evidence(facts: ContractFacts, subject: Subject,
     if findings:
         return criterion_result("K-7", "FAIL",
                                 f"{len(findings)} evidence disagreement(s)",
-                                findings=findings)
+                                findings=findings,
+                                details=stale if scoped else None)
     if verified_on is None:
         return criterion_result(
             "K-7", "NOT_RUN",
@@ -994,6 +1020,15 @@ def k7_version_evidence(facts: ContractFacts, subject: Subject,
             "(verified_on = null) so the TTL and version comparison are NOT "
             "RUN — recording is the maintainer's reviewed-commit step, see "
             "`dsh-doctor --record-evidence`")
+    if scoped:
+        return criterion_result(
+            "K-7", "PASS",
+            f"manifest evidence == contract evidence (dsh_cli_version "
+            f"{facts.get('evidence.dsh_cli_version')}, verified_on "
+            f"{verified_on.isoformat()}, ttl {ttl} day(s)); TTL 已过期，"
+            f"只报告：{'; '.join(stale)}; no restated dsh version literal in "
+            f"the scanned files",
+            details=stale)
     return criterion_result(
         "K-7", "PASS",
         f"manifest evidence == contract evidence (dsh_cli_version "

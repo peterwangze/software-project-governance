@@ -150,7 +150,20 @@ def release_blockers(details, issues, version, blocker_issues):
 
 
 def execution_gates(details, issues, required, results):
-    failures = [result["issue"] for result in results if result.get("issue")]
+    failures = []
+    for result in results:
+        failure = result.get("issue")
+        if not failure:
+            continue
+        if result.get("outcome") == "no_conclusion":
+            # FIX-709 (design 5): an environment failure is still a release
+            # failure, but it is labelled "no conclusion" with a rerun hint
+            # instead of masquerading as a content finding.
+            failures.append(
+                "no conclusion — environment; rerun after excluding it: "
+                + failure)
+        else:
+            failures.append(failure)
     issues.extend(f"execution gate: {failure}" for failure in failures)
     details["execution_gates"] = {
         "pass": not failures, "issues": failures, "required": required, "results": results,
@@ -188,6 +201,10 @@ def dsh_upgrade(details, issues, plugin_release, run_execution_gates, lineage_mo
         dsh_regression_results = dsh_regression["results"]
         dsh_regression_issues = dsh_regression["issues"]
         dsh_regression_isolation = dsh_regression.get("isolation")
+        if dsh_regression.get("skip_reason"):
+            # FIX-709 (design 6.3): NOT_RUN is disclosed as a skip, like
+            # Check 28u — never a release failure.
+            dsh_regression_skipped_reason = dsh_regression["skip_reason"]
         issues.extend(f"dsh upgrade regression: {issue}"
                       for issue in dsh_regression_issues)
     details["dsh_upgrade_regression"] = {

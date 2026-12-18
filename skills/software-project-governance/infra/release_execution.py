@@ -74,6 +74,10 @@ def _run_release_validation_command(label, command, timeout=None, *, package_roo
             "exit_code": None,
             "issue": f"{label}: command did not complete: {exc}",
             "command": " ".join(str(part) for part in command),
+            # FIX-709 (design 5): environment failures are "no conclusion",
+            # not content failures — the gate still fails, but the report
+            # must say why and how to rerun.
+            "outcome": "no_conclusion",
         }
 
     output = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()

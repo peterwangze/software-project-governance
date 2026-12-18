@@ -308,7 +308,19 @@ def check_release_readiness(
     lineage = check_release_lineage(version=version, mode=lineage_mode, release_commit=release_commit,
                                   remote=lineage_remote)
     details["release_lineage"] = lineage
-    issues.extend(f"release lineage: {issue}" for issue in lineage["issues"])
+    # FIX-709 (design 5): environment-caused lineage findings (git/remote
+    # unavailable, ls-remote timeout) are labelled "no conclusion" with a
+    # rerun hint; tag content findings are unchanged.  The status set and the
+    # blocking behaviour are unchanged.
+    _lineage_outcomes = lineage.get("issue_outcomes") or ()
+    for _index, issue in enumerate(lineage["issues"]):
+        if (_index < len(_lineage_outcomes)
+                and _lineage_outcomes[_index] == "no_conclusion"):
+            issues.append(
+                "release lineage: no conclusion — environment; rerun after "
+                "excluding it: " + issue)
+        else:
+            issues.append(f"release lineage: {issue}")
     gate.release_delivery(details, issues, lambda: paths.HOST_PROJECT_ROOT, release_unit, version,
                           lineage_mode, require_delivery_evidence)
     if plugin_release:

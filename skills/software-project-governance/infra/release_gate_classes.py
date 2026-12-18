@@ -21,7 +21,9 @@ before it can pass through a release gate.
 Sources: the B4/B6 inventories (``inventory-release-gate*.md``,
 ``inventory-checks-2.md``) and analysis 4.2/4.3; ``28l`` is A by design 1.3
 (its verdict compares package-internal text/structure, not the local
-machine's capability).
+machine's capability).  28w stays class A; its K-7 time condition (TTL) is
+report-only inside the scoped release run by design 5.4 — an arm-level
+exception, not a class change.
 """
 
 CHECK_CLASSES: dict[str, str] = {

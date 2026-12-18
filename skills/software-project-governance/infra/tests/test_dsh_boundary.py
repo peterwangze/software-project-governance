@@ -733,6 +733,92 @@ class K7VersionEvidenceTests(RepoCase):
 
 
 # ══════════════════════════════════════════════════════════════════════════
+# K-7 (continued) — FIX-709 / design 5.4: the TTL clause is report-only in
+# the scoped release gate and keeps its FAIL on the daily path.
+# ══════════════════════════════════════════════════════════════════════════
+
+
+class K7ScopedTtlReportOnlyTests(RepoCase):
+    """The time condition is one arm of an A-class check, not a class change.
+
+    Red evidence (pre-FIX-709): the scoped stale case returned FAIL with the
+    TTL finding in ``findings``.  The release-gate criterion is the evidence
+    agreement + version-literal clauses; the aged claim is still disclosed.
+    """
+
+    _TODAY = date(2026, 12, 19)
+
+    def _stale_subject(self, *, manifest_mutation=None):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        contract = _copy_artifact(root, dsh_contract.CONTRACT_REL)
+        document = json.loads(contract.read_text(encoding="utf-8"))
+        document["evidence"]["verified_on"] = "2020-01-01"
+        contract.write_text(json.dumps(document, ensure_ascii=False, indent=2),
+                            encoding="utf-8")
+        overrides = {"contract": contract}
+        if manifest_mutation is not None:
+            manifest = _copy_artifact(root, "adapters/dsh/adapter-manifest.json")
+            manifest_document = json.loads(
+                manifest.read_text(encoding="utf-8"))
+            manifest_mutation(manifest_document)
+            manifest.write_text(
+                json.dumps(manifest_document, ensure_ascii=False, indent=2),
+                encoding="utf-8")
+            overrides["manifest"] = manifest
+        return boundary.Subject(_PACKAGE_ROOT, **overrides)
+
+    def _activate_scope(self):
+        import release_scope
+
+        release_scope.activate(release_scope.ReleaseScope(version="0.103.4"))
+        self.addCleanup(release_scope.activate, None)
+
+    def test_negative_scoped_ttl_expiry_is_disclosed_not_failed(self):
+        subject = self._stale_subject()
+        self._activate_scope()
+        criterion = boundary.k7_version_evidence(
+            self.contract_facts(subject), subject, today=self._TODAY)
+        self.assertEqual(criterion.verdict, "PASS", criterion.reason)
+        self.assertEqual(list(criterion.findings), [])
+        self.assertIn("TTL 已过期，只报告", criterion.reason)
+        self.assertTrue(criterion.details)
+
+    def test_negative_daily_ttl_expiry_still_fails(self):
+        import release_scope
+
+        release_scope.activate(None)
+        subject = self._stale_subject()
+        criterion = boundary.k7_version_evidence(
+            self.contract_facts(subject), subject, today=self._TODAY)
+        self.assertEqual(criterion.verdict, "FAIL", criterion.reason)
+        self.assertIn("evidence stale", "\n".join(criterion.findings))
+
+    def test_negative_scoped_evidence_disagreement_still_fails(self):
+        subject = self._stale_subject(
+            manifest_mutation=lambda document: document["runtime_e2e"].update(
+                {"verified_on": "2021-01-01"}))
+        self._activate_scope()
+        criterion = boundary.k7_version_evidence(
+            self.contract_facts(subject), subject, today=self._TODAY)
+        self.assertEqual(criterion.verdict, "FAIL", criterion.reason)
+        joined = "\n".join(criterion.findings)
+        self.assertIn("manifest evidence drift", joined)
+        # The TTL stays report-only: it is not a failure finding even when
+        # another clause fails.
+        self.assertNotIn("evidence stale", joined)
+
+    def test_positive_scoped_unrecorded_evidence_stays_not_run(self):
+        subject = self.real_subject()
+        self._activate_scope()
+        criterion = boundary.k7_version_evidence(
+            self.contract_facts(subject), subject)
+        self.assertEqual(criterion.verdict, "NOT_RUN", criterion.reason)
+        self.assertIn("unrecorded", criterion.reason)
+
+
+# ══════════════════════════════════════════════════════════════════════════
 # K-8 — coverage claims are backed
 # ══════════════════════════════════════════════════════════════════════════
 

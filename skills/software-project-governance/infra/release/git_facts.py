@@ -69,7 +69,10 @@ def tag_facts(
             if state == "UNKNOWN"
             else f"local tag `{tag}` does not exist"
         )
-        return CheckResult(state, [issue])
+        # FIX-709 (design 5): git unavailable is "no conclusion"; a missing
+        # local tag is release content.
+        facts = {"issue_outcomes": ["no_conclusion"]} if state == "UNKNOWN" else {}
+        return CheckResult(state, [issue], facts)
     local_commit = local.facts["commit"]
     issues = []
     if local_commit != expected_commit:
@@ -77,17 +80,26 @@ def tag_facts(
 
     rc, _url, stderr = context.run_git("remote", "get-url", safe_remote)
     if rc == 124 or rc == 125:
-        return CheckResult("UNKNOWN", [stderr or "remote identity lookup unavailable"])
+        return CheckResult(
+            "UNKNOWN", [stderr or "remote identity lookup unavailable"],
+            {"issue_outcomes": ["no_conclusion"]})
     if rc != 0:
-        return CheckResult("BLOCKED", [f"configured Git remote `{safe_remote}` was not found"])
+        return CheckResult(
+            "BLOCKED", [f"configured Git remote `{safe_remote}` was not found"],
+            {"issue_outcomes": ["no_conclusion"]})
 
     rc, output, stderr = context.run_git(
         "ls-remote", "--tags", safe_remote, f"refs/tags/{tag}", f"refs/tags/{tag}^{{}}"
     )
     if rc == 124 or rc == 125:
-        return CheckResult("UNKNOWN", [f"remote tag lookup failed for `{safe_remote}`: no verified result"])
+        return CheckResult(
+            "UNKNOWN",
+            [f"remote tag lookup failed for `{safe_remote}`: no verified result"],
+            {"issue_outcomes": ["no_conclusion"]})
     if rc != 0:
-        return CheckResult("UNKNOWN", [f"remote tag lookup failed for `{safe_remote}`"])
+        return CheckResult(
+            "UNKNOWN", [f"remote tag lookup failed for `{safe_remote}`"],
+            {"issue_outcomes": ["no_conclusion"]})
 
     refs: Dict[str, str] = {}
     for line in output.splitlines():

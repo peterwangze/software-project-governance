@@ -326,6 +326,9 @@ class BehaviorProtocolM53Tests(_NoForbiddenMixin, unittest.TestCase):
         # to lists offered to the user (design §1.1).
 
     def test_n10_m56_no_provisional_categories_carry_limited_phrases(self):
+        # FIX-708 R12N N-6 (DEC-640/P11): this is the single consolidated
+        # assertion for the two limited phrases; the former copies in the
+        # overview and mirror guards are removed.
         body = _find_section(_read(_BEHAVIOR), "M5.6 ", 3)
         line = _unique_line(body, "2. **可逆且在已授权范围内的事项**")
         self.assertIn("带成本、许可证或长期运维负担的外部依赖", line)
@@ -378,16 +381,11 @@ class InteractionBoundaryTests(_NoForbiddenMixin, unittest.TestCase):
         items = _numbered_block(body, "**唯一打断条件**")
         self.assert_no_forbidden("maximum-autonomy interrupt list", items)
 
-    def test_n10_interaction_lists_carry_limited_phrases(self):
-        # FIX-708 R1: the deleted key/DRI tables no longer carry the two
-        # limited phrases; the retained M5.6 seven-category line and the
-        # overview summary do (design §2 item 41 and the overview copy).
-        behavior = _find_section(_read(_BEHAVIOR), "M5.6 ", 3)
-        item = _unique_line(behavior, "2. **可逆且在已授权范围内的事项**")
-        self.assertIn("带成本、许可证或长期运维负担的外部依赖", item)
-        self.assertTrue("数据格式或对外接口的不兼容变更" in item
-                        or "对外接口或数据格式的不兼容变更" in item)
-        # Addendum-1 item 45: the overview pointer carries neither phrase.
+    def test_n10_overview_pointer_has_no_limited_phrases(self):
+        # FIX-708 R1 (design §2 item 41): the deleted key/DRI tables no longer
+        # carry the two limited phrases; M5.6 is the single retained surface.
+        # FIX-708 R12N N-6 (DEC-640/P11): the M5.6 assertion lives only in
+        # test_n10_m56_no_provisional_categories_carry_limited_phrases.
         overview = _read(_OVERVIEW)
         for phrase in _EXTERNAL_DEPENDENCY_LIMITS:
             self.assertNotIn(phrase, overview)
@@ -493,7 +491,7 @@ class SkillSummaryGuardTests(_NoForbiddenMixin, unittest.TestCase):
     def test_n10_n11_b3_keeps_the_user_only_and_workflow_side_split(self):
         # FIX-708 R1 (design §1.2): B3 states the user-only categories as
         # gates and names what the workflow resolves itself; the exact
-        # limited phrases now live in M5.6 and the overview summary.
+        # limited phrases now live in M5.6.
         body = "\n".join(_find_section(_read(_SKILL), "B3 何时问用户", 3))
         self.assertIn("只有用户能给", body)
         self.assertIn("技术取法、内部限额、审查不收敛、流程怎么走", body)
@@ -528,18 +526,10 @@ class CommandsSummaryGuardTests(_NoForbiddenMixin, unittest.TestCase):
         self.assertIn("提问按主技能 B3 三关", items[0])
         self.assert_no_forbidden("governance router key-decision summary", items)
 
-    def test_n10_overview_summary_carries_limited_phrases(self):
-        # FIX-708 R1 rework (addendum-1 item 45; P11): the overview summary no
-        # longer restates the categories. The two limited phrases are retained
-        # in M5.6 item 41, so the guard moves to that authoritative surface.
-        behavior = _find_section(_read(_BEHAVIOR), "M5.6 ", 3)
-        item = _unique_line(behavior, "2. **可逆且在已授权范围内的事项**")
-        self.assertIn("带成本、许可证或长期运维负担的外部依赖", item)
-        self.assertTrue("数据格式或对外接口的不兼容变更" in item
-                        or "对外接口或数据格式的不兼容变更" in item)
-
     # FIX-708 R1 (design §2 item 25): the router summary is a pointer now;
     # the retained limited-phrase surface is M5.6 item 41 (design §2 item 41).
+    # FIX-708 R12N N-6 (DEC-640/P11): its assertion is consolidated in
+    # BehaviorProtocolM53Tests.test_n10_m56_no_provisional_categories_carry_limited_phrases.
 
 
 class SiblingSkillGuardTests(_NoForbiddenMixin, unittest.TestCase):
@@ -652,15 +642,15 @@ class EvidenceTraceTests(unittest.TestCase):
 
 
 class MirrorGuardTests(unittest.TestCase):
-    """N10's e2e mirrors stay byte-identical; the retained surfaces carry the
-    two limited phrases.
+    """N10's e2e mirrors stay byte-identical.
 
     FIX-708 R1 (design §1.1/§2 items 25/38): SKILL.md B3 and the router
-    summary no longer restate the limited phrases, so the phrase check moves
-    to the overview copy; byte identity still covers all three mirrors.
+    summary no longer restate the limited phrases; byte identity still covers
+    all three mirrors. FIX-708 R12N N-6 (DEC-640/P11): the phrase check lives
+    only in BehaviorProtocolM53Tests and no longer runs here.
     """
 
-    def test_n10_mirrors_are_byte_identical_and_carry_limits(self):
+    def test_n10_mirrors_are_byte_identical(self):
         pairs = (
             (_SKILL, _SKILL_MIRROR),
             (_OVERVIEW, _OVERVIEW_MIRROR),
@@ -668,13 +658,6 @@ class MirrorGuardTests(unittest.TestCase):
         )
         for source, mirror in pairs:
             self.assertEqual(source.read_bytes(), mirror.read_bytes())
-        # Addendum-1 item 45: the overview is a pointer, so the limited-phrase
-        # guard follows the phrase to its retained M5.6 item 41 surface.
-        text = _read(_BEHAVIOR)
-        line = _unique_line(text, "2. **可逆且在已授权范围内的事项**")
-        self.assertIn("带成本、许可证或长期运维负担的外部依赖", line)
-        self.assertTrue("数据格式或对外接口的不兼容变更" in line
-                        or "对外接口或数据格式的不兼容变更" in line)
 
 
 if __name__ == "__main__":

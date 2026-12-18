@@ -269,8 +269,17 @@ def _validate_packet_interruption_policy(packet, task_id, rules: InterruptionPol
             issues.append(f"{task_id}: interruption_policy.auto_execute must cover routine execution and record updates")
     issues.extend(f"{task_id}: {issue}" for issue in _validate_assumption_record(policy.get("assumption_record"), rules.assumption_fields, rules.placeholder))
     budget = policy.get("interruption_budget")
-    if not isinstance(budget, str) or not re.search(r"(?:one|1|一次|single)", budget, re.IGNORECASE):
-        issues.append(f"{task_id}: interruption_policy.interruption_budget must limit interruptions per work unit")
+    budget_issue = (
+        f"{task_id}: interruption_policy.interruption_budget must state the "
+        "interruption budget or orchestration guidance"
+    )
+    if not isinstance(budget, str):
+        issues.append(budget_issue)
+    else:
+        legacy_budget = re.search(r"(?:one|1|一次|single)", budget, re.IGNORECASE)
+        guidance = "orchestration guidance" in budget.lower() and "batch" in budget.lower()
+        if not (legacy_budget or guidance):
+            issues.append(budget_issue)
     return issues
 
 

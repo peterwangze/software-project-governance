@@ -7,8 +7,8 @@ The trigger split is a text contract: acceptance commands, expected outputs,
 demo evidence and non-user-perceivable engineering thresholds are derived by
 the executor and recorded, while product-level done/acceptance ambiguity still
 goes to the user.  The word-table check covers only the question, the header
-and the why_user consequence sentence; option labels and descriptions are left
-to Design Reviewer semantic review (DEC-599 (3)).
+and the why_user consequence sentence; option labels and descriptions are not
+scanned by rule 4 (DEC-599 (3)); only the internal-term table applies.
 """
 
 import ast
@@ -371,6 +371,39 @@ class CheckInterruptionPolicyTests(unittest.TestCase):
         issues = _validate_packet_interruption_policy(packet, "FIX-693", policy)
         self.assertTrue(any("missing acceptance" in issue for issue in issues), issues)
 
+    def test_interruption_budget_accepts_budget_or_guidance_wording(self):
+        # FIX-708 R12N N-4 (DEC-639/P11): old packets keep their count wording;
+        # new guidance must pass by meaning (orchestration guidance + batch),
+        # without depending on a count word such as "one".
+        from interruption_contracts import _validate_packet_interruption_policy
+
+        policy = vw._interruption_policy()
+        packet = self._valid_packet()
+        cases = (
+            ("At most one user interruption per work unit.", True),
+            (
+                "Orchestration guidance only: ask at most three questions in one batch; a question "
+                "that passes the B3 three gates is never deferred because of the count.",
+                True,
+            ),
+            (
+                "Orchestration guidance only: ask at most three questions in a batch; a question that "
+                "passes the B3 three gates is never deferred because of the count.",
+                True,
+            ),
+            ("Ask the user whenever useful.", False),
+        )
+        for budget, accepted in cases:
+            with self.subTest(budget=budget):
+                packet["interruption_policy"]["interruption_budget"] = budget
+                issues = _validate_packet_interruption_policy(packet, "FIX-693", policy)
+                budget_issues = [issue for issue in issues if "interruption_budget" in issue]
+                if accepted:
+                    self.assertEqual([], budget_issues, issues)
+                else:
+                    self.assertEqual(1, len(budget_issues), issues)
+                    self.assertIn("budget or orchestration guidance", budget_issues[0])
+
 
 class TechnicalAcceptanceWordTests(unittest.TestCase):
     """Rule 4 vocabulary: six technical words, product-level quality still passes."""
@@ -470,6 +503,7 @@ class FixedShapeRegressionTests(unittest.TestCase):
         }
 
     def test_eight_shapes_and_no_presets(self):
+        # FIX-708 R3 (DEC-640/P11): fixed shapes carry no preset why_user.
         import question_shapes
 
         self.assertEqual(8, len(FIXED_SHAPES))
@@ -480,6 +514,7 @@ class FixedShapeRegressionTests(unittest.TestCase):
                 self.assertNotIn("why_user", draft)
 
     def test_every_fixed_sheet_requires_its_own_why_user(self):
+        # FIX-708 R3 (DEC-640/P11): fixed and ad-hoc sheets share one gate.
         for shape in FIXED_SHAPES:
             with self.subTest(shape=shape):
                 sheet = build_sheet(shape, display_name="交付示例" if shape == "F-02" else "")

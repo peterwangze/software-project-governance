@@ -152,13 +152,16 @@ class BatchTests(unittest.TestCase):
         self.assertNotEqual(asked["questions"][0]["question"], "改后的草稿")
 
     def test_all_sheets_ask_directly_without_review(self):
+        # FIX-708 R3 (DEC-640/P11): every sheet asks directly; the cancelled
+        # per-question review no longer gates ask.
         fixed = self.new(self.draft("F-03", "navigation"))
         adhoc = self.draft("F-02", "ad_hoc")
         item = self.new(adhoc)
         self.ok("revise", id=item, sheet=adhoc, allowed_terms=["名词"])
         self.ok("ask", ids=[fixed, item])
         self.ok("record", id=fixed, result="withdrawn")
-        self.refuse("ask", ids=[fixed, item])
+        result = self.refuse("ask", ids=[fixed, item])
+        self.assertEqual(result["details"]["cause_key"], "question_state_invalid")
 
     def test_duplicates_checksum_results_and_ghost(self):
         sheet = self.draft("F-02")
@@ -223,6 +226,8 @@ class BatchTests(unittest.TestCase):
         self.refuse("record", id=item, result="withdrawn")
 
     def test_zero_write_on_cancelled_review_and_storage_failure(self):
+        # FIX-708 R3 (DEC-640/P11): the cancelled review path refuses before
+        # any write; a storage failure also leaves the register unchanged.
         item = self.new(self.draft(source="ad_hoc"))
         cancelled = self.refuse("record", id=item, result="review", review="../outside.md")
         self.assertEqual(cancelled["details"]["cause_key"], "question_review_cancelled")
@@ -255,6 +260,8 @@ class BatchTests(unittest.TestCase):
         self.refuse("record", records=received, raw_reply=raw)
 
     def test_revision_and_withdrawal_without_review_rounds(self):
+        # FIX-708 R3 (DEC-640/P11): revise is limited to unasked items; the
+        # review round neither blocks nor increments.
         sheet = self.draft("F-02", "ad_hoc")
         qid = self.new(sheet, blocking=True)
         revised = copy.deepcopy(sheet)
@@ -294,6 +301,8 @@ class BatchTests(unittest.TestCase):
         self.assertFalse(self.path.exists())
 
     def test_checked_sheet_bound_to_actual_bytes_and_list_order(self):
+        # FIX-708 R3 (DEC-640/P11): list revalidates the frozen bytes; the
+        # mutation is caught by _load, not by an unrelated ask-state check.
         late = self.new(self.draft(source="ad_hoc", ref="later"), blocking=True)
         self.date -= timedelta(days=1)
         early = self.new(self.draft(ref="earlier"))
@@ -302,7 +311,8 @@ class BatchTests(unittest.TestCase):
         register = json.loads(self.path.read_bytes())
         register["items"][0]["questions"][0]["question"] += "多的一句"
         self.path.write_text(json.dumps(register), encoding="utf-8")
-        self.refuse("ask", ids=[early, late])
+        result = self.refuse("list")
+        self.assertEqual(result["details"]["cause_key"], "question_file_invalid")
 
     def test_host_marker_and_all_assumption_fields_before_progress(self):
         must_wait = self.new(self.draft("F-06"))
@@ -483,6 +493,8 @@ class QuestionBatchCliTests(unittest.TestCase):
         self.assertEqual(self.call("list", "--json", "--state", "answered")["items"][0]["id"], qid)
 
     def test_record_review_cli_is_cancelled_with_the_named_error(self):
+        # FIX-708 R3 (DEC-640/P11): the public CLI reports the named
+        # cancellation error instead of recording a review.
         draft = build_sheet("F-02", refs={}, why_user=why_user(2))
         qid = self.call("new", input_bytes=json.dumps(draft).encode())["item"]["id"]
         failed = self.call(

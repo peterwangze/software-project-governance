@@ -177,6 +177,8 @@ class QuestionSurfaceTests(unittest.TestCase):
         self.assertLessEqual(_payload_bytes(out), 8000)
 
     def test_question_integrity_and_checked_bytes(self):
+        # FIX-708 R3 (DEC-640/P11): the review receipt and its "missing review"
+        # failure are gone; the register bytes and fingerprint remain checked.
         qid = self._new("ad-hoc", ad_hoc=True)
         self._ask(qid)
         self.assertNotIn("[FAIL]", self._full()[0])

@@ -271,8 +271,8 @@ _INTERNAL_TERMS = tuple(sorted(INTERNAL_TERMS, key=len, reverse=True))
 # details move out and keep user-perceivable quality goals product-level), and
 # the registry questions quoted below. Scope: rule 4 scans only
 # question, header and why_user.consequence (review R0 ruling on the §3.4
-# table). Option labels and descriptions are NOT scanned by rule 4; technical
-# wording there is left to Design Reviewer semantic review (DEC-599 (3)).
+# table). Option labels and descriptions are NOT scanned by rule 4 (DEC-599
+# (3)); only the internal-term table applies to them.
 # Maintenance: add a word only with its source and a regression case; keep out
 # generic computing nouns (排序, 命名, 框架, 接口, 数据库, 默认值) and
 # user-perceivable quality goals (性能, 准确率) that misfire on ordinary
@@ -318,8 +318,8 @@ _TECH_CHOICE = tuple(
 )
 
 # A bare "which one do you pick" is not a consequence sentence. Deliberately
-# no single-character 选/决定 patterns: the fixed-shape reasons do contain
-# "您决定" and "选「按现状收下」" as normal consequence statements.
+# no single-character 选/决定 patterns: normal consequence statements such as
+# "选「按现状收下」" must not be mistaken for choice requests.
 _CHOICE_REQUEST = re.compile(
     r"请您(?:选择|选|决定|定夺)|请(?:您)?选择|请(?:您)?决定|"
     r"由您(?:选择|决定)|看您(?:决定|选择)|"
@@ -670,7 +670,7 @@ def _word_issue(index, question, sheet, why_user, approved_terms):
         if term:
             return (
                 f"第 {index} 问：{field}含内部术语「{term}」；"
-                "改成非技术负责人能懂的说法，确属用户或项目自己的叫法时由协调者加入专名表并复核"
+                "改成非技术负责人能懂的说法，确属用户或项目自己的叫法时由协调者加入专名表并重新机检"
             )
     return None
 

@@ -32,7 +32,7 @@ def _register_question_actions(parser):
     actions = parser.add_subparsers(dest="question_action", required=True)
     for action, help_text in (("check", "Check a draft without writing"),
                               ("new", "Freeze and register a draft"),
-                              ("revise", "Replace a registered draft and restart its review")):
+                              ("revise", "Replace a registered draft under the same machine check")):
         draft = actions.add_parser(action, help=help_text)
         draft.add_argument("--sheet", metavar="FILE", default="-",
                            help="UTF-8 JSON draft relative to the project root; '-' reads stdin (default)")
@@ -43,7 +43,7 @@ def _register_question_actions(parser):
         elif action == "revise":
             draft.add_argument("--id", required=True, metavar="Q-ID")
 
-    ask = actions.add_parser("ask", help="Issue frozen questions after checking each item's review")
+    ask = actions.add_parser("ask", help="Issue frozen questions")
     ask.add_argument("--id", dest="ids", required=True, action="append", metavar="Q-ID",
                      help="Include this item in one host call (repeatable)")
     ask.add_argument("--user-requested", action="store_true", help="The user explicitly requested another attempt")
@@ -75,9 +75,13 @@ def _register_question_actions(parser):
         if result in ("unanswered", "host_cannot_ask"):
             outcome.add_argument("--error", help="Original host error text, if any")
         if result == "review":
-            outcome.add_argument("--review", required=True, help="Review receipt relative to the project root")
+            # Per-question review is cancelled (DEC-640); these arguments stay
+            # only so the command can return the named cancellation error.
+            outcome.add_argument("--review", required=True,
+                                 help="Deprecated: per-question review is cancelled (DEC-640)")
             outcome.add_argument("--conclusion", dest="conclusions", required=True, action="append",
-                                 metavar="N=RESULT", help="Per-question verdict (通过 / 属技术取法 / 需修改)")
+                                 metavar="N=RESULT",
+                                 help="Deprecated per-question verdict; kept only for the cancellation error")
         if result == "provisional":
             for field in ("assumption", "basis", "reversibility", "validation", "rollback"):
                 outcome.add_argument("--" + field, required=True)
@@ -152,7 +156,7 @@ def run_question_batch(args, *, root, plan_path):
             values["wait_minutes"] = _question_wait_minutes(plan_path)
     except (OSError, ValueError) as exc:
         code, result = 2, refused(str(exc), cause_key="question_input_invalid",
-                                  remedy="核对输入原件、逐问结论与项目配置后重试。")
+                                  remedy="核对输入原件与项目配置后重试。")
     else:
         code, result = question_batch(root, action, **values)
     print(json.dumps(result, ensure_ascii=False))

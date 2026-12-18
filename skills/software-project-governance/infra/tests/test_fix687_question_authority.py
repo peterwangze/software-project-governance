@@ -498,6 +498,8 @@ class QuestionAuthorityTests(unittest.TestCase):
         self.ok("new", sheet=open_facts)
 
     def test_extra_why_user_keys_trimmed_and_revise_after_question_removal(self):
+        # FIX-708 R3 (DEC-640/P11): the old review gate is replaced by a scope
+        # refusal; trimming, shifting and digest assertions remain unchanged.
         reason = supplied_why_user(2)
         sheet = build_sheet("F-02", refs={"case": "trim"}, why_user=reason)
         sheet["source"] = "ad_hoc"
@@ -1741,6 +1743,9 @@ class QuestionAuthorityTests(unittest.TestCase):
             "机检提示降为披露",
             "理由字段（`why_user`）写成技术选型、实现路径",
             "不再设人工措辞复核",
+            # FIX-708 R12N R3-N-2 (DEC-640/P11): build_sheet no longer presets
+            # why_user, so the M5.3 paragraph must say fixed shapes fill it too.
+            "`why_user` 每张单逐问自填，固定形状不例外",
         ):
             with self.subTest(rule=rule):
                 self.assertIn(rule, protocol)

@@ -90,7 +90,9 @@ class BatchFlowTests(unittest.TestCase):
         data["items"][0]["review_round"] = 2
         self.ledger.write_bytes(json.dumps(data, ensure_ascii=False).encode())
         revised = copy.deepcopy(good)
-        revised["questions"][0]["question"] = "这次交付能不能按现状收下？"
+        # FIX-708 R12N R3-N-4 (DEC-640/P11): a distinct question proves the
+        # revision re-freezes the sheet instead of being a no-op.
+        revised["questions"][0]["question"] = "这次交付是否可以按现状直接收下？"
         code, result = self.run_op("revise", id=qid, sheet=revised)
         self.assertEqual(code, 0, result)
         self.assertIsNone(result["item"]["review"])

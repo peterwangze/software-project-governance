@@ -37,7 +37,10 @@ class OverviewPointerTests(unittest.TestCase):
         self.assertIn("- **非关键决策自动执行**", text)
 
 
-class DeliveryReviewStep6Tests(unittest.TestCase):
+class RestPointNavigationStep6Tests(unittest.TestCase):
+    """FIX-708 R12N N-6: these guard step 6's rest-point navigation, not the
+    delivery review."""
+
     def test_step6_intro_does_not_confirm_by_mode(self):
         protocol = read(PROTOCOL)
         intro = [l for l in protocol.splitlines() if l.startswith("6. **回父目标；静止点导航**")][0]
@@ -51,12 +54,37 @@ class DeliveryReviewStep6Tests(unittest.TestCase):
         self.assertNotIn("M5.2 表内的事项", protocol)
         self.assertIn("过 B3 三关的事项", protocol)
 
+    def test_step4_note_keeps_the_product_definition(self):
+        # FIX-708 R12N N-1 (DEC-640/P11): the old step-4 line defined "成品";
+        # the rewritten line still asks P0 tasks to judge it, so the definition
+        # returns verbatim in the note while the note still says the governance
+        # file list does not trigger user delivery review.
+        protocol = read(PROTOCOL)
+        note, = [line for line in protocol.splitlines()
+                 if line.startswith("   > 治理关键文件清单")]
+        self.assertIn("不触发用户交付审查", note)
+        self.assertIn(
+            "成品定义（供步骤 1 的判定）：成品是这次改动里属于产品的部分：产品代码（测试与夹具除外）"
+            "与承载设计决策、设计的产品文档；只改治理记录、测试与夹具、构建与 CI 配置、"
+            "调研与评审记录，或不改变行为的重构，不算成品。",
+            protocol,
+        )
+
     def test_6c_musts_are_conditional(self):
         protocol = read(PROTOCOL)
-        self.assertIn("确实要提问时，MUST 在调用 AskUserQuestion 前", protocol)
+        # FIX-708 R12N N-2 (DEC-638/P11): cards are shown whenever candidates
+        # exist; only when asking is the card required before AskUserQuestion.
+        self.assertIn("有候选时，MUST 为每项候选呈现一张三要素推荐卡", protocol)
+        self.assertIn("确实要提问时，卡片 MUST 在调用 AskUserQuestion 前", protocol)
         self.assertIn("确实要提问时，MUST 通过 AskUserQuestion 呈现短选项", protocol)
         self.assertIn("需要新授权的候选 MUST NOT 默认自主执行", protocol)
         self.assertNotIn("由用户确认或改选；MUST NOT 默认自主执行", protocol)
+        # FIX-708 R12N N-3 (DEC-640/P11): the rule text uses the three labels
+        # the narrowed F-03 actually accepts.
+        self.assertIn("「授权并继续」「先暂停」「换次会话继续」", protocol)
+        self.assertNotIn("自主执行推荐项", protocol)
+        self.assertNotIn("选项含「先收工换 session」「暂停」", protocol)
+        self.assertNotIn('用户明确选择"暂停"或"先收工换 session"', protocol)
 
 
 class InterruptionPacketTests(unittest.TestCase):
@@ -93,6 +121,10 @@ class WordingResidualTests(unittest.TestCase):
         self.assertIn("哪些按 SKILL.md B3 三关判定需要用户输入", text.splitlines()[2])
         self.assertNotIn("完成后统一确认", text)
         self.assertIn("需要新授权的下一步才按 B3 问", text)
+        # FIX-708 R12N N-5 (DEC-640/P11): stopping to ask "what next" is a
+        # violation whether or not a recommendation is attached.
+        self.assertIn('任务完成后停下来问"接下来做什么"（有无推荐都一样）', text)
+        self.assertNotIn("（无推荐）", text)
 
     def test_contract_details_quotes_the_new_skill_line(self):
         text = read(DETAILS)

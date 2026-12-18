@@ -286,7 +286,7 @@ def _shifted_why_user_keys(item, sheet):
 
 def _revise(data, item, args):
     if item["state"] != "registered":
-        _fail("question_revision_limit", f"{item['id']} 已无法改写；只有已登记事项可改写")
+        _fail("question_revision_limit", f"{item['id']} 已无法改写；只有尚未问出的事项可改写")
     added = args.get("allowed_terms", [])
     if not isinstance(added, (list, tuple)):
         _fail("question_sheet_invalid", "专名须以列表给出")
@@ -310,7 +310,7 @@ def _revise(data, item, args):
     }
 
 
-def _ask(root, data, args, stamp):
+def _ask(data, args, stamp):
     ids = args.get("ids")
     if (
         not isinstance(ids, (list, tuple))
@@ -446,7 +446,7 @@ def _provisional(item, args, stamp):
     item.update(assumption=deepcopy(assumption), link=link, provisional_at=stamp, state="provisional")
 
 
-def _record(root, item, args, stamp):
+def _record(item, args, stamp):
     result = args.get("result")
     if item["state"] in TERMINAL:
         _fail("question_state_invalid", f"{item['id']} 已处于终态")
@@ -525,14 +525,14 @@ def _record(root, item, args, stamp):
     return {"item": item}
 
 
-def _apply(root, data, op, args, now):
+def _apply(data, op, args, now):
     stamp = now.isoformat()
     if op == "list":
         return _list(data, args, now)
     if op == "new":
         return _new(data, args, stamp)
     if op == "ask":
-        return _ask(root, data, args, stamp)
+        return _ask(data, args, stamp)
     if op == "record" and "records" in args:
         records = args["records"]
         if (
@@ -554,13 +554,13 @@ def _apply(root, data, op, args, now):
                 not in ("answered", "unanswered", "host_cannot_ask", "not_sent", "conflicting")
             ):
                 _fail("question_batch_invalid", f"{item['id']} 不属于本次待登记的宿主调用")
-            items.append(_record(root, item, {**row, "raw_reply": args["raw_reply"]}, stamp)["item"])
+            items.append(_record(item, {**row, "raw_reply": args["raw_reply"]}, stamp)["item"])
         return {"items": items}
     item = _lookup(data, args.get("id"))
     if op == "revise":
         return _revise(data, item, args)
     if op == "record":
-        return _record(root, item, args, stamp)
+        return _record(item, args, stamp)
     _fail("question_action_invalid", f"未知操作 {op!r}")
 
 
@@ -591,14 +591,14 @@ def question_batch(project_root, operation, *, now=None, **arguments):
         if clock.utcoffset() is None:
             _fail("question_time_invalid", "操作时间须含时区")
         data = _load(path)
-        result = _apply(root, data, operation, arguments, clock)
+        result = _apply(data, operation, arguments, clock)
         if operation == "list":
             return 0, result
         # Check serializability before the native target lock can create its directory.
         _json(data)
         with _TargetLock(path):
             data = _load(path)
-            result = _apply(root, data, operation, arguments, clock)
+            result = _apply(data, operation, arguments, clock)
             _atomic_write_bytes(path, _json(data) + b"\n")
         return 0, result
     except _Refusal as exc:

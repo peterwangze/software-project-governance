@@ -37,22 +37,8 @@ class OverviewPointerTests(unittest.TestCase):
         self.assertIn("- **非关键决策自动执行**", text)
 
 
-class RestPointNavigationStep6Tests(unittest.TestCase):
-    """FIX-708 R12N N-6: these guard step 6's rest-point navigation, not the
-    delivery review."""
-
-    def test_step6_intro_does_not_confirm_by_mode(self):
-        protocol = read(PROTOCOL)
-        intro = [l for l in protocol.splitlines() if l.startswith("6. **回父目标；静止点导航**")][0]
-        self.assertNotIn("按操作权限模式确认或继续", intro)
-        self.assertIn("下一步在已确认计划与授权内直接继续并通知，需要新授权才按 B3／M5.8 问", intro)
-        self.assertNotIn("M5.2 表内的事项", intro)
-        self.assertIn("过 B3 三关的事项", intro)
-
-    def test_m58_still_points_at_b3(self):
-        protocol = read(PROTOCOL)
-        self.assertNotIn("M5.2 表内的事项", protocol)
-        self.assertIn("过 B3 三关的事项", protocol)
+class DeliveryReviewDefinitionTests(unittest.TestCase):
+    """FIX-708 R12N N-1: M7.4 step 4's product definition, not step 6."""
 
     def test_step4_note_keeps_the_product_definition(self):
         # FIX-708 R12N N-1 (DEC-640/P11): the old step-4 line defined "成品";
@@ -70,21 +56,54 @@ class RestPointNavigationStep6Tests(unittest.TestCase):
             protocol,
         )
 
-    def test_6c_musts_are_conditional(self):
+
+class RestPointNavigationStep6Tests(unittest.TestCase):
+    """FIX-708 R12N N-6: these guard step 6's rest-point navigation, not the
+    delivery review."""
+
+    def test_step6_intro_does_not_confirm_by_mode(self):
         protocol = read(PROTOCOL)
-        # FIX-708 R12N N-2 (DEC-638/P11): cards are shown whenever candidates
-        # exist; only when asking is the card required before AskUserQuestion.
-        self.assertIn("有候选时，MUST 为每项候选呈现一张三要素推荐卡", protocol)
+        intro = [l for l in protocol.splitlines() if l.startswith("6. **回父目标；静止点导航**")][0]
+        self.assertNotIn("按操作权限模式确认或继续", intro)
+        self.assertIn("下一步在已确认计划与授权内直接继续并通知，需要新授权才按 B3／M5.8 问", intro)
+        self.assertNotIn("M5.2 表内的事项", intro)
+        self.assertIn("过 B3 三关的事项", intro)
+
+    def test_m58_still_points_at_b3(self):
+        protocol = read(PROTOCOL)
+        self.assertNotIn("M5.2 表内的事项", protocol)
+        self.assertIn("过 B3 三关的事项", protocol)
+
+    def test_6c_card_and_option_conditions(self):
+        protocol = read(PROTOCOL)
+        # FIX-708 R12N N-2 (DEC-638/P11), strengthened by RN N-2: cards are
+        # shown with the navigation briefing whenever candidates exist; only
+        # when asking is the card required before AskUserQuestion.
+        self.assertIn("有候选时，MUST 随导航简报为每项候选呈现一张三要素推荐卡", protocol)
         self.assertIn("确实要提问时，卡片 MUST 在调用 AskUserQuestion 前", protocol)
         self.assertIn("确实要提问时，MUST 通过 AskUserQuestion 呈现短选项", protocol)
         self.assertIn("需要新授权的候选 MUST NOT 默认自主执行", protocol)
         self.assertNotIn("由用户确认或改选；MUST NOT 默认自主执行", protocol)
-        # FIX-708 R12N N-3 (DEC-640/P11): the rule text uses the three labels
-        # the narrowed F-03 actually accepts.
+        # FIX-708 R12N N-3 (DEC-640/P11), extended by RN N-3: the rule text
+        # uses the three labels the narrowed F-03 accepts, and every surface
+        # that names that option uses the same label.
         self.assertIn("「授权并继续」「先暂停」「换次会话继续」", protocol)
         self.assertNotIn("自主执行推荐项", protocol)
         self.assertNotIn("选项含「先收工换 session」「暂停」", protocol)
         self.assertNotIn('用户明确选择"暂停"或"先收工换 session"', protocol)
+        for path in (PROTOCOL, DETAILS, ROOT / "commands/governance.md",
+                     ROOT / "project/e2e-test-project/commands/governance.md"):
+            with self.subTest(path=path.name):
+                self.assertNotIn("先收工换 session", read(path))
+
+    def test_m76_expired_lock_takeover_is_stated(self):
+        # FIX-708 RN N-6 / FIX-709 G5 N-12: the protocol matches the committed
+        # takeover behavior and the remaining active_tasks entry.
+        protocol = read(PROTOCOL)
+        self.assertIn("过期的锁可以直接接管，并在取锁回执中写 `reclaimed_expired_lock` 披露行",
+                      protocol)
+        self.assertIn(
+            "原持有者的 `active_tasks` 条目保留时，它须先 `locks-release` 才能再取锁", protocol)
 
 
 class InterruptionPacketTests(unittest.TestCase):

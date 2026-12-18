@@ -286,7 +286,8 @@ def _shifted_why_user_keys(item, sheet):
 
 def _revise(data, item, args):
     if item["state"] != "registered":
-        _fail("question_revision_limit", f"{item['id']} 已无法改写；只有尚未问出的事项可改写")
+        _fail("question_revision_limit",
+              f"{item['id']} 已无法改写；只有已登记且尚未问出的事项可改写（停放的同样不能改写）")
     added = args.get("allowed_terms", [])
     if not isinstance(added, (list, tuple)):
         _fail("question_sheet_invalid", "专名须以列表给出")

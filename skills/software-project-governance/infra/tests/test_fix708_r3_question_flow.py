@@ -18,7 +18,7 @@ INFRA = Path(__file__).resolve().parents[1]
 if str(INFRA) not in sys.path:
     sys.path.insert(0, str(INFRA))
 
-from question_batch import question_batch
+from question_batch import _fingerprint, question_batch
 from question_shapes import build_sheet, review_registration
 from checks.question_checks import check_question_channel
 
@@ -93,9 +93,16 @@ class BatchFlowTests(unittest.TestCase):
         # FIX-708 R12N R3-N-4 (DEC-640/P11): a distinct question proves the
         # revision re-freezes the sheet instead of being a no-op.
         revised["questions"][0]["question"] = "这次交付是否可以按现状直接收下？"
+        old_sha = _fingerprint(good["questions"])
         code, result = self.run_op("revise", id=qid, sheet=revised)
         self.assertEqual(code, 0, result)
         self.assertIsNone(result["item"]["review"])
+        # FIX-708 RN N-1 (DEC-640/P11): accepting a revision must land the new
+        # question and its fingerprint, not just return success.
+        self.assertEqual(result["item"]["questions"][0]["question"],
+                         "这次交付是否可以按现状直接收下？")
+        self.assertEqual(result["item"]["question_sha256"], _fingerprint(revised["questions"]))
+        self.assertNotEqual(result["item"]["question_sha256"], old_sha)
 
     def test_record_review_is_cancelled_with_the_named_error(self):
         good = build_sheet("F-01", why_user=reasons())

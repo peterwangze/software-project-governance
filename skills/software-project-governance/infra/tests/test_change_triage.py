@@ -1728,7 +1728,13 @@ class DispatchLockAcquireTests(unittest.TestCase):
         self.assertIn("error", second)
         self.assertIn("already", second["error"])
 
-    def test_conflicting_file_lock_by_other_task_rejected(self):
+    def test_expired_file_lock_by_other_task_reclaimed(self):
+        """FIX-709 / design 7.2 (P11 basis: DEC-639/DEC-640 — an expired
+        lock that both blocks acquisition and can never be replaced is the
+        unreasonable restriction this change removes).  The old expectation
+        "another task's expired entry blocks acquisition and stays untouched"
+        is now wrong: the stale entry is taken over, the takeover is
+        disclosed as ``reclaimed_expired_lock``, and the entry is rewritten."""
         self._locks_path().write_text(json.dumps({
             "active_tasks": {"FIX-001": {
                 "spawned_at": "2026-09-10T08:00:00",
@@ -1741,9 +1747,37 @@ class DispatchLockAcquireTests(unittest.TestCase):
             }},
         }), encoding="utf-8")
         summary = self._acquire()
+        self.assertFalse(summary.get("error"), summary)
+        self.assertTrue(summary["written"])
+        data = json.loads(self._locks_path().read_text(encoding="utf-8"))
+        self.assertEqual(
+            data["file_locks"]["product/existing_a.py"]["locked_by"],
+            "FIX-210")
+        reclaimed = [warning for warning in summary["warnings"]
+                     if warning.startswith("reclaimed_expired_lock:")]
+        self.assertEqual(len(reclaimed), 1)
+        self.assertIn("FIX-001", reclaimed[0])
+
+    def test_active_file_lock_by_other_task_still_rejected(self):
+        """The conflict refusal still protects a LIVE holder: the same
+        fixture with ``locked_at`` at the acquisition clock (TTL not yet
+        reached) stays rejected and untouched."""
+        self._locks_path().write_text(json.dumps({
+            "active_tasks": {"FIX-001": {
+                "spawned_at": _LOCK_NOW.isoformat(),
+                "coordinator_session": "s", "target_files": [],
+            }},
+            "file_locks": {"product/existing_a.py": {
+                "locked_by": "FIX-001",
+                "locked_at": _LOCK_NOW.isoformat(),
+                "ttl_seconds": 3600, "ttl_reason": "held",
+            }},
+        }), encoding="utf-8")
+        summary = self._acquire()
         self.assertIn("error", summary)
+        self.assertIn("file lock conflict", summary["error"])
         self.assertIn("FIX-001", summary["error"])
-        # Fail-closed: the other task's lock file is left untouched.
+        # Fail-closed: the live holder's lock file is left untouched.
         data = json.loads(self._locks_path().read_text(encoding="utf-8"))
         self.assertEqual(
             data["file_locks"]["product/existing_a.py"]["locked_by"],
@@ -1755,7 +1789,9 @@ class DispatchLockAcquireTests(unittest.TestCase):
         change-triage record for THIS task exists and mismatches the lock
         set — the advisory face-2 cross-check never downgrades a conflict
         refusal into a WARN'd write, and the incumbent task's lock file
-        is left byte-identical."""
+        is left byte-identical.  FIX-709: the fixture's ``locked_at`` is
+        the acquisition clock (TTL not yet reached); the old 08:00 value
+        was expired and would now be takeover-able."""
         rec_dir = self.gov / "change-triage"
         rec_dir.mkdir(exist_ok=True)
         (rec_dir / "FIX-210.json").write_text(json.dumps(
@@ -1773,7 +1809,7 @@ class DispatchLockAcquireTests(unittest.TestCase):
             }},
             "file_locks": {"product/existing_a.py": {
                 "locked_by": "FIX-001",
-                "locked_at": "2026-09-10T08:00:00",
+                "locked_at": "2026-09-10T20:50:00",
                 "ttl_seconds": 3600, "ttl_reason": "held",
             }},
         }), encoding="utf-8")
@@ -1975,20 +2011,24 @@ class AgentLocksAcquireCliTests(unittest.TestCase):
         active task exits 2 fail-closed with the refusal JSON on stdout
         (house pattern — cmd_change_triage), and the incumbent task's
         agent-locks.json is left byte-identical (no stale read-modify-
-        write clobber of a concurrent holder's entries)."""
+        write clobber of a concurrent holder's entries).  FIX-709: the
+        fixture lock is stamped at the real CLI clock (the subprocess
+        passes no ``now``); the old 2026-09-10 fixture was long expired
+        and would now be takeover-able instead of conflicting."""
+        now = datetime.now().replace(microsecond=0).isoformat()
         (self.gov / "agent-locks.json").write_text(json.dumps({
             "active_tasks": {"FIX-001": {
                 "agent_role": "Developer",
-                "spawned_at": "2026-09-10T08:00:00",
+                "spawned_at": now,
                 "coordinator_session": "sess-other",
                 "target_files": ["product/existing_a.py"],
                 "description": "other",
-                "acquired": "2026-09-10T08:00:00",
+                "acquired": now,
                 "files": ["product/existing_a.py"],
             }},
             "file_locks": {"product/existing_a.py": {
                 "locked_by": "FIX-001",
-                "locked_at": "2026-09-10T08:00:00",
+                "locked_at": now,
                 "ttl_seconds": 3600, "ttl_reason": "held",
             }},
         }), encoding="utf-8")
@@ -2748,6 +2788,42 @@ class IntakeAuthorityTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stderr)
         self.assertIn(self.PHRASE, proc.stdout)
         self.assertIn("--authority", proc.stdout)
+
+
+class Check26ExpiredLockNotBlockingTests(unittest.TestCase):
+    """FIX-709 / design 7.3: ``expired_lock`` left the blocking set — Check 26
+    still reports it (WARN, with the cleanup advice) but the section adds
+    nothing to the issue count; every other lock issue type still blocks."""
+
+    def _section(self, issues):
+        import io
+        from contextlib import redirect_stdout
+
+        import health_governance_sections
+        from release_check_bindings import lock_issue_is_blocking
+
+        result = {"skipped": None, "issues": issues,
+                  "active_task_count": 1, "file_lock_count": 1}
+        with redirect_stdout(io.StringIO()) as out:
+            count = health_governance_sections.section_26_locks(
+                lambda: result, lock_issue_is_blocking)
+        return count, out.getvalue()
+
+    def test_expired_lock_is_reported_but_not_counted(self):
+        count, output = self._section([{
+            "type": "expired_lock",
+            "detail": "file_locks['x'] expired — stale lock should be "
+                      "cleaned up.",
+        }])
+        self.assertEqual(count, 0)
+        self.assertIn("expired_lock", output)
+        self.assertIn("0 blocking", output)
+
+    def test_live_conflict_types_still_block(self):
+        count, output = self._section([
+            {"type": "multi_lock_conflict", "detail": "x"}])
+        self.assertEqual(count, 1)
+        self.assertIn("1 blocking", output)
 
 
 if __name__ == "__main__":

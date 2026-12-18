@@ -1504,6 +1504,26 @@ def cross_check_triage_files(task_id, lock_files, records, today):
     }
 
 
+def _lock_entry_expired(entry, moment):
+    """Whether a ``file_locks`` entry's ``locked_at + ttl_seconds`` has passed.
+
+    Legacy entries without a TTL (or with an unparseable ``locked_at``) are
+    treated as NOT expired — the reading Check 26 and the isolation judge
+    already use.  FIX-709 (design 7.2): an expired entry is takeover-able, so
+    this is the one conflict predicate that distinguishes a live holder from
+    stale residue.
+    """
+    locked_at = entry.get("locked_at")
+    ttl = entry.get("ttl_seconds")
+    if not locked_at or ttl is None:
+        return False
+    try:
+        locked = datetime.fromisoformat(str(locked_at).replace("Z", "+00:00"))
+        return moment.timestamp() > locked.timestamp() + float(ttl)
+    except (ValueError, TypeError, OverflowError):
+        return False
+
+
 def acquire_dispatch_locks(*, task_id, files, expected_new=None,
                            agent_role="Developer", coordinator_session="",
                            description="",
@@ -1532,7 +1552,10 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
          active lock (release first, M7.6a);
       4. cross-task conflict guard — a target already locked by another
          active task is refused (the writer never creates the
-         ``multi_lock_conflict`` Check 26 flags as BLOCKING);
+         ``multi_lock_conflict`` Check 26 flags as BLOCKING); an entry whose
+         ``locked_at + ttl_seconds`` has already passed is stale residue,
+         not a live holder — it is taken over and disclosed
+         (FIX-709 / design 7.2);
       5. **face 1** path existence — every target must be an existing
          file under ``repo_root`` unless declared in ``expected_new``
          (the pre-created-file exemption, persisted as
@@ -1629,14 +1652,23 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
                          "— release it before re-acquiring (M7.6a)".format(
                              task_id))
 
+    moment = now if now is not None else datetime.now()
     held = []
+    reclaimed = []
     for f in lock_files:
         entry = data["file_locks"].get(f)
-        if (isinstance(entry, dict)
+        if not (isinstance(entry, dict)
                 and entry.get("locked_by")
                 and entry.get("locked_by") != task_id):
-            held.append("{0} (locked_by {1})".format(
-                f, entry.get("locked_by")))
+            continue
+        if _lock_entry_expired(entry, moment):
+            # FIX-709 (design 7.2): an expired entry is takeover-able.  The
+            # holder is disclosed as ``reclaimed_expired_lock`` below — the
+            # takeover must be visible, never a silent overwrite.
+            reclaimed.append((f, entry))
+            continue
+        held.append("{0} (locked_by {1})".format(
+            f, entry.get("locked_by")))
     if held:
         return refused("file lock conflict — target(s) already locked by "
                          "another active task: {0}; serialize or isolate "
@@ -1655,11 +1687,16 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
                              "; ".join(missing)))
 
     # Face 2 — same-day change-triage files cross-check (RISK-046 ②).
-    moment = now if now is not None else datetime.now()
     today = moment.date().isoformat()
     cross = cross_check_triage_files(
         task_id, lock_files, load_triage_records(governance_dir), today)
-    warnings = []
+    warnings = [
+        "reclaimed_expired_lock: file_locks[{0!r}] held by {1!r} expired "
+        "(locked_at {2}, ttl {3}s) — taken over by {4}".format(
+            f, entry.get("locked_by"), entry.get("locked_at"),
+            entry.get("ttl_seconds"), task_id)
+        for f, entry in reclaimed
+    ]
     if cross is not None and not cross["matches"]:
         warnings.append(
             "WARN: 派发锁 files 与同期 change-triage 记录（change-triage/"

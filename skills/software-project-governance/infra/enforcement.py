@@ -18,7 +18,9 @@ DEC-330 arch 联合裁定「检查必须影响执行权限否则 advisory 无效
        min(age_days,30)（未闭合义务按严重性×年龄）。默认线 100 只披露并
        排期补审（不拦无关新工作）；用户明示上限经命令行核对决定记录后，
        超上限才限流新工作准入（dispatch-execute / goal-resume 两个
-       admission 面）；
+       admission 面）。核验失败不硬阻断（FIX-708 R9）：该次决定按默认线
+       披露并在输出写 review_debt_limit_verification="unverified" 与出路，
+       下次准入动作自然重试核验；
     3. 提示重建 STALE_NOTICE：展示性冷面（gate/overview/TPA/risk touch
        时效）过期 → 非阻断提示重建（exit 4，动作仍放行）。
 
@@ -270,7 +272,8 @@ def review_debt_points(obligations):
     return sum(_obligation_score(item) for item in obligations or [])
 
 
-def decide(facts, strategy=None, verified_user_limit=None):
+def decide(facts, strategy=None, verified_user_limit=None,
+           limit_verification_unverified=None):
     """Judge one boundary action from facts — pure, synchronous, fast.
 
     ``verified_user_limit`` is the CLI-verified user limit (DEC-592):
@@ -279,6 +282,12 @@ def decide(facts, strategy=None, verified_user_limit=None):
     keyword fails CLOSED on limit-applicable actions (DEC-609: 上限可以生效
     的动作才适用；WIP 提交、白名单通道、非准入边界不核验，按默认线判定，
     绕过 CLI 不会被静默放行仅指适用动作).
+
+    ``limit_verification_unverified`` is the CLI's failed-verification
+    receipt (FIX-708 R9, design §7). When supplied, the limit fields are
+    treated as unverified rather than a bypass: the action is judged on the
+    default disclosure line and the caller carries the reason/remedy/
+    disclosures into the decision output.
 
     Returns a decision dict (decision / reason_code / reason / remedy /
     debt_points / review_debt / limit_applicable / stale_surfaces /
@@ -290,7 +299,9 @@ def decide(facts, strategy=None, verified_user_limit=None):
     """
     table = strategy if strategy is not None else STRATEGY
     try:
-        return _decide(facts, table, verified_user_limit=verified_user_limit)
+        return _decide(facts, table,
+                       verified_user_limit=verified_user_limit,
+                       limit_verification_unverified=limit_verification_unverified)
     except Exception as exc:  # fail-closed：执法器异常保守阻断并披露
         field = getattr(exc, "field", None)
         reason = (
@@ -325,7 +336,8 @@ def decide(facts, strategy=None, verified_user_limit=None):
         }
 
 
-def _decide(facts, table, *, verified_user_limit=None):
+def _decide(facts, table, *, verified_user_limit=None,
+            limit_verification_unverified=None):
     if not isinstance(facts, dict):
         raise EnforcementInputError("facts must be a JSON object",
                                     field="facts")
@@ -346,7 +358,8 @@ def _decide(facts, table, *, verified_user_limit=None):
     limit_applicable = _limit_applies_to(facts, table)
     if ((_LIMIT_FIELD_KEY in state or _SOURCE_FIELD_KEY in state)
             and limit_applicable
-            and verified_user_limit is None):
+            and verified_user_limit is None
+            and limit_verification_unverified is None):
         raise EnforcementInputError(
             "facts carry state.review_debt_budget_user_limit but no "
             "CLI-verified limit was supplied — the user limit must be "
@@ -905,9 +918,13 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
       * ``{"ok": True, "limit": N|None, "source": "DEC-n"|None,
         "disclosures": [...]}``
       * ``{"ok": False, "reason_code": ..., "reason": ..., "remedy": ...,
-        "disclosures": [...]}`` — fail-closed classes: unverified /
+        "disclosures": [...]}`` — failure classes: unverified /
         read-timeout (retryable: lock contention or mid-read authority
-        switch) / read-error (environment/path).
+        switch) / read-error (environment/path).  The CLI no longer blocks
+        on these (FIX-708 R9): it keeps the receipt in the decision output
+        (``review_debt_limit_verification = "unverified"``) and judges the
+        action on the default disclosure line; the next admission retries
+        verification.
 
     Both fields absent means "no user limit" — no I/O happens and the
     normal judgment continues.
@@ -1019,13 +1036,17 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             f"改用规范形状的用户决定记录（live5 或 legacy11），再让 "
             f"{REVIEW_DEBT_SOURCE_FIELD} 指向它",
             disclosures=disclosures)
-    decider = str(match.get("decider") or "")
-    if "用户" not in decider:
+    decider = str(match.get("decider") or "").strip()
+    # Only a record whose decider cell STARTS with 用户 is a user decision
+    # row (FIX-708 R9 follow-up). The three M9 spellings and the ledger's
+    # historical forms all start with 用户; a coordinator cell that merely
+    # mentions the user (e.g. 协调者（用户经对话裁决委托）) is not one.
+    if not decider.startswith("用户"):
         return _limit_failure(
             REVIEW_DEBT_LIMIT_UNVERIFIED,
-            f"decision {source} decider {decider!r} does not contain 用户 — "
-            "a user limit needs a record decided by the user",
-            "决策人字段（记录行的决策人单元）必须含「用户」；让用户补一条"
+            f"decision {source} decider {decider!r} does not start with 用户 "
+            "— a user limit needs a record decided by the user",
+            "决策人字段（记录行的决策人单元）必须以「用户」开头；让用户补一条"
             f"规范决定，并改 {REVIEW_DEBT_SOURCE_FIELD} 指向它",
             disclosures=disclosures)
     text = str(match.get("content") or "")
@@ -1276,26 +1297,18 @@ def _attach_over_line_streak(payload, record_dir):
     return payload
 
 
-def _limit_rejection_payload(facts, result):
-    payload = {
-        "decision": DECISION_HARD_BLOCK,
-        "boundary": _safe_boundary(facts),
-        "channel": _safe_channel(facts),
-        "task_id": _safe_task_id(facts),
-        "actor": _safe_actor(facts),
-        # 走到这里说明该动作本可适用上限（CLI 只在适用动作上核验）。
-        "limit_applicable": True,
-        "reason_code": result["reason_code"],
-        "reason": result["reason"],
-        "remedy": result["remedy"],
-        "debt_points": None,
-        "review_debt": None,
-        "stale_surfaces": [],
-        "mode": _MODE_ENFORCED,
-    }
-    disclosures = result.get("disclosures") or []
-    if disclosures:
-        payload["review_debt_limit_disclosures"] = disclosures
+def _attach_limit_verification(payload, result):
+    """Carry a failed limit verification into the decision output (FIX-708 R9).
+
+    A verification failure no longer hard-blocks: the decision is made on the
+    default disclosure line and this receipt keeps the reason, the way out and
+    any archive disclosures visible.
+    """
+    payload["review_debt_limit_verification"] = "unverified"
+    payload["review_debt_limit_reason_code"] = result["reason_code"]
+    payload["review_debt_limit_reason"] = result["reason"]
+    payload["review_debt_limit_remedy"] = result["remedy"]
+    payload["review_debt_limit_disclosures"] = result.get("disclosures") or []
     return payload
 
 
@@ -1395,17 +1408,25 @@ def cmd_enforcement_check(args, governance_dir=None, repo_root=None):
     # 字段不静默丢弃：决定输出带 limit_fields_disclosure。
     limit_applicable = _limit_applies_to(facts)
     verification = _limit_ok(None, None, [])
+    unverified = None
     if limit_applicable:
         verification = _verify_user_limit(
             facts, governance_dir=governance_dir, repo_root=repo_root)
     if not verification["ok"]:
-        payload = _limit_rejection_payload(facts, verification)
-        payload = _emit(payload, record_dir)
-        return EXIT_HARD_BLOCK
+        # FIX-708 R9 (design §7): a failed verification does not hard-block.
+        # Keep the failure receipt, continue on the default disclosure line
+        # with verified_user_limit=None, and retry verification on the next
+        # admission (no failure cache).
+        unverified = verification
+        verification = _limit_ok(None, None,
+                                 verification.get("disclosures") or [])
 
     ignored_fields = None if limit_applicable else \
         _limit_fields_disclosure(facts)
-    payload = decide(facts, verified_user_limit=verification["limit"])
+    payload = decide(facts, verified_user_limit=verification["limit"],
+                     limit_verification_unverified=unverified)
+    if unverified is not None:
+        payload = _attach_limit_verification(payload, unverified)
     if ignored_fields:
         payload["limit_fields_disclosure"] = ignored_fields
     disclosures = verification.get("disclosures") or []

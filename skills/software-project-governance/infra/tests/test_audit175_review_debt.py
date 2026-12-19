@@ -160,6 +160,23 @@ class _CliTestCase(unittest.TestCase):
         facts["state"].update(_limits(limit=limit, source=source))
         return facts
 
+    def _assert_unverified(self, rc, payload,
+                           reason_code="review-debt-limit-unverified"):
+        """FIX-708 R9 (design §7 user-limit row): a failed verification no
+        longer hard-blocks — the action is judged on the default line and the
+        decision output carries the unverified state plus the way out."""
+        self.assertEqual(rc, enf.EXIT_ALLOW)
+        self.assertEqual(payload["decision"], "ALLOW")
+        self.assertEqual(payload["review_debt_limit_verification"],
+                         "unverified")
+        self.assertEqual(payload["review_debt_limit_reason_code"],
+                         reason_code)
+        self.assertTrue(payload["review_debt_limit_reason"])
+        self.assertTrue(payload["review_debt_limit_remedy"])
+        self.assertEqual(payload["review_debt"]["limit_state"], "unset")
+        self.assertIsNone(payload["review_debt"]["user_limit"])
+        self.assertIsNone(payload["review_debt"]["source"])
+
 
 class DefaultLineTests(_CliTestCase):
     """DEC-592: over the default line = disclose + schedule, never block."""
@@ -301,16 +318,14 @@ class LimitApplicabilityTests(_CliTestCase):
         self.assertEqual(payload["review_debt"]["limit_state"], "set")
         self.assertTrue(payload["review_debt"]["over"])
 
-    def test_admission_with_wip_marker_and_unverified_source_hard_blocks(self):
+    def test_admission_with_wip_marker_and_unverified_source_is_disclosed(self):
         gov = self._gov()
         _write_hot(gov, [_live5()])
         facts = _facts(obligations=_HEAVY)
         facts["action"]["wip_checkpoint"] = True
         facts["state"].update(_limits(limit=50, source="DEC-99999"))
         rc, payload, _ = self._run_cli(facts, gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-limit-unverified")
+        self._assert_unverified(rc, payload)
         self.assertIs(payload["limit_applicable"], True)
 
     def test_limit_applicability_comes_from_the_strategy_table(self):
@@ -365,18 +380,18 @@ class LimitApplicabilityTests(_CliTestCase):
         self.assertEqual(rc3, enf.EXIT_ALLOW)
         self.assertIs(payload3["limit_applicable"], False)
 
-    def test_unreadable_governance_dir_stat_is_read_error(self):
-        # N2: a stat error other than ENOENT/ENOTDIR must stay inside the
-        # 0/2/3/4 family with a JSON envelope (read-error, exit 2).
+    def test_unreadable_governance_dir_stat_is_a_disclosed_read_error(self):
+        # FIX-708 R9: a stat error no longer hard-blocks; it stays inside the
+        # 0/2/3/4 family as a disclosed unverified limit on the default line.
         gov = self._gov()
         facts = self._facts_with_limit(_HEAVY, limit=50, source="DEC-1")
         with mock.patch("pathlib.Path.is_dir",
                         side_effect=PermissionError("stat denied")):
             rc, payload, _ = self._run_cli(facts, gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-limit-read-error")
-        self.assertIn("governance directory", payload["reason"])
+        self._assert_unverified(rc, payload,
+                                "review-debt-limit-read-error")
+        self.assertIn("governance directory",
+                      payload["review_debt_limit_reason"])
 
     def test_allowlist_channel_with_unverified_limit_stays_allowed(self):
         gov = self._gov()
@@ -396,15 +411,14 @@ class LimitApplicabilityTests(_CliTestCase):
         self.assertEqual(payload["decision"], "ALLOW")
         self.assertFalse(gov.exists())
 
-    def test_admission_with_unverified_limit_still_hard_blocks(self):
+    def test_admission_with_unverified_limit_is_disclosed_not_blocked(self):
         gov = self._gov()
         _write_hot(gov, [_live5()])
         facts = _facts(obligations=_HEAVY)
         facts["state"].update(_limits(limit=50, source="DEC-99999"))
         rc, payload, _ = self._run_cli(facts, gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-limit-unverified")
+        self._assert_unverified(rc, payload)
+        self.assertTrue(payload["review_debt"]["over"])
 
     def test_switch_off_with_limit_fields_allows_with_zero_records(self):
         facts = self._facts_with_limit(_HEAVY, limit=50, source="DEC-99999")
@@ -542,23 +556,26 @@ class UserLimitHotTests(_CliTestCase):
         self.assertFalse(view["over"])
         self.assertIsNone(view["disclosure"])
 
-    def test_only_one_field_is_rejected_with_both_fields_named(self):
+    def test_only_one_field_is_disclosed_with_both_fields_named(self):
         gov = self._hot_gov()
         facts = _facts()
         facts["state"]["review_debt_budget_user_limit"] = 50
         rc, payload, record_dir = self._run_cli(facts, gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload["decision"], "HARD_BLOCK")
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-limit-unverified")
+        self._assert_unverified(rc, payload)
         self.assertIn("state.review_debt_budget_user_limit",
-                      payload["remedy"])
-        self.assertIn("state.review_debt_budget_source", payload["remedy"])
+                      payload["review_debt_limit_remedy"])
+        self.assertIn("state.review_debt_budget_source",
+                      payload["review_debt_limit_remedy"])
         # DEC-608 item (4): removing the fields is not a sanctioned exit
         # (it would silently drop the user's limit from every display).
-        self.assertNotIn("remove both", payload["remedy"])
-        self.assertNotIn("run without a user limit", payload["remedy"])
-        self.assertEqual(self._last_log_record(record_dir)["reason_code"],
+        self.assertNotIn("remove both", payload["review_debt_limit_remedy"])
+        self.assertNotIn("run without a user limit",
+                         payload["review_debt_limit_remedy"])
+        logged = self._last_log_record(record_dir)
+        self.assertEqual(logged["decision"], "ALLOW")
+        self.assertEqual(logged["review_debt_limit_verification"],
+                         "unverified")
+        self.assertEqual(logged["review_debt_limit_reason_code"],
                          "review-debt-limit-unverified")
 
     def test_source_must_be_a_decision_id(self):
@@ -566,10 +583,8 @@ class UserLimitHotTests(_CliTestCase):
         facts = _facts()
         facts["state"].update(_limits(source="user:Q-0051 原话"))
         rc, payload, _ = self._run_cli(facts, gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-limit-unverified")
-        self.assertIn("DEC-", payload["reason"])
+        self._assert_unverified(rc, payload)
+        self.assertIn("DEC-", payload["review_debt_limit_reason"])
 
     def test_limit_must_be_a_positive_integer(self):
         gov = self._hot_gov()
@@ -578,43 +593,41 @@ class UserLimitHotTests(_CliTestCase):
                 facts = _facts()
                 facts["state"].update(_limits(limit=bad))
                 rc, payload, _ = self._run_cli(facts, gov=gov)
-                self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-                self.assertEqual(payload["reason_code"],
-                                 "review-debt-limit-unverified")
+                self._assert_unverified(rc, payload)
                 self.assertIn("state.review_debt_budget_user_limit",
-                              payload["remedy"])
+                              payload["review_debt_limit_remedy"])
 
     def test_missing_decision_is_unverified(self):
         gov = self._hot_gov()
         rc, payload, _ = self._run_cli(
             self._facts_with_limit(_SIXTY, source="DEC-99"), gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-limit-unverified")
-        self.assertIn("DEC-99", payload["reason"])
-        self.assertIn("state.review_debt_budget_source", payload["remedy"])
+        self._assert_unverified(rc, payload)
+        self.assertIn("DEC-99", payload["review_debt_limit_reason"])
+        self.assertIn("state.review_debt_budget_source",
+                      payload["review_debt_limit_remedy"])
 
-    def test_duplicate_hot_records_are_rejected(self):
+    def test_duplicate_hot_records_are_disclosed(self):
         gov = self._hot_gov([_live5(), _live5(content="用户上限 50（重复）")])
         rc, payload, _ = self._run_cli(
             self._facts_with_limit(_SIXTY), gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-limit-unverified")
-        self.assertIn("duplicate", payload["reason"])
-        self.assertIn("新的决定", payload["remedy"])
-        self.assertIn("新编号", payload["remedy"])
-        self.assertIn("同一上限", payload["remedy"])
-        self.assertIn("facts", payload["remedy"])
+        self._assert_unverified(rc, payload)
+        self.assertIn("duplicate", payload["review_debt_limit_reason"])
+        self.assertIn("新的决定", payload["review_debt_limit_remedy"])
+        self.assertIn("新编号", payload["review_debt_limit_remedy"])
+        self.assertIn("同一上限", payload["review_debt_limit_remedy"])
+        self.assertIn("facts", payload["review_debt_limit_remedy"])
 
-    def test_decider_must_contain_user(self):
-        gov = self._hot_gov([_live5(decider="Coordinator")])
-        rc, payload, _ = self._run_cli(
-            self._facts_with_limit(_SIXTY), gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-limit-unverified")
-        self.assertIn("用户", payload["remedy"])
+    def test_decider_not_starting_with_user_is_unverified(self):
+        # FIX-708 R9 follow-up: only a decider cell that STARTS with 用户 is
+        # a user decision row. A coordinator cell that merely mentions the
+        # user (e.g. 协调者（用户经对话裁决委托）) does not qualify.
+        for decider in ("Coordinator", "协调者（用户经对话裁决委托）"):
+            with self.subTest(decider=decider):
+                gov = self._hot_gov([_live5(decider=decider)])
+                rc, payload, _ = self._run_cli(
+                    self._facts_with_limit(_SIXTY), gov=gov)
+                self._assert_unverified(rc, payload)
+                self.assertIn("用户", payload["review_debt_limit_remedy"])
 
     def test_content_must_carry_the_full_arabic_token(self):
         cases = (
@@ -627,10 +640,9 @@ class UserLimitHotTests(_CliTestCase):
                 gov = self._hot_gov([row])
                 rc, payload, _ = self._run_cli(
                     self._facts_with_limit(_SIXTY, limit=limit), gov=gov)
-                self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-                self.assertEqual(payload["reason_code"],
-                                 "review-debt-limit-unverified")
-                self.assertIn("阿拉伯数字", payload["remedy"])
+                self._assert_unverified(rc, payload)
+                self.assertIn("阿拉伯数字",
+                              payload["review_debt_limit_remedy"])
 
     def test_limit_matches_content_only_not_the_id_or_date_cell(self):
         # DEC-608 item (3): DEC-592 / 2026-12-16 / 0.103.4 must not satisfy
@@ -647,10 +659,8 @@ class UserLimitHotTests(_CliTestCase):
                 facts = _facts(obligations=_SIXTY)
                 facts["state"].update(_limits(limit=limit, source=source))
                 rc, payload, _ = self._run_cli(facts, gov=gov)
-                self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-                self.assertEqual(payload["reason_code"],
-                                 "review-debt-limit-unverified")
-                self.assertIn("正文", payload["remedy"])
+                self._assert_unverified(rc, payload)
+                self.assertIn("正文", payload["review_debt_limit_remedy"])
         # Positive control: the same number in the content cell verifies.
         gov = self._hot_gov([_live5(content="用户上限 592")])
         facts = _facts(obligations=_SIXTY)
@@ -659,27 +669,24 @@ class UserLimitHotTests(_CliTestCase):
         self.assertEqual(rc, enf.EXIT_ALLOW)
         self.assertEqual(payload["review_debt"]["limit_state"], "set")
 
-    def test_missing_governance_dir_is_read_error_with_zero_writes(self):
+    def test_missing_governance_dir_is_disclosed_with_zero_writes(self):
         # DEC-608 item (4) / review G: no ledger read when the governance
         # dir is absent — the verification must not create lock dirs.
         gov = self._gov("missing-gov")
         self.assertFalse(gov.exists())
         rc, payload, _ = self._run_cli(
             self._facts_with_limit(_SIXTY), gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-limit-read-error")
-        self.assertIn(str(gov), payload["reason"])
+        self._assert_unverified(rc, payload,
+                                "review-debt-limit-read-error")
+        self.assertIn(str(gov), payload["review_debt_limit_reason"])
         self.assertFalse(gov.exists())
 
-    def test_string_limit_is_rejected(self):
+    def test_string_limit_is_disclosed(self):
         gov = self._hot_gov()
         facts = _facts()
         facts["state"].update(_limits(limit="50"))
         rc, payload, _ = self._run_cli(facts, gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-limit-unverified")
+        self._assert_unverified(rc, payload)
 
     def test_direct_decide_bypass_is_fail_closed(self):
         facts = _facts(obligations=_SIXTY)
@@ -734,7 +741,7 @@ class UserLimitArchiveTests(_CliTestCase):
         self.assertEqual(rc, enf.EXIT_THROTTLE)
         self.assertEqual(payload["review_debt"]["source"], "DEC-9002")
 
-    def test_duplicate_original_and_erratum_in_archive_is_rejected(self):
+    def test_duplicate_original_and_erratum_in_archive_is_disclosed(self):
         gov = self._gov()
         _write_hot(gov, ["| DEC-2 | 2026-12-16 | 用户 | 其他决定 | 依据 |"])
         _write_archive(gov, [
@@ -744,20 +751,18 @@ class UserLimitArchiveTests(_CliTestCase):
         facts = _facts(obligations=_SIXTY)
         facts["state"].update(_limits(limit=50, source="DEC-9001"))
         rc, payload, _ = self._run_cli(facts, gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-limit-unverified")
-        self.assertIn("duplicate", payload["reason"])
-        self.assertIn("新的决定", payload["remedy"])
+        self._assert_unverified(rc, payload)
+        self.assertIn("duplicate", payload["review_debt_limit_reason"])
+        self.assertIn("新的决定", payload["review_debt_limit_remedy"])
 
-    def test_hot_and_archive_duplicate_is_rejected(self):
+    def test_hot_and_archive_duplicate_is_disclosed(self):
         gov = self._gov()
         _write_hot(gov, [_live5("DEC-1")])
         _write_archive(gov, [_legacy11("DEC-1")])
         rc, payload, _ = self._run_cli(
             self._facts_with_limit(), gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertIn("duplicate", payload["reason"])
+        self._assert_unverified(rc, payload)
+        self.assertIn("duplicate", payload["review_debt_limit_reason"])
 
     def test_mention_only_inside_a_decision_is_not_a_record(self):
         gov = self._gov()
@@ -768,10 +773,8 @@ class UserLimitArchiveTests(_CliTestCase):
         facts = _facts(obligations=_SIXTY)
         facts["state"].update(_limits(limit=50, source="DEC-1"))
         rc, payload, _ = self._run_cli(facts, gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-limit-unverified")
-        self.assertIn("found 0", payload["reason"])
+        self._assert_unverified(rc, payload)
+        self.assertIn("found 0", payload["review_debt_limit_reason"])
 
     def test_variant_archive_shape_is_unverified(self):
         gov = self._gov()
@@ -782,10 +785,8 @@ class UserLimitArchiveTests(_CliTestCase):
         facts = _facts(obligations=_SIXTY)
         facts["state"].update(_limits(limit=50, source="DEC-9001"))
         rc, payload, _ = self._run_cli(facts, gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-limit-unverified")
-        self.assertIn("variant", payload["reason"])
+        self._assert_unverified(rc, payload)
+        self.assertIn("variant", payload["review_debt_limit_reason"])
 
     def test_missing_archive_directory_means_no_volumes(self):
         gov = self._gov()
@@ -811,7 +812,7 @@ class UserLimitArchiveTests(_CliTestCase):
         self.assertEqual(disclosures[0]["file"], volume.name)
         self.assertEqual(disclosures[0]["line"], 3)
 
-    def test_archive_decisions_path_that_is_a_file_is_a_read_error(self):
+    def test_archive_decisions_path_that_is_a_file_is_a_disclosed_read_error(self):
         gov = self._gov()
         _write_hot(gov, [_live5()])
         bad = gov / "archive" / "decisions"
@@ -820,22 +821,20 @@ class UserLimitArchiveTests(_CliTestCase):
         facts = _facts(obligations=_SIXTY)
         facts["state"].update(_limits())
         rc, payload, _ = self._run_cli(facts, gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-limit-read-error")
-        self.assertIn("decisions", payload["reason"])
-        self.assertIn("权限", payload["remedy"])
+        self._assert_unverified(rc, payload,
+                                "review-debt-limit-read-error")
+        self.assertIn("decisions", payload["review_debt_limit_reason"])
+        self.assertIn("权限", payload["review_debt_limit_remedy"])
 
-    def test_missing_decision_snapshot_is_a_read_error(self):
+    def test_missing_decision_snapshot_is_a_disclosed_read_error(self):
         gov = self._gov()
         gov.mkdir(parents=True)
         facts = _facts(obligations=_SIXTY)
         facts["state"].update(_limits())
         rc, payload, _ = self._run_cli(facts, gov=gov)
-        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-limit-read-error")
-        self.assertIn("decision-log.md", payload["reason"])
+        self._assert_unverified(rc, payload,
+                                "review-debt-limit-read-error")
+        self.assertIn("decision-log.md", payload["review_debt_limit_reason"])
 
     def test_lock_contention_is_a_retryable_timeout(self):
         gov = self._gov()

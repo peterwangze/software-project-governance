@@ -193,15 +193,29 @@ def derive_review_facts(root, task, review_ids, *, base=None, commit=None, path_
         if not applicable:
             unreviewed.append(path)
             continue
-        latest = max(item[0]["round"] for item in applicable)
+        # FIX-713: a review recorded against another branch's tree cannot
+        # judge this delivery.  Only reviews bound to the CURRENT staged or
+        # committed tree (plus unbound historical records, which pin their
+        # files directly) are applicable to this path.
+        bound = [item for item in applicable
+                 if not item[0].get("tree") or item[0]["tree"] == git["tree"]]
+        if not bound:
+            if unreviewed:
+                raise ValueError(_unreviewed_change_error(unreviewed))
+            compared = max(applicable,
+                           key=lambda item: (item[0]["round"], item[0]["id"]))[0]
+            raise ValueError(
+                f"{compared['id']}: no applicable review is bound to the current "
+                f"staged tree; the compared review {compared['id']} is bound to "
+                f"tree {compared['tree']}, which differs from the current staged "
+                f"tree {git['tree']}; only a review bound to the current tree "
+                f"(or an unbound historical record) whose file pins match is "
+                f"accepted")
+        latest = max(item[0]["round"] for item in bound)
         latest_by_path[path] = latest
-        for record, pin, signed_mode in applicable:
+        for record, pin, signed_mode in bound:
             if record["round"] != latest:
                 continue
-            if record.get("tree") and record["tree"] != git["tree"]:
-                if unreviewed:
-                    raise ValueError(_unreviewed_change_error(unreviewed))
-                raise ValueError(f"{record['id']}: staged or committed tree differs from the reviewed tree")
             if pin != blob or (signed_mode != mode and not (
                     signed_mode is None and mode == "100644" and old_mode in ("100644", "000000"))):
                 if unreviewed:
@@ -210,8 +224,15 @@ def derive_review_facts(root, task, review_ids, *, base=None, commit=None, path_
             outcomes.add(record["conclusion"])
     if unreviewed:
         raise ValueError(_unreviewed_change_error(unreviewed))
-    final_round = rounds[-1][0]["round"]
-    outcomes.update(record["conclusion"] for record, _, _ in rounds if record["round"] == final_round)
+    # FIX-713: the final-round conclusion merge observes only records bound
+    # to the current tree (or unbound history) — another branch's later
+    # round neither overrides nor poisons this delivery's conclusion.
+    tree_bound_rounds = [item for item in rounds
+                         if not item[0].get("tree") or item[0]["tree"] == git["tree"]]
+    if tree_bound_rounds:
+        final_round = max(record["round"] for record, _, _ in tree_bound_rounds)
+        outcomes.update(record["conclusion"] for record, _, _ in tree_bound_rounds
+                        if record["round"] == final_round)
     earliest = min(latest_by_path.values())
     for ref, candidates in identities.for_task(task).items():
         if (ref in selected or all(c.identity.round < earliest
@@ -221,6 +242,10 @@ def derive_review_facts(root, task, review_ids, *, base=None, commit=None, path_
         resolved = identities.resolve(ref, task=task)
         event = resolved.candidate.payload
         if event["round"] < earliest or resolved.file.verdict == "APPROVED":
+            continue
+        if event.get("tree") and event["tree"] != git["tree"]:
+            # FIX-713: this disposition belongs to another parallel
+            # branch's tree; it neither blocks nor discharges this one.
             continue
         # Earlier ledger versions did not carry bindings. Only a later round
         # covering every affected path can discharge an omitted disposition.

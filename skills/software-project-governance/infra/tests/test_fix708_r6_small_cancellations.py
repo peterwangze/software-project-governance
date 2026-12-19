@@ -18,6 +18,7 @@ DETAILS = SPG / "references/behavior-contract-details.md"
 BOUNDARY = SPG / "references/interaction-boundary.md"
 COMMUNICATION = SPG / "references/agent-communication-protocol.md"
 MAPPING = SPG / "references/loop-role-mapping.md"
+DECISION_LOG_TEMPLATE = SPG / "core/templates/decision-log.md"
 SCENARIO_C = ROOT / "commands/governance/scenario-c.md"
 E2E_SCENARIO_C = ROOT / "project/e2e-test-project/commands/governance/scenario-c.md"
 UPDATE = ROOT / "commands/governance-update.md"
@@ -71,6 +72,7 @@ class SmallCancellationTests(unittest.TestCase):
         )
 
     def test_hold_does_not_wait_for_authorization(self):
+        # FIX-708 R6R N-3: the HOLD boundary note keeps its closing period.
         text = read(DETAILS)
         self.assertIn(
             "`HOLD` 只披露预算停止状态并保存 checkpoint，不等待授权；"
@@ -81,6 +83,8 @@ class SmallCancellationTests(unittest.TestCase):
         self.assertNotIn("提示收尾、保存 checkpoint 或等待授权", text)
 
     def test_agent_loss_continues_without_a_user_menu(self):
+        # FIX-708 R6R N-2: the escalation lead-in states that agent loss
+        # does not go through AskUserQuestion.
         text = read(COMMUNICATION)
         self.assertIn(
             "工作流换通道或换做法继续并披露——重试一次、换 general-purpose、"
@@ -111,6 +115,8 @@ class ArchiveUpdateCleanupTests(unittest.TestCase):
         self.assertEqual(text, read(E2E_SCENARIO_C))
 
     def test_governance_update_is_automatic_after_dry_run(self):
+        # FIX-708 R6R N-1: the template bracket keeps the confirm-before-run
+        # wording (FEAT-035); the dry-run bracket is not the template text.
         text = read(UPDATE)
         self.assertIn("升级前一次确认", text)
         self.assertIn("先 dry-run 展示写入清单与回滚方式", text)
@@ -122,14 +128,20 @@ class ArchiveUpdateCleanupTests(unittest.TestCase):
         self.assertNotIn("用户确认前不执行任何写操作", text)
 
     def test_governance_update_decision_row_has_eleven_columns(self):
-        # FIX-708 R6R N-5: the row must match the 11-column template and name
-        # the actual drafter (M9's coordinator form).
+        # FIX-708 R6R N-5: the row must match the decision-log template and
+        # name the actual drafter (M9's coordinator form).
+        # FIX-708 RN2 N-4 (REVIEW-FIX-708-R10): the column count is read from
+        # the template header, so a header that changes its column count
+        # turns this red instead of passing on a stale constant.
         text = read(UPDATE)
         line, = [row for row in text.splitlines()
                  if row.startswith("- 新增一条决策记录：")]
         row = line.split("`", 2)[1]
         cells = [cell.strip() for cell in row.split("|")]
-        self.assertEqual(len(cells), 11)
+        header, = [row for row in read(DECISION_LOG_TEMPLATE).splitlines()
+                   if row.startswith("| 编号 |")]
+        columns = [cell.strip() for cell in header.strip("|").split("|")]
+        self.assertEqual(len(cells), len(columns))
         self.assertEqual(cells[8], "协调者")
 
     def test_entry_skill_archives_without_a_second_confirmation(self):
@@ -164,8 +176,14 @@ class ReviewFollowUpTests(unittest.TestCase):
         self.assertIn("结论标准按 M7.4 C4：必改限错误/不安全/违反裁决", text)
 
     def test_code_review_matches_c4_and_names_the_reverify_return(self):
+        # FIX-708 R6R N-6: say what is missing and give no conclusion before
+        # the BLOCKED endpoint.
+        # FIX-708 RN2 N-3 (REVIEW-FIX-708-R10): the middle of the chain is
+        # pinned too — the workflow supplies the permission, the
+        # reverification or another reviewer, then dispatches the review again.
         text = read(CODE_REVIEW)
         self.assertIn("先向协调者说明缺什么、不出结论", text)
+        self.assertIn("由工作流补权限、补验或换审查者，补验后重新派审", text)
         self.assertLess(
             text.index("先向协调者说明缺什么、不出结论"),
             text.index("仍无法判定才返回 `BLOCKED`"),
@@ -179,6 +197,8 @@ class ReviewFollowUpTests(unittest.TestCase):
         self.assertIn("发布与回滚授权不属「不收敛」", read(RELEASE_REVIEW))
 
     def test_tech_review_has_the_c4_pointer(self):
+        # FIX-708 R6R N-7: the reverification wording matches code-review and
+        # loop-role-mapping.
         text = read(TECH_REVIEW)
         self.assertIn("结论标准按 M7.4 C4：必改限错误/不安全/违反裁决", text)
         self.assertIn(

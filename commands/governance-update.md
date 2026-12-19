@@ -49,7 +49,7 @@
 - 更新 `.governance/plan-tracker.md` 中的 `工作流版本` 为当前版本
 
 ### Step 7: 记录更新到 decision-log
-- 新增一条决策记录：`DEC-xxx | <今天> | governance-update——bootstrap 模板从旧版升级到 v{version} | 用户更新插件后发现 bootstrap 版本落后 | 运行 governance-update 更新 平台原生入口文件 bootstrap 段 | 备选方案：手动重新 init（会覆盖 plan-tracker） | 选择非破坏性更新——只更新 bootstrap，不动治理数据 | 平台原生入口文件 | 协调者 | — | 已执行`
+- 新增一条决策记录：`DEC-xxx | <今天> | governance-update——bootstrap 模板从旧版升级到 v{version}（已执行） | 用户更新插件后发现 bootstrap 版本落后 | 运行 governance-update 更新 平台原生入口文件 bootstrap 段 | 备选方案：手动重新 init（会覆盖 plan-tracker） | 选择非破坏性更新——只更新 bootstrap，不动治理数据 | 平台原生入口文件 | 协调者 | — | —`
 
 ### Step 8: 输出确认
 

@@ -82,11 +82,13 @@ class UnverifiedLimitTests(unittest.TestCase):
             facts=str(facts_path), record_dir=str(self.record_dir),
             switch_env=None, print_strategy=False)
         out = io.StringIO()
+        err = io.StringIO()
         with mock.patch.dict(os.environ, {"GOVERNANCE_ENFORCEMENT": ""},
                              clear=False):
             with contextlib.redirect_stdout(out), \
-                    contextlib.redirect_stderr(io.StringIO()):
+                    contextlib.redirect_stderr(err):
                 rc = enf.cmd_enforcement_check(args, governance_dir=self.gov)
+        self.last_stderr = err.getvalue()
         return rc, json.loads(out.getvalue())
 
     def last_record(self):
@@ -163,7 +165,12 @@ class UnverifiedLimitTests(unittest.TestCase):
         # through — only the verification function's ok=false receipt is
         # accepted, and it is mutually exclusive with a verified limit.
         facts = _facts(_SIXTY)
-        for receipt in ({}, {"ok": True}, {"ok": False}, "unverified", []):
+        valid = {"ok": False, "reason_code": "review-debt-limit-unverified",
+                 "reason": "missing record", "remedy": "correct the facts"}
+        samples = ({}, {"ok": True}, {"ok": False}, "unverified", [],
+                   {**valid, "ok": 0}, {**valid, "reason_code": " "},
+                   {**valid, "reason": "  "}, {**valid, "remedy": "\t"})
+        for receipt in samples:
             with self.subTest(receipt=receipt):
                 payload = enf.decide(facts,
                                      limit_verification_unverified=receipt)
@@ -177,8 +184,33 @@ class UnverifiedLimitTests(unittest.TestCase):
                              limit_verification_unverified=real)
         self.assertEqual(payload["decision"], enf.DECISION_HARD_BLOCK)
         self.assertIn("mutually exclusive", payload["reason"])
+        # FIX-708 RNB2 (R9N review N-6): decide attaches the four disclosure
+        # keys itself, so a direct caller cannot silently drop them.
         payload = enf.decide(facts, limit_verification_unverified=real)
         self.assertEqual(payload["decision"], enf.DECISION_ALLOW)
+        self.assertEqual(payload["review_debt_limit_verification"],
+                         "unverified")
+        self.assertEqual(payload["review_debt_limit_reason_code"],
+                         real["reason_code"])
+        self.assertEqual(payload["review_debt_limit_reason"], real["reason"])
+        self.assertEqual(payload["review_debt_limit_remedy"], real["remedy"])
+
+    def test_human_readable_line_marks_an_unverified_limit(self):
+        # FIX-708 RNB2 (R9N review N-4): the stderr line alone must show an
+        # unverified limit; a verified ALLOW or THROTTLE must not carry it.
+        rc, payload = self.run_cli(_facts(_SIXTY))
+        self.assertEqual(payload["review_debt_limit_verification"],
+                         "unverified")
+        self.assertIn("review-debt user limit unverified", self.last_stderr)
+        self.assertIn("review-debt-limit-read-error", self.last_stderr)
+        self.write_hot([_live5()])
+        rc, payload = self.run_cli(
+            _facts([{"id": "R2-T3", "severity": 3, "age_days": 10}]))  # 30
+        self.assertEqual(rc, enf.EXIT_ALLOW)
+        self.assertNotIn("unverified", self.last_stderr)
+        rc, payload = self.run_cli(_facts(_SIXTY))  # 60 > verified 50
+        self.assertEqual(rc, enf.EXIT_THROTTLE)
+        self.assertNotIn("unverified", self.last_stderr)
 
     def test_retryable_read_classes_continue_on_the_default_line(self):
         # FIX-708 R9N N-9: lock contention and mid-read authority switches

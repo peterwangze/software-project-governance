@@ -1286,7 +1286,8 @@ class DependencyBlockTests(unittest.TestCase):
 
 class WIPBudgetTests(unittest.TestCase):
     """Under the line → admitted; over the default line → admitted with a
-    disclosure; a project override or explicit caller budget → denied."""
+    disclosure; a project override or an explicit caller budget at/over its
+    limit → denied."""
 
     def _active_units(self, n, tier="setup", *, started=True):
         """Registered units or actual occupants in the given tier (setup budget = 1)."""

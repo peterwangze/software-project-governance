@@ -73,9 +73,9 @@ import loop_event_log  # noqa: E402
 # WIP budget defaults (ADR-014 §5.4 table)
 # ═══════════════════════════════════════════════════════════════════════════
 
-# Default max concurrent ``active`` units per tier (§5.4). Tunable per
-# project-type preset in principle; this is the conservative baseline the
-# architecture ADR's risk-profile reasoning derived.
+# Default disclosure line per tier (§5.4; FIX-708 R7). At/over it admission
+# still proceeds and the event discloses ``over_default_budget``; a project
+# override or an explicit caller budget is the enforced cap.
 WIP_BUDGET_DEFAULTS = {
     "setup": 1,
     "inner": 5,
@@ -238,12 +238,12 @@ def check_wip_budget(tier, *, runtime_file, budgets=None, actor="admission",
     if not isinstance(budgets, dict) and runtime_path is not None:
         from loop_wip_budget import budget_for_runtime
         project_budget = budget_for_runtime(runtime_path)
-    budget, source, _ = _budget_limit(budgets, tier, project_budget)
+    budget, source, known = _budget_limit(budgets, tier, project_budget)
     payload = _load_runtime(runtime_path)
 
     if payload is _UNREADABLE:
         return WIPResult(
-            admitted=isinstance(tier, str) and tier in WIP_BUDGET_DEFAULTS,
+            admitted=known,
             reason="runtime file missing/corrupt; WIP occupancy unknown",
             tier=tier, budget=budget, budget_source=source,
         )

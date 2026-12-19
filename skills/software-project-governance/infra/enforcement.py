@@ -301,9 +301,9 @@ def decide(facts, strategy=None, verified_user_limit=None,
     """
     table = strategy if strategy is not None else STRATEGY
     try:
-        return _decide(facts, table,
-                       verified_user_limit=verified_user_limit,
-                       limit_verification_unverified=limit_verification_unverified)
+        payload = _decide(facts, table,
+                          verified_user_limit=verified_user_limit,
+                          limit_verification_unverified=limit_verification_unverified)
     except Exception as exc:  # fail-closed：执法器异常保守阻断并披露
         field = getattr(exc, "field", None)
         reason = (
@@ -336,6 +336,12 @@ def decide(facts, strategy=None, verified_user_limit=None,
             "stale_surfaces": [],
             "mode": _MODE_ENFORCED,
         }
+    # R9N review N-6: the decision that accepts the failure receipt attaches
+    # its four disclosure keys itself, so a direct caller cannot silently
+    # drop the unverified limit. The CLI must not write them a second time.
+    if limit_verification_unverified is not None:
+        payload = _attach_limit_verification(payload, limit_verification_unverified)
+    return payload
 
 
 def _decide(facts, table, *, verified_user_limit=None,
@@ -975,7 +981,7 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             "(exactly one is missing)",
             f"facts 需同时携带 {REVIEW_DEBT_LIMIT_FIELD}（正整数）与 "
             f"{REVIEW_DEBT_SOURCE_FIELD}（DEC-<number>，当前缺一个）；"
-            "由协调者按 M9 修正 facts")
+            "由协调者更正 facts")
     limit = state.get(_LIMIT_FIELD_KEY)
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         return _limit_failure(
@@ -1040,10 +1046,9 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             f"no decision record with id {source} in the hot decision log "
             "or the archive volumes (found 0 record rows; exactly one is "
             "required)",
-            f"check {REVIEW_DEBT_SOURCE_FIELD}: the id must name exactly "
-            f"one record row (first cell starts with the id) in "
-            f"{gov_dir}/decision-log.md or its archive volumes, and "
-            f"{REVIEW_DEBT_LIMIT_FIELD} must be a positive integer",
+            f"核对 {REVIEW_DEBT_SOURCE_FIELD}：该编号必须恰好点名一条记录行"
+            f"（首格以该编号开头，见 {gov_dir}/decision-log.md 或其归档卷）；"
+            f"{REVIEW_DEBT_LIMIT_FIELD} 须为正整数",
             disclosures=disclosures)
     if len(matches) > 1:
         locations = ", ".join(
@@ -1056,6 +1061,7 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             f"archive volumes ({locations}); exactly one is required",
             "重复行的处理：由协调者按 M9 补一条新的决定（新编号，正文含同一上限，"
             f"阿拉伯数字）并把 facts 指向新编号（{REVIEW_DEBT_SOURCE_FIELD}）；"
+            "新决定的决策人格必须以「用户」开头，否则上限留在默认线；"
             "不改写日志",
             disclosures=disclosures)
     match = matches[0]
@@ -1090,9 +1096,10 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             f"decision {source} content does not contain the limit {limit} "
             "as a complete Arabic-digit token (the id/date/other cells do "
             "not count; 100 does not match 1000)",
-            "上限与正文都必须用阿拉伯数字（如 50），且决定的正文单元含同一"
-            f"完整数字 token；由协调者修正决定正文并核对 "
-            f"{REVIEW_DEBT_LIMIT_FIELD}",
+            "以决定记录为准核对并更正 facts 里的上限"
+            f"（{REVIEW_DEBT_LIMIT_FIELD} 与正文都须用阿拉伯数字，正文单元含"
+            "同一完整 token）；决定正文确有笔误时由协调者按 M9 另记一条"
+            "新决定，不改写原记录",
             disclosures=disclosures)
     return _limit_ok(limit, source, disclosures)
 
@@ -1112,7 +1119,8 @@ def _limit_ok(limit, source, disclosures):
 
 # A failed verification never blocks; every remedy therefore describes what
 # the workflow does next, not a user action (FIX-708 R9N N-6).
-_LIMIT_RETRY_NOTE = "；本次已按默认线放行，下一次准入动作会自动重新核验。"
+_LIMIT_RETRY_NOTE = ("；本次上限按默认线判定，不因上限阻断；"
+                     "下一次准入动作会自动重新核验。")
 
 
 def _limit_failure(reason_code, reason, remedy, disclosures=None):
@@ -1464,8 +1472,8 @@ def cmd_enforcement_check(args, governance_dir=None, repo_root=None):
         _limit_fields_disclosure(facts)
     payload = decide(facts, verified_user_limit=verification["limit"],
                      limit_verification_unverified=unverified)
-    if unverified is not None:
-        payload = _attach_limit_verification(payload, unverified)
+    # decide() attaches the four unverified disclosure keys itself (R9N
+    # review N-6); the CLI only writes the disclosures list below, once.
     if ignored_fields:
         payload["limit_fields_disclosure"] = ignored_fields
     # One write for both the verified path's archive disclosures and the

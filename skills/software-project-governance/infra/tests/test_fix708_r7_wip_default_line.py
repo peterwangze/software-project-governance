@@ -152,6 +152,10 @@ class WipDefaultLineTests(unittest.TestCase):
                          (5, "default", 5))
         self.assertEqual(result.event["event_type"], "wip_admit")
         self.assertIs(result.event["payload"]["over_default_budget"], True)
+        # FIX-708 RNB2 (R7N review N-2): prove the config was really read —
+        # the tier it names resolves to the project override.
+        named = loop_admission.check_wip_budget("outer", runtime_file=self.runtime)
+        self.assertEqual((named.budget, named.budget_source), (1, "project"))
 
     def test_explicit_caller_override_still_denies(self):
         self.write([_unit("holder-%d" % n, "inner", 1) for n in range(2)])

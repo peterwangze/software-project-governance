@@ -18,11 +18,11 @@ class DormantFirstStepTests(unittest.TestCase):
     """Dormant first-step atomicity under a class-level project cap.
 
     FIX-708 R7 (design §7 L2, DEC-639/P11): this class-level fixture applies
-    a project override (inner=5) for every test in the class, so each judge
-    runs against the project cap. The default line would only disclose; the
-    lost-slot scenario (test_real_competing_writer_wins_last_slot_without_
-    activating_loser) needs a real denial, which now only the project cap
-    supplies.
+    a project override (inner=5) for every test in the class, so every
+    first-work check in the class runs against the project cap. The default
+    line would only disclose; the lost-slot scenario
+    (test_real_competing_writer_wins_last_slot_without_activating_loser)
+    needs a real denial, which now only the project cap supplies.
     """
 
     def setUp(self):

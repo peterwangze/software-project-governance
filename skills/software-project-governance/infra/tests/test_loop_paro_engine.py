@@ -191,6 +191,14 @@ def _race_first_transition(runtime, journal, uid, barrier, queue):
 
 
 class FirstWorkQuotaTests(unittest.TestCase):
+    """First-work quota behavior under one class-level runtime location.
+
+    FIX-708 R7 (RNB2 follow-up): the class-level setUp keeps the runtime
+    file at ``.governance/flow-unit-runtime.json`` so a project override can
+    be read; tests that need a real denial write that config file, while the
+    default-line tests leave it absent.
+    """
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)

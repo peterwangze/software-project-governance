@@ -142,7 +142,8 @@ class FuseDecisionTests(unittest.TestCase):
         """Boundary: tier=middle (max=3), round derived as 3 -> iterate.
 
         round == max is STILL iterate (one more allowed). Only round > max
-        escalates.
+        escalates. FIX-690 keeps this threshold semantics and builds no
+        escalation sheet on either side of it.
         """
         fixture = (
             "LOOP-game.chapter.03-middle-R1\n"
@@ -157,7 +158,11 @@ class FuseDecisionTests(unittest.TestCase):
         self.assertEqual(verdict["decision"], "iterate")
 
     def test_fuse_decision_escalate_over_max(self):
-        """Boundary: tier=middle (max=3), round derived as 4 -> escalate."""
+        """Boundary: tier=middle (max=3), round derived as 4 -> escalate.
+
+        The verdict is a decision only; FIX-690 removed the escalation payload
+        builder, so an escalate verdict must carry no sheet key either.
+        """
         fixture = (
             "LOOP-game.chapter.03-middle-R1\n"
             "LOOP-game.chapter.03-middle-R2\n"
@@ -170,9 +175,15 @@ class FuseDecisionTests(unittest.TestCase):
         self.assertEqual(verdict["current_round"], 4)
         self.assertEqual(verdict["max_rounds"], 3)
         self.assertEqual(verdict["decision"], "escalate")
+        self.assertNotIn("escalation_payload", verdict)
+        self.assertFalse(hasattr(loop_engine, "escalation_payload"))
 
     def test_fuse_decision_each_tier_max_rounds(self):
-        """Each tier maps to the ADR-declared max_rounds via its default fuse."""
+        """Each tier maps to the ADR-declared max_rounds via its default fuse.
+
+        FIX-690 changes only the recovery side (the five exits are now
+        ``path-switch``); the per-tier max_rounds stay as declared.
+        """
         # setup=2, inner=5, middle=3, outer=2
         cases = [
             ("setup", 2),
@@ -204,35 +215,13 @@ class FuseDecisionTests(unittest.TestCase):
             self.assertIn("issue", verdict)
 
 
-class EscalationPayloadTests(unittest.TestCase):
-    def test_escalation_payload_is_f02_sheet(self):
-        from question_shapes import FIXED_SHAPES
-
-        payload = loop_engine.escalation_payload(FLOW_UNIT_ID, "inner", 4, "NEEDS_CHANGE", 3)
-        self.assertEqual((payload["shape"], payload["source"]), ("F-02", "fixed"))
-        questions = payload["questions"]
-        self.assertEqual([len(question["options"]) for question in questions], [4, 2])
-        for question, template in zip(questions, FIXED_SHAPES["F-02"]["questions"]):
-            labels = [option["label"] for option in question["options"]]
-            self.assertEqual(labels, [option["label"] for option in template["options"]])
-            self.assertTrue(all(option["description"].strip() for option in question["options"]))
-            # Negative guard: the forbidden 5th path must NOT appear.
-            self.assertFalse(any("APPROVED" in label.upper() for label in labels),
-                             "forbidden 'reluctant APPROVED' 5th path present")
-
-    def test_escalation_payload_context_goes_to_refs(self):
-        context = (FLOW_UNIT_ID, "middle", 4, "NEEDS_CHANGE", 3)
-        refs = dict(zip(("flow_unit_id", "tier", "round", "last_result", "max_rounds"), context))
-        for display, prefix in (("", "这项工作"), ("结算页重构", "「结算页重构」")):
-            payload = loop_engine.escalation_payload(*context, display_name=display)
-            self.assertEqual(payload["refs"], refs)
-            self.assertTrue(payload["questions"][0]["question"].startswith(prefix))
-            for question in payload["questions"]:
-                visible = [question["question"], question["header"]]
-                for option in question["options"]:
-                    visible.extend([option["label"], option["description"]])
-                for token in context:
-                    self.assertNotIn(str(token), " ".join(visible))
+# FIX-690 K3 (redo-k2.r5 §5.2): ``EscalationPayloadTests`` removed together
+# with ``loop_engine.escalation_payload``. The function built the F-02
+# question sheet on a fuse trip; the design deletes that sheet (the fuse blocks
+# and the local recovery is a path switch plus ``loop resume``), so the two
+# tests had no surviving behavior to assert. Basis: DEC-592(1), DEC-638,
+# DEC-640, and project principle P11 (an existing test that encodes a removed
+# behavior is adapted with its rationale in the same change).
 
 
 class ActivateLoopStateTests(unittest.TestCase):
@@ -321,7 +310,11 @@ class ActivateLoopStateTests(unittest.TestCase):
         self.assertFalse(ls["fuse"]["tripped"])
 
     def test_activate_loop_state_marks_tripped_on_escalation(self):
-        """When the derived round exceeds max_rounds, fuse.tripped becomes True."""
+        """When the derived round exceeds max_rounds, fuse.tripped becomes True.
+
+        FIX-690: activation only records the tripped flag; the recovery is a
+        path switch plus ``loop resume`` and there is no escalation sheet.
+        """
         flow_unit = {"flow_unit_id": FLOW_UNIT_ID, "loop_state": {}}
         # middle max=3; supply evidence up to R4 to force escalation.
         fixture = (

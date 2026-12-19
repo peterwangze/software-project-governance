@@ -426,7 +426,18 @@ def _project_loop_state(root, latest_learning_only, include_wip):
 def _pending_unit_action(unit, waiting, open_children):
     loop, gate = unit["loop_state"], unit["gate_state"]
     if loop["fuse"]["tripped"] or gate["status"] == "escalated":
-        return "Resolve the escalation before continuing this unit."
+        # FIX-690: the fuse no longer asks the user. The first 100 characters
+        # carry both actions because the resident bootstrap projection clips
+        # next_action at that bound; the command shapes follow afterwards.
+        return (
+            "Fuse tripped: do not ask the user. Register the path switch, then "
+            "run loop resume. Goal line: goal-bridge --action path-switch "
+            "--goal <goal-id> --path-id <path-id> --switch-type <menu-id> "
+            "--idea <idea> --stagnation-evidence \"trigger_id=<id>\". "
+            "Task-only line: evidence-append. Resume: loop resume --unit {0} "
+            "--evidence <resolution file> --actor <actor>.".format(
+                unit["flow_unit_id"])
+        )
     if unit["blockers"] or unit["runtime_status"] == "blocked" or gate["status"] == "blocked":
         return "Resolve the blocker and record the evidence."
     if unit["runtime_status"] == "withdrawn":

@@ -27,7 +27,6 @@ from question_batch import (
 )
 from question_shapes import (
     FIXED_SHAPES,
-    FIXED_WHY_USER,
     INTERNAL_TERMS,
     _TECH_CHOICE,
     build_sheet,
@@ -37,6 +36,18 @@ from question_shapes import (
 )
 
 ROOT = INFRA.parents[2]
+
+
+def supplied_why_user(count):
+    # FIX-708 R3 (design §4.3; DEC-638/P11): fixed shapes no longer preset
+    # why_user, so every sheet supplies its own and passes the same gate.
+    return {
+        str(index): {
+            "criterion": "what",
+            "consequence": "这一问会影响您最终看到的交付结果。",
+        }
+        for index in range(1, count + 1)
+    }
 
 
 # Q-0044 line numbers below follow
@@ -387,20 +398,23 @@ class QuestionAuthorityTests(unittest.TestCase):
 
     # ── fixed shapes and the new write side ──────────────────────────────
 
-    def test_fixed_shapes_presets_and_f03_branches(self):
-        self.assertEqual(set(FIXED_WHY_USER), set(FIXED_SHAPES))
+    def test_fixed_shapes_have_no_preset_and_share_the_machine_gate(self):
         for key, shape in FIXED_SHAPES.items():
             with self.subTest(shape=key):
-                self.assertEqual(len(FIXED_WHY_USER[key]), len(shape["questions"]))
                 draft = build_sheet(key)
-                self.assertEqual(draft["why_user"], FIXED_WHY_USER[key])
-                self.assertIsNot(draft["why_user"], FIXED_WHY_USER[key])
+                self.assertNotIn("why_user", draft)
                 self.assertEqual(check_sheet(draft), [])
+                unstated = self.refuse("check", sheet=draft)
+                self.assertEqual(unstated["details"]["cause_key"], "question_sheet_invalid")
+                self.assertIn("缺少或无效的 why_user", str(unstated["details"]["issues"]))
+                self.assertNotIn("expected_why_user", unstated["details"])
+                reason = supplied_why_user(len(shape["questions"]))
+                draft["why_user"] = reason
                 self.assertEqual(self.ok("check", sheet=draft)["issues"], [])
                 created = self.ok("new", sheet=draft)["item"]
-                self.assertEqual(created["why_user"], FIXED_WHY_USER[key])
+                self.assertEqual(created["why_user"], reason)
                 self.assertEqual(created["question_sha256"], legacy_fingerprint(shape["questions"]))
-                self.assertEqual(created["why_user_sha256"], legacy_why_user_digest(FIXED_WHY_USER[key]))
+                self.assertEqual(created["why_user_sha256"], legacy_why_user_digest(reason))
                 self.assertEqual(created["questions"], draft["questions"])
                 for actual, template in zip(created["questions"], shape["questions"]):
                     self.assertEqual(actual["category"], template["category"])
@@ -410,21 +424,31 @@ class QuestionAuthorityTests(unittest.TestCase):
                         [option["label"] for option in actual["options"]],
                         [option["label"] for option in template["options"]],
                     )
-        template = build_sheet("F-03", refs={"case": "f03-template"})
+        # FIX-708 R2 (design §3.2; DEC-638/P11): F-03 is now only the
+        # "next step needs new authorization" question. An already-authorized
+        # step must not be wrapped in F-03, so the old authorized branches
+        # (category=what, in_scope=true) are refused instead of accepted.
+        template = build_sheet("F-03", refs={"case": "f03-template"}, why_user=supplied_why_user(1))
+        self.assertEqual(template["questions"][0]["question"],
+                         "下一步需要您另行授权，您选哪一项，还是先暂停？")
         self.ok("new", sheet=template)
-        authorized = build_sheet("F-03", refs={"case": "f03-authorized-reversible"})
+        authorized = build_sheet(
+            "F-03", refs={"case": "f03-authorized-reversible"}, why_user=supplied_why_user(1)
+        )
         authorized["questions"][0].update(
             category="what",
             no_answer="proceed_by_recommendation",
             declarations={"reversible": True, "in_scope": True},
         )
-        self.ok("new", sheet=authorized)
-        irreversible = build_sheet("F-03", refs={"case": "f03-authorized-wait"})
+        self.refuse("new", sheet=authorized)
+        irreversible = build_sheet(
+            "F-03", refs={"case": "f03-authorized-wait"}, why_user=supplied_why_user(1)
+        )
         irreversible["questions"][0].update(
             category="what",
             declarations={"reversible": False, "in_scope": True},
         )
-        self.ok("new", sheet=irreversible)
+        self.refuse("new", sheet=irreversible)
 
     def test_why_user_required_missing_and_invalid(self):
         missing = self.base_sheet()
@@ -432,7 +456,7 @@ class QuestionAuthorityTests(unittest.TestCase):
         result = self.refuse("check", sheet=missing)
         self.assertIn("缺少或无效的 why_user", str(result["details"]["issues"]))
 
-        two = build_sheet("F-02", refs={"case": "two"})
+        two = build_sheet("F-02", refs={"case": "two"}, why_user=supplied_why_user(2))
         del two["why_user"]["2"]
         result = self.refuse("new", sheet=two)
         self.assertIn("第 2 问：缺少或无效的 why_user", str(result["details"]["issues"]))
@@ -474,22 +498,19 @@ class QuestionAuthorityTests(unittest.TestCase):
         self.ok("new", sheet=open_facts)
 
     def test_extra_why_user_keys_trimmed_and_revise_after_question_removal(self):
-        receipt = self.root / "review.md"
-        receipt.write_text("Reviewed the scope.", encoding="utf-8")
-        sheet = build_sheet("F-02", refs={"case": "trim"})
+        # FIX-708 R3 (DEC-640/P11): the old review gate is replaced by a scope
+        # refusal; trimming, shifting and digest assertions remain unchanged.
+        reason = supplied_why_user(2)
+        sheet = build_sheet("F-02", refs={"case": "trim"}, why_user=reason)
         sheet["source"] = "ad_hoc"
         sheet["shape"] = None
         for question in sheet["questions"]:
             question["declarations"]["in_scope"] = False
         qid = self.ok("new", sheet=sheet)["item"]["id"]
-        self.ok(
-            "record",
-            id=qid,
-            result="review",
-            review="review.md",
-            conclusions={1: "属技术取法", 2: "需修改"},
-        )
-        self.refuse("revise", id=qid, sheet=sheet)
+        # A revise may replace the questions and reasons but not the scope.
+        other_scope = copy.deepcopy(sheet)
+        other_scope["refs"] = {"case": "trim-other"}
+        self.refuse("revise", id=qid, sheet=other_scope)
         revised = copy.deepcopy(sheet)
         revised["questions"].pop(0)
         changed = self.ok("revise", id=qid, sheet=revised)
@@ -500,12 +521,12 @@ class QuestionAuthorityTests(unittest.TestCase):
         self.assertEqual(changed["why_user_shifted_keys"], ["1"])
         item = changed["item"]
         self.assertEqual(sorted(item["why_user"]), ["1"])
-        self.assertEqual(item["why_user"], {"1": FIXED_WHY_USER["F-02"]["1"]})
-        self.assertEqual(item["why_user_sha256"], legacy_why_user_digest({"1": FIXED_WHY_USER["F-02"]["1"]}))
+        self.assertEqual(item["why_user"], {"1": reason["1"]})
+        self.assertEqual(item["why_user_sha256"], legacy_why_user_digest({"1": reason["1"]}))
         self.assertEqual(item["question_sha256"], _fingerprint(item["questions"]))
         self.assertNotIn("why_user", item["questions"][0])
         stored = self.ok("list")["items"][0]
-        self.assertEqual(stored["why_user"], {"1": FIXED_WHY_USER["F-02"]["1"]})
+        self.assertEqual(stored["why_user"], {"1": reason["1"]})
 
         # P3-28(a): keys outside 1..n are trimmed alike, numeric or not.
         self.assertEqual(
@@ -548,15 +569,14 @@ class QuestionAuthorityTests(unittest.TestCase):
         }
         return sheet
 
-    def test_handwritten_fixed_sheet_rejection_and_expected_why_user(self):
+    def test_handwritten_fixed_sheet_requires_its_own_why_user(self):
         draft = build_sheet("F-02", refs={"case": "handwritten"})
-        del draft["why_user"]
         result = self.refuse("check", sheet=draft)
         details = result["details"]
         self.assertEqual(details["cause_key"], "question_sheet_invalid")
-        self.assertEqual(details["expected_why_user"], FIXED_WHY_USER["F-02"])
+        self.assertNotIn("expected_why_user", details)
         self.assertFalse(self.path.exists())
-        # The public entry returns the same preset through the CLI envelope.
+        # The public entry also refuses without offering a fixed preset.
         process = subprocess.run(
             [
                 sys.executable,
@@ -576,16 +596,17 @@ class QuestionAuthorityTests(unittest.TestCase):
         self.assertEqual(process.returncode, 2, process.stderr)
         envelope = json.loads(process.stdout)
         self.assertEqual(envelope["details"]["cause_key"], "question_sheet_invalid")
-        self.assertEqual(envelope["details"]["expected_why_user"], FIXED_WHY_USER["F-02"])
+        self.assertNotIn("expected_why_user", envelope["details"])
         self.assertFalse(self.path.exists())
         self.refuse("new", sheet=draft)
         self.assertFalse(self.path.exists())
+        reason = supplied_why_user(2)
         repaired = copy.deepcopy(draft)
-        repaired["why_user"] = copy.deepcopy(details["expected_why_user"])
+        repaired["why_user"] = copy.deepcopy(reason)
         self.ok("check", sheet=repaired)
         created = self.ok("new", sheet=repaired)
         self.assertEqual(created["trimmed_why_user_keys"], [])
-        self.assertEqual(self.ok("list")["items"][0]["why_user"], FIXED_WHY_USER["F-02"])
+        self.assertEqual(self.ok("list")["items"][0]["why_user"], reason)
         extra = copy.deepcopy(repaired)
         extra["refs"] = {"case": "handwritten-extra"}
         extra["why_user"]["3"] = {
@@ -612,8 +633,8 @@ class QuestionAuthorityTests(unittest.TestCase):
         self.ok("new", sheet=accepted)
         # F-02 and F-08 already declare what + reversible=false; the two
         # implications above must not reject them.
-        self.ok("check", sheet=build_sheet("F-02", refs={"case": "f02"}))
-        self.ok("check", sheet=build_sheet("F-08", refs={"case": "f08"}))
+        self.ok("check", sheet=build_sheet("F-02", refs={"case": "f02"}, why_user=supplied_why_user(2)))
+        self.ok("check", sheet=build_sheet("F-08", refs={"case": "f08"}, why_user=supplied_why_user(1)))
 
     # ── rule 3: status quo is a disclosure, not a question ───────────────
 
@@ -801,14 +822,19 @@ class QuestionAuthorityTests(unittest.TestCase):
         self.ok("check", sheet=named, allowed_terms=["热账本项目"])
 
     def test_fixed_display_name_terms_not_scanned_and_editable_fields_scanned(self):
-        sheet = build_sheet("F-02", display_name="状态输出落盘瘦身", refs={"case": "mask"})
+        sheet = build_sheet(
+            "F-02", display_name="状态输出落盘瘦身", refs={"case": "mask"},
+            why_user=supplied_why_user(2),
+        )
         self.ok("check", sheet=sheet)
         self.ok("new", sheet=sheet)
-        editable = build_sheet("F-02", refs={"case": "editable"})
+        editable = build_sheet("F-02", refs={"case": "editable"}, why_user=supplied_why_user(2))
         editable["questions"][0]["header"] = "状态输出"
         result = self.refuse("check", sheet=editable)
         self.assertIn("技术判断用词", str(result["details"]["issues"]))
-        editable_option = build_sheet("F-02", refs={"case": "editable-option"})
+        editable_option = build_sheet(
+            "F-02", refs={"case": "editable-option"}, why_user=supplied_why_user(2)
+        )
         editable_option["questions"][1]["options"][0]["description"] = (
             "得到：热账本里的记录更少；失去：要多花一轮时间"
         )
@@ -816,7 +842,10 @@ class QuestionAuthorityTests(unittest.TestCase):
         self.assertIn("内部术语", str(result["details"]["issues"]))
         # The mask covers only the interpolated display_name; text appended
         # after the template sentence is still scanned as a whole.
-        appended = build_sheet("F-02", display_name="支付页", refs={"case": "mask-tail"})
+        appended = build_sheet(
+            "F-02", display_name="支付页", refs={"case": "mask-tail"},
+            why_user=supplied_why_user(2),
+        )
         appended["questions"][0]["question"] = (
             "「支付页」经多轮复审仍未通过，下一步怎么走？按技术路线分两步做？"
         )
@@ -825,7 +854,10 @@ class QuestionAuthorityTests(unittest.TestCase):
         # When the question is not exactly the template, the mask must not
         # apply: the whole sentence, including the display_name, is scanned
         # (review R1 P3-新4).
-        named_tail = build_sheet("F-02", display_name="状态输出", refs={"case": "mask-name-tail"})
+        named_tail = build_sheet(
+            "F-02", display_name="状态输出", refs={"case": "mask-name-tail"},
+            why_user=supplied_why_user(2),
+        )
         named_tail["questions"][0]["question"] = (
             "「状态输出」经多轮复审仍未通过，下一步怎么走？这次按您说的时间安排。"
         )
@@ -838,9 +870,9 @@ class QuestionAuthorityTests(unittest.TestCase):
         result = self.refuse("check", sheet=ad_hoc)
         self.assertIn("技术判断用词", str(result["details"]["issues"]))
 
-    # ── old items stay readable and keep their review intercept ──────────
+    # ── old items stay readable without a review intercept ──────────────
 
-    def test_old_item_review_technical_revise_intercept(self):
+    def test_old_item_revise_ignores_legacy_review_round(self):
         questions = copy.deepcopy(FIXED_SHAPES["F-02"]["questions"])
         self.write_items(
             [
@@ -858,14 +890,15 @@ class QuestionAuthorityTests(unittest.TestCase):
                 )
             ]
         )
-        sheet = build_sheet("F-02", refs={"case": "Q-0001"})
-        result = self.refuse("revise", id="Q-0001", sheet=sheet)
-        self.assertIn("须撤掉第 1 问的技术取法", str(result))
+        sheet = build_sheet(
+            "F-02", refs={"case": "Q-0001"}, why_user=supplied_why_user(2)
+        )
         revised = copy.deepcopy(sheet)
         revised["questions"][0]["question"] = "这项改动经多轮复审仍未通过，要不要按您的方向改？"
         changed = self.ok("revise", id="Q-0001", sheet=revised)
-        self.assertEqual(changed["item"]["review_round"], 2)
-        self.assertEqual(changed["item"]["why_user"], FIXED_WHY_USER["F-02"])
+        self.assertEqual(changed["item"]["review_round"], 1)
+        self.assertIsNone(changed["item"]["review"])
+        self.assertEqual(changed["item"]["why_user"], supplied_why_user(2))
         # A legacy item carries no retained reasons, so no key can shift even
         # though question 1 changed (review R0 P3-2).
         self.assertEqual(changed["why_user_shifted_keys"], [])
@@ -1583,7 +1616,7 @@ class QuestionAuthorityTests(unittest.TestCase):
     def test_fingerprint_and_old_reader_new_item_compat(self):
         old_questions = copy.deepcopy(FIXED_SHAPES["F-02"]["questions"])
         self.write_items([self.old_item("Q-0001", "fixed", "F-02", old_questions)])
-        new_fixed = build_sheet("F-01", refs={"case": "new-fixed"})
+        new_fixed = build_sheet("F-01", refs={"case": "new-fixed"}, why_user=supplied_why_user(1))
         new_adhoc = self.base_sheet(ref="new-adhoc")
         self.ok("new", sheet=new_fixed)
         self.ok("new", sheet=new_adhoc)
@@ -1602,7 +1635,9 @@ class QuestionAuthorityTests(unittest.TestCase):
             legacy_sheet = {key: item.get(key) for key in ("source", "shape", "questions", "refs")}
             self.assertEqual(check_sheet(legacy_sheet, item["allowed_terms"]), [])
             self.assertEqual(_fingerprint(item["questions"]), item["question_sha256"])
-        duplicate = self.refuse("new", sheet=build_sheet("F-02", refs={"case": "Q-0001"}))
+        duplicate = self.refuse(
+            "new", sheet=build_sheet("F-02", refs={"case": "Q-0001"}, why_user=supplied_why_user(2))
+        )
         self.assertEqual(duplicate["details"]["existing_id"], "Q-0001")
 
     def test_why_user_integrity_partial_and_dual_removal(self):
@@ -1636,13 +1671,13 @@ class QuestionAuthorityTests(unittest.TestCase):
                 self.old_item("Q-0001", "fixed", "F-01", legacy_questions, refs={"case": "legacy"}),
             ]
         )
-        new_sheet = build_sheet("F-01", refs={"case": "new"})
+        new_sheet = build_sheet("F-01", refs={"case": "new"}, why_user=supplied_why_user(1))
         created = self.ok("new", sheet=new_sheet)["item"]
         self.assertEqual(created["id"], "Q-0002")
         loaded = self.ok("list")["items"]
         self.assertEqual([item["id"] for item in loaded], ["Q-0001", "Q-0002"])
         self.assertNotIn("why_user", loaded[0])
-        self.assertEqual(loaded[1]["why_user"], FIXED_WHY_USER["F-01"])
+        self.assertEqual(loaded[1]["why_user"], supplied_why_user(1))
         asked = self.ok("ask", ids=["Q-0001", "Q-0002"])
         self.assertEqual(
             asked["questions"], legacy_questions + new_sheet["questions"]
@@ -1654,8 +1689,8 @@ class QuestionAuthorityTests(unittest.TestCase):
         after = _load(self.path)["items"]
         self.assertEqual(after[0]["state"], "registered")
         self.assertEqual(after[1]["state"], "asked")
-        self.assertEqual(after[1]["why_user"], FIXED_WHY_USER["F-01"])
-        self.assertEqual(after[1]["why_user_sha256"], legacy_why_user_digest(FIXED_WHY_USER["F-01"]))
+        self.assertEqual(after[1]["why_user"], supplied_why_user(1))
+        self.assertEqual(after[1]["why_user_sha256"], legacy_why_user_digest(supplied_why_user(1)))
         summary = pending_questions_summary(self.root)
         self.assertEqual(summary["state"], "ok")
         self.assertEqual(summary["total"], 2)
@@ -1667,25 +1702,26 @@ class QuestionAuthorityTests(unittest.TestCase):
 
     def test_protocol_and_review_docs_updated(self):
         skill = (ROOT / "skills/design-review/SKILL.md").read_text(encoding="utf-8")
+        # FIX-708 R3 (design §4.1-§4.2; DEC-640): the Design Reviewer no longer
+        # reviews question sheets per question, so the whole section is gone.
+        for removed in ("提问单复核", "只看六件事", "复核回执逐问写明"):
+            with self.subTest(removed=removed):
+                self.assertNotIn(removed, skill)
         for rule in (
-            "只看六件事",
-            "(5) 逐问对照行为协议 M5.3 的判据「只有用户能裁决」",
-            "(6) 非技术的项目负责人能否只凭题面、选项标签与选项说明作答",
-            "复核回执逐问写明第 (1) 至 (6) 项的结论与依据",
-            "不看内部背景能读懂",
-            "两个声明（可逆、在已授权范围内）属实",
-            "不答会怎样与 M5.6 相容",
-            "升级 Architect",
+            "独立验证边界与失败条件",
+            "用真实样本挑战最可能造成后果的假设",
+            "Design Reviewer",
         ):
             with self.subTest(rule=rule):
                 self.assertIn(rule, skill)
         role = (ROOT / "agents/design-reviewer.md").read_text(encoding="utf-8")
+        for removed in ("或送审提问单时", "复核回执逐问写明"):
+            with self.subTest(removed=removed):
+                self.assertNotIn(removed, role)
         for rule in (
-            "复核回执逐问写明两项结论",
-            "只有用户能裁决",
-            "非技术的项目负责人能否只凭题面、选项标签与选项说明作答",
             "unresolved_blockers=0",
             "APPROVED_WITH_NOTES",
+            "design-review",
         ):
             with self.subTest(rule=rule):
                 self.assertIn(rule, role)
@@ -1695,15 +1731,21 @@ class QuestionAuthorityTests(unittest.TestCase):
         protocol = (
             ROOT / "skills/software-project-governance/references/behavior-protocol.md"
         ).read_text(encoding="utf-8")
+        # FIX-708 R1 (design §4.1; DEC-640/P11): the per-question reviewer
+        # wording review is cancelled, so "等不到复核人" is gone; the
+        # channel-failure clause now reads "命令不可用或清单损坏".
         for rule in (
             "每问属于四类之一",
             "两个声明：可逆、在已授权范围内",
-            "命令不可用、清单损坏",
-            "等不到复核人",
+            "命令不可用或清单损坏",
             "还机检三件事",
             "`why_user` 按问号键控",
             "机检提示降为披露",
             "理由字段（`why_user`）写成技术选型、实现路径",
+            "不再设人工措辞复核",
+            # FIX-708 R12N R3-N-2 (DEC-640/P11): build_sheet no longer presets
+            # why_user, so the M5.3 paragraph must say fixed shapes fill it too.
+            "`why_user` 每张单逐问自填，固定形状不例外",
         ):
             with self.subTest(rule=rule):
                 self.assertIn(rule, protocol)

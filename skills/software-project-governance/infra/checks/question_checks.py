@@ -247,14 +247,10 @@ def _on_or_after_effective_date(day):
 
 
 def _check_asked(root, item, now, seconds, failures, warnings):
-    from question_batch import _Refusal, _review_ready, _time
+    from question_batch import _time
     from question_shapes import WAIT
 
     qid = item["id"]
-    try:
-        _review_ready(root, item)
-    except (_Refusal, OSError, RuntimeError) as exc:
-        failures.append(f"{qid} 已问但没有通过的本轮复核：{exc}")
     last_asked = item.get("last_asked_at")
     if not (last_asked and seconds is not None
             and (now - _time(last_asked)).total_seconds() > seconds):

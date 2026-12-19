@@ -92,19 +92,23 @@ FIXED_SHAPES = {
             ),
         ],
     },
+    # F-03 is generated only when the next step truly needs new authorization.
+    # An already-authorized step must not be wrapped in this shape.
     "F-03": {
-        "name": "静止点的下一步确认",
+        "name": "需要新授权的下一步",
         "questions": [
             _question(
                 "authorization",
-                "接下来",
-                "下一步做哪一件，还是先暂停？",
+                "授权确认",
+                "下一步需要您另行授权，您选哪一项，还是先暂停？",
                 [
-                    ("按建议继续", "按已说明的下一步推进", "其他候选这次不做"),
+                    ("授权并继续", "按已说明的范围授权这一步并继续", "授权范围内不再回来问"),
                     ("先暂停", "留出决定的时间", "工作稍后继续"),
                     ("换次会话继续", "保留进度并交接", "下次需要恢复上下文"),
                 ],
-                "按建议继续",
+                "授权并继续",
+                "推荐项按当前候选定；理由写明这次授权的范围与后果。",
+                no_answer=WAIT,
                 reversible=True,
                 in_scope=False,
             )
@@ -195,77 +199,25 @@ FIXED_SHAPES = {
 }
 
 
-# The "why only the user can decide" reason is a top-level, question-numbered
-# mapping: it never travels inside a question object, so ask payloads stay
-# byte-identical to 0.103.3. F-02 has two questions and two reasons.
-FIXED_WHY_USER = {
-    "F-01": {
-        "1": {
-            "criterion": "what",
-            "consequence": "选「按现状收下」就保留这版交付，选修改或拒绝则这版要改或放弃，影响您是否收下这次成果。",
-        }
-    },
-    "F-02": {
-        "1": {
-            "criterion": "what",
-            "consequence": "您决定这项工作按您的方向改、拆小重做、降级收下还是撤回，影响能否交付以及还要投入多少时间。",
-        },
-        "2": {
-            "criterion": "risk",
-            "consequence": "接受降级会在没有独立审查通过记录的情况下收下改动，影响交付质量记录；不接受则继续返工。",
-        },
-    },
-    "F-03": {
-        "1": {
-            "criterion": "authorization",
-            "consequence": "您决定接下来继续推进、先暂停还是换次会话继续，影响这一步是否现在占用您的时间以及进度如何交接。",
-        }
-    },
-    "F-04": {
-        "1": {
-            "criterion": "what",
-            "consequence": "您决定缩小范围、增加投入、继续推进还是终止，影响最终能交付什么以及还要投入多少。",
-        }
-    },
-    "F-05": {
-        "1": {
-            "criterion": "what",
-            "consequence": "升级会采用安装版本的新能力并改变项目中的安装内容，保持现状则暂时用不到新能力，回退需要重新安装旧版本。",
-        }
-    },
-    "F-06": {
-        "1": {
-            "criterion": "irreversible",
-            "consequence": "现在发布后其他人可以取得本版且无法收回，暂缓则暂不对外提供。",
-        }
-    },
-    "F-07": {
-        "1": {
-            "criterion": "risk",
-            "consequence": "接受或延期意味着按现状推进并承担已说明的后果，先修复会占用修复时间并降低风险。",
-        }
-    },
-    "F-08": {
-        "1": {
-            "criterion": "what",
-            "consequence": "切换会按新目标交付并暂缓原目标，保持目标则新目标暂不启动。",
-        }
-    },
-}
+def build_sheet(shape, display_name="", refs=None, why_user=None):
+    """Make an independent editable draft; identifying information stays in refs.
 
-
-def build_sheet(shape, display_name="", refs=None):
-    """Make an independent editable draft; identifying information stays in refs."""
+    FIX-708 R3: fixed shapes no longer carry a preset ``why_user``. The caller
+    must supply the per-question reason (or fill it in the draft) so the same
+    machine rules apply to fixed and ad-hoc sheets (design §4.3).
+    """
     questions = copy.deepcopy(FIXED_SHAPES[shape]["questions"])
     if shape == "F-02" and display_name.strip():
         questions[0]["question"] = f"「{display_name}」经多轮复审仍未通过，下一步怎么走？"
-    return {
+    sheet = {
         "shape": shape,
         "source": "fixed",
         "questions": questions,
         "refs": copy.deepcopy(refs) if refs is not None else {},
-        "why_user": copy.deepcopy(FIXED_WHY_USER[shape]),
     }
+    if why_user is not None:
+        sheet["why_user"] = copy.deepcopy(why_user)
+    return sheet
 
 
 _LEDGER = (
@@ -319,8 +271,8 @@ _INTERNAL_TERMS = tuple(sorted(INTERNAL_TERMS, key=len, reverse=True))
 # details move out and keep user-perceivable quality goals product-level), and
 # the registry questions quoted below. Scope: rule 4 scans only
 # question, header and why_user.consequence (review R0 ruling on the §3.4
-# table). Option labels and descriptions are NOT scanned by rule 4; technical
-# wording there is left to Design Reviewer semantic review (DEC-599 (3)).
+# table). Option labels and descriptions are NOT scanned by rule 4 (DEC-599
+# (3)); only the internal-term table applies to them.
 # Maintenance: add a word only with its source and a regression case; keep out
 # generic computing nouns (排序, 命名, 框架, 接口, 数据库, 默认值) and
 # user-perceivable quality goals (性能, 准确率) that misfire on ordinary
@@ -366,8 +318,8 @@ _TECH_CHOICE = tuple(
 )
 
 # A bare "which one do you pick" is not a consequence sentence. Deliberately
-# no single-character 选/决定 patterns: the fixed-shape reasons do contain
-# "您决定" and "选「按现状收下」" as normal consequence statements.
+# no single-character 选/决定 patterns: normal consequence statements such as
+# "选「按现状收下」" must not be mistaken for choice requests.
 _CHOICE_REQUEST = re.compile(
     r"请您(?:选择|选|决定|定夺)|请(?:您)?选择|请(?:您)?决定|"
     r"由您(?:选择|决定)|看您(?:决定|选择)|"
@@ -466,15 +418,6 @@ def _shape_matches(shape, questions):
         return False
     for actual, template in zip(questions, expected):
         category, action = actual.get("category"), actual.get("no_answer")
-        if shape == "F-03":
-            declarations = actual.get("declarations")
-            if not isinstance(declarations, dict):
-                return False
-            authorized = declarations.get("in_scope") is True
-            reversible = declarations.get("reversible") is True
-            if not authorized:
-                return category == "authorization" and action == WAIT
-            return category == "what" and action == (PROCEED if reversible else WAIT)
         if shape == "F-08":
             return category == "what" and action in (WAIT, PROCEED)
         if (category, action) != (template["category"], template["no_answer"]):
@@ -589,15 +532,6 @@ def trim_why_user(why_user, count):
         str(key) for key in why_user if not (isinstance(key, str) and key in slots)
     )
     return kept, dropped
-
-
-def _expected_why_user(sheet):
-    if not isinstance(sheet, dict):
-        return None
-    shape = sheet.get("shape")
-    if isinstance(shape, str) and shape in FIXED_WHY_USER:
-        return copy.deepcopy(FIXED_WHY_USER[shape])
-    return None
 
 
 def _mask_f02_name(text):
@@ -736,7 +670,7 @@ def _word_issue(index, question, sheet, why_user, approved_terms):
         if term:
             return (
                 f"第 {index} 问：{field}含内部术语「{term}」；"
-                "改成非技术负责人能懂的说法，确属用户或项目自己的叫法时由协调者加入专名表并复核"
+                "改成非技术负责人能懂的说法，确属用户或项目自己的叫法时由协调者加入专名表并重新机检"
             )
     return None
 
@@ -746,13 +680,12 @@ def review_registration(sheet, allowed_terms=()):
 
     ``check_sheet`` stays the structural check; this runs after it and returns
     ``issues`` (refusals), ``disclosures`` (status-quo questions demoted to a
-    disclosure), the complete ``expected_why_user`` preset for fixed shapes and
-    the ``trimmed_why_user_keys`` that fall outside ``1..n``.
+    disclosure) and the ``trimmed_why_user_keys`` that fall outside ``1..n``.
+    Fixed shapes have no preset reasons and use the same rules (design §4.3).
     """
     result = {
         "issues": [],
         "disclosures": [],
-        "expected_why_user": _expected_why_user(sheet),
         "trimmed_why_user_keys": [],
     }
     structural = check_sheet(sheet, allowed_terms)

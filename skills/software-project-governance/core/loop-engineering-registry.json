@@ -124,28 +124,28 @@
     "FUSE-SETUP-DEFAULT": {
       "loop_tier": "setup",
       "max_rounds": 2,
-      "escalation_exit": "initiation-re-scope"
+      "escalation_exit": "path-switch"
     },
     "FUSE-INNER-DEFAULT": {
       "loop_tier": "inner",
       "max_rounds": 5,
-      "escalation_exit": "askuser-escalation"
+      "escalation_exit": "path-switch"
     },
     "FUSE-MIDDLE-DEFAULT": {
       "loop_tier": "middle",
       "max_rounds": 3,
-      "escalation_exit": "askuser-escalation"
+      "escalation_exit": "path-switch"
     },
     "FUSE-OUTER-DEFAULT": {
       "loop_tier": "outer",
       "max_rounds": 2,
-      "escalation_exit": "strategy-review"
+      "escalation_exit": "path-switch"
     }
   },
   "review_segment_fuse": {
     "max_rework_rounds": 3,
-    "escalation_exit": "askuser-escalation",
-    "counts": "审查段复审熔断上限（C3：段内最多复审 3 次，段内第 4 份或更多 NEEDS_CHANGE 即登记阻断升级）。这是复审轮次上限，不是单元失败回边阈值——回边阈值见 loop_fuses，二者不可混用。"
+    "escalation_exit": "path-switch",
+    "counts": "段内第 M+1 次 NEEDS_CHANGE 触发换路径；换路径不清零审查段历史，按路径窗口计"
   },
   "pause_points": {
     "PP-Plan-Approve": {

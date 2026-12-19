@@ -5,7 +5,7 @@ import json
 import re
 from copy import deepcopy
 from datetime import datetime, timezone
-from pathlib import Path, PureWindowsPath
+from pathlib import Path
 
 from cli_diagnostics import refused
 from governance_store import StoreError, _atomic_write_bytes, _TargetLock
@@ -23,7 +23,6 @@ from question_shapes import (
 SCHEMA = "pending-questions/1"
 STATES = ("registered", "asked", "answered", "provisional", "parked", "withdrawn", "ratified")
 TERMINAL = ("answered", "withdrawn", "ratified")
-_CONCLUSIONS = {"通过": "review_pass", "属技术取法": "review_technical", "需修改": "review_needs_change"}
 _SHEET_FIELDS = ("source", "shape", "questions", "refs", "why_user")
 
 
@@ -142,12 +141,6 @@ def _load(path):
     return data
 
 
-def _fixed(sheet):
-    return sheet["source"] == "fixed" or (
-        sheet["source"] == "navigation" and sheet.get("shape") == "F-03"
-    )
-
-
 def _lookup(data, qid):
     for item in data["items"]:
         if item["id"] == qid:
@@ -171,7 +164,6 @@ def _review_details(review):
     return {
         "issues": review["issues"],
         "disclosures": review["disclosures"],
-        "expected_why_user": review["expected_why_user"],
         "trimmed_why_user_keys": review["trimmed_why_user_keys"],
     }
 
@@ -210,74 +202,6 @@ def _review_copy(item):
         **deepcopy(_sheet(item)),
         "allowed_terms": list(item["allowed_terms"]),
         "allowance_note": "、".join(item["allowed_terms"]) or "无",
-    }
-
-
-def _receipt(root, value):
-    if (
-        not isinstance(value, str)
-        or not value.strip()
-        or PureWindowsPath(value).anchor
-        or Path(value).is_absolute()
-    ):
-        _fail("question_review_invalid", "复核回执必须是项目相对文件")
-    candidate = root / value
-    if (
-        ".." in PureWindowsPath(value).parts
-        or not candidate.resolve().is_relative_to(root)
-        or not candidate.is_file()
-    ):
-        _fail("question_review_invalid", f"项目内找不到该复核回执：{value}")
-    return hashlib.sha256(candidate.read_bytes()).hexdigest()
-
-
-def _review_ready(root, item):
-    if _fixed(item):
-        return
-    record = item.get("review")
-    if (
-        not isinstance(record, dict)
-        or record.get("round") != item["review_round"]
-        or not isinstance(record.get("conclusions"), dict)
-    ):
-        _fail("question_review_needed", f"{item['id']} 缺少本轮逐问复核")
-    for index in range(1, len(item["questions"]) + 1):
-        if record["conclusions"].get(str(index)) != "review_pass":
-            remedy = (
-                "升级 Architect"
-                if item["review_round"] == 2
-                and record["conclusions"].get(str(index)) != "review_technical"
-                else "改写或撤回对应问题并重新复核"
-            )
-            _fail("question_review_needed", f"{item['id']} 第 {index} 问未通过；{remedy}", question=index)
-    if _receipt(root, record["path"]) != record.get("sha256"):
-        _fail("question_review_invalid", f"{item['id']} 的复核回执已改变")
-
-
-def _record_review(root, item, args):
-    if _fixed(item) or item["state"] != "registered" or item["review"] is not None:
-        _fail("question_review_invalid", f"{item['id']} 目前不能登记该轮复核")
-    source = args.get("conclusions")
-    if not isinstance(source, dict):
-        _fail("question_review_invalid", "需要逐问的结论")
-    result = {
-        str(key): _CONCLUSIONS.get(value, value)
-        for key, value in source.items()
-        if isinstance(value, str)
-    }
-    slots = {str(i) for i in range(1, len(item["questions"]) + 1)}
-    if (
-        len(source) != len(slots)
-        or set(result) != slots
-        or not all(v in _CONCLUSIONS.values() for v in result.values())
-    ):
-        _fail("question_review_invalid", f"{item['id']} 的复核须逐问覆盖 {sorted(slots)}")
-    path = args.get("review")
-    item["review"] = {
-        "round": item["review_round"],
-        "path": path,
-        "sha256": _receipt(root, path),
-        "conclusions": result,
     }
 
 
@@ -361,18 +285,15 @@ def _shifted_why_user_keys(item, sheet):
 
 
 def _revise(data, item, args):
-    if item["state"] != "registered" or item["review_round"] >= 2:
-        _fail("question_revision_limit", f"{item['id']} 已无法再次改写；需要时升级 Architect")
+    if item["state"] != "registered":
+        _fail("question_revision_limit",
+              f"{item['id']} 已无法改写；只有已登记且尚未问出的事项可改写（停放的同样不能改写）")
     added = args.get("allowed_terms", [])
     if not isinstance(added, (list, tuple)):
         _fail("question_sheet_invalid", "专名须以列表给出")
     sheet, digest, why_digest, trimmed = _checked(args.get("sheet"), item["allowed_terms"] + list(added))
     if (sheet["source"], sheet["shape"], sheet["refs"]) != (item["source"], item["shape"], item["refs"]):
         _fail("question_scope_changed", "改写只替换本事项的题面与专名；保留已登记的来源和引用")
-    if item.get("review"):
-        for key, result in item["review"]["conclusions"].items():
-            if result == "review_technical" and item["questions"][int(key) - 1] in sheet["questions"]:
-                _fail("question_review_needed", f"须撤掉第 {key} 问的技术取法")
     shifted = _shifted_why_user_keys(item, sheet)
     _duplicate(data, sheet, digest, item["id"])
     item.update(
@@ -380,7 +301,6 @@ def _revise(data, item, args):
         question_sha256=digest,
         why_user_sha256=why_digest,
         allowed_terms=list(dict.fromkeys(item["allowed_terms"] + list(added))),
-        review_round=item["review_round"] + 1,
         review=None,
     )
     return {
@@ -391,7 +311,7 @@ def _revise(data, item, args):
     }
 
 
-def _ask(root, data, args, stamp):
+def _ask(data, args, stamp):
     ids = args.get("ids")
     if (
         not isinstance(ids, (list, tuple))
@@ -416,7 +336,6 @@ def _ask(root, data, args, stamp):
             _fail("question_conflict_limit", f"{qid} 答复再次相抵，升级 Architect")
         if item["unanswered_count"] >= 2 and not requested:
             _fail("question_unanswered_limit", f"{qid} 已两次无应答；等待用户主动要求")
-        _review_ready(root, item)
         for number, q in enumerate(item["questions"], 1):
             if str(number) not in item["answers"]:
                 questions.append(deepcopy(q))
@@ -528,13 +447,12 @@ def _provisional(item, args, stamp):
     item.update(assumption=deepcopy(assumption), link=link, provisional_at=stamp, state="provisional")
 
 
-def _record(root, item, args, stamp):
+def _record(item, args, stamp):
     result = args.get("result")
     if item["state"] in TERMINAL:
         _fail("question_state_invalid", f"{item['id']} 已处于终态")
     if result == "review":
-        _record_review(root, item, args)
-        return {"item": item}
+        _fail("question_review_cancelled", "逐问复核已取消（DEC-640）；请直接 ask")
     raw = args.get("raw_reply")
     if result in ("answered", "unanswered", "host_cannot_ask", "conflicting") and not isinstance(
         raw, str
@@ -608,14 +526,14 @@ def _record(root, item, args, stamp):
     return {"item": item}
 
 
-def _apply(root, data, op, args, now):
+def _apply(data, op, args, now):
     stamp = now.isoformat()
     if op == "list":
         return _list(data, args, now)
     if op == "new":
         return _new(data, args, stamp)
     if op == "ask":
-        return _ask(root, data, args, stamp)
+        return _ask(data, args, stamp)
     if op == "record" and "records" in args:
         records = args["records"]
         if (
@@ -637,13 +555,13 @@ def _apply(root, data, op, args, now):
                 not in ("answered", "unanswered", "host_cannot_ask", "not_sent", "conflicting")
             ):
                 _fail("question_batch_invalid", f"{item['id']} 不属于本次待登记的宿主调用")
-            items.append(_record(root, item, {**row, "raw_reply": args["raw_reply"]}, stamp)["item"])
+            items.append(_record(item, {**row, "raw_reply": args["raw_reply"]}, stamp)["item"])
         return {"items": items}
     item = _lookup(data, args.get("id"))
     if op == "revise":
         return _revise(data, item, args)
     if op == "record":
-        return _record(root, item, args, stamp)
+        return _record(item, args, stamp)
     _fail("question_action_invalid", f"未知操作 {op!r}")
 
 
@@ -674,14 +592,14 @@ def question_batch(project_root, operation, *, now=None, **arguments):
         if clock.utcoffset() is None:
             _fail("question_time_invalid", "操作时间须含时区")
         data = _load(path)
-        result = _apply(root, data, operation, arguments, clock)
+        result = _apply(data, operation, arguments, clock)
         if operation == "list":
             return 0, result
         # Check serializability before the native target lock can create its directory.
         _json(data)
         with _TargetLock(path):
             data = _load(path)
-            result = _apply(root, data, operation, arguments, clock)
+            result = _apply(data, operation, arguments, clock)
             _atomic_write_bytes(path, _json(data) + b"\n")
         return 0, result
     except _Refusal as exc:

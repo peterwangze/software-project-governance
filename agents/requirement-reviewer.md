@@ -32,4 +32,4 @@ description: Requirement Reviewer Agent — 需求审查。PR/FAQ验证+OKR目�
 
 指出会导致错误交付的歧义及其影响，给出消除疑点所需的事实。对本次原件作出裁决并交 Coordinator 记录。
 
-按绑定审查技能使用 `APPROVED`、`APPROVED_WITH_NOTES`、`NEEDS_CHANGE` 或 `BLOCKED`。带备注放行须明示 `unresolved_blockers=0`。返工复核读取前轮 findings 并逐项对照本轮原件。
+按绑定审查技能使用 `APPROVED`、`APPROVED_WITH_NOTES`、`NEEDS_CHANGE` 或 `BLOCKED`。带备注放行须明示 `unresolved_blockers=0`。返工复核读取前轮 findings 并逐项对照本轮原件。结论标准按 M7.4 C4：必改限错误/不安全/违反裁决；完整性、一致性、措辞记备注；复审看前轮处理与改动；不收敛换做法或换人。

@@ -10,9 +10,11 @@ Two additive slices live in this module:
     behavior, does NOT modify gate judgment, and does NOT auto-fire any
     back-edge.
   - **FX-189 (0.65.0 slice 2)** — stateless round derivation + fuse
-    generalization + loop_state activation. Adds four functions on top of the
+    generalization + loop_state activation. Adds three functions on top of the
     FX-188 loader: :func:`derive_round` (SACRED pure function), :func:`fuse_decision`,
-    :func:`escalation_payload`, and :func:`activate_loop_state`.
+    and :func:`activate_loop_state`. A fuse trip only reports ``escalate``; the
+    callers block the unit and recover by registering a path switch plus
+    ``loop resume`` (FIX-690: no F-02 escalation sheet is built here).
   - **FX-193 (0.65.0 slice 6)** — plan-tracker rollup view. Adds
     :func:`rollup_loop_state`, a PURE READ that produces a per-flow-unit
     loop_state decomposition (resolving RISK-037 criterion 2: the
@@ -67,14 +69,14 @@ Usage:
     g6 = get_loop_gate_semantics("G6")
 
     # FX-189 additions:
-    from loop_engine import derive_round, fuse_decision, escalation_payload, activate_loop_state
+    from loop_engine import derive_round, fuse_decision, activate_loop_state
 
     current_round = derive_round("game.chapter.03", "inner", evidence_text)  # pure
     verdict = fuse_decision("game.chapter.03", "inner", evidence_text)
     if verdict["decision"] == "escalate":
-        payload = escalation_payload(
-            "game.chapter.03", "inner", verdict["current_round"], "BLOCKED", verdict["max_rounds"]
-        )
+        # FIX-690: block the unit, register the path switch, then loop resume.
+        # No F-02 question sheet is built here.
+        ...
 
     # FEAT-044 additions (0.88.0 E3):
     from loop_engine import (
@@ -95,8 +97,6 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-
-import question_shapes
 
 # ─── Fixed anchors ─────────────────────────────────────────────
 # PLUGIN_HOME is derived from __file__ ONLY to locate the plugin's own
@@ -369,25 +369,6 @@ def fuse_decision(flow_unit_id, tier, evidence_log, plugin_home=None):
         "max_rounds": max_rounds,
         "remaining": remaining,
     }
-
-
-def escalation_payload(flow_unit_id, tier, current_round, last_result, max_rounds, display_name=""):
-    """Build the F-02 question sheet when a loop fuse trips.
-
-    The sheet is fixed shape F-02 of the question register (behavior protocol
-    M7.4 §4.6): two questions built by ``question_shapes.build_sheet``, the same
-    builder ``question-batch`` uses for F-02. The unit id, tier, round, last
-    result and max rounds travel in ``refs`` only; the first question names the
-    unit by ``display_name`` and says 「这项工作」 when it is empty. There is NO
-    "reluctant APPROVED at round N+1" 5th path (C5 preserved): once a fuse trips,
-    the loop does NOT grant itself one more automatic pass — the human must
-    choose how to proceed.
-    """
-    return question_shapes.build_sheet(
-        "F-02", display_name=display_name or "",
-        refs={"flow_unit_id": flow_unit_id, "tier": tier, "round": current_round,
-              "last_result": last_result, "max_rounds": max_rounds},
-    )
 
 
 def activate_loop_state(

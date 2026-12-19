@@ -68,21 +68,13 @@ _EXTERNAL_DEPENDENCY_LIMITS = (
 #: M7.4 step 4 as one whole line (phase2-final-texts §1; N1).
 #: M7.4 step 4 as one whole line (phase2-final-texts §1; N1).
 M74_STEP4_EXPECTED = (
-    '4. **交付物审查（在 commit 之前 — MANDATORY，两种触发任一成立时）** — (a) 完成的任务修改了任何治理关键文件（SKILL.md、stage-gates.md、'
-    'audit-framework.md、verify_workflow.py、lifecycle.md、profiles.md、onboarding.md、'
-    'interaction-boundary.md、agent-failure-modes.md、skills/main-workflow/SKILL.md、infra/TOOLS.md、'
-    'governance-init.md，'
-    '以及主技能目录（skills/software-project-governance/）下 references/、core/ 与 infra/hooks/ 的全部文件，'
-    '插件根下 commands/ 的全部命令文件、agents/ 的角色文件、agent-presets/ 的全部文件、各技能的 skills/*/SKILL.md，'
-    'adapters/ 下各适配器的 adapter-manifest.json、host-contract.json、*.template 与 skill-shims/）；或 (b) 任务是 P0 级别，'
-    '且这次交付含**用户看得见、用得上的成品**——成品是这次改动里属于产品的部分：产品代码（测试与夹具除外）与承载设计决策、设计的产品文档；'
-    '只改治理记录、测试与夹具、构建与 CI 配置、调研与评审记录，或不改变行为的重构，不算成品。(a) 或 (b) 成立 → **MUST** 使用 AskUserQuestion '
-    '向用户展示交付物以供审查。**AskUserQuestion 就是此步骤的输出。** 问题正文包含所做工作的简要摘要并请用户确认；'
-    '(b) 成立时另写明成品是什么、在哪里看、怎么用。选项："确认——继续 commit" / "修改——需要改动" / "拒绝——回滚"。**审查在 commit 之前：commit 是通过审查的奖励，'
-    '而非跳过审查的触发器。** 跳过本审查 = M5 使用不足违规（Failure Mode 11）。P0 任务 MUST 在步骤 1 的证据说明里写明 (b) 的判定及依据（`成品:可见——<路径>` '
-    '或 `成品:不可见——<原因>`，原因只写事实，多个路径用「、」分隔，写在证据说明开头，其后用「；」接既有字段）。用户已就同类交付明确答复过的，按 M5.6 第 6 条沿用，'
-    '不再问。提问无应答按 M5.6 处置——走第 2 条：继续提交属于 M5.3 列明的非关键决策（自然边界的 commit 时机），按现行 record_assumption 记录后继续提交，'
-    '并标注「暂行、可推翻」；这次提交及包含它的后续提交在用户答复前 MUST NOT 推送。(a)、(b) 都不成立 → 进入步骤 5。'
+    '4. **交付物审查（在 commit 之前 — 只对 P0 且含用户看得见、用得上的成品）** — '
+    '交付审查只对用户看得见、用得上的成品，在自然验收点做一次；改治理关键文件不触发用户审查。'
+    '审查在 commit 之前；无应答按 M5.6 暂行，提交在答复前不推送。'
+    'P0 任务 MUST 在步骤 1 的证据说明里写明成品的判定及依据（`成品:可见——<路径>` '
+    '或 `成品:不可见——<原因>`，原因只写事实，多个路径用「、」分隔，写在证据说明开头，其后用「；」接既有字段）。'
+    '成品可复验、用户能操作时，用 AskUserQuestion（F-01）展示成品与复验方法；'
+    '同一交付用户已答复过的，按 M5.6 第 6 条沿用，不再问。不是成品的交付 → 进入步骤 5。'
 )
 
 
@@ -312,108 +304,91 @@ class HelperGuardTests(unittest.TestCase):
 
 
 class BehaviorProtocolM53Tests(_NoForbiddenMixin, unittest.TestCase):
-    """M5.3's key-decision bullet block and judgment sentence."""
+    """M5.3 points at the single B3 rule instead of restating it.
 
-    def test_key_decision_bullets_are_user_only(self):
-        body = _find_section(_read(_BEHAVIOR), "M5.3 关键决策分类", 3)
-        bullets = _bullet_block(body, "**关键决策**")
-        for condition in ("意图或偏好", "不可逆或高代价", "风险接受", "授权"):
-            self.assertTrue(any(condition in bullet for bullet in bullets),
-                            f"missing M5.3 condition: {condition}")
-        self.assert_no_forbidden("M5.3 关键决策 bullets", bullets)
+    FIX-708 R1 (DEC-638/DEC-639/P11): the key/non-key bullet copies and the
+    judgment sentence were removed from M5.3; B3 in SKILL.md is the only
+    authoritative statement. The guards below keep the surviving technical
+    judgment and the limited-phrase surface (M5.6) under observation.
+    """
 
-    def test_technical_judgment_is_listed_as_non_key(self):
+    def test_m53_points_at_b3_and_drops_the_bullet_copy(self):
         body = _find_section(_read(_BEHAVIOR), "M5.3 关键决策分类", 3)
-        bullets = _bullet_block(body, "**非关键决策**")
-        self.assertTrue(any("技术判断" in bullet for bullet in bullets))
+        self.assertIn("B3 三关", "\n".join(body))
+        self.assertFalse([line for line in body if line.strip().startswith("**关键决策**")])
 
-    def test_judgment_sentence_uses_user_visible_consequences(self):
+    def test_technical_judgment_survives_as_non_key(self):
         body = _find_section(_read(_BEHAVIOR), "M5.3 关键决策分类", 3)
-        judgment = [line.strip() for line in body if line.strip().startswith("**判断标准**")]
-        self.assertEqual(len(judgment), 1)
-        self.assertIn("用户可见行为", judgment[0])
-        self.assert_no_forbidden("M5.3 judgment sentence", judgment)
+        line = _unique_line(body, "**技术判断不是关键决策**")
+        self.assertIn("技术判断不是关键决策", line)
+        # This paragraph names the technical categories precisely because it
+        # keeps them on the DRI side; the forbidden-word mixin only applies
+        # to lists offered to the user (design §1.1).
 
-    def test_n10_m53_irreversible_bullet_carries_limited_phrases(self):
-        body = _find_section(_read(_BEHAVIOR), "M5.3 关键决策分类", 3)
-        bullet = _unique_line(body, "- **不可逆或高代价**")
-        for phrase in _EXTERNAL_DEPENDENCY_LIMITS:
-            self.assertIn(phrase, bullet)
+    def test_n10_m56_no_provisional_categories_carry_limited_phrases(self):
+        # FIX-708 R12N N-6 (DEC-640/P11): this is the single consolidated
+        # assertion for the two limited phrases; the former copies in the
+        # overview and mirror guards are removed.
+        body = _find_section(_read(_BEHAVIOR), "M5.6 ", 3)
+        line = _unique_line(body, "2. **可逆且在已授权范围内的事项**")
+        self.assertIn("带成本、许可证或长期运维负担的外部依赖", line)
+        self.assertTrue("数据格式或对外接口的不兼容变更" in line
+                        or "对外接口或数据格式的不兼容变更" in line)
 
 
 class InteractionBoundaryTests(_NoForbiddenMixin, unittest.TestCase):
-    """The lists interaction-boundary.md uses to decide what must be escalated."""
+    """The lists interaction-boundary.md uses to decide what must be escalated.
+
+    FIX-708 R1 rework (addendum-1 N-10; ledger items 7, 8, 10, 11, 14, 17;
+    DEC-638/DEC-639/P11): the judgment principles, Type C table, key-decision
+    table and DRI table are deleted as separate criteria copies; the tests
+    below guard that each section points at SKILL.md B3 and that the retained
+    technical/limited-phrase surfaces stay intact.
+    """
 
     @classmethod
     def setUpClass(cls):
         cls.lines = _read(_BOUNDARY)
 
-    def test_judgment_principles_are_user_only(self):
+    def test_judgment_principles_are_a_b3_pointer(self):
         body = _find_section(self.lines, "判定原则", 2)
-        items = _numbered_block(body, "**默认自动执行")
-        self.assertEqual(len(items), 3)
-        self.assert_no_forbidden("判定原则", items)
+        text = "\n".join(body)
+        self.assertIn("判定按 SKILL.md B3", text)
+        self.assertFalse([line for line in body if line.strip().startswith("1. 需要表达")])
 
-    def test_type_c_review_rows_are_user_only(self):
+    def test_type_c_is_a_b3_pointer(self):
         body = _find_section(self.lines, "类型 C：需用户确认", 3)
-        rows = _table_rows(body)
-        self.assertTrue(rows)
-        self.assert_no_forbidden("类型 C rows", [" | ".join(row) for row in rows])
+        text = "\n".join(body)
+        self.assertIn("按 SKILL.md B3 三关判定", text)
+        self.assertFalse(_table_rows(body))
 
-    def test_key_decision_table_is_user_only(self):
-        body = _find_section(self.lines, "关键决策（必须停下来用 AskUserQuestion）", 3)
-        rows = _table_rows(body)
-        self.assertTrue(rows)
-        self.assert_no_forbidden("关键决策 table rows", [" | ".join(row) for row in rows])
+    def test_key_decision_table_is_replaced_by_a_pointer(self):
+        body = _find_section(self.lines, "关键决策分类", 2)
+        text = "\n".join(body)
+        self.assertIn("按 SKILL.md B3 三关判定", text)
+        self.assertIn("交付物审查的触发以行为协议 M7.4 第 4 步为准", text)
+        self.assertFalse(_table_rows(body))
 
-    def test_dri_escalation_column_is_user_only(self):
-        body = _find_section(self.lines, "DRI 权限范围", 3)
-        rows = _table_rows(body)
-        header = rows[0]
-        self.assertIn("需 Escalation 决定", header)
-        escalation_index = header.index("需 Escalation 决定")
-        escalation = [row[escalation_index] for row in rows[1:]]
-        self.assertTrue(escalation)
-        self.assert_no_forbidden("DRI Escalation column", escalation)
-        # The same table keeps technical solution choice on the DRI side.
-        decision_index = header.index("DRI 有权决定")
-        self.assertTrue(any("技术方案选择" in row[decision_index] for row in rows[1:]))
+    def test_dri_escalation_is_a_b3_pointer(self):
+        body = _find_section(self.lines, "DRI 决策权限定义", 2)
+        text = "\n".join(body)
+        self.assertIn("先按 SKILL.md B3 三关判定", text)
+        self.assertIn("技术方案、已确认方向内的排序由 DRI 自己定并记录", text)
+        self.assertFalse([line for line in body if line.strip().startswith("### DRI 权限范围")])
 
     def test_maximum_autonomy_interrupt_list_is_user_only(self):
         body = _find_section(self.lines, "maximum-autonomy（最高权限）", 3)
         items = _numbered_block(body, "**唯一打断条件**")
         self.assert_no_forbidden("maximum-autonomy interrupt list", items)
 
-    def test_dri_alignment_section_is_user_only(self):
-        body = _find_section(self.lines, "DRI 与 M5.3 关键决策分类的对齐", 3)
-        items = _bullet_items(body)
-        self.assertTrue(items)
-        self.assert_no_forbidden("DRI/M5.3 alignment", items)
-
-    def test_n9_m52_relationship_line_points_at_step4(self):
-        line = _unique_line(self.lines, "> **与 M5.2 触发映射的关系**")
-        self.assertIn("此列表与行为协议 M5.2 触发映射互补", line)
-        self.assertIn("交付物审查的触发以行为协议 M7.4 第 4 步为准", line)
-        self.assertNotIn("P0 task completion", line)
-
-    def test_n10_interaction_lists_carry_limited_phrases(self):
-        key_table = _find_section(self.lines, "关键决策（必须停下来用 AskUserQuestion）", 3)
-        dri_table = _find_section(self.lines, "DRI 权限范围", 3)
-        texts = [
-            _unique_line(self.lines, "- **irreversible** 或高代价决策"),
-            _unique_line(self.lines, "1. 关键决策（范围/发布"),
-            " | ".join(_unique_row(key_table, "外部依赖/对外接口")),
-            " | ".join(_unique_row(dri_table, "外部依赖/对外接口")),
-            _unique_line(self.lines, "- Escalation 决定关键决策"),
-        ]
-        for text in texts:
-            for phrase in _EXTERNAL_DEPENDENCY_LIMITS:
-                self.assertIn(phrase, text)
-
-    def test_n12_dri_architecture_row_names_the_dri_side(self):
-        body = _find_section(self.lines, "DRI 权限范围", 3)
-        row = _unique_row(body, "架构决策")
-        self.assertIn("后果不满足 M5.3 任一条件时", row[1])
+    def test_n10_overview_pointer_has_no_limited_phrases(self):
+        # FIX-708 R1 (design §2 item 41): the deleted key/DRI tables no longer
+        # carry the two limited phrases; M5.6 is the single retained surface.
+        # FIX-708 R12N N-6 (DEC-640/P11): the M5.6 assertion lives only in
+        # test_n10_m56_no_provisional_categories_carry_limited_phrases.
+        overview = _read(_OVERVIEW)
+        for phrase in _EXTERNAL_DEPENDENCY_LIMITS:
+            self.assertNotIn(phrase, overview)
 
     def test_r1_m74_provisional_submit_exception_in_both_git_rows(self):
         for prefix in ("- git 全系列：", "- git：commit、push（非 force）"):
@@ -450,11 +425,14 @@ class ProtocolNarrowingTests(_NoForbiddenMixin, unittest.TestCase):
         self.assertEqual(steps[0], M74_STEP4_EXPECTED)
         self.assertNotIn("P0 优先级或", steps[0])
 
-    def test_n2_review_rationale_uses_both_triggers(self):
+    def test_n2_review_rationale_uses_only_the_product_trigger(self):
+        # FIX-708 R2 (design §3.3; DEC-638/P11): 治理关键文件改动不再触发
+        # 用户交付审查，只保留 P0 成品这一条触发。
         paragraph = _unique_line(_read(_BEHAVIOR), "**为什么审查在 commit 之前")
+        self.assertNotIn("本审查在改动触及治理关键文件时触发", paragraph)
         self.assertIn(
-            "本审查在改动触及治理关键文件时触发；P0 任务另在交付用户看得见、用得上的成品时触发"
-            "——除此之外不按任务优先级触发", paragraph)
+            "本审查只在 P0 任务交付用户看得见、用得上的成品时触发，在自然验收点做一次", paragraph)
+        self.assertIn("改治理关键文件不触发用户审查", paragraph)
 
     def test_n3_m72_exception_names_step4_generically(self):
         body = _find_section(_read(_BEHAVIOR), "M7.2 禁止的中断", 3)
@@ -468,28 +446,28 @@ class ProtocolNarrowingTests(_NoForbiddenMixin, unittest.TestCase):
         self.assertIn("清单见步骤 4", step)
 
     def test_n5_step4_list_covers_references_core_agents_and_persona(self):
+        # FIX-708 R2: the list stays as the definition used by step 3/D1 but
+        # no longer triggers user delivery review (design §3.3).
         body = _find_section(_read(_BEHAVIOR), "M7.4 任务完成协议", 3)
-        step = _unique_line(body, "4. **交付物审查")
+        note = _unique_line(body, "> 治理关键文件清单")
         self.assertIn(
             "主技能目录（skills/software-project-governance/）下 references/、core/ 与 infra/hooks/ 的全部文件",
-            step)
+            note)
         self.assertIn(
             "adapters/ 下各适配器的 adapter-manifest.json、host-contract.json、*.template 与 skill-shims/",
-            step)
-        self.assertNotIn("hooks/pre-commit", step)
+            note)
+        self.assertNotIn("hooks/pre-commit", note)
 
     def test_n6_step4_no_answer_and_push_exception(self):
         body = _find_section(_read(_BEHAVIOR), "M7.4 任务完成协议", 3)
         step = _unique_line(body, "4. **交付物审查")
-        self.assertIn("提问无应答按 M5.6 处置", step)
-        self.assertIn("在用户答复前 MUST NOT 推送", step)
+        self.assertIn("无应答按 M5.6 暂行", step)
+        self.assertIn("提交在答复前不推送", step)
 
-    def test_n14_m54_execution_chain_row_keeps_review_before_commit(self):
-        body = _find_section(_read(_BEHAVIOR), "M5.4 何时跳过 AskUserQuestion", 3)
-        row = _unique_row(
-            body, "**执行链中途** — 正在连续动作序列中（例如，证据 → 验证 → 审计 → commit）")
-        self.assertIn("交互边界就是 commit 之前", row[1])
-        self.assertNotIn("commit 之后，继续下一个任务之前", row[1])
+    # FIX-708 R1 (DEC-639/P11): the M5.4 skip table was deleted; the
+    # review-before-commit obligation is still pinned by the M7.4 step 4
+    # line guarded below (test_n1_m74_step4_matches_the_pinned_line) and by
+    # test_n6_step4_no_answer_and_push_exception.
 
     def test_n15_step4_and_failure_mode_carry_product_trace_labels(self):
         body = _find_section(_read(_BEHAVIOR), "M7.4 任务完成协议", 3)
@@ -503,18 +481,21 @@ class ProtocolNarrowingTests(_NoForbiddenMixin, unittest.TestCase):
 class SkillSummaryGuardTests(_NoForbiddenMixin, unittest.TestCase):
     """SKILL.md §B3's first paragraph (CR0-04, N10/N11)."""
 
-    def test_b3_first_paragraph_is_user_only(self):
-        body = _find_section(_read(_SKILL), "B3 提问规则三清单", 3)
+    def test_b3_first_paragraph_is_default_not_ask(self):
+        body = _find_section(_read(_SKILL), "B3 何时问用户", 3)
         paragraph = _first_paragraph(body)
         self.assertTrue(paragraph)
-        self.assertIn("用户可见行为", "".join(paragraph))
+        self.assertIn("默认不停、不问", "".join(paragraph))
         self.assert_no_forbidden("SKILL.md B3", paragraph)
 
-    def test_n10_n11_b3_first_paragraph_carries_limited_phrases(self):
-        body = _find_section(_read(_SKILL), "B3 提问规则三清单", 3)
-        paragraph = "".join(_first_paragraph(body))
-        for phrase in _EXTERNAL_DEPENDENCY_LIMITS:
-            self.assertIn(phrase, paragraph)
+    def test_n10_n11_b3_keeps_the_user_only_and_workflow_side_split(self):
+        # FIX-708 R1 (design §1.2): B3 states the user-only categories as
+        # gates and names what the workflow resolves itself; the exact
+        # limited phrases now live in M5.6.
+        body = "\n".join(_find_section(_read(_SKILL), "B3 何时问用户", 3))
+        self.assertIn("只有用户能给", body)
+        self.assertIn("技术取法、内部限额、审查不收敛、流程怎么走", body)
+        self.assertIn("由工作流自己解决", body)
 
     def test_n16_closing_check_excludes_provisional_push(self):
         lines = _read(_SKILL)
@@ -525,34 +506,30 @@ class SkillSummaryGuardTests(_NoForbiddenMixin, unittest.TestCase):
 class CommandsSummaryGuardTests(_NoForbiddenMixin, unittest.TestCase):
     """The /governance key-decision summary list (CR0-04, N10)."""
 
-    def test_overview_key_decision_summary_is_user_only(self):
+    def test_overview_key_decision_summary_is_a_b3_pointer(self):
+        # FIX-708 R1 rework (addendum-1 item 45; DEC-638/P11): the overview
+        # key-decision list is a B3 pointer now; its old phrases are gone.
         body = _find_section(_read(_OVERVIEW), "交互规则", 3)
         items = [item for item in _bullet_items(body)
-                 if item.startswith("- **关键决策永远停下来**")]
+                 if item.startswith("- **关键决策**")]
         self.assertEqual(len(items), 1)
-        self.assertIn("用户可见行为", items[0])
+        self.assertIn("提问按主技能 B3 三关", items[0])
         self.assert_no_forbidden("overview key-decision summary", items)
 
-    def test_router_key_decision_summary_is_user_only(self):
+    def test_router_key_decision_summary_is_a_b3_pointer(self):
+        # FIX-708 R1 (design §2 item 25): the router no longer copies the
+        # key-decision list; it points at B3.
         lines = _read(_GOVERNANCE_ROUTER)
         items = [line.strip() for line in lines
                  if line.strip().startswith("- **AskUserQuestion 是唯一合法用户提问方式**")]
         self.assertEqual(len(items), 1)
-        self.assertIn("用户可见行为", items[0])
+        self.assertIn("提问按主技能 B3 三关", items[0])
         self.assert_no_forbidden("governance router key-decision summary", items)
 
-    def test_n10_overview_summary_carries_limited_phrases(self):
-        body = _find_section(_read(_OVERVIEW), "交互规则", 3)
-        item = [item for item in _bullet_items(body)
-                if item.startswith("- **关键决策永远停下来**")][0]
-        for phrase in _EXTERNAL_DEPENDENCY_LIMITS:
-            self.assertIn(phrase, item)
-
-    def test_n10_router_summary_carries_limited_phrases(self):
-        item = _unique_line(_read(_GOVERNANCE_ROUTER),
-                            "- **AskUserQuestion 是唯一合法用户提问方式**")
-        for phrase in _EXTERNAL_DEPENDENCY_LIMITS:
-            self.assertIn(phrase, item)
+    # FIX-708 R1 (design §2 item 25): the router summary is a pointer now;
+    # the retained limited-phrase surface is M5.6 item 41 (design §2 item 41).
+    # FIX-708 R12N N-6 (DEC-640/P11): its assertion is consolidated in
+    # BehaviorProtocolM53Tests.test_n10_m56_no_provisional_categories_carry_limited_phrases.
 
 
 class SiblingSkillGuardTests(_NoForbiddenMixin, unittest.TestCase):
@@ -591,12 +568,14 @@ class FailureMode11Tests(_NoForbiddenMixin, unittest.TestCase):
     def setUpClass(cls):
         cls.section = "\n".join(_find_section(_read(_FAILURE_MODES), "失败模式 11", 2))
 
-    def test_n7_prevention_first_item_uses_step4_triggers(self):
+    def test_n7_prevention_first_item_scopes_review_to_products(self):
+        # FIX-708 R1 (design §3.3 / §2 item 19): 治理关键文件改动不再触发
+        # 用户交付审查；只对用户看得见、用得上的成品在自然验收点做一次。
         body = _find_section(_read(_FAILURE_MODES), "失败模式 11", 2)
         item = _unique_line(body, "- **M7.4 step 4**")
-        self.assertIn(
-            "修改 governance-critical 文件的任务，或交付用户看得见、用得上的成品的 P0 任务，"
-            "交付物 MUST 通过 AskUserQuestion 审查后才能 commit", item)
+        self.assertIn("交付物审查只对用户看得见、用得上的成品，在自然验收点做一次", item)
+        self.assertIn("改治理关键文件不触发用户审查", item)
+        self.assertIn("审查在 commit 之前", item)
 
     def test_n8_section_has_no_stale_triggers(self):
         for stale in ("step 5", "P0 task completion", "触发点，也不按任务优先级触发"):
@@ -607,8 +586,11 @@ class FailureMode11Tests(_NoForbiddenMixin, unittest.TestCase):
             self.assertIn(label, self.section)
 
     def test_r1_dec415_direction_paragraph(self):
+        # FIX-708 R1 rework (addendum-1 N-10; ledger item 19/20; DEC-638/P11):
+        # the old "默认是问" paragraphs are deleted; this test keeps the
+        # surviving DEC-415 direction sentence pointed at B3 and M7.4 step 4.
         self.assertIn(
-            "DEC-415 之后的口径：提问只在只有用户能定的事上发生（M5.3），"
+            "DEC-415 之后的口径：提问只在只有用户能定的事上发生（B3 三关），"
             "交付物审查的触发只看 M7.4 step 4", self.section)
 
 
@@ -660,9 +642,15 @@ class EvidenceTraceTests(unittest.TestCase):
 
 
 class MirrorGuardTests(unittest.TestCase):
-    """N10's e2e mirrors: byte-identical and carrying both limited phrases."""
+    """N10's e2e mirrors stay byte-identical.
 
-    def test_n10_mirrors_are_byte_identical_and_carry_limits(self):
+    FIX-708 R1 (design §1.1/§2 items 25/38): SKILL.md B3 and the router
+    summary no longer restate the limited phrases; byte identity still covers
+    all three mirrors. FIX-708 R12N N-6 (DEC-640/P11): the phrase check lives
+    only in BehaviorProtocolM53Tests and no longer runs here.
+    """
+
+    def test_n10_mirrors_are_byte_identical(self):
         pairs = (
             (_SKILL, _SKILL_MIRROR),
             (_OVERVIEW, _OVERVIEW_MIRROR),
@@ -670,9 +658,6 @@ class MirrorGuardTests(unittest.TestCase):
         )
         for source, mirror in pairs:
             self.assertEqual(source.read_bytes(), mirror.read_bytes())
-            text = mirror.read_text(encoding="utf-8")
-            for phrase in _EXTERNAL_DEPENDENCY_LIMITS:
-                self.assertIn(phrase, text)
 
 
 if __name__ == "__main__":

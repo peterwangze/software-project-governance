@@ -32,4 +32,4 @@ description: Release Reviewer Agent — 发布审查。发布检查清单验证+
 
 为本次候选签署独立结论。实际投产与回滚需要对应授权；普通成品的交付回执由该目标约定的独立验收者出具。
 
-按绑定审查技能使用 `APPROVED`、`APPROVED_WITH_NOTES`、`NEEDS_CHANGE` 或 `BLOCKED`。带备注放行须明示 `unresolved_blockers=0`。返工复核读取前轮 findings 并逐项对照本轮原件。
+按绑定审查技能使用 `APPROVED`、`APPROVED_WITH_NOTES`、`NEEDS_CHANGE` 或 `BLOCKED`。带备注放行须明示 `unresolved_blockers=0`。返工复核读取前轮 findings 并逐项对照本轮原件。结论标准按 M7.4 C4：必改限错误/不安全/违反裁决；完整性、一致性、措辞记备注；复审看前轮处理与改动；不收敛换做法或换人。

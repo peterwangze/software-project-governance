@@ -7,8 +7,8 @@ The trigger split is a text contract: acceptance commands, expected outputs,
 demo evidence and non-user-perceivable engineering thresholds are derived by
 the executor and recorded, while product-level done/acceptance ambiguity still
 goes to the user.  The word-table check covers only the question, the header
-and the why_user consequence sentence; option labels and descriptions are left
-to Design Reviewer semantic review (DEC-599 (3)).
+and the why_user consequence sentence; option labels and descriptions are not
+scanned by rule 4 (DEC-599 (3)); only the internal-term table applies.
 """
 
 import ast
@@ -36,10 +36,7 @@ from interruption_contracts import (
     validate_assumption_record,
 )
 from question_shapes import (
-    CATEGORIES,
     FIXED_SHAPES,
-    FIXED_WHY_USER,
-    INTERNAL_TERMS,
     _TECH_CHOICE,
     build_sheet,
     review_registration,
@@ -92,24 +89,36 @@ def base_sheet(*, question, header="选择", label="按建议做", consequence="
 
 
 class TriggerSplitTests(unittest.TestCase):
-    """The critical trigger keeps product-level ambiguity; technical details move out."""
+    """The product-level acceptance split survives the move to B3.
+
+    FIX-708 R1 (design §1.1/§2 item 8; DEC-638/P11): interaction-boundary.md
+    no longer restates critical triggers — it points at SKILL.md B3. The
+    product-level acceptance rule and the technical-detail exclusion are
+    therefore read from B3 and M5.3's technical-judgment paragraph instead
+    of the deleted Critical Triggers bullets.
+    """
 
     @classmethod
     def setUpClass(cls):
         cls.boundary = BOUNDARY.read_text(encoding="utf-8")
         cls.critical = section(cls.boundary, "Critical Triggers")
+        cls.b3 = section((ROOT / "skills/software-project-governance/SKILL.md").read_text(encoding="utf-8"),
+                         "B3 何时问用户")
+        cls.technical = section(
+            (ROOT / "skills/software-project-governance/references/behavior-protocol.md").read_text(encoding="utf-8"),
+            "M5.3 ")
         cls.auto = section(cls.boundary, "Auto Execute Defaults")
 
     def test_required_phrase_and_product_level_scope_survive(self):
-        self.assertIn("acceptance standard", self.critical)
-        self.assertIn("**acceptance standard**（product-level）不清楚", self.critical)
-        self.assertIn("产品级完成定义或用户可见的验收结果有歧义", self.critical)
+        self.assertIn("并入 SKILL.md B3 三关", self.critical)
+        self.assertIn("做到什么程度", self.b3)
+        self.assertIn("产品级完成定义或用户可察觉的质量目标有歧义才问", self.technical)
 
     def test_technical_acceptance_details_are_not_a_critical_trigger(self):
         self.assertNotIn("完成定义、验收命令、预期输出、demo 证据或质量阈值无法由现有事实推出", self.boundary)
-        self.assertIn("不在此列", self.critical)
-        self.assertIn("由执行者依事实推导并留证", self.critical)
-        self.assertIn("Architect 给唯一推荐并披露", self.critical)
+        self.assertIn("技术性验收细节不因缺失进提问单", self.technical)
+        self.assertIn("由该单元的负责角色依据事实和试用决定并记录依据", self.technical)
+        self.assertIn("Architect 给出唯一推荐及理由", self.technical)
 
     def test_auto_execute_defaults_derive_and_record_acceptance_details(self):
         for phrase in (
@@ -340,8 +349,9 @@ class CheckInterruptionPolicyTests(unittest.TestCase):
                     "validation": "Command or demo that will verify the assumption.",
                     "rollback": "How to revert if the assumption is wrong.",
                 },
-                "interruption_budget": "At most one user interruption per work unit unless a new critical "
-                "trigger appears; re-asking unanswered questions when the user returns does not count.",
+                "interruption_budget": "Orchestration guidance only: ask at most three questions in one "
+                "batch; a question that passes the B3 three gates is never deferred because of the count; "
+                "re-asking unanswered questions when the user returns does not count.",
             },
         }
 
@@ -360,6 +370,39 @@ class CheckInterruptionPolicyTests(unittest.TestCase):
         ]
         issues = _validate_packet_interruption_policy(packet, "FIX-693", policy)
         self.assertTrue(any("missing acceptance" in issue for issue in issues), issues)
+
+    def test_interruption_budget_accepts_budget_or_guidance_wording(self):
+        # FIX-708 R12N N-4 (DEC-639/P11): old packets keep their count wording;
+        # new guidance must pass by meaning (orchestration guidance + batch),
+        # without depending on a count word such as "one".
+        from interruption_contracts import _validate_packet_interruption_policy
+
+        policy = vw._interruption_policy()
+        packet = self._valid_packet()
+        cases = (
+            ("At most one user interruption per work unit.", True),
+            (
+                "Orchestration guidance only: ask at most three questions in one batch; a question "
+                "that passes the B3 three gates is never deferred because of the count.",
+                True,
+            ),
+            (
+                "Orchestration guidance only: ask at most three questions in a batch; a question that "
+                "passes the B3 three gates is never deferred because of the count.",
+                True,
+            ),
+            ("Ask the user whenever useful.", False),
+        )
+        for budget, accepted in cases:
+            with self.subTest(budget=budget):
+                packet["interruption_policy"]["interruption_budget"] = budget
+                issues = _validate_packet_interruption_policy(packet, "FIX-693", policy)
+                budget_issues = [issue for issue in issues if "interruption_budget" in issue]
+                if accepted:
+                    self.assertEqual([], budget_issues, issues)
+                else:
+                    self.assertEqual(1, len(budget_issues), issues)
+                    self.assertIn("budget or orchestration guidance", budget_issues[0])
 
 
 class TechnicalAcceptanceWordTests(unittest.TestCase):
@@ -447,35 +490,47 @@ class TechnicalAcceptanceWordTests(unittest.TestCase):
 
 
 class FixedShapeRegressionTests(unittest.TestCase):
-    """Eight fixed shapes and all nine presets still pass review_registration."""
+    """Eight fixed shapes carry no preset reason and share the machine gate."""
 
-    def test_eight_shapes_and_nine_presets(self):
-        presets = [(shape, key) for shape, mapping in FIXED_WHY_USER.items() for key in mapping]
+    @staticmethod
+    def supplied(shape):
+        return {
+            str(index): {
+                "criterion": "what",
+                "consequence": "这一问会影响您最终看到的交付结果。",
+            }
+            for index in range(1, len(FIXED_SHAPES[shape]["questions"]) + 1)
+        }
+
+    def test_eight_shapes_and_no_presets(self):
+        # FIX-708 R3 (DEC-640/P11): fixed shapes carry no preset why_user.
+        import question_shapes
+
         self.assertEqual(8, len(FIXED_SHAPES))
-        self.assertEqual(9, len(presets))
+        self.assertFalse(hasattr(question_shapes, "FIXED_WHY_USER"))
+        for shape in FIXED_SHAPES:
+            with self.subTest(shape=shape):
+                draft = build_sheet(shape, display_name="交付示例" if shape == "F-02" else "")
+                self.assertNotIn("why_user", draft)
 
-    def test_every_fixed_sheet_passes_registration(self):
+    def test_every_fixed_sheet_requires_its_own_why_user(self):
+        # FIX-708 R3 (DEC-640/P11): fixed and ad-hoc sheets share one gate.
         for shape in FIXED_SHAPES:
             with self.subTest(shape=shape):
                 sheet = build_sheet(shape, display_name="交付示例" if shape == "F-02" else "")
+                missing = review_registration(sheet)
+                self.assertTrue(
+                    any("缺少或无效的 why_user" in issue for issue in missing["issues"]), missing
+                )
+                self.assertNotIn("expected_why_user", missing)
+                sheet["why_user"] = self.supplied(shape)
                 result = review_registration(sheet)
                 self.assertEqual([], result["issues"], result["issues"])
-                self.assertEqual(FIXED_WHY_USER[shape], result["expected_why_user"])
+                self.assertNotIn("expected_why_user", result)
                 self.assertEqual([], result["trimmed_why_user_keys"])
                 # None of the fixed recommendations is a status-quo label, so the
                 # status-quo disclosure rule must stay silent for all eight shapes.
                 self.assertEqual([], result["disclosures"], result["disclosures"])
-
-    def test_every_preset_text_is_plain_language(self):
-        for shape, mapping in FIXED_WHY_USER.items():
-            for key, record in mapping.items():
-                with self.subTest(shape=shape, key=key):
-                    self.assertIn(record["criterion"], CATEGORIES)
-                    consequence = record["consequence"]
-                    self.assertGreaterEqual(len(re.sub(r"\s+", "", consequence)), 8)
-                    for vocabulary in (_TECH_CHOICE, INTERNAL_TERMS):
-                        for term in vocabulary:
-                            self.assertNotIn(term, consequence)
 
 
 class ExampleTableTests(unittest.TestCase):

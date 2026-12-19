@@ -147,13 +147,34 @@ class PathSwitchTestCase(unittest.TestCase):
         })
         self.runtime_write(data)
 
-    def switch(self, path_id, switch_type=None, idea=None, evidence=None):
+    def switch(self, path_id, switch_type=None, idea=None, evidence=None,
+               unresolved="Repeated failing assertion in the reviewed step"):
         return gb.record_path_switch(
             self.GOAL, path_id=path_id,
             switch_type=switch_type or "narrow-step",
             idea=idea or "Split the failing step into a smaller verified step",
             stagnation_evidence=evidence or "no accepted result after review",
+            unresolved_findings=unresolved,
             governance_dir=self.gov)
+
+    def write_user_decision(self, dec_id="DEC-900",
+                            content="继续 fix688-goal 的授权续跑"):
+        """Live5 decision row (FIX-690 3.4: only real user DEC ids authorize)."""
+        (self.gov / "decision-log.md").write_text(
+            "# 当前项目决策记录\n\n"
+            "| 编号 | 日期 | 决策人 | 决策内容 | 依据 |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| {0} | 2026-12-19 | 用户 | {1} | 事实依据 |\n".format(
+                dec_id, content), encoding="utf-8")
+
+    def write_new_evd(self, evd_id="EVD-880"):
+        """One hot evidence row used as the 'new information' for re-entry."""
+        path = self.gov / "evidence-log.md"
+        existing = path.read_text(encoding="utf-8") if path.exists() else ""
+        path.write_text(
+            existing + "| {0} | FIX-688 | 换路径 | New evidence row | "
+            "事实依据 | - | coordinator | 2026-12-19 | G9 | 已登记 |\n".format(evd_id),
+            encoding="utf-8")
 
     def switch_with_trigger(self, path_id, switch_type=None, idea=None):
         state = self.status()
@@ -300,8 +321,16 @@ class PathSwitchTestCase(unittest.TestCase):
         refused = gb.record_ruling(self.GOAL, decision="continue",
                                    governance_dir=self.gov)
         self.assertEqual(gb.CODE_UNAUTHORIZED_RESUME, refused["code"])
+        # FIX-690 3.4 (DEC-592 (1)): a nonempty arbitrary signature is no
+        # longer accepted; only a real user decision row authorizes.
+        self.write_user_decision(dec_id="DEC-920")
+        self.assertEqual(
+            gb.CODE_UNAUTHORIZED_RESUME,
+            gb.record_ruling(self.GOAL, decision="continue",
+                             authorized_by="fixture user",
+                             governance_dir=self.gov)["code"])
         ruled = gb.record_ruling(self.GOAL, decision="continue",
-                                 authorized_by="fixture user",
+                                 authorized_by="DEC-920",
                                  governance_dir=self.gov)
         self.assertFalse(ruled.get("error"), ruled)
         artifact = self.artifact_state()
@@ -316,6 +345,7 @@ class PathSwitchTestCase(unittest.TestCase):
     # ── DR3: stagnation changes path without a budget line ─────────────
 
     def test_p1_3_switch_pending_abort_then_authorized_resume_clears_flags(self):
+        # FIX-690 3.4 (DEC-592 (1), P11): DEC fixture replaces "user".
         self.bind()
         self.make_visible()
         self.record(rounds=1, tokens=100, seconds=10)
@@ -328,8 +358,9 @@ class PathSwitchTestCase(unittest.TestCase):
         before = self.artifact_state()["revision"]
         materialized = gb.write_checkpoint(self.GOAL, governance_dir=self.gov)
         self.assertEqual("BLOCKED", materialized["state"])
+        self.write_user_decision(dec_id="DEC-921")
         resumed = gb.record_ruling(self.GOAL, decision="continue",
-                                   authorized_by="fixture user",
+                                   authorized_by="DEC-921",
                                    governance_dir=self.gov)
         self.assertFalse(resumed.get("error"), resumed)
         artifact = self.artifact_state()
@@ -342,6 +373,7 @@ class PathSwitchTestCase(unittest.TestCase):
                          artifact["path_state"]["last_recovery_revision"])
 
     def test_p1_3_parked_abort_then_authorized_resume_clears_flags(self):
+        # FIX-690 3.4 (DEC-592 (1), P11): DEC fixture replaces "user".
         self.drive_to_parked()
         blocked = gb.record_ruling(self.GOAL, decision="abort",
                                    governance_dir=self.gov)
@@ -350,8 +382,9 @@ class PathSwitchTestCase(unittest.TestCase):
         self.assertTrue(before["path_state"]["parked"])
         self.assertIsNotNone(before["path_state"]["handoff"])
         gb.write_checkpoint(self.GOAL, governance_dir=self.gov)
+        self.write_user_decision(dec_id="DEC-922")
         resumed = gb.record_ruling(self.GOAL, decision="continue",
-                                   authorized_by="fixture user",
+                                   authorized_by="DEC-922",
                                    governance_dir=self.gov)
         self.assertFalse(resumed.get("error"), resumed)
         artifact = self.artifact_state()
@@ -365,10 +398,17 @@ class PathSwitchTestCase(unittest.TestCase):
                          artifact["path_state"]["last_recovery_revision"])
 
     def test_p1_4_parked_authorized_resume(self):
+        # FIX-690 3.4 (DEC-592 (1), P11): DEC fixture replaces "user".
         self.drive_to_parked()
         before = self.artifact_state()["revision"]
+        self.write_user_decision(dec_id="DEC-923")
+        self.assertEqual(
+            gb.CODE_UNAUTHORIZED_RESUME,
+            gb.record_ruling(self.GOAL, decision="continue",
+                             authorized_by="fixture user",
+                             governance_dir=self.gov)["code"])
         resumed = gb.record_ruling(self.GOAL, decision="continue",
-                                   authorized_by="fixture user",
+                                   authorized_by="DEC-923",
                                    governance_dir=self.gov)
         self.assertFalse(resumed.get("error"), resumed)
         artifact = self.artifact_state()
@@ -385,6 +425,13 @@ class PathSwitchTestCase(unittest.TestCase):
         refused = gb.record_ruling(self.GOAL, decision="continue",
                                    governance_dir=self.gov)
         self.assertEqual(gb.CODE_UNAUTHORIZED_RESUME, refused["code"])
+        # FIX-690 3.4 (DEC-592 (1)): an arbitrary nonempty signature is an
+        # unauthorized resume too — only a real user decision row works.
+        arbitrary = gb.record_ruling(self.GOAL, decision="continue",
+                                     authorized_by="fixture user",
+                                     governance_dir=self.gov)
+        self.assertEqual(gb.CODE_UNAUTHORIZED_RESUME, arbitrary["code"])
+        self.assertIn("DEC-<n>", arbitrary["detail"])
         artifact = self.artifact_state()
         self.assertEqual("PARKED", artifact["state"])
         self.assertTrue(artifact["path_state"]["parked"])
@@ -418,10 +465,23 @@ class PathSwitchTestCase(unittest.TestCase):
         status = self.status()
         token = status["legacy_recovery_token"]
         before = self.artifact_state()["revision"]
-        resumed = gb.record_path_switch(
+        # FIX-690 3.6: legacy states are parked states without the name —
+        # re-entry requires new information (an EVD row suffices).
+        self.write_new_evd("EVD-881")
+        refused = gb.record_path_switch(
             self.GOAL, path_id="path-2", switch_type="narrow-step",
             idea="Legacy checkpoint recovery path",
             stagnation_evidence="trigger_id=" + token,
+            unresolved_findings="Legacy checkpoint unresolved finding",
+            governance_dir=self.gov)
+        self.assertEqual(gb.CODE_SCHEMA_VIOLATION, refused["code"], refused)
+        self.assertIn("parked_recovery_requires_new_information",
+                      refused["detail"])
+        resumed = gb.record_path_switch(
+            self.GOAL, path_id="path-2", switch_type="narrow-step",
+            idea="Legacy checkpoint recovery path",
+            stagnation_evidence="trigger_id={0} EVD-881".format(token),
+            unresolved_findings="Legacy checkpoint unresolved finding",
             governance_dir=self.gov)
         self.assertFalse(resumed.get("error"), resumed)
         recovered = self.artifact_state()
@@ -555,14 +615,28 @@ class PathSwitchTestCase(unittest.TestCase):
         self.assertEqual("HOLD", plan["state"])
         self.assertIn("path-switch", plan["diagnostics"][0])
 
-    def test_dr6_parked_path_switch_resumes_and_resets_window(self):
+    def test_dr6_parked_path_switch_resumes_without_resetting_the_count(self):
         self.drive_to_parked()
         handoff = self.status()["path_state"]["handoff"]
-        before = self.artifact_state()["revision"]
+        before = self.artifact_state()
+        # FIX-690 3.3: re-entry from PARKED requires new information.
+        refused = gb.record_path_switch(
+            self.GOAL, path_id="path-4", switch_type="narrow-step",
+            idea="Narrow the failing step after the user supplied new facts",
+            stagnation_evidence="new user facts trigger_id={0}".format(
+                handoff["trigger_id"]),
+            unresolved_findings="The failing step is still unresolved",
+            governance_dir=self.gov)
+        self.assertEqual(gb.CODE_SCHEMA_VIOLATION, refused["code"], refused)
+        self.assertIn("parked_recovery_requires_new_information",
+                      refused["detail"])
+        self.write_new_evd("EVD-882")
         resumed = gb.record_path_switch(
             self.GOAL, path_id="path-4", switch_type="narrow-step",
             idea="Narrow the failing step after the user supplied new facts",
-            stagnation_evidence="new user facts trigger_id={0}".format(handoff["trigger_id"]),
+            stagnation_evidence="new user facts EVD-882 trigger_id={0}".format(
+                handoff["trigger_id"]),
+            unresolved_findings="The failing step is still unresolved",
             governance_dir=self.gov)
         self.assertFalse(resumed.get("error"), resumed)
         artifact = self.artifact_state()
@@ -570,8 +644,10 @@ class PathSwitchTestCase(unittest.TestCase):
         self.assertFalse(artifact["path_state"]["parked"])
         self.assertIsNone(artifact["path_state"]["handoff"])
         self.assertEqual(1, len(artifact["path_state"]["handoff_history"]))
-        self.assertEqual(0, artifact["path_state"]["consecutive_empty_paths"])
-        self.assertEqual(before + 1, artifact["revision"])
+        # FIX-690 3.3: the target-level empty-path count is NOT reset.
+        self.assertEqual(before["path_state"]["consecutive_empty_paths"],
+                         artifact["path_state"]["consecutive_empty_paths"])
+        self.assertEqual(before["revision"] + 1, artifact["revision"])
         self.assertEqual(artifact["revision"],
                          artifact["path_state"]["last_recovery_revision"])
 
@@ -611,7 +687,16 @@ class PathSwitchTestCase(unittest.TestCase):
                  idea="Unknown type", stagnation_evidence="trigger_id=" + token),
             dict(path_id="path-11", switch_type="narrow-step",
                  idea="Missing token", stagnation_evidence="no token"),
+            dict(path_id="path-12", switch_type="narrow-step",
+                 idea="Missing unresolved findings",
+                 stagnation_evidence="trigger_id=" + token,
+                 unresolved_findings=""),
+            dict(path_id="path-13", switch_type="narrow-step",
+                 idea="Unresolved equals idea",
+                 stagnation_evidence="trigger_id=" + token,
+                 unresolved_findings="Unresolved equals idea"),
         ]
+        # FIX-690 2.1 (DEC-592 (1), P11): unresolved_findings is mandatory.
         for case in cases:
             with self.subTest(case=case):
                 refused = gb.record_path_switch(self.GOAL, governance_dir=self.gov, **case)
@@ -620,6 +705,8 @@ class PathSwitchTestCase(unittest.TestCase):
         self.assertFalse(first.get("error"), first)
         self.assertEqual(["path-1"],
                          first["path_state"]["paths"][1]["attempted_paths"])
+        self.assertEqual("Repeated failing assertion in the reviewed step",
+                         first["path_state"]["paths"][1]["unresolved_findings"])
         self.record(rounds=2, tokens=3_000_000)
         duplicate_type = self.switch_with_trigger("path-3", "narrow-step", "Second distinct idea")
         self.assertEqual(gb.CODE_SCHEMA_VIOLATION, duplicate_type["code"])
@@ -835,9 +922,14 @@ class PathSwitchTestCase(unittest.TestCase):
         status = self.status()
         token = status["legacy_recovery_token"]
         self.assertEqual("recovery:DRAINING:{0}:{1}".format(self.GOAL, artifact["revision"]), token)
+        # FIX-690 3.6: legacy states require new information, not a user
+        # authorization (an EVD row suffices).
+        self.write_new_evd("EVD-883")
         resumed = gb.record_path_switch(
             self.GOAL, path_id="path-2", switch_type="narrow-step",
-            idea="Legacy recovery path", stagnation_evidence="trigger_id=" + token,
+            idea="Legacy recovery path",
+            stagnation_evidence="trigger_id={0} EVD-883".format(token),
+            unresolved_findings="Legacy DRAINING unresolved finding",
             governance_dir=self.gov)
         self.assertFalse(resumed.get("error"), resumed)
         recovered = self.artifact_state()

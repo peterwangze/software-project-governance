@@ -315,6 +315,7 @@ class NativeGoalTests(unittest.TestCase):
         token = status["path_state"]["pending_switch"]["trigger_id"]
         self.bridge("path-switch", "--path-id", "path-2", "--switch-type", "probe-prototype",
                     "--idea", "Probe the unknown with a prototype",
+                    "--unresolved-findings", "The unknown step is still failing",
                     "--stagnation-evidence", "trigger_id=" + token)
         admitted = self.native("ALLOW", "ADMITTED", revision=3,
                                usage={"rounds": 2, "tokens": 1_063, "seconds": 60})
@@ -348,8 +349,19 @@ class NativeGoalTests(unittest.TestCase):
                     usage={"rounds": 2, "tokens": 1_025, "seconds": 10})
         self.bridge("ruling", "--decision", "abort")
         self.bridge("checkpoint")
+        # FIX-690 K1 (design 3.4): an authorized resume must name a real
+        # user decision row — an arbitrary nonempty string is refused.
+        (self.gov / "decision-log.md").write_text(
+            "# 当前项目决策记录\n\n"
+            "| 编号 | 日期 | 决策人 | 决策内容 | 依据 |\n"
+            "| --- | --- | --- | --- | --- |\n"
+            "| DEC-911 | 2026-12-19 | 用户 | 继续 native-goal-83 的授权续跑 | 事实依据 |\n",
+            encoding="utf-8")
+        refused = self.bridge("ruling", "--decision", "continue",
+                              "--authorized-by", "fixture user", exit_code=2)
+        self.assertEqual("unauthorized_resume", refused["code"])
         resumed = self.bridge("ruling", "--decision", "continue",
-                              "--authorized-by", "fixture user")
+                              "--authorized-by", "DEC-911")
         self.assertEqual("RUNNING", resumed["state"])
         admitted = self.native("ALLOW", "ADMITTED", revision=3,
                                usage={"rounds": 3, "tokens": 1_025, "seconds": 10})

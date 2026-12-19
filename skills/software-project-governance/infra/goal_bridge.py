@@ -20,6 +20,12 @@ the two (it never replaces the harness goal — non_goal):
      rules version is LOUD;
   ④ blocked 后禁未授权续跑；预算/停滞不再产生提问契约，也不再把
      CHECKPOINTED 当作用户裁决点；只有用户能裁决的事项才由协调者问。
+  ⑤ FIX-690 审查线 — 审查线（task+gate）的到限轮写线级 ``line_pending``
+     / 停放 ``line_parked``（更新 ``line_switch_index``/``line_paths``），
+     只换思路不停会话；审查账本是事实源，标记只披露和加速；没有原生
+     绑定的登记轮按 ``observed_loop`` 的单元与 attempt 归属到**观察时**
+     的门（归不进的按没有结论处理；未归属的轮数在 ``line_review`` 里
+     披露）。
 
 Boundaries (non_goals): no harness-goal replacement (mapping only), no
 mid-session hot upgrade (rules changes take effect via checkpoint + a
@@ -61,6 +67,7 @@ __all__ = [
     "CODE_UNAUTHORIZED_RESUME",
     "DEFAULT_BUDGET_CONFIG",
     "DISABLE_ENV_VAR",
+    "LINE_PARK_AFTER_SWITCHES",
     "PATH_PARK_AFTER_EMPTY_PATHS",
     "PATH_STAGNATION_ROUNDS",
     "STATES",
@@ -72,7 +79,13 @@ __all__ = [
     "cmd_goal_bridge",
     "goal_status",
     "judge_budget",
+    "line_key_for",
+    "line_path_records",
+    "line_review_coverage",
     "main",
+    "note_review_accepted",
+    "note_review_segment_limit",
+    "reconcile_line_markers",
     "record_advance_round_limit_edit",
     "record_execution",
     "record_handoff_note",
@@ -82,6 +95,8 @@ __all__ = [
     "render_status_text",
     "render_switch_menu_text",
     "render_thresholds_text",
+    "review_path_window",
+    "verify_user_decision",
     "write_checkpoint",
 ]
 
@@ -138,6 +153,23 @@ DEFAULT_BUDGET_CONFIG = {
 #: Path-review thresholds (本任务估算; config data, thresholds --text).
 PATH_STAGNATION_ROUNDS = 3
 PATH_PARK_AFTER_EMPTY_PATHS = 3
+
+#: FIX-690 §3.1: the review line (task+gate) parks after this many
+#: consecutive path switches without an accepted result.  Same value as
+#: ``PATH_PARK_AFTER_EMPTY_PATHS`` but a DIFFERENT count (line-level
+#: switches, never the target-level empty-path count).
+LINE_PARK_AFTER_SWITCHES = 3
+
+#: FIX-690 §1.3: the third trigger source recorded on line markers.
+LINE_TRIGGER_SOURCE = "review_segment_limit"
+
+#: FIX-690 §2.1: a line key is ``<task>:<gate>`` (the review line identity).
+_LINE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*$")
+_DEC_ID_RE = re.compile(r"^DEC-\d+$")
+_EVD_ID_RE = re.compile(r"\bEVD-\d+\b")
+_TECH_DEC_ID_RE = re.compile(r"\bDEC-\d+\b")
+_REVIEW_ROUND_RE = re.compile(r"^REVIEW-[A-Za-z0-9._-]+-R(\d+)(?:-[A-Za-z0-9-]+)?$")
+_UNRESOLVED_DISCLOSURE_LIMIT = 200
 
 #: 换思路菜单（闭集、配置面数据）.
 SWITCH_MENU = (
@@ -521,10 +553,14 @@ def render_thresholds_text(config=None) -> str:
     lines.append("path_stagnation_rounds={0}".format(PATH_STAGNATION_ROUNDS))
     lines.append("path_park_after_empty_paths={0}"
                  .format(PATH_PARK_AFTER_EMPTY_PATHS))
+    lines.append("line_park_after_switches={0}"
+                 .format(LINE_PARK_AFTER_SWITCHES))
     lines.append("rule=budget-line-with-progress->remind; "
                  "budget-line-no-result->path-switch; "
                  "stagnation->path-switch; "
+                 "review-line-limit->line-path-switch; "
                  "empty-paths>=3 or segment-menu-exhausted->PARKED; "
+                 "line-switches>=3 or line-menu-exhausted->line-parked; "
                  "warning=signal-only")
     return "\n".join(lines) + "\n" + render_switch_menu_text()
 
@@ -686,6 +722,33 @@ def _validate_path_state(path_state):
         raise ValueError("switch_pending requires pending_switch")
     if path_state.get("parked") and not isinstance(path_state.get("handoff"), dict):
         raise ValueError("parked requires a handoff")
+    # FIX-690 §3.1: the line-level collections are part of the machine shape;
+    # a malformed value fails closed (never silently treated as "no lines").
+    for key in ("line_paths", "line_path_history", "line_pending",
+                "line_parked", "line_switch_index"):
+        value = path_state.get(key)
+        if value is not None and not isinstance(value, dict):
+            raise ValueError("invalid {0} collection".format(key))
+    for line_key, records in (path_state.get("line_paths") or {}).items():
+        if not isinstance(line_key, str) or not isinstance(records, list):
+            raise ValueError("invalid line path collection")
+        for record in records:
+            if not isinstance(record, dict) or not isinstance(record.get("path_id"), str):
+                raise ValueError("invalid line path record")
+            if record.get("switch_type") not in (None, *_SWITCH_IDS):
+                raise ValueError("invalid line path switch type")
+    for line_key, entry in (path_state.get("line_pending") or {}).items():
+        if not isinstance(line_key, str) or not isinstance(entry, dict):
+            raise ValueError("invalid line pending marker")
+        if not isinstance(entry.get("trigger_id"), str) or not entry["trigger_id"]:
+            raise ValueError("line pending marker requires a trigger id")
+    for line_key, entry in (path_state.get("line_parked") or {}).items():
+        if (not isinstance(line_key, str) or not isinstance(entry, dict)
+                or not isinstance(entry.get("handoff"), dict)):
+            raise ValueError("invalid line parked marker")
+    for line_key, value in (path_state.get("line_switch_index") or {}).items():
+        if not isinstance(line_key, str) or type(value) is not int or value < 0:
+            raise ValueError("invalid line switch index")
 
 
 def _validate_bound_artifact(artifact):
@@ -829,6 +892,11 @@ def _trim(artifact) -> None:
             (path_state.get("refusal_history") or [])[-_MAX_REFUSALS:]
         path_state["handoff_history"] = \
             (path_state.get("handoff_history") or [])[-_MAX_HISTORY:]
+        line_history = path_state.get("line_path_history")
+        if isinstance(line_history, dict):
+            for line_key, records in list(line_history.items()):
+                if isinstance(records, list):
+                    line_history[line_key] = records[-_MAX_HISTORY:]
     history = artifact.get("scope_ruling_history")
     if isinstance(history, list):
         artifact["scope_ruling_history"] = history[-_MAX_HISTORY:]
@@ -938,7 +1006,8 @@ def _usage_values(artifact) -> dict:
 
 def _new_path_record(artifact, *, path_id, switch_type, idea,
                      stagnation_evidence="", attempted_paths=None,
-                     trigger_reason=None, trigger_id=None) -> dict:
+                     trigger_reason=None, trigger_id=None,
+                     unresolved_findings="") -> dict:
     used = _usage_values(artifact)
     config = _effective_budget_config(artifact)
     baseline = {dimension: used.get(dimension, 0.0)
@@ -955,6 +1024,7 @@ def _new_path_record(artifact, *, path_id, switch_type, idea,
         "switch_type": switch_type,
         "idea": idea or "",
         "stagnation_evidence": stagnation_evidence or "",
+        "unresolved_findings": unresolved_findings or "",
         "attempted_paths": list(attempted_paths or []),
         "trigger_reason": trigger_reason,
         "trigger_id": trigger_id,
@@ -970,6 +1040,32 @@ def _new_path_record(artifact, *, path_id, switch_type, idea,
         "budget_allowance": allowance,
         "budget_lines": lines,
         "round_limit_extensions": [],
+    }
+
+
+def _new_line_path_record(artifact, *, line_key, path_id, switch_type, idea,
+                          stagnation_evidence="", attempted_paths=None,
+                          trigger_reason=None, trigger_id=None,
+                          trigger_review="", unresolved_findings="") -> dict:
+    """FIX-690 §2.1/§3.1: one line-level path record (never ``paths[]``).
+
+    The line record is the review line's own history: it carries the trigger
+    round that ended the previous window and the unresolved findings that
+    must ride into the new approach's first review round.  It deliberately
+    has NO budget faces — budget/stagnation stay target-level.
+    """
+    return {
+        "path_id": path_id,
+        "line_key": line_key,
+        "switch_type": switch_type,
+        "idea": idea or "",
+        "stagnation_evidence": stagnation_evidence or "",
+        "unresolved_findings": unresolved_findings or "",
+        "attempted_paths": list(attempted_paths or []),
+        "trigger_reason": trigger_reason,
+        "trigger_id": trigger_id,
+        "trigger_review": trigger_review or "",
+        "recorded_at": _now_iso(),
     }
 
 
@@ -992,6 +1088,11 @@ def _fresh_path_state(artifact) -> dict:
         "round_limit_extensions": [],
         "last_recovery_revision": 0,
         "empty_segment_path_ids": ["path-1"],
+        "line_paths": {},
+        "line_path_history": {},
+        "line_pending": {},
+        "line_parked": {},
+        "line_switch_index": {},
     }
 
 
@@ -1016,6 +1117,11 @@ def _as_path_state(artifact) -> dict:
         "round_limit_extensions": [],
         "last_recovery_revision": 0,
         "empty_segment_path_ids": [path_state["current_path_id"]],
+        "line_paths": {},
+        "line_path_history": {},
+        "line_pending": {},
+        "line_parked": {},
+        "line_switch_index": {},
     }
     for key, value in defaults.items():
         path_state.setdefault(key, value)
@@ -1106,6 +1212,7 @@ def _progress_summary(artifact) -> dict:
         "round_limit_extensions": path_state.get("round_limit_extensions", []),
         "last_recovery_revision": path_state.get("last_recovery_revision", 0),
         "no_result_streak": int(watermark.get("no_result_streak", 0) or 0),
+        "line_review": _line_review_summary(artifact),
     }
 
 
@@ -1163,15 +1270,18 @@ def _unit_progress(unit) -> dict:
     history = unit.get("gate_history")
     if not isinstance(history, list):
         history = []
+    # FIX-690 §3.5: a pass with notes is an accepted result (the live data
+    # writes APPROVED_WITH_NOTES with decision advance/exit).
+    accepted_results = ("APPROVED", "APPROVED_WITH_NOTES")
     approved = sum(
         1 for item in history
-        if isinstance(item, dict) and item.get("result") == "APPROVED"
+        if isinstance(item, dict) and item.get("result") in accepted_results
         and item.get("decision") in ("advance", "exit"))
     gate_state = unit.get("gate_state") if isinstance(unit.get("gate_state"), dict) else {}
     loop_state = unit.get("loop_state") if isinstance(unit.get("loop_state"), dict) else {}
     completed = (unit.get("runtime_status") == "completed"
                  or (gate_state.get("status") == "passed"
-                     and gate_state.get("last_result") == "APPROVED"))
+                     and gate_state.get("last_result") in accepted_results))
     last_result = gate_state.get("last_result")
     if not last_result and history:
         last = history[-1]
@@ -1281,6 +1391,857 @@ def _record_accepted(artifact, path_state) -> None:
     watermark = artifact.get("progress_watermark")
     if isinstance(watermark, dict):
         watermark["no_result_streak"] = 0
+
+
+# ── FIX-690: review lines (task+gate) — the third trigger source ─────────
+#
+# The review line is (task, gate), independent of the target-level path.
+# Line state lives ONLY in the line-level collections
+# (``line_paths``/``line_path_history``/``line_pending``/``line_parked``/
+# ``line_switch_index``); the target-level ``paths``/``switch_pending``/
+# ``path_has_accepted``/``no_result_streak``/``empty_segment_path_ids`` are
+# never written by the review-limit trigger or the line registration
+# (RD-K2-M-3).  The review ledger is the source of truth: markers only
+# disclose and accelerate, they are never a gate (design §3.1).
+
+
+def line_key_for(task_id, gate) -> str:
+    return "{0}:{1}".format(str(task_id or ""), str(gate or ""))
+
+
+def _line_key_parts(line_key):
+    task_id, _, gate = str(line_key or "").partition(":")
+    return task_id, gate
+
+
+def _truncate_text(value, limit=_UNRESOLVED_DISCLOSURE_LIMIT) -> str:
+    text = str(value or "")
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _review_round_number(value):
+    """Parse ``REVIEW-<task>-R<n>`` (optional reviewer suffix) to ``n``."""
+    match = _REVIEW_ROUND_RE.match(str(value or "").strip())
+    return int(match.group(1)) if match else None
+
+
+def _line_switch_used_types(path_state, line_key) -> list:
+    used = []
+    for record in (path_state.get("line_paths") or {}).get(line_key) or []:
+        if isinstance(record, dict) and record.get("switch_type"):
+            used.append(record["switch_type"])
+    return used
+
+
+def _line_path_brief(record) -> dict:
+    keys = ("path_id", "switch_type", "idea", "unresolved_findings",
+            "trigger_review", "trigger_id", "recorded_at")
+    return {key: record.get(key) for key in keys}
+
+
+def _last_line_unresolved(path_state, line_key) -> str:
+    records = (path_state.get("line_paths") or {}).get(line_key) or []
+    for record in reversed(records):
+        if isinstance(record, dict) and record.get("unresolved_findings"):
+            return str(record["unresolved_findings"])
+    return ""
+
+
+def _review_segment_limit() -> int:
+    """M from the registry ``review_segment_fuse.max_rework_rounds``."""
+    from checks.review_fuse import FUSE_FALLBACK_LIMIT, load_segment_fuse_limit
+    try:
+        limit, _warnings = load_segment_fuse_limit()
+        return int(limit)
+    except Exception:  # noqa: BLE001 — reuse the shared fallback (N-14)
+        return FUSE_FALLBACK_LIMIT
+
+
+def _runtime_unit_gate_views(governance_dir) -> dict:
+    """Read-only per-unit gate view for observed review rounds (K-05).
+
+    ``{flow_unit_id: {"current_gate": str, "history": [gate, ...]}}`` —
+    ``history[i]`` is the gate id of the unit's (i+1)-th processed gate
+    result (``gate_history[i]["gate"]``; ``""`` when that record carries
+    no gate).  Only called when a review event needs the ``observed_loop``
+    mapping; a missing or unreadable runtime raises ``ValueError`` so the
+    caller reports "no conclusion" instead of silently treating the rounds
+    as absent.
+    """
+    path = Path(governance_dir) / "flow-unit-runtime.json"
+    if not path.is_file():
+        raise ValueError(
+            "loop runtime missing ({0}) — observed review rounds cannot be "
+            "mapped to a line".format(path))
+    try:
+        raw = path.read_bytes()
+        if len(raw) > 8 * 1024 * 1024:
+            raise ValueError("flow-unit-runtime.json is too large to read")
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ValueError("loop runtime unreadable: {0}".format(exc)) from exc
+    if not isinstance(data, dict) or not isinstance(data.get("flow_units"), list):
+        raise ValueError("loop runtime has no flow_units list")
+    views = {}
+    for unit in data["flow_units"]:
+        if not isinstance(unit, dict):
+            continue
+        unit_id = unit.get("flow_unit_id")
+        if not isinstance(unit_id, str):
+            continue
+        gate_state = unit.get("gate_state")
+        current = (gate_state.get("gate_id")
+                   if isinstance(gate_state, dict) else None)
+        history = unit.get("gate_history")
+        if not isinstance(history, list):
+            history = []
+        gates = []
+        for record in history:
+            gate = record.get("gate") if isinstance(record, dict) else None
+            gates.append(str(gate or ""))
+        views[unit_id] = {"current_gate": str(current or ""),
+                          "history": gates}
+    return views
+
+
+def _review_event_bound_gate(payload) -> str:
+    binding = payload.get("loop_binding")
+    gate = binding.get("gate") if isinstance(binding, dict) else None
+    return str(gate or "")
+
+
+def _review_event_observed_unit(payload) -> str:
+    observed = payload.get("observed_loop")
+    unit = observed.get("unit") if isinstance(observed, dict) else None
+    return str(unit or "")
+
+
+def _review_event_line_key(payload, unit_views) -> str:
+    """One review event's line — the SINGLE attribution rule (K-05).
+
+    ``payload.loop_binding.gate`` (native binding) first.  Otherwise the
+    observed round is attributed by ``payload.observed_loop.attempt``: it
+    was the unit's gate-result count when the round was registered
+    (``review_record`` writes ``len(gate_history)``; every processed gate
+    result appends exactly one ``gate_history`` row carrying its
+    ``gate``).  So below today's count it indexes that result record's
+    gate (the gate in progress then; the unit may have advanced since),
+    equal to the count the unit is still on the same gate.  Anything else
+    has no conclusion.  An event with neither a binding nor an observed
+    unit belongs to no line and returns ``""`` — it is disclosed as
+    unattributed, never silently dropped.  A mapping that cannot be made
+    raises ``ValueError`` (no conclusion).
+    """
+    payload = payload if isinstance(payload, dict) else {}
+    task_id = str(payload.get("task_id") or "")
+    gate = _review_event_bound_gate(payload)
+    if not gate:
+        unit = _review_event_observed_unit(payload)
+        if unit:
+            view = (unit_views or {}).get(unit)
+            if not isinstance(view, dict):
+                raise ValueError(
+                    "observed unit {0!r} is not in the loop runtime — the "
+                    "round's gate has no conclusion".format(unit))
+            observed = payload.get("observed_loop")
+            attempt = (observed.get("attempt")
+                       if isinstance(observed, dict) else None)
+            if type(attempt) is not int or attempt < 0:
+                raise ValueError(
+                    "observed_loop.attempt is missing or not a "
+                    "non-negative integer ({0!r}) — the round's gate has "
+                    "no conclusion".format(attempt))
+            history = view.get("history") or []
+            if attempt < len(history):
+                gate = str(history[attempt] or "")
+                source = "gate result"
+            elif attempt == len(history):
+                gate = str(view.get("current_gate") or "")
+                source = "current gate"
+            else:
+                raise ValueError(
+                    "observed_loop.attempt={0} exceeds the unit's {1} gate "
+                    "result(s) — the round's gate has no conclusion".format(
+                        attempt, len(history)))
+            if not gate:
+                raise ValueError(
+                    "the observed round's {0} carries no gate — no "
+                    "conclusion".format(source))
+    if not task_id or not gate:
+        return ""
+    return line_key_for(task_id, gate)
+
+
+def _review_row_task(item) -> str:
+    """One review event's task, taken from its line key when attributed."""
+    line_key = item.get("line_key") or ""
+    if line_key:
+        return _line_key_parts(line_key)[0]
+    return str(item.get("task_id") or "")
+
+
+def _review_event_rows(governance_dir) -> list:
+    """Ledger review events with their line attribution (read-only).
+
+    The runtime gate view is loaded at most once and only when an event
+    actually needs the ``observed_loop`` mapping.
+    """
+    from checks.loop_receipts import checked_review_ledger
+
+    ledger = checked_review_ledger(Path(governance_dir).parent)
+    unit_views = None
+    rows = []
+    for event in ledger.events:
+        if event.get("kind") != "review_recorded":
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            payload = {}
+        needs_mapping = (not _review_event_bound_gate(payload)
+                         and bool(_review_event_observed_unit(payload)))
+        if needs_mapping and unit_views is None:
+            unit_views = _runtime_unit_gate_views(governance_dir)
+        seq = event.get("seq")
+        rows.append({
+            "payload": payload,
+            "task_id": str(payload.get("task_id") or ""),
+            "line_key": _review_event_line_key(payload, unit_views or {}),
+            "seq": seq if type(seq) is int else 0,
+        })
+    return rows
+
+
+def _review_line_events(governance_dir, task_id, gate) -> list:
+    """Read the ledger's review rounds for one line (task+gate)."""
+    wanted = line_key_for(task_id, gate) if gate else None
+    rows = []
+    for item in _review_event_rows(governance_dir):
+        if wanted is not None:
+            if item["line_key"] != wanted:
+                continue
+        elif _review_row_task(item) != str(task_id):
+            continue
+        payload = item["payload"]
+        round_n = payload.get("round")
+        if type(round_n) is not int:
+            parsed = _review_round_number(payload.get("review_id"))
+            round_n = parsed if parsed is not None else 0
+        rows.append({
+            "review_id": payload.get("review_id"),
+            "round": round_n,
+            "verdict": str(payload.get("verdict") or "").strip().upper(),
+            "awaiting_user": bool(payload.get("awaiting_user")),
+            "seq": item["seq"],
+        })
+    rows.sort(key=lambda item: (item["round"], item["seq"]))
+    return rows
+
+
+def line_review_coverage(governance_dir, task_id) -> dict:
+    """K1R 必改 4 — how many of the task's review rounds reached a line.
+
+    Returns ``{"available": True, "attributed_rounds", "unattributed_rounds",
+    "lines"}``: the attributed/unattributed review-event counts and every
+    line the ledger attributes a round to.  An unreadable review ledger or
+    loop runtime is ``{"available": False, "reason"}`` — no conclusion, not
+    "no rounds".
+    """
+    try:
+        rows = _review_event_rows(governance_dir)
+    except (OSError, ValueError) as exc:
+        return {"available": False, "reason": str(exc)}
+    attributed = 0
+    unattributed = 0
+    lines = set()
+    for item in rows:
+        if _review_row_task(item) != str(task_id):
+            continue
+        if not str(item["payload"].get("review_id") or "").strip():
+            continue
+        if item["line_key"]:
+            attributed += 1
+            lines.add(item["line_key"])
+        else:
+            unattributed += 1
+    return {"available": True,
+            "attributed_rounds": attributed,
+            "unattributed_rounds": unattributed,
+            "lines": sorted(lines)}
+
+
+def _latest_line_trigger_round(line_paths) -> int | None:
+    latest = None
+    for record in line_paths or []:
+        if not isinstance(record, dict):
+            continue
+        parsed = _review_round_number(record.get("trigger_review"))
+        if parsed is not None and (latest is None or parsed > latest):
+            latest = parsed
+    return latest
+
+
+def review_path_window(task_id, gate, *, governance_dir, line_paths=(),
+                       before_round=None, max_rounds=None) -> dict:
+    """FIX-690 §3.7 — one review path window's rework count (shared).
+
+    The window starts after the later of the latest line path record's
+    ``trigger_review`` and the latest pass round; within it every
+    NEEDS_CHANGE counts, a pass resets the count, and a NEEDS_CHANGE whose
+    entering count already reached M, or a BLOCKED round without
+    ``awaiting_user``, is a limit round.  A ledger that cannot be read is
+    reported as ``no_conclusion`` — separate from "no limit round" (N-32).
+    """
+    limit = _review_segment_limit() if max_rounds is None else int(max_rounds)
+    try:
+        events = _review_line_events(governance_dir, task_id, gate)
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "result": "no_conclusion",
+                "detail": "review ledger unreadable: {0}".format(exc)}
+    if before_round is not None:
+        events = [event for event in events
+                  if event["round"] < int(before_round)]
+    start = _latest_line_trigger_round(line_paths)
+    nc = 0
+    latest_limit = None
+    accepted_round = None
+    rows = []
+    for event in events:
+        if start is not None and event["round"] <= start:
+            continue
+        verdict = event["verdict"]
+        if verdict in ("APPROVED", "APPROVED_WITH_NOTES"):
+            nc = 0
+            start = event["round"]
+            accepted_round = event["round"]
+            latest_limit = None
+            rows.append({**event, "window_nc": nc, "limit": False})
+            continue
+        is_limit = False
+        if verdict == "NEEDS_CHANGE":
+            nc += 1
+            is_limit = nc > limit
+        elif verdict == "BLOCKED" and not event["awaiting_user"]:
+            is_limit = True
+        if is_limit:
+            latest_limit = event
+        rows.append({**event, "window_nc": nc, "limit": is_limit})
+    return {"ok": True, "events": rows, "window_start": start, "nc": nc,
+            "limit": limit, "latest_limit": latest_limit,
+            "accepted_round": accepted_round}
+
+
+def reconcile_line_markers(artifact, line_key, *, governance_dir,
+                           write=True, max_rounds=None) -> dict:
+    """FIX-690 §1.2 step 8 — bring the line markers in line with the ledger.
+
+    (a) a pass after the last line path record archives ``line_paths`` and
+    clears the index/pending; (b) the latest limit round after that point
+    writes or refreshes ``line_pending`` (the trigger review and id follow
+    the newest limit round).  ``line_parked`` is never cleared here — only
+    a new-information re-registration clears it.  An unreadable ledger
+    writes nothing and returns ``no_conclusion``.
+    """
+    path_state = _as_path_state(artifact)
+    task_id, gate = _line_key_parts(line_key)
+    if not task_id or not gate:
+        return {"ok": False, "result": "no_conclusion",
+                "detail": "invalid line_key: {0!r}".format(line_key)}
+    line_paths = list((path_state.get("line_paths") or {}).get(line_key) or [])
+    window = review_path_window(
+        task_id, gate, governance_dir=governance_dir, line_paths=line_paths,
+        max_rounds=max_rounds)
+    if not window.get("ok"):
+        return {"ok": False, "result": "no_conclusion",
+                "detail": window.get("detail", "")}
+    accepted = window.get("accepted_round") is not None
+    latest = window.get("latest_limit")
+    pending = path_state.setdefault("line_pending", {})
+    index = path_state.setdefault("line_switch_index", {})
+    archived = False
+    refreshed = False
+    if write:
+        # (a) A pass after the last line path record archives that segment.
+        # Only a non-empty segment is archived — a re-run after the archive
+        # must not clear the pass-window's pending marker again.  With an
+        # empty segment, a pass that is NEWER than the pending marker still
+        # invalidates it (the marker predates the pass).
+        if line_paths and accepted:
+            history = path_state.setdefault("line_path_history", {}).setdefault(
+                line_key, [])
+            history.extend(line_paths)
+            path_state["line_paths"][line_key] = []
+            index[line_key] = 0
+            archived = True
+            pending.pop(line_key, None)
+        elif accepted:
+            entry = pending.get(line_key)
+            entry_round = (_review_round_number(entry.get("trigger_review"))
+                           if isinstance(entry, dict) else None)
+            if entry_round is not None \
+                    and entry_round < window["accepted_round"]:
+                pending.pop(line_key, None)
+                index[line_key] = 0
+        if latest is not None and line_key not in (path_state.get("line_parked") or {}):
+            entry = pending.get(line_key)
+            if not isinstance(entry, dict):
+                entry = {"trigger_id": os.urandom(6).hex()}
+                pending[line_key] = entry
+            if entry.get("trigger_review") != latest["review_id"]:
+                if entry.get("trigger_review"):
+                    entry["trigger_id"] = os.urandom(6).hex()
+                entry.update({
+                    "trigger_review": latest["review_id"],
+                    "trigger_source": LINE_TRIGGER_SOURCE,
+                    "path_window": {
+                        "trigger_review": window.get("window_start"),
+                        "nc": window.get("nc"),
+                    },
+                    "refreshed_at": _now_iso(),
+                })
+                refreshed = True
+    entry = pending.get(line_key) or {}
+    return {
+        "ok": True,
+        "result": "pending" if latest is not None else (
+            "accepted" if accepted else "no_limit"),
+        "archived": archived,
+        "refreshed": refreshed,
+        "trigger_review": latest["review_id"] if latest is not None else None,
+        "trigger_id": entry.get("trigger_id"),
+        "accepted_round": window.get("accepted_round"),
+        "window": {"start": window.get("window_start"), "nc": window.get("nc"),
+                   "limit": window.get("limit")},
+    }
+
+
+def _line_switch_accepted(artifact, line_key, *, governance_dir) -> dict:
+    """FIX-690 §1.2 step 4/§3.1 — a pass only re-runs the reconciler."""
+    return reconcile_line_markers(artifact, line_key,
+                                  governance_dir=governance_dir, write=True)
+
+
+def _goal_state_dir(governance_dir, state_dir=None) -> Path:
+    return (Path(state_dir) if state_dir is not None
+            else Path(governance_dir) / STATE_DIR_NAME)
+
+
+def _scan_task_artifacts(task_id, governance_dir, state_dir=None):
+    """Goal artifacts bound to ``task_ref == task_id`` (raw scan)."""
+    base = _goal_state_dir(governance_dir, state_dir)
+    matches = []
+    unreadable = []
+    if not base.is_dir():
+        return matches, unreadable
+    for path in sorted(base.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            unreadable.append({"path": str(path), "error": str(exc)})
+            continue
+        if not isinstance(data, dict):
+            unreadable.append({"path": str(path), "error": "not a JSON object"})
+            continue
+        if str(data.get("task_ref") or "") != str(task_id):
+            continue
+        path_state = data.get("path_state")
+        if not isinstance(path_state, dict):
+            path_state = {}
+        if data.get("state") != "RUNNING" or path_state.get("parked"):
+            continue
+        matches.append((path, data))
+    return matches, unreadable
+
+
+def _pick_task_artifact(matches):
+    """Most recently revised artifact wins; ties break on the file name."""
+    return max(matches, key=lambda item: (int(item[1].get("revision") or 0),
+                                          str(item[0])))
+
+
+def line_path_records(task_id, gate, *, governance_dir,
+                      state_dir=None) -> list:
+    """Best-effort current line path records for the trigger judgment."""
+    try:
+        matches, _unreadable = _scan_task_artifacts(
+            task_id, governance_dir, state_dir)
+        if not matches:
+            return []
+        _path, data = _pick_task_artifact(matches)
+        path_state = data.get("path_state")
+        if not isinstance(path_state, dict):
+            return []
+        records = (path_state.get("line_paths") or {}).get(
+            line_key_for(task_id, gate))
+        return list(records) if isinstance(records, list) else []
+    except (OSError, ValueError):
+        return []
+
+
+def note_review_accepted(task_id, *, gate, trigger_review="",
+                         governance_dir, state_dir=None,
+                         timeout_seconds=10.0) -> dict:
+    """FIX-690 pass hook — best-effort reconcile of the line markers.
+
+    No marker is cleared here directly: the reconciler archives the line's
+    paths and clears its index/pending when the ledger shows a pass.
+    """
+    if bridge_disabled():
+        return {"result": "disabled"}
+    task_id = str(task_id or "").strip()
+    gate = str(gate or "").strip()
+    if not task_id or not gate:
+        return {"result": "no_goal", "reason": "no review line (task+gate)"}
+    line_key = line_key_for(task_id, gate)
+    try:
+        matches, unreadable = _scan_task_artifacts(
+            task_id, governance_dir, state_dir)
+        if not matches:
+            if unreadable:
+                return {"result": "disclosed",
+                        "error": "goal artifact unreadable: {0}".format(
+                            unreadable[0]["error"]),
+                        "unreadable_artifacts": unreadable}
+            return {"result": "no_goal"}
+        path, _data = _pick_task_artifact(matches)
+        from governance_store import StoreError, _TargetLock
+        try:
+            with _TargetLock(path, timeout_seconds):
+                goal = path.stem
+                artifact, err = _load_artifact(path, goal, None)
+                if err is not None:
+                    return {"result": "disclosed",
+                            "error": str(err.get("detail") or err)}
+                outcome = _line_switch_accepted(
+                    artifact, line_key, governance_dir=governance_dir)
+                if outcome.get("ok"):
+                    _save(path, artifact)
+                result = {**outcome, "goal_id": goal,
+                          "state": artifact["state"]}
+                if len(matches) > 1:
+                    result["multiple_goals"] = [str(item[0])
+                                                for item in matches]
+                    result["disclosed"] = True
+                return result
+        except StoreError as exc:
+            return {"result": "disclosed",
+                    "error": "goal artifact lock busy: {0}".format(
+                        exc.payload.get("detail", str(exc)))}
+    except Exception as exc:  # noqa: BLE001 — best-effort hook, never raises
+        return {"result": "disclosed",
+                "error": "{0}: {1}".format(type(exc).__name__, exc)}
+
+
+def note_review_segment_limit(task_id, *, gate, round_n=None,
+                              trigger_review="", unresolved_findings_ref="",
+                              governance_dir, state_dir=None,
+                              timeout_seconds=10.0) -> dict:
+    """FIX-690 §1.2/§2.2 — the review-limit hook (third trigger source).
+
+    Scans the goal artifacts bound to ``task_ref``, takes the artifact lock
+    and writes/refreshes only the line-level marker.  Every failure is
+    converted to a disclosure dict; the review registration never fails
+    because the bridge is unavailable.
+    """
+    if bridge_disabled():
+        return {"result": "disabled"}
+    task_id = str(task_id or "").strip()
+    gate = str(gate or "").strip()
+    if not task_id or not gate:
+        return {"result": "no_goal", "reason": "no review line (task+gate)"}
+    line_key = line_key_for(task_id, gate)
+    try:
+        matches, unreadable = _scan_task_artifacts(
+            task_id, governance_dir, state_dir)
+        if not matches:
+            if unreadable:
+                return {"result": "disclosed",
+                        "error": "goal artifact unreadable: {0}".format(
+                            unreadable[0]["error"]),
+                        "unreadable_artifacts": unreadable}
+            return {"result": "no_goal"}
+        path, _data = _pick_task_artifact(matches)
+        from governance_store import StoreError, _TargetLock
+        try:
+            with _TargetLock(path, timeout_seconds):
+                goal = path.stem
+                artifact, err = _load_artifact(path, goal, None)
+                if err is not None:
+                    return {"result": "disclosed",
+                            "error": str(err.get("detail") or err)}
+                outcome = _review_limit_trigger(
+                    artifact, line_key, trigger_review=trigger_review,
+                    trigger_source=LINE_TRIGGER_SOURCE,
+                    governance_dir=governance_dir,
+                    unresolved_findings_ref=unresolved_findings_ref)
+                if outcome.get("result") in (
+                        "pending", "already_pending", "parked"):
+                    _save(path, artifact)
+                result = {**outcome, "goal_id": goal,
+                          "state": artifact["state"]}
+                if len(matches) > 1:
+                    result["multiple_goals"] = [str(item[0])
+                                                for item in matches]
+                    result["disclosed"] = True
+                if unreadable:
+                    result["unreadable_artifacts"] = unreadable
+                    result["disclosed"] = True
+                return result
+        except StoreError as exc:
+            return {"result": "disclosed",
+                    "error": "goal artifact lock busy: {0}".format(
+                        exc.payload.get("detail", str(exc)))}
+    except Exception as exc:  # noqa: BLE001 — best-effort hook, never raises
+        return {"result": "disclosed",
+                "error": "{0}: {1}".format(type(exc).__name__, exc)}
+
+
+def _review_limit_trigger(artifact, line_key, *, trigger_review,
+                          trigger_source=LINE_TRIGGER_SOURCE,
+                          governance_dir, unresolved_findings_ref="") -> dict:
+    """Write/refresh the line's pending marker (never the target's path)."""
+    path_state = _as_path_state(artifact)
+    pending_before = line_key in (path_state.get("line_pending") or {})
+    parked = path_state.get("line_parked") or {}
+    if line_key in parked:
+        return {"result": "already_parked",
+                "trigger_id": (parked.get(line_key) or {}).get("trigger_id")}
+    # N-31: recompute first; an existing old marker is refreshed from the
+    # ledger before the no-op judgment.  A no-conclusion ledger does not
+    # block the hook: it continues on review_record's own facts and
+    # discloses (N-33).
+    reconciled = reconcile_line_markers(artifact, line_key,
+                                        governance_dir=governance_dir,
+                                        write=True)
+    reconcile_face = {"result": reconciled.get("result"),
+                      "detail": reconciled.get("detail")}
+    if not reconciled.get("ok"):
+        reconcile_face = {"result": "no_conclusion",
+                          "detail": reconciled.get("detail", "")}
+    pending = path_state.setdefault("line_pending", {})
+    if line_key in pending:
+        entry = pending[line_key]
+        return {"result": "already_pending" if pending_before else "pending",
+                "trigger_id": entry.get("trigger_id"),
+                "trigger_review": entry.get("trigger_review"),
+                "reconcile": reconcile_face}
+    if line_key in (path_state.get("line_parked") or {}):
+        return {"result": "already_parked",
+                "trigger_id": (path_state["line_parked"][line_key] or {}).get("trigger_id")}
+    index = int((path_state.get("line_switch_index") or {}).get(line_key, 0))
+    used = _line_switch_used_types(path_state, line_key)
+    if index >= LINE_PARK_AFTER_SWITCHES or len(used) >= len(SWITCH_MENU):
+        outcome = _park_line(artifact, line_key,
+                             trigger_review=trigger_review,
+                             trigger_source=trigger_source)
+        outcome["reconcile"] = reconcile_face
+        return outcome
+    trigger_id = os.urandom(6).hex()
+    window = review_path_window(
+        *_line_key_parts(line_key), governance_dir=governance_dir,
+        line_paths=(path_state.get("line_paths") or {}).get(line_key) or [])
+    pending[line_key] = {
+        "trigger_id": trigger_id,
+        "trigger_review": trigger_review,
+        "trigger_source": trigger_source,
+        "unresolved_findings": _truncate_text(
+            unresolved_findings_ref
+            or _last_line_unresolved(path_state, line_key)),
+        "path_window": {
+            "trigger_review": window.get("window_start") if window.get("ok") else None,
+            "nc": window.get("nc") if window.get("ok") else None,
+        },
+        "disclosed_at": _now_iso(),
+    }
+    _append_history(artifact, "line_review_limit",
+                    note="review_segment_limit",
+                    line_key=line_key, trigger_id=trigger_id,
+                    trigger_review=trigger_review)
+    return {"result": "pending", "trigger_id": trigger_id,
+            "trigger_review": trigger_review, "reconcile": reconcile_face}
+
+
+def _park_line(artifact, line_key, *, trigger_review,
+               trigger_source=LINE_TRIGGER_SOURCE) -> dict:
+    """FIX-690 §3.1 — park only this review line; the goal stays RUNNING."""
+    path_state = _as_path_state(artifact)
+    line_paths = list((path_state.get("line_paths") or {}).get(line_key) or [])
+    used = _line_switch_used_types(path_state, line_key)
+    unused = [item["id"] for item in SWITCH_MENU if item["id"] not in used]
+    trigger_id = os.urandom(6).hex()
+    handoff = {
+        "handoff_id": os.urandom(8).hex(),
+        "line_key": line_key,
+        "goal_id": artifact.get("goal_id"),
+        "task_ref": artifact.get("task_ref"),
+        "gate": _line_key_parts(line_key)[1],
+        "trigger_id": trigger_id,
+        "trigger_review": trigger_review,
+        "trigger_source": trigger_source,
+        "reason": "line_switch_exhausted",
+        "tried_paths": [_line_path_brief(item) for item in line_paths],
+        "unresolved_findings": _truncate_text(
+            _last_line_unresolved(path_state, line_key)),
+        "suggested_switch_types": unused,
+        "resume_condition": "带新的用户裁决号 DEC-<n> 或新证据号 EVD-<n> "
+                            "用 goal-bridge --action path-switch --line-key "
+                            "<task>:<gate> 再登记",
+        "parked_at": _now_iso(),
+        "accepted_at_park": _marker_from_watermark(artifact),
+    }
+    path_state.setdefault("line_parked", {})[line_key] = {
+        "handoff": handoff,
+        "parked_at": handoff["parked_at"],
+        "trigger_id": trigger_id,
+    }
+    (path_state.get("line_pending") or {}).pop(line_key, None)
+    _append_history(artifact, "line_review_parked",
+                    note="line switch exhausted", line_key=line_key,
+                    trigger_id=trigger_id)
+    return {"result": "parked", "trigger_id": trigger_id, "handoff": handoff}
+
+
+def _line_review_summary(artifact) -> dict:
+    path_state = _as_path_state(artifact)
+    pending = {}
+    for key, entry in sorted((path_state.get("line_pending") or {}).items()):
+        entry = entry if isinstance(entry, dict) else {}
+        used = _line_switch_used_types(path_state, key)
+        pending[key] = {
+            "trigger_id": entry.get("trigger_id"),
+            "trigger_review": entry.get("trigger_review"),
+            "trigger_source": entry.get("trigger_source"),
+            "unresolved_findings": _truncate_text(
+                entry.get("unresolved_findings", "")),
+            "path_window": entry.get("path_window"),
+            "menu": [item for item in SWITCH_MENU if item["id"] not in used],
+        }
+    parked = {}
+    for key, entry in sorted((path_state.get("line_parked") or {}).items()):
+        handoff = entry.get("handoff") if isinstance(entry, dict) else {}
+        handoff = handoff or {}
+        parked[key] = {
+            "trigger_id": entry.get("trigger_id") if isinstance(entry, dict) else None,
+            "trigger_review": handoff.get("trigger_review"),
+            "trigger_source": handoff.get("trigger_source"),
+            "unresolved_findings": _truncate_text(
+                handoff.get("unresolved_findings", "")),
+            "parked_at": entry.get("parked_at") if isinstance(entry, dict) else None,
+            "handoff": handoff,
+            "menu": [],
+        }
+    return {
+        "line_pending": pending,
+        "line_parked": parked,
+        "line_switch_index": dict(path_state.get("line_switch_index") or {}),
+        "line_paths": {
+            key: [_line_path_brief(item) for item in (records or [])]
+            for key, records in (path_state.get("line_paths") or {}).items()},
+    }
+
+
+def verify_user_decision(dec_id, *, governance_dir, scope_token="",
+                         task_ref="", timeout_seconds=10.0) -> dict:
+    """FIX-690 §3.4 — the shared user-decision verifier.
+
+    The id must be ``DEC-<n>``; the decision ledger (hot or archived) must
+    carry exactly one row with that id, its decider cell must contain
+    「用户」, and its content must name the goal (``scope_token``) or the
+    task (``task_ref``) — design §3.4 item 3 — or carry an explicit
+    continue/续跑/恢复 direction.  An unreadable ledger rejects
+    (fail-closed).
+    """
+    dec_id = str(dec_id or "").strip()
+    if not _DEC_ID_RE.fullmatch(dec_id):
+        return {"ok": False,
+                "reason": "authorized_by must be an existing user decision "
+                          "DEC-<n> naming this goal (got {0!r})".format(dec_id)}
+    try:
+        from enforcement import _archive_limit_matches, _hot_limit_matches
+        hot = _hot_limit_matches(Path(governance_dir), dec_id,
+                                 timeout_seconds)
+        archived, _disclosures = _archive_limit_matches(
+            Path(governance_dir), dec_id)
+    except Exception as exc:  # _LimitReadError or an import/path failure
+        return {"ok": False,
+                "reason": "decision ledger unreadable: {0}".format(exc)}
+    matches = list(hot) + list(archived)
+    if len(matches) != 1:
+        return {"ok": False,
+                "reason": "expected exactly one decision row {0}; found {1}"
+                          .format(dec_id, len(matches))}
+    record = matches[0]
+    decider = str(record.get("decider") or "")
+    content = str(record.get("content") or "")
+    if "用户" not in decider:
+        return {"ok": False,
+                "reason": "decision {0} decider does not contain 用户".format(
+                    dec_id)}
+    scope_tokens = [token for token in (str(scope_token or ""),
+                                        str(task_ref or "")) if token]
+    named = any(token in content for token in scope_tokens)
+    if not named and not any(word in content for word in ("继续", "续跑", "恢复")):
+        return {"ok": False,
+                "reason": "decision {0} does not name this goal/task and "
+                          "carries no continue/续跑/恢复 direction".format(
+                              dec_id)}
+    return {"ok": True, "id": dec_id, "origin": record.get("origin"),
+            "decider": decider}
+
+
+def _referenced_new_information(evidence, path_state, handoff, *,
+                                line_key=None, goal="", task_ref="",
+                                governance_dir) -> dict:
+    """FIX-690 §3.3 — the re-entry evidence must carry NEW DEC/EVD ids."""
+    text = str(evidence or "")
+    candidates = sorted(set(_TECH_DEC_ID_RE.findall(text))
+                        | set(_EVD_ID_RE.findall(text)))
+    tried = [json.dumps(handoff or {}, ensure_ascii=False, sort_keys=True)]
+    for item in (handoff or {}).get("tried_paths") or []:
+        tried.append(str(item.get("stagnation_evidence") or ""))
+    for item in path_state.get("paths") or []:
+        tried.append(str(item.get("stagnation_evidence") or ""))
+    line_keys = [line_key] if line_key else list(
+        (path_state.get("line_paths") or {}).keys())
+    for key in line_keys:
+        for item in (path_state.get("line_paths") or {}).get(key) or []:
+            tried.append(str(item.get("stagnation_evidence") or ""))
+    tried_text = "\n".join(tried)
+    new_ids = [item for item in candidates
+               if not re.search(r"\b{0}\b".format(re.escape(item)),
+                                tried_text)]
+    if not new_ids:
+        return {"ok": False,
+                "reason": "parked_recovery_requires_new_information: the "
+                          "evidence carries no new DEC-<n>/EVD-<n> "
+                          "(already tried: {0})".format(
+                              ", ".join(candidates) or "none")}
+    failures = []
+    for item in new_ids:
+        if item.startswith("DEC-"):
+            verdict = verify_user_decision(
+                item, governance_dir=governance_dir, scope_token=goal,
+                task_ref=task_ref)
+            if not verdict["ok"]:
+                failures.append("{0}: {1}".format(item, verdict["reason"]))
+        else:
+            try:
+                from governance_archive_data import GovernanceDataSource
+                # N-4: strict evidence-row id match (the row's id cell),
+                # not a mention anywhere in the ledger.
+                found = GovernanceDataSource(
+                    Path(governance_dir)).find_row(item)
+            except (OSError, ValueError) as exc:
+                failures.append("{0}: evidence ledger unreadable ({1})"
+                                .format(item, exc))
+                continue
+            if found is None:
+                failures.append("{0}: no such evidence row in the hot or "
+                                "archived ledger".format(item))
+    if failures:
+        return {"ok": False,
+                "reason": "parked_recovery_requires_new_information: "
+                          + "; ".join(failures)}
+    return {"ok": True, "ids": new_ids}
 
 
 def _baseline_watermark(artifact, progress, current_rounds) -> None:
@@ -1592,12 +2553,15 @@ def _rules_version_disclosure(artifact) -> bool:
 def record_execution(goal_id, *, rounds=None, tokens=None, seconds=None,
                      cost=None, in_flight=False, task_ref="", governance_dir,
                      state_dir=None, config=None, usage_source="manual",
-                     timeout_seconds=10.0) -> dict:
+                     line_key=None, timeout_seconds=10.0) -> dict:
     """Record one execution attempt + fresh usage measurements.
 
     Budget lines are per path; accepted results only remind, no-result
     lines and stagnation end the path and require a ``path-switch``; a
-    third empty path (or an exhausted segment menu) parks the goal.
+    third empty path (or an exhausted segment menu) parks the goal.  With
+    ``line_key`` the record belongs to one review line (task+gate): a
+    parked line refuses with ``path_switch_required`` and the target-level
+    path fields are untouched.
     """
     if bridge_disabled():
         return {"goal_id": str(goal_id or ""), "allowed": True,
@@ -1617,7 +2581,8 @@ def record_execution(goal_id, *, rounds=None, tokens=None, seconds=None,
                 goal, path, rounds=rounds, tokens=tokens,
                 seconds=seconds, cost=cost, in_flight=in_flight,
                 task_ref=task_ref, governance_dir=governance_dir,
-                config=config, usage_source=usage_source)
+                config=config, usage_source=usage_source,
+                line_key=line_key)
     except StoreError as exc:
         return _error(
             CODE_LOCK_CONTENTION,
@@ -1626,10 +2591,30 @@ def record_execution(goal_id, *, rounds=None, tokens=None, seconds=None,
                 exc.payload.get("detail", str(exc))))
 
 
+def _parked_line_for_record(artifact, line_key, task_ref):
+    """FIX-690 §3.1 record granularity: exact by line, conservative by task."""
+    parked = _as_path_state(artifact).get("line_parked") or {}
+    if not isinstance(parked, dict):
+        return None
+    line_key = str(line_key or "").strip()
+    if line_key:
+        return line_key if line_key in parked else None
+    task_ref = str(task_ref or "").strip()
+    if not task_ref:
+        # Adapter source (no task, no gate): no line attribution — the
+        # usage record is a target-level public record and is allowed.
+        return None
+    for key in parked:
+        if _line_key_parts(key)[0] == task_ref:
+            return key
+    return None
+
+
 def _record_execution_locked(goal, path, *, rounds, tokens, seconds,
                              cost, in_flight, task_ref, governance_dir,
                              config, usage_source="manual", artifact=None,
-                             progress=None, include_acceptance=False):
+                             progress=None, include_acceptance=False,
+                             line_key=None):
     """The record body — caller holds the artifact target lock."""
     if artifact is None:
         artifact, err = _load_artifact(path, goal, config or DEFAULT_BUDGET_CONFIG)
@@ -1662,8 +2647,10 @@ def _record_execution_locked(goal, path, *, rounds, tokens, seconds,
                 "RUNNING（无需 --authorized-by）；用户主动叫停走 "
                 "--action ruling --decision abort",
             CODE_BLOCKED: "目标已 BLOCKED：未授权续跑被拒并已留痕——"
-                          "仅用户主动裁决可恢复（goal-bridge --action "
-                          "ruling --decision … --authorized-by <用户>）",
+                          "仅用户经 goal-bridge --action ruling --decision … "
+                          "--authorized-by DEC-<n> 授权可恢复（authorized_by "
+                          "must be an existing user decision DEC-<n> naming "
+                          "this goal）",
         }[code]
         return _error(code, detail)
 
@@ -1700,6 +2687,26 @@ def _record_execution_locked(goal, path, *, rounds, tokens, seconds,
         return refuse_state(CODE_SCOPE_RULING_REQUIRED, "execution")
     if state == "BLOCKED":
         return refuse_state(CODE_BLOCKED, "execution")
+
+    # FIX-690 §3.1 (RD-K2-M-5): a parked review line refuses its own
+    # records only — other lines and the target-level public records stay
+    # open.  A CLI record without --gate is conservatively refused for the
+    # whole task; an adapter record (no task, no line) is allowed.
+    if state == "RUNNING":
+        parked_line = _parked_line_for_record(artifact, line_key, task_ref)
+        if parked_line is not None:
+            refusal_row("execution")
+            _save(path, artifact)
+            return _error(
+                CODE_PATH_SWITCH_REQUIRED,
+                "审查线 {0} 已停放：该线的 record 被拒（其他线照常）；"
+                "出路是带新的用户裁决号 DEC-<n> 或新证据号 EVD-<n> 用 "
+                "goal-bridge --action path-switch --line-key {0} 再登记，"
+                "再送审".format(parked_line),
+                line_key=parked_line,
+                line_parked=(_as_path_state(artifact).get("line_parked")
+                             or {}).get(parked_line),
+            )
 
     # Merge measurements into the persisted usage (max lower bound).
     measurements = {"rounds": rounds, "tokens": tokens,
@@ -1843,6 +2850,7 @@ def _record_execution_locked(goal, path, *, rounds, tokens, seconds,
                 "menu": list(SWITCH_MENU),
                 "advisory_dimensions": advisory,
                 "path_budget": _path_budget_summary(artifact),
+                "line_review": _line_review_summary(artifact),
             },
             "path_budget": _path_budget_summary(artifact),
             "path_state": _progress_summary(artifact),
@@ -1855,6 +2863,16 @@ def _record_execution_locked(goal, path, *, rounds, tokens, seconds,
             artifact_snapshot["_acceptance"] = progress.get("delivery_verdict")
         artifact_snapshot["path_review"]["disclosures"] = list(
             artifact_snapshot["disclosures"])
+        for line_key in (_line_review_summary(artifact)["line_pending"]):
+            marker = "LINE_PENDING:{0}".format(line_key)
+            if marker not in artifact_snapshot["disclosures"]:
+                artifact_snapshot["disclosures"].append(marker)
+                artifact_snapshot["path_review"]["disclosures"].append(marker)
+        for line_key in (_line_review_summary(artifact)["line_parked"]):
+            marker = "LINE_PARKED:{0}".format(line_key)
+            if marker not in artifact_snapshot["disclosures"]:
+                artifact_snapshot["disclosures"].append(marker)
+                artifact_snapshot["path_review"]["disclosures"].append(marker)
         if triggered_now:
             artifact_snapshot["disclosures"].append("BUDGET_LINE_TRIGGERED")
         if review["result"] == "switch_required":
@@ -2154,6 +3172,27 @@ def _record_ruling_locked(goal, path, *, decision, authorized_by,
 
     state = artifact["state"]
     path_state = _as_path_state(artifact)
+
+    def refuse_resume(detail):
+        artifact["unauthorized_attempts"].append({
+            "kind": "resume", "state": artifact["state"],
+            "at": _now_iso(), "decision": decision,
+        })
+        _save(path, artifact)
+        return _error(CODE_UNAUTHORIZED_RESUME, detail)
+
+    def authorize_resume():
+        """FIX-690 §3.4 — authorized_by must be a real user decision row."""
+        verdict = verify_user_decision(
+            authorized_by, governance_dir=Path(path).parent.parent,
+            scope_token=goal, task_ref=str(artifact.get("task_ref") or ""))
+        if verdict["ok"]:
+            return None
+        return refuse_resume(
+            "unauthorized_resume: authorized_by must be an existing user "
+            "decision DEC-<n> naming this goal ({0})".format(
+                verdict["reason"]))
+
     if (decision != "abort"
             and artifact.get("tree_stop", {}).get("status") == "PENDING"):
         return _error(CODE_TREE_TAIL_PENDING,
@@ -2185,15 +3224,14 @@ def _record_ruling_locked(goal, path, *, decision, authorized_by,
     resume_direction = decision in ("continue", "extend-budget")
     if state == "RUNNING" and path_state.get("switch_pending") and resume_direction:
         if not str(authorized_by or "").strip():
-            artifact["unauthorized_attempts"].append({
-                "kind": "resume", "state": state, "at": _now_iso(),
-                "decision": decision,
-            })
-            _save(path, artifact)
-            return _error(
-                CODE_UNAUTHORIZED_RESUME,
+            return refuse_resume(
                 "当前路径待换：优先 goal-bridge --action path-switch；仅用户"
-                "主动继续原路径需 --authorized-by <用户>（未授权尝试已留痕）")
+                "主动继续原路径需 --action ruling --authorized-by DEC-<n>"
+                "（authorized_by must be an existing user decision DEC-<n> "
+                "naming this goal；未授权尝试已留痕）")
+        denied = authorize_resume()
+        if denied is not None:
+            return denied
         try:
             _apply_new_limits(artifact, new_limits)
         except ValueError as exc:
@@ -2223,15 +3261,14 @@ def _record_ruling_locked(goal, path, *, decision, authorized_by,
 
     if state == "PARKED" and resume_direction:
         if not str(authorized_by or "").strip():
-            artifact["unauthorized_attempts"].append({
-                "kind": "resume", "state": state, "at": _now_iso(),
-                "decision": decision,
-            })
-            _save(path, artifact)
-            return _error(
-                CODE_UNAUTHORIZED_RESUME,
+            return refuse_resume(
                 "目标停放（PARKED）恢复需用户授权；优先 --action path-switch，"
-                "仅用户主动继续原路径需 --authorized-by <用户>（未授权尝试已留痕）")
+                "仅用户主动继续原路径需 --action ruling --authorized-by "
+                "DEC-<n>（authorized_by must be an existing user decision "
+                "DEC-<n> naming this goal；未授权尝试已留痕）")
+        denied = authorize_resume()
+        if denied is not None:
+            return denied
         try:
             _apply_new_limits(artifact, new_limits)
         except ValueError as exc:
@@ -2258,18 +3295,21 @@ def _record_ruling_locked(goal, path, *, decision, authorized_by,
     if state == "CHECKPOINTED":
         if (decision != "abort"
                 and not str(authorized_by or "").strip()):
-            artifact["unauthorized_attempts"].append({
-                "kind": "resume", "state": "CHECKPOINTED",
-                "at": _now_iso(), "decision": decision,
-            })
-            _save(path, artifact)
-            return _error(
-                CODE_UNAUTHORIZED_RESUME,
+            return refuse_resume(
                 "旧记录 CHECKPOINTED 不再等用户范围裁决：请用 goal-bridge "
                 "--action path-switch 登记新路径恢复 RUNNING（无需 "
                 "--authorized-by）；仅用户主动覆盖时用 --action ruling "
-                "--decision {0} --authorized-by <用户>（未授权尝试已留痕）"
+                "--decision {0} --authorized-by DEC-<n>（authorized_by must "
+                "be an existing user decision DEC-<n> naming this goal；"
+                "未授权尝试已留痕）"
                 .format(decision))
+        # FIX-690 §3.4/§3.6: the legacy CHECKPOINTED override is the same
+        # user-authorized resume — it takes the same DEC-<n> verification
+        # (the design's entry list names the other three branches; leaving
+        # this one on an arbitrary string would keep the same bypass open).
+        denied = authorize_resume()
+        if denied is not None:
+            return denied
         if ("intent_sha256" in artifact and decision != "abort"
                 and not artifact["checkpoint_materialized"]):
             return _error(CODE_SCOPE_RULING_REQUIRED,
@@ -2300,18 +3340,16 @@ def _record_ruling_locked(goal, path, *, decision, authorized_by,
     if state == "BLOCKED":
         if (decision not in AUTHORIZED_DECISIONS
                 or not str(authorized_by or "").strip()):
-            artifact["unauthorized_attempts"].append({
-                "kind": "resume", "state": "BLOCKED",
-                "at": _now_iso(), "decision": decision,
-            })
-            _save(path, artifact)
-            return _error(
-                CODE_UNAUTHORIZED_RESUME,
+            return refuse_resume(
                 "BLOCKED 目标的续跑未获用户授权——decision={0!r} "
                 "authorized_by={1!r}；合法路径：仅用户经 --action ruling "
                 "--decision reduce-scope/extend-budget/continue "
-                "--authorized-by <用户> 授权恢复（未授权尝试已留痕；"
-                "不要用 path-switch 绕过）".format(decision, authorized_by))
+                "--authorized-by DEC-<n> 授权恢复（authorized_by must be an "
+                "existing user decision DEC-<n> naming this goal；未授权尝试"
+                "已留痕；不要用 path-switch 绕过）".format(decision, authorized_by))
+        denied = authorize_resume()
+        if denied is not None:
+            return denied
         if "intent_sha256" in artifact and not artifact["checkpoint_materialized"]:
             return _error(CODE_SCOPE_RULING_REQUIRED,
                           "materialize the current checkpoint before resuming the goal")
@@ -2465,9 +3503,10 @@ def _record_ruling_locked_legacy(goal, path, *, decision, authorized_by,
             return _error(
                 CODE_UNAUTHORIZED_RESUME,
                 "BLOCKED 目标的续跑未获授权——decision={0!r} "
-                "authorized_by={1!r}；合法路径：--decision "
-                "reduce-scope/extend-budget --authorized-by <用户> "
-                "（未授权尝试已留痕）".format(decision, authorized_by))
+                "authorized_by={1!r}；回滚面（{2}=off）只要求非空署名："
+                "--decision reduce-scope/extend-budget --authorized-by "
+                "<用户署名>（恢复桥后按决定台账核对 DEC-<n>；未授权尝试"
+                "已留痕）".format(decision, authorized_by, DISABLE_ENV_VAR))
         if "intent_sha256" in artifact and not artifact["checkpoint_materialized"]:
             return _error(CODE_SCOPE_RULING_REQUIRED,
                           "materialize the current checkpoint before resuming the goal")
@@ -2515,9 +3554,16 @@ def _legacy_recovery_token(artifact) -> str:
 
 
 def record_path_switch(goal_id, *, path_id, switch_type, idea,
-                       stagnation_evidence, governance_dir, state_dir=None,
+                       stagnation_evidence, unresolved_findings="",
+                       line_key=None, governance_dir, state_dir=None,
                        timeout_seconds=10.0) -> dict:
-    """Register a new tried path after a trigger / legacy recovery."""
+    """Register a new tried path after a trigger / legacy recovery.
+
+    ``unresolved_findings`` is required (FIX-690 §2.1): the unresolved
+    findings ride into the new approach's first review round.  With
+    ``line_key`` the registration is line-level (review limit); without it
+    the target-level switch_pending/PARKED/legacy behavior is unchanged.
+    """
     if bridge_disabled():
         return _error(CODE_SCHEMA_VIOLATION,
                       "goal bridge is disabled; path registration is unavailable",
@@ -2532,7 +3578,8 @@ def record_path_switch(goal_id, *, path_id, switch_type, idea,
             return _record_path_switch_locked(
                 goal, path, path_id=path_id, switch_type=switch_type,
                 idea=idea, stagnation_evidence=stagnation_evidence,
-                governance_dir=governance_dir)
+                unresolved_findings=unresolved_findings,
+                line_key=line_key, governance_dir=governance_dir)
     except StoreError as exc:
         return _error(
             CODE_LOCK_CONTENTION,
@@ -2541,8 +3588,253 @@ def record_path_switch(goal_id, *, path_id, switch_type, idea,
                 exc.payload.get("detail", str(exc))))
 
 
+def _validate_unresolved_findings(unresolved_findings, idea):
+    text = str(unresolved_findings or "").strip()
+    if not text:
+        return None, "unresolved_findings must be nonempty text (FIX-690 §2.1)"
+    if _normalized_idea(text) == _normalized_idea(idea):
+        return None, ("unresolved_findings must name an actual unresolved "
+                      "finding, not repeat the idea")
+    return text, None
+
+
+def _line_record_evidence(trigger_review, trigger_id, switch_type, line_key,
+                          unresolved_findings, index):
+    return ("machine evidence: reason={0}; trigger_id={1}; "
+            "trigger_review={2}; switch_type={3}; line_key={4}; "
+            "line_switch_index={5}; unresolved_findings={6}").format(
+                LINE_TRIGGER_SOURCE, trigger_id, trigger_review,
+                switch_type, line_key, index, unresolved_findings)
+
+
+def _record_line_path_switch_locked(goal, path, *, path_id, switch_type,
+                                    idea, stagnation_evidence,
+                                    unresolved_findings, line_key,
+                                    governance_dir):
+    """FIX-690 §2.2/§3.1/§3.3 — the line-level path registration.
+
+    The ledger is the source of truth: the entry recomputes the markers
+    first (so a failed trigger/pass hook is repaired here), then validates
+    the trigger round, the new information (parked lines only), the menu
+    and the idea against THIS line's history.  It writes only
+    ``line_paths``/``line_pending``/``line_parked``/``line_switch_index``
+    — the target-level path fields are untouched.
+    """
+    artifact, err = _load_artifact(path, goal, None)
+    if err is not None:
+        return err
+    # K-04: the line key's task part must equal this artifact's task_ref —
+    # a line key naming another task would write state on the wrong line,
+    # and a goal WITHOUT a task_ref has no line-level mechanism at all
+    # (design §1.4: such a goal uses the task-level line).  Both are
+    # refused.
+    line_task, _line_gate = _line_key_parts(line_key)
+    artifact_task_ref = str(artifact.get("task_ref") or "")
+    if not artifact_task_ref or line_task != artifact_task_ref:
+        return _error(
+            CODE_SCHEMA_VIOLATION,
+            "line_key task part {0!r} must equal the goal's task_ref "
+            "{1!r}: the line-level mechanism needs a goal that carries a "
+            "task_ref (线级机制需要目标带任务号；没有任务号的工件走任务级线)"
+            .format(line_task, artifact_task_ref or "(empty)"),
+            line_key=line_key)
+    path_state = _as_path_state(artifact)
+    line_pending = path_state.setdefault("line_pending", {})
+    line_parked = path_state.setdefault("line_parked", {})
+    line_index = path_state.setdefault("line_switch_index", {})
+    had_pending = line_key in line_pending
+    had_parked = line_key in line_parked
+    reconciled = reconcile_line_markers(artifact, line_key,
+                                        governance_dir=governance_dir,
+                                        write=True)
+    if not reconciled.get("ok"):
+        return _error(
+            CODE_SCHEMA_VIOLATION,
+            "审查账本/运行台账读不出或观察轮的门归属没有结论：无法核实该线的"
+            "到限轮；修复后重试（{0}）".format(reconciled.get("detail", "")),
+            line_key=line_key)
+    pending = line_pending.get(line_key) or {}
+    parked = line_parked.get(line_key) or {}
+    reentry_with_new_info = had_parked or line_key in line_parked
+    evidence = str(stagnation_evidence or "").strip()
+    if not evidence:
+        return _error(CODE_SCHEMA_VIOLATION,
+                      "stagnation_evidence must be nonempty text")
+    if reentry_with_new_info:
+        handoff = (parked or {}).get("handoff") or {}
+        new_info = _referenced_new_information(
+            evidence, path_state, handoff, line_key=line_key, goal=goal,
+            task_ref=artifact_task_ref, governance_dir=governance_dir)
+        if not new_info["ok"]:
+            return _error(CODE_SCHEMA_VIOLATION, new_info["reason"],
+                          line_key=line_key)
+        expected_review = handoff.get("trigger_review")
+        expected_token = handoff.get("trigger_id")
+    elif had_pending:
+        expected_review = pending.get("trigger_review")
+        expected_token = pending.get("trigger_id")
+    else:
+        expected_review = None
+        expected_token = None
+    managed_marker = bool(expected_token)
+    match = re.search(r"trigger_review=(REVIEW-[A-Za-z0-9._-]+-R\d+)",
+                      evidence)
+    evidence_review = match.group(1) if match else ""
+    if not evidence_review and not expected_review:
+        return _error(
+            CODE_SCHEMA_VIOLATION,
+            "stagnation_evidence must contain trigger_review=REVIEW-...-R<n> "
+            "for a line-level path-switch",
+            line_key=line_key)
+    if expected_review and evidence_review != expected_review:
+        return _error(
+            CODE_SCHEMA_VIOLATION,
+            "stagnation_evidence names trigger_review={0} but this line's "
+            "current marker is {1}; pass the marker's own round".format(
+                evidence_review or "(missing)", expected_review),
+            line_key=line_key)
+    trigger_review = expected_review or evidence_review
+    if managed_marker and "trigger_id={0}".format(expected_token) not in evidence:
+        return _error(
+            CODE_SCHEMA_VIOLATION,
+            "stagnation_evidence must contain trigger_id={0}".format(
+                expected_token), line_key=line_key)
+    if not managed_marker:
+        verified = _verify_line_limit_round(
+            artifact, line_key, trigger_review,
+            governance_dir=governance_dir)
+        if verified is not None:
+            return verified
+    # N-30: the count/menu check applies only to registrations WITHOUT
+    # new DEC/EVD information — otherwise a parked line could never reopen.
+    if not reentry_with_new_info:
+        carried = _referenced_new_information(
+            evidence, path_state, {}, line_key=line_key, goal=goal,
+            task_ref=artifact_task_ref, governance_dir=governance_dir)
+        at_limit = (int(line_index.get(line_key, 0)) >= LINE_PARK_AFTER_SWITCHES
+                    or len(_line_switch_used_types(path_state, line_key))
+                    >= len(SWITCH_MENU))
+        if at_limit and not carried["ok"]:
+            _park_line(artifact, line_key, trigger_review=trigger_review,
+                       trigger_source=LINE_TRIGGER_SOURCE)
+            _save(path, artifact)
+            return _error(
+                CODE_SCHEMA_VIOLATION,
+                "该线换路径次数或菜单已用尽：已停放并写线级交接；"
+                "带新的用户裁决号 DEC-<n> 或新证据号 EVD-<n> 再登记"
+                "（line_key={0}）".format(line_key),
+                line_key=line_key,
+                line_parked=artifact["path_state"]["line_parked"].get(line_key))
+    path_id = str(path_id or "").strip()
+    if not _PATH_ID_RE.fullmatch(path_id):
+        return _error(CODE_SCHEMA_VIOLATION, "invalid path_id")
+    if any(item.get("path_id") == path_id for item in path_state["paths"]):
+        return _error(CODE_SCHEMA_VIOLATION, "path_id already exists in the goal's history")
+    for records in (path_state.get("line_paths") or {}).values():
+        if any((item or {}).get("path_id") == path_id for item in records):
+            return _error(CODE_SCHEMA_VIOLATION, "path_id already exists in the goal's line history")
+    switch_type = str(switch_type or "").strip()
+    if switch_type not in _SWITCH_IDS:
+        return _error(CODE_SCHEMA_VIOLATION,
+                      "switch_type must be one of {0}".format(list(_SWITCH_IDS)))
+    # A parked line re-entered with new information may reuse a menu type
+    # (an exhausted menu must stay reopenable, N-30); the idea comparison
+    # below still forbids repeating an already tried approach.
+    if not reentry_with_new_info \
+            and switch_type in _line_switch_used_types(path_state, line_key):
+        return _error(CODE_SCHEMA_VIOLATION,
+                      "switch_type already tried on this review line")
+    idea = str(idea or "").strip()
+    if not idea:
+        return _error(CODE_SCHEMA_VIOLATION, "idea must be nonempty text")
+    unresolved, problem = _validate_unresolved_findings(
+        unresolved_findings, idea)
+    if problem:
+        return _error(CODE_SCHEMA_VIOLATION, problem, line_key=line_key)
+    normalized = _normalized_idea(idea)
+    if any(_normalized_idea(item.get("idea")) == normalized
+           for item in (path_state.get("line_paths") or {}).get(line_key) or []):
+        return _error(CODE_SCHEMA_VIOLATION,
+                      "idea repeats an already tried path on this line "
+                      "(normalized comparison)")
+    line_records = list((path_state.get("line_paths") or {}).get(line_key) or [])
+    old_ids = [item.get("path_id") for item in line_records]
+    index = int(line_index.get(line_key, 0)) + 1
+    token = expected_token or os.urandom(6).hex()
+    machine = _line_record_evidence(
+        trigger_review, token, switch_type, line_key, unresolved, index)
+    record = _new_line_path_record(
+        artifact, line_key=line_key, path_id=path_id,
+        switch_type=switch_type, idea=idea,
+        stagnation_evidence=evidence + "\n" + machine,
+        attempted_paths=old_ids,
+        trigger_reason=LINE_TRIGGER_SOURCE, trigger_id=token,
+        trigger_review=trigger_review,
+        unresolved_findings=unresolved)
+    line_records.append(record)
+    path_state["line_paths"][line_key] = line_records
+    line_index[line_key] = index
+    line_pending.pop(line_key, None)
+    if line_key in line_parked:
+        line_parked.pop(line_key, None)
+    _append_history(artifact, "line_path_switch",
+                    note="review_segment_limit", line_key=line_key,
+                    trigger_id=token, trigger_review=trigger_review,
+                    line_switch_index=index)
+    artifact["revision"] = int(artifact.get("revision", 0)) + 1
+    # Design §2.2: the line registration touches neither
+    # ``last_recovery_revision`` nor ``checkpoint_materialized``.
+    _save(path, artifact)
+    return {
+        "goal_id": goal, "state": artifact["state"],
+        "revision": artifact["revision"],
+        "line_key": line_key,
+        "line_switch_index": index,
+        "line_path": record,
+        "line_pending": dict(path_state.get("line_pending") or {}),
+        "line_parked": dict(path_state.get("line_parked") or {}),
+        "path_state": path_state,
+        "progress_summary": _progress_summary(artifact),
+    }
+
+
+def _verify_line_limit_round(artifact, line_key, trigger_review,
+                             *, governance_dir):
+    """Verify a no-marker registration's trigger round against the ledger."""
+    task_id, gate = _line_key_parts(line_key)
+    parsed = _review_round_number(trigger_review)
+    if parsed is None:
+        return _error(CODE_SCHEMA_VIOLATION,
+                      "trigger_review must be REVIEW-<task>-R<n> "
+                      "(got {0!r})".format(trigger_review))
+    try:
+        window = review_path_window(
+            task_id, gate, governance_dir=governance_dir,
+            line_paths=(_as_path_state(artifact).get("line_paths")
+                        or {}).get(line_key) or [])
+    except (OSError, ValueError) as exc:
+        return _error(CODE_SCHEMA_VIOLATION,
+                      "审查账本/运行台账读不出或观察轮的门归属没有结论：{0}"
+                      .format(exc))
+    if not window.get("ok"):
+        return _error(CODE_SCHEMA_VIOLATION,
+                      "审查账本/运行台账读不出或观察轮的门归属没有结论：{0}"
+                      .format(window.get("detail", "")))
+    for row in window["events"]:
+        if row.get("review_id") == trigger_review or row.get("round") == parsed:
+            if row.get("limit"):
+                return None
+            break
+    return _error(
+        CODE_SCHEMA_VIOLATION,
+        "stagnation_evidence 引用的不是本线的到限轮：{0} 不是 NEEDS_CHANGE "
+        "到 M+1 轮或 BLOCKED（无 awaiting_user）".format(trigger_review),
+        line_key=line_key)
+
+
 def _record_path_switch_locked(goal, path, *, path_id, switch_type, idea,
-                               stagnation_evidence, governance_dir):
+                               stagnation_evidence, unresolved_findings="",
+                               line_key=None, governance_dir):
     artifact, err = _load_artifact(path, goal, None)
     if err is not None:
         return err
@@ -2552,8 +3844,14 @@ def _record_path_switch_locked(goal, path, *, path_id, switch_type, idea,
     handoff = path_state.get("handoff") or {}
     switch_pending = bool(path_state.get("switch_pending"))
     legacy = state in ("DRAINING", "CHECKPOINTED")
+    line_key = str(line_key or "").strip()
+    if line_key and not _LINE_KEY_RE.fullmatch(line_key):
+        return _error(CODE_SCHEMA_VIOLATION,
+                      "invalid line_key: {0!r} (expected <task>:<gate>)"
+                      .format(line_key))
     allowed = ((state == "RUNNING" and switch_pending)
-               or state == "PARKED" or legacy)
+               or state == "PARKED" or legacy
+               or (state == "RUNNING" and line_key))
     if not allowed:
         return _error(CODE_ILLEGAL_TRANSITION,
                       "path-switch applies to switch_pending RUNNING, PARKED, "
@@ -2562,6 +3860,17 @@ def _record_path_switch_locked(goal, path, *, path_id, switch_type, idea,
         return _error(
             CODE_TREE_TAIL_PENDING,
             "DSH 树尾部尚未结算：先由宿主自动 tree-settle 完成尾部，再登记 path-switch")
+    if line_key:
+        if state != "RUNNING":
+            return _error(
+                CODE_ILLEGAL_TRANSITION,
+                "line-level path-switch applies to a RUNNING goal "
+                "(state={0}); recover the target path first".format(state))
+        return _record_line_path_switch_locked(
+            goal, path, path_id=path_id, switch_type=switch_type,
+            idea=idea, stagnation_evidence=stagnation_evidence,
+            unresolved_findings=unresolved_findings, line_key=line_key,
+            governance_dir=governance_dir)
     path_id = str(path_id or "").strip()
     if not _PATH_ID_RE.fullmatch(path_id):
         return _error(CODE_SCHEMA_VIOLATION, "invalid path_id")
@@ -2579,6 +3888,10 @@ def _record_path_switch_locked(goal, path, *, path_id, switch_type, idea,
     idea = str(idea or "").strip()
     if not idea:
         return _error(CODE_SCHEMA_VIOLATION, "idea must be nonempty text")
+    unresolved_findings, problem = _validate_unresolved_findings(
+        unresolved_findings, idea)
+    if problem:
+        return _error(CODE_SCHEMA_VIOLATION, problem)
     normalized = _normalized_idea(idea)
     if any(_normalized_idea(item.get("idea")) == normalized
            for item in path_state["paths"]):
@@ -2599,6 +3912,16 @@ def _record_path_switch_locked(goal, path, *, path_id, switch_type, idea,
     if not token or "trigger_id={0}".format(token) not in evidence:
         return _error(CODE_SCHEMA_VIOLATION,
                       "stagnation_evidence must contain trigger_id={0}".format(token))
+    if state == "PARKED" or legacy:
+        # FIX-690 §3.3/§3.6: PARKED and the legacy parked-like states
+        # (DRAINING/CHECKPOINTED) require NEW user information; the count/
+        # segment is not reset (no bypass by re-registration).
+        new_info = _referenced_new_information(
+            evidence, path_state, handoff, goal=goal,
+            task_ref=str(artifact.get("task_ref") or ""),
+            governance_dir=governance_dir)
+        if not new_info["ok"]:
+            return _error(CODE_SCHEMA_VIOLATION, new_info["reason"])
 
     current = _current_path(path_state)
     old_ids = [item["path_id"] for item in path_state["paths"]]
@@ -2611,23 +3934,18 @@ def _record_path_switch_locked(goal, path, *, path_id, switch_type, idea,
         if handoff:
             path_state.setdefault("handoff_history", []).append(handoff)
         path_state["handoff"] = None
-        path_state["consecutive_empty_paths"] = 0
-        path_state["empty_segment_path_ids"] = []
-    elif legacy:
-        path_state["consecutive_empty_paths"] = 0
-        path_state["empty_segment_path_ids"] = [current["path_id"]]
     used = _usage_values(artifact)
     machine = ("machine evidence: reason={0}; no_result_streak={1}; "
-               "used={2}; trigger_id={3}").format(
+               "used={2}; trigger_id={3}; unresolved_findings={4}").format(
                    trigger_reason,
                    (artifact.get("progress_watermark") or {}).get("no_result_streak", 0),
                    {dimension: used.get(dimension) for dimension in _BUDGET_LINE_DIMENSIONS},
-                   token)
+                   token, unresolved_findings)
     record = _new_path_record(
         artifact, path_id=path_id, switch_type=switch_type, idea=idea,
         stagnation_evidence=evidence + "\n" + machine,
         attempted_paths=old_ids, trigger_reason=trigger_reason,
-        trigger_id=token)
+        trigger_id=token, unresolved_findings=unresolved_findings)
     path_state["paths"].append(record)
     path_state["current_path_id"] = path_id
     path_state["empty_segment_path_ids"] = list(
@@ -2738,11 +4056,106 @@ def goal_status(goal_id, *, governance_dir, state_dir=None,
                                    or DEFAULT_BUDGET_CONFIG)
     if err is not None:
         return err
-    return _status_from_artifact(artifact)
+    line_faces = _read_only_line_reconcile(artifact, governance_dir)
+    return _status_from_artifact(artifact, line_faces=line_faces)
 
 
-def _status_from_artifact(artifact) -> dict:
+def _line_keys_with_state(path_state) -> list:
+    """Every line the artifact carries a record or marker for."""
+    keys = set()
+    for name in ("line_pending", "line_parked", "line_paths",
+                 "line_path_history", "line_switch_index"):
+        value = path_state.get(name)
+        if not isinstance(value, dict):
+            continue
+        keys.update(str(key) for key in value)
+    return sorted(key for key in keys if _LINE_KEY_RE.fullmatch(key)
+                  and all(_line_key_parts(key)))
+
+
+def _read_only_line_reconcile(artifact, governance_dir) -> dict:
+    """K1R 必改 1 — status's read-only shape recomputation (design §1.2 step 7).
+
+    Each line with a line-level record or marker is compared against the
+    review ledger WITHOUT writing anything.  Inconsistent markers are
+    disclosed as ``LINE_MARKER_STALE:<line_key>``; a ledger/target the
+    status cannot verify is ``LINE_MARKER_UNVERIFIED:<line_key>``.
+    """
+    path_state = _as_path_state(artifact)
+    artifact_lines = _line_keys_with_state(path_state)
+    coverage = line_review_coverage(
+        governance_dir, str(artifact.get("task_ref") or ""))
+    ledger_lines = (list(coverage.get("lines") or [])
+                    if coverage.get("available") else [])
+    lines = sorted(set(artifact_lines) | set(ledger_lines))
+    stale = []
+    unverified = []
+    for line_key in lines:
+        reconciled = reconcile_line_markers(
+            artifact, line_key, governance_dir=governance_dir, write=False)
+        if not reconciled.get("ok"):
+            unverified.append(line_key)
+            continue
+        if line_key in (path_state.get("line_parked") or {}):
+            # Parking is the line's terminal marker until new information;
+            # the reconciler itself never clears or refreshes it.
+            continue
+        pending = (path_state.get("line_pending") or {}).get(line_key)
+        marker_round = (_review_round_number((pending or {}).get("trigger_review"))
+                        if isinstance(pending, dict) else None)
+        result = reconciled.get("result")
+        if result == "pending":
+            if not isinstance(pending, dict) \
+                    or pending.get("trigger_review") != reconciled.get(
+                        "trigger_review"):
+                stale.append(line_key)
+        elif result == "accepted":
+            accepted_round = reconciled.get("accepted_round")
+            if (path_state.get("line_paths") or {}).get(line_key):
+                stale.append(line_key)
+            elif isinstance(pending, dict) and (
+                    marker_round is None
+                    or (type(accepted_round) is int
+                        and marker_round < accepted_round)):
+                stale.append(line_key)
+        elif result == "no_limit" and isinstance(pending, dict):
+            stale.append(line_key)
+    return {"lines": lines, "stale": stale, "unverified": unverified,
+            "coverage": coverage}
+
+
+def _status_from_artifact(artifact, line_faces=None) -> dict:
     """Project a loaded or just-persisted goal artifact without rereading it."""
+    line_review = _line_review_summary(artifact)
+    disclosures = _source_disclosures(artifact)
+    line_faces = line_faces if isinstance(line_faces, dict) else {}
+    coverage = line_faces.get("coverage")
+    if isinstance(coverage, dict):
+        line_review["coverage"] = coverage
+        if not coverage.get("available"):
+            if "LINE_ROUNDS_UNVERIFIED" not in disclosures:
+                disclosures.append("LINE_ROUNDS_UNVERIFIED")
+        elif int(coverage.get("unattributed_rounds", 0) or 0) > 0:
+            marker = "LINE_ROUNDS_UNATTRIBUTED:{0}".format(
+                coverage["unattributed_rounds"])
+            if marker not in disclosures:
+                disclosures.append(marker)
+    for line_key in line_faces.get("stale") or []:
+        marker = "LINE_MARKER_STALE:{0}".format(line_key)
+        if marker not in disclosures:
+            disclosures.append(marker)
+    for line_key in line_faces.get("unverified") or []:
+        marker = "LINE_MARKER_UNVERIFIED:{0}".format(line_key)
+        if marker not in disclosures:
+            disclosures.append(marker)
+    for line_key in line_review["line_pending"]:
+        marker = "LINE_PENDING:{0}".format(line_key)
+        if marker not in disclosures:
+            disclosures.append(marker)
+    for line_key in line_review["line_parked"]:
+        marker = "LINE_PARKED:{0}".format(line_key)
+        if marker not in disclosures:
+            disclosures.append(marker)
     result = {
         "goal_id": artifact["goal_id"],
         "state": artifact["state"],
@@ -2758,8 +4171,9 @@ def _status_from_artifact(artifact) -> dict:
         "path_state": _as_path_state(artifact),
         "path_budget": _path_budget_summary(artifact),
         "progress_summary": _progress_summary(artifact),
+        "line_review": line_review,
         "current_path_id": _as_path_state(artifact).get("current_path_id"),
-        "disclosures": _source_disclosures(artifact),
+        "disclosures": disclosures,
     }
     if artifact["state"] in ("DRAINING", "CHECKPOINTED"):
         result["legacy_recovery_token"] = _legacy_recovery_token(artifact)
@@ -2817,6 +4231,11 @@ def render_status_text(status: dict) -> str:
     lines.append("handoff={0}".format(handoff.get("handoff_id", "")))
     lines.append("round_limit_extensions={0}".format(
         len(summary.get("round_limit_extensions") or [])))
+    line_review = status.get("line_review") or {}
+    for line_key in sorted(line_review.get("line_pending") or {}):
+        lines.append("line_pending={0}".format(line_key))
+    for line_key in sorted(line_review.get("line_parked") or {}):
+        lines.append("line_parked={0}".format(line_key))
     return "\n".join(lines) + "\n"
 
 
@@ -2869,7 +4288,10 @@ def add_goal_bridge_arguments(parser: argparse.ArgumentParser) -> None:
                              "extend-budget / continue / abort")
     parser.add_argument("--authorized-by", dest="authorized_by",
                         default="",
-                        help="who authorized the ruling/resume (user)")
+                        help="the user decision authorizing the "
+                             "ruling/resume: DEC-<n> from the decision "
+                             "ledger (authorized_by must be an existing "
+                             "user decision DEC-<n> naming this goal)")
     parser.add_argument("--new-limit", dest="new_limits", default="",
                         help="comma list dimension=limit (e.g. "
                              "rounds=100,wall_clock=43200)")
@@ -2882,6 +4304,14 @@ def add_goal_bridge_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--stagnation-evidence", dest="stagnation_evidence",
                         default="",
                         help="stagnation evidence containing trigger_id=<id>")
+    parser.add_argument("--unresolved-findings", dest="unresolved_findings",
+                        default="",
+                        help="unresolved findings carried into the new "
+                             "approach's first review round (required for "
+                             "--action path-switch)")
+    parser.add_argument("--line-key", dest="line_key", default="",
+                        help="review line <task>:<gate> for a line-level "
+                             "path-switch (review limit)")
     parser.add_argument("--user-decision-category", dest="user_decision_category",
                         default="",
                         help="handoff-note category: 要什么/不可反悔/担风险/授权")
@@ -3000,6 +4430,7 @@ def cmd_goal_bridge(args, *, governance_dir) -> int:
         return _emit({"config": DEFAULT_BUDGET_CONFIG,
                       "path_stagnation_rounds": PATH_STAGNATION_ROUNDS,
                       "path_park_after_empty_paths": PATH_PARK_AFTER_EMPTY_PATHS,
+                      "line_park_after_switches": LINE_PARK_AFTER_SWITCHES,
                       "switch_menu": list(SWITCH_MENU)})
     if action == "mapping":
         if getattr(args, "text", False):
@@ -3053,6 +4484,8 @@ def cmd_goal_bridge(args, *, governance_dir) -> int:
             switch_type=getattr(args, "switch_type", ""),
             idea=getattr(args, "idea", ""),
             stagnation_evidence=getattr(args, "stagnation_evidence", ""),
+            unresolved_findings=getattr(args, "unresolved_findings", ""),
+            line_key=getattr(args, "line_key", "") or None,
             governance_dir=governance_dir)
         return _emit(payload, refused=bool(payload.get("error")))
     if action == "handoff-note":

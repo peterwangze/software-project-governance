@@ -1274,7 +1274,7 @@ class ReviewLineGovernanceTests(unittest.TestCase):
         self.assertIn("- next_round: REVIEW-FIX-664-R4", review_text)
         self.assertNotIn("next_round_guidance", review_text)
 
-    def test_boundary_r5_fourth_rework_reports_the_fuse_already_reached(self):
+    def test_boundary_r5_fourth_rework_reports_the_path_limit_reached(self):
         for round_n, verdict in enumerate(
                 ("NEEDS_CHANGE", "NEEDS_CHANGE", "NEEDS_CHANGE",
                  "ABORTED", "UNKNOWN")):
@@ -1284,9 +1284,13 @@ class ReviewLineGovernanceTests(unittest.TestCase):
             summary = self._register("NEEDS_CHANGE", round_n=5)
         self.assertNotIn("error", summary, summary)
         self.assertEqual(summary["next_round"], "REVIEW-FIX-664-R6")
-        self.assertIn("fuse is already reached",
-                      summary["next_round_guidance"])
+        # FIX-690 K1 (design 1.2 step 3 / 2.2, DEC-592 (1)): the fourth
+        # NEEDS_CHANGE no longer asks for an F-02 escalation — it registers
+        # a path-switch; no goal artifact here, so the bridge discloses
+        # ``no_goal`` (the task-level evidence line is out of scope for K1).
+        self.assertIn("path-switch", summary["next_round_guidance"])
         self.assertIn("review-record: FUSE GUIDANCE:", stderr.getvalue())
+        self.assertEqual("no_goal", summary["bridge_trigger"]["result"])
 
     def test_boundary_r6_third_rework_is_the_last_permitted_round(self):
         for round_n, verdict in enumerate(
@@ -1299,6 +1303,148 @@ class ReviewLineGovernanceTests(unittest.TestCase):
         self.assertEqual(summary["next_round"], "REVIEW-FIX-664-R7")
         self.assertIn("last permitted rework round",
                       summary["next_round_guidance"])
+
+    # ── FIX-690 K1: bridge line hooks + parked-line guard ───────────────
+    def _write_goal_artifact(self, *, line_parked=None, line_paths=None,
+                             task_ref=None, raw=None):
+        state_dir = self.root / ".governance" / "goal-bridge"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        path = state_dir / "bridge-goal.json"
+        if raw is not None:
+            path.write_text(raw, encoding="utf-8")
+            return path
+        path.write_text(json.dumps({
+            "schema_version": 1, "goal_id": "bridge-goal",
+            "task_ref": task_ref or self.TASK, "state": "RUNNING",
+            "revision": 1,
+            "path_state": {"line_parked": line_parked or {},
+                           "line_paths": line_paths or {}},
+        }), encoding="utf-8")
+        return path
+
+    def test_review_limit_hook_writes_the_line_pending_for_the_task_goal(self):
+        self._write_goal_artifact()
+        for round_n in range(3):
+            self._append_gate_event(round_n, verdict="NEEDS_CHANGE")
+        with redirect_stderr(io.StringIO()):
+            summary = self._register("NEEDS_CHANGE", round_n=3)
+        self.assertNotIn("error", summary, summary)
+        self.assertEqual("pending", summary["bridge_trigger"]["result"],
+                         summary["bridge_trigger"])
+        artifact = json.loads((self.root / ".governance" / "goal-bridge" /
+                               "bridge-goal.json").read_text(encoding="utf-8"))
+        pending = artifact["path_state"]["line_pending"]["FIX-664:G6"]
+        self.assertEqual("REVIEW-FIX-664-R3", pending["trigger_review"])
+        self.assertEqual("review_segment_limit", pending["trigger_source"])
+        self.assertFalse(artifact["path_state"].get("switch_pending", False))
+        self.assertFalse(artifact["path_state"].get("parked", False))
+
+    def test_approved_with_notes_hook_calls_the_line_reconciler(self):
+        for round_n in range(3):
+            self._append_gate_event(round_n, verdict="NEEDS_CHANGE")
+        with mock.patch("goal_bridge.note_review_accepted",
+                        return_value={"result": "accepted"}) as accepted:
+            summary = self._register("APPROVED_WITH_NOTES", round_n=3)
+        self.assertNotIn("error", summary, summary)
+        self.assertEqual({"result": "accepted"}, summary["bridge_trigger"])
+        accepted.assert_called_once()
+        self.assertEqual("FIX-664", accepted.call_args.args[0])
+        self.assertEqual("G6", accepted.call_args.kwargs["gate"])
+
+    def test_bridge_hook_failure_still_registers_and_discloses(self):
+        """K1R 必改 2(b) / design 5.3 item 13 (DEC-592 (1), DEC-638).
+
+        The hook's goal_bridge import fails AFTER the ledger commit and
+        BEFORE the file faces.  The registration must still succeed and
+        disclose; nothing may escape the post-commit window.
+        """
+        import types
+        import goal_bridge as real_bridge
+        self._write_goal_artifact()
+        for round_n in range(3):
+            self._append_gate_event(round_n, verdict="NEEDS_CHANGE")
+        fake = types.SimpleNamespace(
+            line_path_records=real_bridge.line_path_records,
+            review_path_window=real_bridge.review_path_window,
+            # Deliberately no note_review_* attributes: the hook's import
+            # raises ImportError inside the post-commit window.
+        )
+        with mock.patch.dict(sys.modules, {"goal_bridge": fake}):
+            summary = self._register("NEEDS_CHANGE", round_n=3)
+        self.assertNotIn("error", summary, summary)
+        self.assertTrue(summary.get("bridge_trigger_disclosed"), summary)
+        self.assertEqual("disclosed", summary["bridge_trigger"]["result"])
+        self.assertIn("bridge_trigger", summary)
+        self.assertTrue((self.root / ".governance/review-FIX-664-R3.md")
+                        .is_file())
+        ids = [event["payload"]["review_id"] for event in self._review_events()]
+        self.assertIn("REVIEW-FIX-664-R3", ids)
+        self.assertEqual(4, len(ids))
+        self.assertIn("| REVIEW-FIX-664-R3 |",
+                      (self.root / ".governance/evidence-log.md").read_text(
+                          encoding="utf-8"))
+
+    def test_parked_line_guard_refuses_observations_and_blocked_receipts(self):
+        parked_at = "2026-12-19T08:00:00"
+        self._write_goal_artifact(line_parked={
+            "FIX-664:G6": {
+                "handoff": {"handoff_id": "h1", "trigger_id": "t1",
+                            "trigger_review": "REVIEW-FIX-664-R2",
+                            "parked_at": parked_at},
+                "parked_at": parked_at, "trigger_id": "t1",
+            }})
+        refused = self._register("APPROVED", round_n=0)
+        self.assertEqual("line_parked",
+                         (refused.get("details") or {}).get("cause_key"), refused)
+        self.assertIn("goal-bridge --action path-switch --line-key",
+                      refused["error"])
+        self.assertFalse((self.root / ".governance/review-FIX-664-R0.md")
+                         .exists())
+        self.assertEqual([], self._review_events())
+        blocked = self._register("BLOCKED", round_n=1, awaiting_user=True)
+        self.assertEqual("line_parked",
+                         (blocked.get("details") or {}).get("cause_key"), blocked)
+
+    def test_parked_line_guard_allows_no_artifact_and_refuses_unreadable(self):
+        # No goal artifact: no target line — the guard passes.
+        allowed = self._register("APPROVED", round_n=0)
+        self.assertNotIn("error", allowed, allowed)
+        # A later line-path record after parked_at re-opens the line.
+        self._write_goal_artifact(line_parked={
+            "FIX-664:G6": {
+                "handoff": {"handoff_id": "h1", "trigger_id": "t1",
+                            "parked_at": "2026-12-19T08:00:00"},
+                "parked_at": "2026-12-19T08:00:00", "trigger_id": "t1",
+            }}, line_paths={"FIX-664:G6": [
+                {"path_id": "p1", "recorded_at": "2026-12-19T09:00:00"}]})
+        reopened = self._register("NEEDS_CHANGE", round_n=1)
+        self.assertNotIn("error", reopened, reopened)
+        # An unreadable artifact cannot prove the line is open: fail closed.
+        artifact_path = self.root / ".governance" / "goal-bridge" / "bridge-goal.json"
+        artifact_path.write_text("{not json", encoding="utf-8")
+        refused = self._register("APPROVED", round_n=2)
+        self.assertEqual("command_refused", refused.get("code"), refused)
+        self.assertEqual("line_parked_unverified",
+                         (refused.get("details") or {}).get("cause_key"), refused)
+        self.assertIn("no conclusion", refused["error"])
+
+    def test_task_level_parked_row_requires_a_whole_cell_task_match(self):
+        """N-8: the task cell is compared whole — FIX-664-1 is not FIX-664."""
+        log = self.root / ".governance/evidence-log.md"
+        log.write_text(
+            "| EVD-1 | FIX-664-1 | 换路径-停放 | another task's row | "
+            "事实依据 | - | coordinator | 2026-12-19 | G6 | 已登记 |\n",
+            encoding="utf-8")
+        self.assertNotIn("error", self._register("APPROVED", round_n=0))
+        log.write_text(
+            "| EVD-2 | FIX-664 | 换路径-停放 | this task's row | "
+            "事实依据 | - | coordinator | 2026-12-19 | G6 | 已登记 |\n",
+            encoding="utf-8")
+        refused = self._register("APPROVED", round_n=1)
+        self.assertEqual("command_refused", refused.get("code"), refused)
+        self.assertEqual("line_parked",
+                         (refused.get("details") or {}).get("cause_key"),
+                         refused)
 
     # ── rule 3: record-only BLOCKED line declaration ───────────────────────
     def test_record_only_blocked_requires_a_derivable_line(self):

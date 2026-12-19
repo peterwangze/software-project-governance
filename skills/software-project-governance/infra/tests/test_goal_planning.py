@@ -209,9 +209,12 @@ class GoalPlanningTests(unittest.TestCase):
         self.assertIn("path-switch", holding["diagnostics"][0])
         status = self.bridge("status")
         token = status["path_state"]["pending_switch"]["trigger_id"]
+        # FIX-690 2.1 (DEC-592 (1), P11): path-switch needs findings.
         switched = self.bridge("path-switch", "--path-id", "path-2",
                                "--switch-type", "narrow-step",
                                "--idea", "Narrow the failing step",
+                               "--unresolved-findings",
+                               "The budget line item is still unresolved",
                                "--stagnation-evidence", "trigger_id=" + token)
         self.assertEqual("RUNNING", switched["state"])
         self.assertEqual(1_500_000, switched["path_budget"]["tokens"]["baseline"])
@@ -232,6 +235,39 @@ class GoalPlanningTests(unittest.TestCase):
         self.assertEqual("CHECK_COMPLETION", plan["state"])
         self.assertEqual([], plan["recommended_top_n"])
         self.assertIn("existing authorization", plan["diagnostics"][0])
+
+    def set_goal_state(self, state):
+        path = self.gov / "goal-bridge" / f"{self.goal_id}.json"
+        artifact = json.loads(path.read_text(encoding="utf-8"))
+        artifact["state"] = state
+        path.write_text(json.dumps(artifact), encoding="utf-8")
+
+    def test_non_running_guidance_matches_the_registration_checks(self):
+        """K1R2 必改 1 (备注 8): the guidance states what the code checks.
+
+        DRAINING/CHECKPOINTED/PARKED re-registration all run the legacy
+        branch of ``_record_path_switch_locked``, which requires new
+        DEC/EVD information; ``--unresolved-findings`` is mandatory for
+        every path switch.  A line-level (``--line-key``) registration is
+        RUNNING-only, so none of these lines may point at it.
+        """
+        self.bind_and_record()
+        for state in ("DRAINING", "CHECKPOINTED", "PARKED"):
+            with self.subTest(state=state):
+                self.set_goal_state(state)
+                plan = self.plan()
+                self.assertEqual("HOLD", plan["state"])
+                note = plan["diagnostics"][0]
+                self.assertIn("path-switch", note)
+                self.assertIn("--unresolved-findings", note)
+                self.assertIn("DEC-<n>", note)
+                self.assertIn("EVD-<n>", note)
+                self.assertNotIn("--line-key", note)
+        self.set_goal_state("BLOCKED")
+        note = self.plan()["diagnostics"][0]
+        self.assertIn("DEC-<n>", note)
+        self.assertIn("existing user decision", note)
+        self.assertNotIn("--line-key", note)
 
 
 if __name__ == "__main__":

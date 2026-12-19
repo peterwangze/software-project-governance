@@ -1391,6 +1391,47 @@ class RendererBypassGuardTest(unittest.TestCase):
             "adapters 下，拒绝判定在 issues）",
         ("decision_migration.py", "_run", 1, "fc49e3ff31db631b"):
             "信封由出口助手 _emit 补（写入器族变体）",
+        # FIX-690 K1 (design §1.2 step 7 / §2.2, N-33): the goal-bridge
+        # line hooks return DISCLOSURE payloads whose design-mandated key
+        # is ``error`` (no ``error: true``, no code).  The review
+        # registration still exits 0; a refusal is raised separately by
+        # review-record's line_parked guard (a registered code).
+        ("goal_bridge.py", "note_review_accepted", 1, "75ab7163ad61e53e"):
+            "不是拒绝的载荷形状（FIX-690 桥钩子披露面：读它的键 result、"
+            "error；登记照常成功，拒绝判定在 review-record 的 guard）",
+        ("goal_bridge.py", "note_review_accepted", 2, "b59cc227c6c74ab1"):
+            "不是拒绝的载荷形状（FIX-690 桥钩子披露面：工件不可读的披露）",
+        ("goal_bridge.py", "note_review_accepted", 3, "01384cb398c9facc"):
+            "不是拒绝的载荷形状（FIX-690 桥钩子披露面：读取失败的披露）",
+        ("goal_bridge.py", "note_review_accepted", 4, "5caa32673431d09c"):
+            "不是拒绝的载荷形状（FIX-690 桥钩子披露面：异常转为披露）",
+        ("goal_bridge.py", "note_review_segment_limit", 1,
+         "75ab7163ad61e53e"):
+            "不是拒绝的载荷形状（FIX-690 到限钩子披露面：读它的键 result、"
+            "error；登记照常成功，拒绝判定在 review-record 的 guard）",
+        ("goal_bridge.py", "note_review_segment_limit", 2,
+         "b59cc227c6c74ab1"):
+            "不是拒绝的载荷形状（FIX-690 到限钩子披露面：工件不可读的披露）",
+        ("goal_bridge.py", "note_review_segment_limit", 3,
+         "01384cb398c9facc"):
+            "不是拒绝的载荷形状（FIX-690 到限钩子披露面：读取失败的披露）",
+        ("goal_bridge.py", "note_review_segment_limit", 4,
+         "5caa32673431d09c"):
+            "不是拒绝的载荷形状（FIX-690 到限钩子披露面：异常转为披露）",
+        ("goal_bridge.py", "_scan_task_artifacts", 1, "aa3f5c601fe3a047"):
+            "不是拒绝的载荷形状（FIX-690 扫描的不可读工件清单：键 path、"
+            "error；guard 另行 fail-closed 拒绝）",
+        ("goal_bridge.py", "_scan_task_artifacts", 2, "94886227d37bba54"):
+            "不是拒绝的载荷形状（FIX-690 扫描的不可读工件清单：键 path、"
+            "error；guard 另行 fail-closed 拒绝）",
+        ("review_record.py", "_review_bridge_hooks", 1,
+         "5caa32673431d09c"):
+            "不是拒绝的载荷形状（FIX-690 通过/到限钩子的异常披露；登记"
+            "照常成功，拒绝判定在 line_parked guard）",
+        ("review_record.py", "_task_line_parked_row", 1,
+         "aa3f5c601fe3a047"):
+            "不是拒绝的载荷形状（FIX-690 任务级线的证据账本读取失败标记；"
+            "guard 另行 fail-closed 拒绝）",
     }
 
     #: The one deferred item (§2.4 decision 3): a different command family's

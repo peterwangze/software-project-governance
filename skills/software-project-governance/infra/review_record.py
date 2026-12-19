@@ -255,6 +255,179 @@ def _line_refusal(message, code, remedy=None):
     return refused(message, code=code, cause_key=code, remedy=remedy)
 
 
+# ── FIX-690 K1: parked-line guard + goal-bridge line hooks ─────────────────
+
+def _goal_line_state_dir(governance_dir) -> Path:
+    return Path(governance_dir) / "goal-bridge"
+
+
+def _read_goal_line_artifacts(governance_dir, task_id):
+    """Goal artifacts bound to one task; unreadable ones are returned too."""
+    base = _goal_line_state_dir(governance_dir)
+    artifacts = []
+    unreadable = []
+    if not base.is_dir():
+        return artifacts, unreadable
+    for path in sorted(base.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            unreadable.append((path, exc))
+            continue
+        if not isinstance(data, dict):
+            unreadable.append((path, ValueError("not a JSON object")))
+            continue
+        if str(data.get("task_ref") or "") != str(task_id):
+            continue
+        artifacts.append((path, data))
+    return artifacts, unreadable
+
+
+def _task_line_parked_row(governance_dir, task_id):
+    """The task-level line's parked evidence row (``换路径-停放``), if any."""
+    path = Path(governance_dir) / "evidence-log.md"
+    if not path.is_file():
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as exc:
+        return {"unreadable": True, "path": str(path), "error": str(exc)}
+    parked = None
+    wanted_task = str(task_id)
+    for line in lines:
+        stripped = line.strip()
+        if not stripped.startswith("| EVD-"):
+            continue
+        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
+        # N-8: the task cell is compared WHOLE (``FIX-690-1`` is not
+        # ``FIX-690``).  The hot-only read is disclosed for K5: task-level
+        # line storage across the evidence archives is K5's scope.
+        if len(cells) < 3 or cells[1] != wanted_task:
+            continue
+        if cells[2] == "换路径-停放":
+            parked = cells[0]
+        elif cells[2] == "换路径":
+            parked = None
+    return parked
+
+
+def line_parked_guard(task_id, gate, round_n, *, governance_dir):
+    """FIX-690 §3.1 (RD-K2-M-7): refuse a review round on a parked line.
+
+    Applies to every registration, including ``--record-only`` observation
+    receipts and the M5.6 blocking receipt (N-38).  No goal artifact means
+    no target line (pass); an unreadable artifact or a malformed line
+    collection cannot prove the line is open and is refused.  The exit is a
+    NEW-information re-registration, named in the refusal text.
+    """
+    try:
+        artifacts, unreadable = _read_goal_line_artifacts(
+            governance_dir, task_id)
+    except OSError as exc:
+        return refused(
+            "cannot read the goal-bridge state directory: {0} — the "
+            "parked-line guard has no conclusion (fail-closed)".format(exc),
+            code="command_refused", cause_key="line_parked_unverified")
+    if unreadable:
+        path, exc = unreadable[0]
+        return refused(
+            "goal artifact unreadable: {0} ({1}) — the parked-line guard has "
+            "no conclusion; fix or remove the artifact (fail-closed)".format(
+                path, exc), code="command_refused",
+                cause_key="line_parked_unverified")
+    wanted = "{0}:{1}".format(task_id, gate) if gate else None
+    for _path, artifact in artifacts:
+        path_state = artifact.get("path_state")
+        if path_state is None:
+            continue
+        if not isinstance(path_state, dict):
+            return refused(
+                "goal artifact path_state is invalid — the parked-line guard "
+                "has no conclusion (fail-closed)", code="command_refused",
+                cause_key="line_parked_unverified")
+        parked_map = path_state.get("line_parked") or {}
+        line_paths = path_state.get("line_paths") or {}
+        if not isinstance(parked_map, dict) or not isinstance(line_paths, dict):
+            return refused(
+                "goal artifact line collections are invalid — the parked-line "
+                "guard has no conclusion (fail-closed)",
+                code="command_refused",
+                cause_key="line_parked_unverified")
+        for line_key, entry in sorted(parked_map.items()):
+            if wanted is not None and line_key != wanted:
+                continue
+            if not isinstance(entry, dict):
+                return refused(
+                    "goal artifact line_parked entry is invalid — the "
+                    "parked-line guard has no conclusion (fail-closed)",
+                    code="command_refused",
+                    cause_key="line_parked_unverified")
+            parked_at = str(entry.get("parked_at") or "")
+            reopened = any(
+                isinstance(record, dict)
+                and str(record.get("recorded_at") or "") > parked_at
+                for record in (line_paths.get(line_key) or []))
+            if reopened:
+                continue
+            handoff = entry.get("handoff") if isinstance(
+                entry.get("handoff"), dict) else {}
+            return refused(
+                "review line {0} is parked (3 path switches without an "
+                "accepted result, or the menu is exhausted): round R{1} and "
+                "every other review round on it are refused, including "
+                "--record-only observations and the blocking receipt. The "
+                "way out is new information — run goal-bridge --action "
+                "path-switch --line-key {0} with a new user decision DEC-<n> "
+                "or a new EVD-<n> row, then send the next review round "
+                "(parked_at={2}, trigger_review={3})".format(
+                    line_key, round_n, parked_at or "-",
+                    (handoff or {}).get("trigger_review") or "-"),
+                code="command_refused", cause_key="line_parked")
+    parked_row = _task_line_parked_row(governance_dir, task_id)
+    if isinstance(parked_row, dict) and parked_row.get("unreadable"):
+        return refused(
+            "evidence-log.md unreadable ({0}) — the parked-line guard has no "
+            "conclusion (fail-closed); repair the evidence ledger".format(
+                parked_row.get("error")), code="command_refused",
+                cause_key="line_parked_unverified")
+    if parked_row:
+        return refused(
+            "the task-level review line for {0} is parked ({1}): review "
+            "rounds are refused until new information is registered with "
+            "goal-bridge --action path-switch (a new user decision DEC-<n> "
+            "or a new EVD-<n> row)".format(task_id, parked_row),
+            code="command_refused", cause_key="line_parked")
+    return None
+
+
+def _review_bridge_hooks(*, task_id, gate, round_n, review_id, result_norm,
+                         awaiting_user, limit_hit, governance_dir):
+    """FIX-690 §1.2 step 4 — best-effort line hooks after the ledger commit.
+
+    A failure here is a disclosure, never a registration failure: the next
+    entry point reconciles the markers from the ledger (§3.1).
+    """
+    if not gate:
+        return {"result": "no_line"}
+    try:
+        # K1R 必改 2(b): the import runs inside the post-commit window too —
+        # an unavailable bridge module is a disclosure here, never a
+        # registration failure after the ledger is already written.
+        from goal_bridge import note_review_accepted, note_review_segment_limit
+        if result_norm in ("APPROVED", "APPROVED_WITH_NOTES"):
+            return note_review_accepted(
+                task_id, gate=gate, trigger_review=review_id,
+                governance_dir=governance_dir)
+        if limit_hit and not (result_norm == "BLOCKED" and awaiting_user):
+            return note_review_segment_limit(
+                task_id, gate=gate, round_n=round_n,
+                trigger_review=review_id, governance_dir=governance_dir)
+    except Exception as exc:  # noqa: BLE001 — best-effort hook, never raises
+        return {"result": "disclosed",
+                "error": "{0}: {1}".format(type(exc).__name__, exc)}
+    return {"result": "not_triggered"}
+
+
 def _resolved_path(root, spec):
     path = Path(str(spec).replace("\\", "/"))
     if not path.is_absolute() and root is not None:
@@ -2191,6 +2364,15 @@ def write_review_record(
             record_only_gate = line_gate
             line = {"task": task_id, "unit": None, "gate": line_gate,
                     "source": "implicit"}
+    # FIX-690 §3.1 (RD-K2-M-7): a parked review line refuses every new
+    # round, including --record-only observations and the blocking receipt
+    # (N-38); the exit is a new-information re-registration.  ABORTED /
+    # UNKNOWN are supervisor terminal facts, not review rounds (N-12).
+    if result_norm not in ("ABORTED", "UNKNOWN"):
+        parked_guard = line_parked_guard(
+            task_id, line_gate, round_n, governance_dir=evidence_dir)
+        if parked_guard is not None:
+            return parked_guard
     line_reopen = None
     if line_gate and result_norm not in ("ABORTED", "UNKNOWN"):
         from checks.review_fuse import (
@@ -2219,29 +2401,55 @@ def write_review_record(
                         review_id),
                     "degraded_line_closed")
     fuse_guidance = None
-    if result_norm == "NEEDS_CHANGE" and line_gate:
-        from checks.review_fuse import (
-            load_segment_fuse_limit, segment_rework_state)
+    limit_hit = False
+    path_window_face = None
+    if line_gate and result_norm not in ("ABORTED", "UNKNOWN"):
+        from checks.review_fuse import load_segment_fuse_limit
+        from goal_bridge import line_path_records, review_path_window
         limit, _limit_warnings = load_segment_fuse_limit(plugin_home)
-        nc_before = segment_rework_state(
-            evidence_dir, task_id, line_gate, round_n,
-            ledger=original_ledger, max_rounds=limit)
-        nc_after = nc_before + 1
-        if nc_after >= limit:
-            if nc_before >= limit:
-                fuse_guidance = (
-                    "this registration is NEEDS_CHANGE {0} in the segment; "
-                    "the fuse is already reached. The next round must be the "
-                    "BLOCKED escalation + F-02 sheet or a user acceptance "
-                    "record; Check 30 reports V3/V3E until then."
-                    .format(nc_after))
+        try:
+            path_window_face = review_path_window(
+                task_id, line_gate, governance_dir=evidence_dir,
+                line_paths=line_path_records(
+                    task_id, line_gate, governance_dir=evidence_dir),
+                before_round=round_n, max_rounds=limit)
+        except Exception as exc:  # noqa: BLE001 — disclosed, never raises
+            path_window_face = {"ok": False, "result": "no_conclusion",
+                                "detail": str(exc)}
+        if result_norm == "NEEDS_CHANGE":
+            if not path_window_face.get("ok"):
+                limit_hit = False
             else:
-                fuse_guidance = (
-                    "this registration brings the segment to {0}/{1} "
-                    "NEEDS_CHANGE rounds (the last permitted rework round). "
-                    "If the next review is NEEDS_CHANGE, register the BLOCKED "
-                    "escalation + F-02 sheet instead of another ordinary "
-                    "review.".format(nc_after, limit))
+                nc_before = int(path_window_face.get("nc", 0))
+                nc_after = nc_before + 1
+                limit_hit = nc_before >= limit
+                if limit_hit:
+                    fuse_guidance = (
+                        "this registration is NEEDS_CHANGE {0} in the review "
+                        "path window and the limit is reached. Register a new "
+                        "review path now: goal-bridge --action path-switch "
+                        "--line-key {1} --unresolved-findings <…> "
+                        "--stagnation-evidence \"trigger_id=<id> "
+                        "trigger_review={2}\"; do not stop to ask the user. "
+                        "Check 30 reports the missing path record (V7a) until "
+                        "then.".format(nc_after, line_gate, review_id))
+                elif nc_after >= limit:
+                    fuse_guidance = (
+                        "this registration brings the review path window to "
+                        "{0}/{1} NEEDS_CHANGE rounds (the last permitted "
+                        "rework round). If the next review is NEEDS_CHANGE, "
+                        "register a path-switch (--line-key {2}) with the "
+                        "unresolved findings instead of another ordinary "
+                        "review.".format(nc_after, limit, line_gate))
+        elif result_norm == "BLOCKED" and not awaiting_user:
+            limit_hit = True
+            fuse_guidance = (
+                "a BLOCKED registration without --awaiting-user is a review "
+                "limit round. Register a new review path now: goal-bridge "
+                "--action path-switch --line-key {0} "
+                "--unresolved-findings <…> --stagnation-evidence "
+                "\"trigger_review={1}\"; do not stop to ask the user."
+                .format(line_gate, review_id))
 
     # ── FEAT-094 step 2 — 验证结构与修订: conflict check + snapshot ──
     declarations = _registration_verdict_tokens(report_text)
@@ -2346,6 +2554,15 @@ def write_review_record(
         return refused("authority ledger refused the review transaction — the "
                 "five-step transaction is refused wholesale (nothing "
                 "written; FEAT-094 fail-closed): {0}".format(exc), code="ledger_refused", ledger_detail=str(exc))
+
+    # ── FIX-690 §1.2 step 4 — best-effort line hooks AFTER the ledger
+    # commit (the ledger is the source of truth; a hook failure is a
+    # disclosure and the next entry point reconciles the markers) ──
+    bridge_face = _review_bridge_hooks(
+        task_id=task_id, gate=line_gate, round_n=round_n,
+        review_id=review_id, result_norm=result_norm,
+        awaiting_user=awaiting_user, limit_hit=limit_hit,
+        governance_dir=evidence_dir)
 
     # ── FEAT-094 step 3 (file faces) + step 5 (状态) ──
     force_note = None
@@ -2488,6 +2705,11 @@ def write_review_record(
         summary["next_round_guidance"] = fuse_guidance
         print("review-record: FUSE GUIDANCE: " + fuse_guidance,
               file=sys.stderr)
+    if bridge_face is not None:
+        summary["bridge_trigger"] = bridge_face
+        if bridge_face.get("result") in ("disclosed", "no_conclusion",
+                                         "disabled", "invalid"):
+            summary["bridge_trigger_disclosed"] = True
     if force_note is not None:
         summary["force_overwrite"] = True
         summary["previous_record_backup"] = str(evidence_dir / force_note)

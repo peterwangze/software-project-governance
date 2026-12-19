@@ -729,6 +729,23 @@ def _decision_table_issues(content, split_row):
     return issues
 
 
+_TASK_ID_HEADER_LABELS = frozenset({"id", "任务 id", "任务id", "任务号", "编号"})
+
+
+def _task_id_header_index(cells):
+    """The plan-table column that carries the task id, or ``None``.
+
+    FIX-709 (review G2N N-8): attribution follows the HEADER, not whichever
+    cell happens to look like an id; an unknown header layout yields no
+    attribution (the finding is kept and disclosed).
+    """
+    for index, cell in enumerate(cells):
+        text = str(cell).strip().strip("*`").lower()
+        if text in _TASK_ID_HEADER_LABELS:
+            return index
+    return None
+
+
 def check_structural_validity(*, governance_dir, skill_file, manifest_file, extract_skill_version,
                               split_markdown_table_row):
     """Validate structural integrity of governance files:
@@ -754,10 +771,12 @@ def check_structural_validity(*, governance_dir, skill_file, manifest_file, extr
         lines = pt_content.split("\n")
         current_header_cols = None
         current_header_line = 0
+        current_header_cells = None
         for i, line in enumerate(lines, 1):
             line = line.strip()
             if not line.startswith("|"):
                 current_header_cols = None
+                current_header_cells = None
                 continue
             if "---" in line or ":--" in line:
                 continue  # separator row
@@ -779,17 +798,21 @@ def check_structural_validity(*, governance_dir, skill_file, manifest_file, extr
             if is_header:
                 current_header_cols = cols
                 current_header_line = i
+                current_header_cells = split_markdown_table_row(line)
                 continue
 
             if current_header_cols is not None and cols != current_header_cols:
-                # FIX-709: a row-level finding carries the task it belongs to
-                # (the first bare task-id cell); header/file findings do not.
+                # FIX-709 (review G2N N-8): attribute a row-level finding
+                # through the header's ID column with the shared cell reader.
+                # A cell that is not ONE bare task id (placeholder, range,
+                # multi-id) stays unattributable: the row is kept and
+                # disclosed instead of being pinned to whichever id is first.
                 row_cells = split_markdown_table_row(line)
-                task_id = next(
-                    (cell.strip().strip("*`") for cell in row_cells
-                     if re.fullmatch(r"[A-Z]+-\d+", cell.strip().strip("*`"))),
-                    None,
-                )
+                id_index = _task_id_header_index(current_header_cells or ())
+                task_id = (
+                    release_scope.task_id_of_cell(row_cells[id_index])
+                    if id_index is not None and id_index < len(row_cells)
+                    else None)
                 issues.append({
                     "type": "table_column_mismatch",
                     "file": ".governance/plan-tracker.md",

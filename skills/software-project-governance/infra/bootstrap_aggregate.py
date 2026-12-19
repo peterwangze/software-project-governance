@@ -910,7 +910,10 @@ def _enforce_projection_budget(payload, limit=MAX_JSON_BYTES):
             loops["issues"] = loops["issues"][:1]
             disclose("first evidence issue shown; check the affected unit with loop status --unit <id> --json")
         original_count = len(units)
-        loops["omitted_units"] = original_count
+        # Review R11 N-6: add to the omitted count an active release scope
+        # already set (units outside the closure) instead of overwriting it,
+        # so a budget trim never hides those units from the disclosure.
+        loops["omitted_units"] = (loops.get("omitted_units") or 0) + original_count
         loops["units"] = []
         disclose("work unit text and lists shortened; use loop status --unit <id> --json for the selected unit")
         for unit in sorted(units, key=_unit_recovery_order):
@@ -1079,6 +1082,12 @@ def format_text(payload):
     if payload.get("materials_if_needed"):
         lines.append("materials if needed: " + payload["materials_if_needed"])
     lines.extend(format_loop_lines(loops, limit=6))
+    # Review R11 N-7: the --format text face discloses the same scope the
+    # JSON face carries (the loops-level message is the detailed one,
+    # including an empty-closure reason).
+    scope_message = loops.get("scope_message") or payload.get("scope_message")
+    if scope_message:
+        lines.append("scope: %s" % scope_message)
     if tasks:
         lines.append("tasks: total %s completed %s unblocked %s blocked %s "
         "(P0 pending %s)"
@@ -1170,6 +1179,21 @@ def build_arg_parser():
     return parser
 
 
+def _scope_release_view(payload, version, host_root):
+    """Limit ``loops.units`` to one release's closure (design 6.6).
+
+    Only the internal ``--release-scope`` path reaches here; the daily path
+    never calls it, so its payload is byte-identical.
+    """
+    import release_scope
+    payload["loops"] = release_scope.scope_units_view(
+        payload.get("loops") or {}, version,
+        governance_dir=Path(host_root) / ".governance")
+    payload["release_scope"] = version
+    payload["scope_message"] = f"scoped to release {version}"
+    return payload
+
+
 def cmd_governance_bootstrap(args):
     """CLI entry wired into verify_workflow.py's dispatch table."""
     try:
@@ -1207,6 +1231,19 @@ def cmd_governance_bootstrap(args):
         include_session_closure=not status_fast_path, include_wip=status_fast_path,
         include_pending_questions=report_format == "json" and not status_fast_path,
     )
+
+    # FIX-709 (design 6.6): the internal --release-scope option limits the
+    # STATUS view's loops.units to this release's work-unit closure and
+    # discloses it.  Every other face is untouched (the daily path passes no
+    # option and is byte-identical).  Review R11 N-6: scope BEFORE the 8KB
+    # clamp — trimming the unscoped view first would drop units before the
+    # closure is built, then report a closure that was never empty.
+    release_scope_version = getattr(args, "release_scope", None)
+    if release_scope_version:
+        _scope_release_view(
+            payload, release_scope_version,
+            Path(envelope["host_project_root"]))
+
     payload = _enforce_projection_budget(payload)
 
     if report_format == "json":

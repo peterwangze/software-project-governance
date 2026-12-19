@@ -710,19 +710,26 @@ def emit_risk_mitigation_closure(result):
     import release_scope
 
     stats = result["stats"]
-    print(f"│  Risks scanned: {stats['risks_scanned']} "
+    # FIX-709 (G2 review N-8 / G4a I-3): statistics read the full table; a
+    # scoped run marks them 全量 instead of implying the release's own set.
+    scoped = release_scope.active() is not None
+    marker = release_scope.full_scope_marker()
+    print(f"│  Risks scanned{marker}: {stats['risks_scanned']} "
           f"(closed: {stats['closed_skipped']}, exempted: {stats['exempted_skipped']}, "
           f"ragged: {stats['ragged_skipped']}, judged: {stats['judged']}, "
           f"pass: {stats['pass']})")
     # Review R5 N-8: when the scope leaves only disclosed (no-conclusion /
     # unattributable) items, the full-run verdict line would restate counts
     # that do not belong to this scope — the per-item disclosure below is the
-    # conclusion for what remains.
+    # conclusion for what remains.  G4a I-3: the same holds when the scoped
+    # set still has warnings but no violation — the full-run verdict (and
+    # its counts) may belong to another release, so only the per-item WARN
+    # lines are shown.
     disclosed_only = (
         not result["violations"] and not result["warnings"]
         and bool(result.get("no_conclusion") or result.get("unattributed")))
-    if not disclosed_only:
-        print(f"│  Verdict: {result['verdict']}")
+    if not disclosed_only and not (scoped and not result["violations"]):
+        print(f"│  Verdict{marker}: {result['verdict']}")
     issue_count = 0
     if result["violations"]:
         issue_count += len(result["violations"])
@@ -753,6 +760,11 @@ def emit_risk_mitigation_closure(result):
         if disclosed_only:
             print("│  [INFO] no in-scope risk violation/warning remains — "
                   "see the disclosed item(s) above.")
+        elif scoped:
+            # G4a I-3: the full-run verdict/reason may be driven by another
+            # release's findings; print the scoped conclusion instead.
+            print("│  [INFO] no in-scope risk violation/warning remains — "
+                  "full-run statistics are marked 全量 above.")
         else:
             print(f"│  [{result['verdict']}] {result['reason']}")
     if result.get("archived_exemptions"):

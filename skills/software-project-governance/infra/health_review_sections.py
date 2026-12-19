@@ -66,8 +66,9 @@ def review_task_count_lines(result):
         if result["total_tasks"]:
             yield f"Product-code tasks observed (scope unverified): {result['total_tasks']}"
     else:
-        yield f"Product-code tasks (completed): {result['total_tasks']}"
-        yield f"Reviewed: {result['reviewed']}"
+        marker = release_scope.full_scope_marker()
+        yield f"Product-code tasks (completed){marker}: {result['total_tasks']}"
+        yield f"Reviewed{marker}: {result['reviewed']}"
 
 
 def review_scope_messages(result, historical_gap):
@@ -95,7 +96,9 @@ def section_19_team_review(check_agent_team_review):
     for message in review_task_count_lines(atr_result):
         print(f"│  {message}")
     if atr_result.get("ignored_review_entries"):
-        print(f"│  Ignored degraded/self-review entries: {len(atr_result['ignored_review_entries'])}")
+        print(f"│  Ignored degraded/self-review entries"
+              f"{release_scope.full_scope_marker()}: "
+              f"{len(atr_result['ignored_review_entries'])}")
         for entry in atr_result["ignored_review_entries"][:5]:
             print(f"│    - {entry['source']}: {entry['reason']}")
     for message in review_scope_messages(atr_result, ("out_of_scope_unreviewed", "缺独立审查")):
@@ -106,10 +109,15 @@ def section_19_team_review(check_agent_team_review):
         for tid in atr_result["review_gap_tasks"]:
             print(f"│    - {tid}")
     elif not review_scope_unverified(atr_result):
+        # G2 review N-8: under a release scope the PASS sentence must name
+        # the scoped set, not claim the whole project.
+        scoped = release_scope.active() is not None
         if atr_result["total_tasks"] > 0:
-            print(f"│  [PASS] All product-code tasks have review evidence.")
+            print(f"│  [PASS] All {'in-scope ' if scoped else ''}"
+                  f"product-code tasks have review evidence.")
         else:
-            print(f"│  [PASS] No product-code tasks to review.")
+            print(f"│  [PASS] No {'in-scope ' if scoped else ''}"
+                  f"product-code tasks to review.")
     print("└──────────────────────────────────────────────────────┘")
     return release_scope.finalise("19", issue_count)
 
@@ -148,7 +156,10 @@ def section_21_review_debt(check_review_debt, DEGRADED_FUSE_THRESHOLD):
     issue_count = 0
     print("\n┌─ Check 21: Review Debt / Spawn Gap (FIX-174) ───────┐")
     rd_result = release_scope.narrow("21", check_review_debt())
-    print(f"│  Product-code tasks (all, with evidence): {rd_result['total_tasks']}")
+    # FIX-709 (G2 review N-8): the total still covers every task; the scoped
+    # run marks it 全量 instead of implying the release's own set.
+    print(f"│  Product-code tasks (all, with evidence)"
+          f"{release_scope.full_scope_marker()}: {rd_result['total_tasks']}")
     print(f"│  Review debt (have execution evidence, no review): {rd_result['review_debt_count']}")
     # FIX-174 (DEC-094): spawn-gap (M7.4 step 4.5b) + degraded-fuse (step 4.6).
     if rd_result["review_debt_count"] > 0:
@@ -164,10 +175,13 @@ def section_21_review_debt(check_review_debt, DEGRADED_FUSE_THRESHOLD):
         for tid in rd_result["degraded_fuse_tasks"]:
             print(f"│    - {tid}")
     if rd_result["review_debt_count"] == 0 and not rd_result.get("degraded_fuse_tasks"):
+        scoped = release_scope.active() is not None
         if rd_result["total_tasks"] > 0:
-            print(f"│  [PASS] All product-code tasks have review evidence.")
+            print(f"│  [PASS] All {'in-scope ' if scoped else ''}"
+                  f"product-code tasks have review evidence.")
         else:
-            print(f"│  [PASS] No product-code tasks to check.")
+            print(f"│  [PASS] No {'in-scope ' if scoped else ''}"
+                  f"product-code tasks to check.")
     print("└──────────────────────────────────────────────────────┘")
     return release_scope.finalise("21", issue_count)
 
@@ -176,17 +190,27 @@ def section_22_review_coverage(check_review_coverage):
     issue_count = 0
     print("\n┌─ Check 22: Review Coverage (FIX-037) ────────────────┐")
     rc_result = release_scope.narrow("22", check_review_coverage())
-    print(f"│  Product code tasks: {rc_result['total_tasks']}")
-    print(f"│  Tasks with review evidence: {rc_result['reviewed']}")
-    print(f"│  Coverage: {rc_result['coverage_pct']}%")
+    # FIX-709 (G2 review N-8): totals and coverage read the full table;
+    # the scoped run marks them 全量 (the unreviewed list below is scoped).
+    marker = release_scope.full_scope_marker()
+    print(f"│  Product code tasks{marker}: {rc_result['total_tasks']}")
+    print(f"│  Tasks with review evidence{marker}: {rc_result['reviewed']}")
+    print(f"│  Coverage{marker}: {rc_result['coverage_pct']}%")
     if rc_result["unreviewed"] > 0:
         issue_count += release_scope.fail_only("22", "WARN", rc_result["unreviewed"])
         emit_health_issue("22", "WARN", f"{rc_result['unreviewed']} unreviewed product-code task(s):")
         for tid in rc_result["unreviewed_tasks"]:
             print(f"│    - {tid}")
     else:
+        scoped = release_scope.active() is not None
         if rc_result["total_tasks"] > 0:
-            print(f"│  [PASS] Review coverage = 100% — all product-code tasks reviewed.")
+            if scoped:
+                # G2 review N-8: the coverage line above is 全量; this
+                # conclusion is about the release's own task set.
+                print("│  [PASS] No in-scope unreviewed product-code task "
+                      "(coverage above is 全量).")
+            else:
+                print(f"│  [PASS] Review coverage = 100% — all product-code tasks reviewed.")
         else:
             print(f"│  [PASS] No product-code tasks to check.")
     print("└──────────────────────────────────────────────────────┘")

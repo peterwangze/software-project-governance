@@ -81,13 +81,14 @@ def section_3_gate_consistency(check_gate_consistency):
                 issue_count += 1
                 if issue.get("no_conclusion"):
                     # Design 3 row 3 / N-15; wording aligned in review R5
-                    # N-4: the machine marker is ``no_conclusion`` and the
-                    # text names the actual cause (the runtime ledger could
-                    # not be read — not the execution gates' environment
-                    # sentence) plus the way out.
+                    # N-4 and widened in G2N N-5: the machine marker is
+                    # ``no_conclusion`` and the text names the possible
+                    # causes instead of hard-coding one (a future receipt
+                    # shape would make "运行台账读不了" misleading).
                     emit_health_issue(
                         "3", "ERROR",
-                        "no_conclusion — 运行台账读不了（flow-unit-runtime）："
+                        "no_conclusion — 回执条目无法归属到发布单元"
+                        "（运行台账读不了，或条目形态未识别）："
                         "重跑，或先修运行台账后再运行发布门："
                         f"{issue['detail']}")
                 else:

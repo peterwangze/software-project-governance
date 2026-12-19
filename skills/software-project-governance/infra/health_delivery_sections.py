@@ -252,7 +252,10 @@ def section_18i_interruption_policy(check_interruption_policy):
     print("\n┌─ Check 18i: User Interruption Policy v2 (FIX-093) ───┐")
     interruption_result = release_scope.narrow("18i", check_interruption_policy())
     interruption_issues = len(interruption_result["issues"])
-    print(f"│  Policy example(s): {len(interruption_result['examples'])}")
+    # FIX-709 (G2 review N-8): examples are package-level policy text; the
+    # active-packet count is task-bound and comes back narrowed.
+    print(f"│  Policy example(s){release_scope.full_scope_marker()}: "
+          f"{len(interruption_result['examples'])}")
     print(f"│  Active packet policy field(s): {len(interruption_result['required_tasks'])}")
     for issue in interruption_result["issues"]:
         emit_health_issue("18i", "FAIL", f"{issue}")
@@ -269,7 +272,9 @@ def section_18i_interruption_policy(check_interruption_policy):
         else:
             print(f"│  [PASS] {entry['task_id']}: interruption policy ready")
     if interruption_issues == 0:
-        print("│  [PASS] User interruption policy check passed.")
+        scoped = release_scope.active() is not None
+        print(f"│  [PASS] {'in-scope ' if scoped else ''}"
+              "User interruption policy check passed.")
     issue_count += interruption_issues
     print("└──────────────────────────────────────────────────────┘")
     return release_scope.finalise("18i", issue_count)
@@ -283,19 +288,28 @@ def section_32_change_triage(check_change_triage):
     # record FAILs (fail-closed — the task must not have been created).
     print("\n┌─ Check 32: Change-Control Triage (FIX-237.4) ────────┐")
     ct32 = release_scope.narrow("32", check_change_triage())
+    # FIX-709 (G2 review N-8): record totals and exemptions read the full
+    # ledger; the scoped run marks them 全量 (the no-record list is scoped).
+    marker = release_scope.full_scope_marker()
     print(f"│  CLI wiring: {ct32['wiring']['reason']}")
-    print(f"│  Records checked: {ct32['records_checked']}; "
-          f"invalid: {ct32['records_invalid']}")
+    print(f"│  Records checked{marker}: {ct32['records_checked']}; "
+          f"invalid{marker}: {ct32['records_invalid']}")
     print(f"│  Tasks without triage record: {len(ct32['tasks_without_record'])}; "
-          f"exempt: {ct32['tasks_exempt']}")
+          f"exempt{marker}: {ct32['tasks_exempt']}")
     if ct32["issues"]:
         issue_count += len(ct32["issues"])
         emit_health_issue("32", "FAIL", f"{len(ct32['issues'])} change-control triage issue(s):")
         for issue in ct32["issues"]:
             print(f"│    - {issue}")
     else:
-        print("│  [PASS] change-triage wiring + record validity + "
-              "intake enforcement OK.")
+        if release_scope.active() is not None:
+            # G2 review N-8: the record totals above are 全量; this PASS
+            # covers the release's own intake enforcement.
+            print("│  [PASS] in-scope change-triage wiring + intake "
+                  "enforcement OK (record totals above are 全量).")
+        else:
+            print("│  [PASS] change-triage wiring + record validity + "
+                  "intake enforcement OK.")
     print("└──────────────────────────────────────────────────────┘")
     return release_scope.finalise("32", issue_count)
 
@@ -309,10 +323,13 @@ def section_34_completion_recommendations(check_completion_recommendation):
     print("\n┌─ Check 34: Completion Recommendation (FIX-262) ─────┐")
     cr34 = release_scope.narrow("34", check_completion_recommendation())
     st = cr34["stats"]
-    print(f"│  Completions judged: {st['completions_judged']} "
+    # FIX-709 (G2 review N-8): the statistics and the full-run verdict are
+    # marked 全量 under a scope; the findings below are the scoped set.
+    marker = release_scope.full_scope_marker()
+    print(f"│  Completions judged{marker}: {st['completions_judged']} "
           f"(snapshots: {st['snapshots_machine']} machine + "
           f"{st['snapshots_legacy']} legacy; section: {st['snapshot_section']})")
-    print(f"│  Verdict: {cr34['verdict']}")
+    print(f"│  Verdict{marker}: {cr34['verdict']}")
     if cr34["violations"]:
         issue_count += len(cr34["violations"])
         emit_health_issue("34", "FAIL", f"{len(cr34['violations'])} violation(s):")
@@ -323,7 +340,14 @@ def section_34_completion_recommendations(check_completion_recommendation):
         for w in cr34["warnings"]:
             print(f"│    - [{w['rule']}] {w['reason']}")
     else:
-        print(f"│  [{cr34['verdict']}] {cr34['reason']}")
+        if release_scope.active() is not None and cr34["verdict"] != "PASS":
+            # G2 review N-8: the full-run verdict above is marked 全量; it
+            # may be driven by another release's findings, so it is not
+            # restated as this scope's conclusion.
+            print("│  [INFO] no in-scope completion-recommendation finding "
+                  "remains — full-run verdict is marked 全量 above.")
+        else:
+            print(f"│  [{cr34['verdict']}] {cr34['reason']}")
     print("└──────────────────────────────────────────────────────┘")
     return release_scope.finalise("34", issue_count)
 

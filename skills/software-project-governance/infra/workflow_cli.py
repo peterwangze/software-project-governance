@@ -83,6 +83,10 @@ def register_navigation(subparsers):
     status_p = subparsers.add_parser("status", help="Show project status overview")
     status_p.add_argument("--json", action="store_true",
                           help="Emit machine-readable JSON (FIX-270 status fast path)")
+    status_p.add_argument("--release-scope", default=None, metavar="X.Y.Z",
+                          help="Internal (FIX-709): limit loops.units to this "
+                               "release's work-unit closure and disclose "
+                               "'scoped to release <version>'")
 
     # governance-context (FIX-112)
     gctx_p = subparsers.add_parser(
@@ -124,7 +128,12 @@ def register_navigation(subparsers):
                       help="Exit with non-zero code if gate is blocked")
 
     # gates (list all)
-    subparsers.add_parser("gates", help="Show the current gate per work unit").add_argument("--unit")
+    gates_p = subparsers.add_parser("gates", help="Show the current gate per work unit")
+    gates_p.add_argument("--unit")
+    gates_p.add_argument("--release-scope", default=None, metavar="X.Y.Z",
+                         help="Internal (FIX-709): limit units to this "
+                              "release's work-unit closure and disclose "
+                              "'scoped to release <version>'")
 
     # stage <name>
     stage_p = subparsers.add_parser("stage", help="Show workflow SKILL.md for a stage")
@@ -257,7 +266,11 @@ def register_release(subparsers):
     subparsers.add_parser("quality-tools", help="Probe optional ruff/mypy tools as PASS/NOT_RUN/FAIL")
 
     # e2e-check
-    subparsers.add_parser("e2e-check", help="Run E2E governance verification against e2e-test-project")
+    e2e_p = subparsers.add_parser("e2e-check", help="Run E2E governance verification against e2e-test-project")
+    e2e_p.add_argument("--release-scope", default=None, metavar="X.Y.Z",
+                       help="Internal (FIX-709): scope the source-root "
+                            "status/gates proxies to this release's work-unit "
+                            "closure (the release gate passes it)")
 
 
 def register_host_tools(subparsers, root, runtime_platforms):

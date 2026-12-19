@@ -110,12 +110,17 @@ def run_release_execution_gates(runner=_run_release_validation_command, timeout=
     package_root = package_root if package_root is not None else _package_root()
     verify_script = package_root / "skills/software-project-governance/infra/verify_workflow.py"
     governance_health = [sys.executable, str(verify_script), "check-governance", "--fail-on-issues"]
+    e2e_check = [sys.executable, str(verify_script), "e2e-check"]
     if release_version:
         governance_health.extend(["--release-scope", str(release_version)])
+        # FIX-709 (design 6.6): the e2e source-root proxies read project
+        # state; the release gate scopes their loops view to this release's
+        # work-unit closure.
+        e2e_check.extend(["--release-scope", str(release_version)])
     commands = [
         ("verify", [sys.executable, str(verify_script), "verify"]),
         ("governance health", governance_health),
-        ("e2e check", [sys.executable, str(verify_script), "e2e-check"]),
+        ("e2e check", e2e_check),
         ("unit tests", [sys.executable, "-m", "unittest", "skills/software-project-governance/infra/tests/test_verify_workflow.py", "-v"]),
     ]
     if timeout is None:

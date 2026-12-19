@@ -165,7 +165,9 @@ def _narrow_declared_contracts(scope, result):
 
 
 def _narrow_interruption_policy(scope, result):
-    return {**result, "entries": _keep_task_dicts(scope, result.get("entries"))}
+    return {**result,
+            "required_tasks": _keep_task_ids(scope, result.get("required_tasks")),
+            "entries": _keep_task_dicts(scope, result.get("entries"))}
 
 
 def _narrow_team_review(scope, result):
@@ -479,6 +481,43 @@ def summary_line():
     return (
         f"release scope {scope.version}: 任务集来源=任务表，"
         f"任务数={scope.source.get('task_count', 0)}，发布单元={units}")
+
+
+def full_scope_marker():
+    """``（全量）`` when a release scope is active, ``""`` on the daily path.
+
+    FIX-709 (G4a; G2 review N-8): a section line that still reads the
+    unfiltered totals must say so instead of implying the scoped set.
+    """
+    return "（全量）" if _ACTIVE_SCOPE.get() is not None else ""
+
+
+def scope_units_view(view, version, *, governance_dir=None):
+    """Limit a loop view's ``units`` to the release unit closure (design 6.6).
+
+    Returns a NEW dict; the caller's view is never mutated.  ``scope_message``
+    discloses ``scoped to release <version>``; units left out are added to
+    ``omitted_units`` so the scoped view still distinguishes "nothing in
+    this release" from "nothing recorded".  The closure is the same set the
+    release gate uses (release unit + transitive dependencies + children).
+    """
+    scope = build(version, governance_dir=governance_dir)
+    units = list(view.get("units") or ())
+    keep = scope.unit_ids
+    scoped = [unit for unit in units if unit.get("flow_unit_id") in keep]
+    result = dict(view)
+    result["units"] = scoped
+    result["release_scope"] = version
+    result["scope_message"] = f"scoped to release {version}"
+    if len(scoped) != len(units):
+        result["omitted_units"] = (
+            (result.get("omitted_units") or 0) + len(units) - len(scoped))
+    if not keep:
+        reason = "; ".join(scope.preconditions()) or "no release work unit"
+        result["scope_message"] = (
+            f"scoped to release {version} — release unit closure is empty: "
+            f"{reason}")
+    return result
 
 
 def finalise(check_id, count):

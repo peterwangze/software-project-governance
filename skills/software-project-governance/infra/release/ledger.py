@@ -21,6 +21,59 @@ LIFECYCLE_STATES = {"candidate", "released"}
 PROVENANCE_STATES = {"native", "historical_backfill"}
 DecisionResolver = Callable[[str, str, str], bool]
 
+# ── the release decision row (FIX-709 design 6.4) ────────────────────────────
+# ONE definition of the tag-authorization row both the ledger resolver and
+# the release gate judge.  A criterion change here reaches both callers;
+# a second hand-written copy would drift silently (review R11 N-4).
+RELEASE_DECISION_ROW_PREFIX = "HISTORICAL_TAG_AUTHORIZATION_JSON: "
+RELEASE_DECISION_ROW_KEYS = frozenset({
+    "decision_id", "action", "version", "commit", "tag", "status",
+})
+RELEASE_DECISION_ACTIONS = frozenset({"approved"})
+RELEASE_DECISION_STATUSES = frozenset({"approved", "active"})
+
+
+def release_decision_tag(version: str) -> str:
+    """The tag a version's release decision row must authorize."""
+    return f"v{version}"
+
+
+def parse_release_decision_row(text: str) -> Optional[Dict[str, Any]]:
+    """Decode a tag-authorization row from a decision store/projection line.
+
+    Returns the record only when the line is exactly the row shape both the
+    ledger resolver and the release gate judge; anything else is not a row.
+    """
+    stripped = str(text).strip()
+    if not stripped.startswith(RELEASE_DECISION_ROW_PREFIX):
+        return None
+    try:
+        record = json.loads(stripped[len(RELEASE_DECISION_ROW_PREFIX):])
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(record, dict) or set(record) != RELEASE_DECISION_ROW_KEYS:
+        return None
+    return record
+
+
+def release_decision_row_matches(record, *, version, decision_id=None, commit=None):
+    """The approved, active tag-authorization criterion (design 6.4).
+
+    ``decision_id``/``commit`` narrow the same predicate to the resolver's
+    stronger identity when supplied; the release gate judges version,
+    action, tag and status.
+    """
+    if decision_id is not None and record.get("decision_id") != decision_id:
+        return False
+    if commit is not None and record.get("commit") != commit:
+        return False
+    return (
+        record.get("version") == version
+        and record.get("action") in RELEASE_DECISION_ACTIONS
+        and record.get("tag") == release_decision_tag(version)
+        and record.get("status") in RELEASE_DECISION_STATUSES
+    )
+
 
 def _decision_projection_failure(status, detail):
     return {"pass": False, "status": status, "issues": [detail]}, None
@@ -114,8 +167,6 @@ def default_decision_resolver(context: RepositoryContext) -> DecisionResolver:
         projection, markdown = read_release_decision_projection(governance_dir, include_markdown=True)
         if not projection["pass"]:
             return False
-        prefix = "HISTORICAL_TAG_AUTHORIZATION_JSON: "
-        exact_keys = {"decision_id", "action", "version", "commit", "tag", "status"}
         matching_records = []
         sources = [markdown]
         try:
@@ -126,15 +177,8 @@ def default_decision_resolver(context: RepositoryContext) -> DecisionResolver:
             return False
         for source in sources:
             for line in source.splitlines():
-                stripped = line.strip()
-                if not stripped.startswith(prefix):
-                    continue
-                raw = stripped[len(prefix):]
-                try:
-                    record = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if not isinstance(record, dict) or set(record) != exact_keys:
+                record = parse_release_decision_row(line)
+                if record is None:
                     continue
                 if (
                     record.get("decision_id") == decision_id
@@ -144,9 +188,9 @@ def default_decision_resolver(context: RepositoryContext) -> DecisionResolver:
                     matching_records.append(record)
         if len(matching_records) != 1:
             return False
-        record = matching_records[0]
-        if (record["action"] != "approved" or record["tag"] != f"v{version}"
-                or record["status"] not in ("approved", "active")):
+        if not release_decision_row_matches(
+            matching_records[0], version=version,
+            decision_id=decision_id, commit=commit):
             return False
 
         # Cold archives are separate artifacts read after the hot decision

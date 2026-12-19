@@ -1409,15 +1409,20 @@ class ReleaseDecisionProjectionTests(unittest.TestCase):
                     "--project-root", str(root), "check-release", "--skip-execution-gates", "--json",
                 ]) or 0)
         """)
+        # FIX-709 (design 6.1 / 9.1 rewrite 3; DEC-639, DEC-640): the
+        # whole-ledger decision projection is C-class — every status is
+        # disclosed in details/report_only and none moves the exit code.  A
+        # run without --version has no "this release" decision row to judge,
+        # so only the status is asserted here.
         cases = {
-            "unchanged": (0, "fresh"),
-            "freeze": (1, "frozen"),
-            "drift": (1, "stale"),
-            "checkpoint": (1, "changed"),
-            "repair": (1, "stale"),
-            "authority_lost": (1, "corrupt"),
+            "unchanged": "fresh",
+            "freeze": "frozen",
+            "drift": "stale",
+            "checkpoint": "changed",
+            "repair": "stale",
+            "authority_lost": "corrupt",
         }
-        for scenario, (code, status) in cases.items():
+        for scenario, status in cases.items():
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
                 shutil.copytree(self.gov, Path(directory) / ".governance")
                 completed = subprocess.run(
@@ -1426,10 +1431,20 @@ class ReleaseDecisionProjectionTests(unittest.TestCase):
                     capture_output=True, encoding="utf-8", timeout=45,
                 )
                 payload = json.loads(completed.stdout)
-                self.assertEqual(completed.returncode, code, payload)
-                self.assertEqual(payload["pass"], code == 0, payload)
+                self.assertEqual(completed.returncode, 0, payload)
+                self.assertTrue(payload["pass"], payload)
                 projection = payload["details"]["decision_projection"]
                 self.assertEqual(projection["status"], status)
+                if status != "fresh":
+                    # Report-only: the issue is disclosed in the new
+                    # report_only list, never merged into issues (the exit
+                    # code and ``pass`` above prove the verdict ignores it).
+                    self.assertTrue(
+                        any(issue.startswith("decision projection: ")
+                            for issue in payload["report_only"]), payload)
+                    self.assertFalse(
+                        any(issue.startswith("decision projection: ")
+                            for issue in payload["issues"]), payload)
                 if scenario == "checkpoint":
                     self.assertEqual(projection["initial"]["md_digest"], projection["recheck"]["md_digest"])
                     self.assertNotEqual(
@@ -1439,24 +1454,57 @@ class ReleaseDecisionProjectionTests(unittest.TestCase):
                     self.assertFalse(projection["initial"]["pass"])
                     self.assertTrue(projection["recheck"]["pass"])
 
-    def test_public_release_gate_reports_projection_failure_without_tag_authorization(self):
-        def check_release():
+    def test_public_release_gate_keeps_the_whole_ledger_projection_report_only(self):
+        import textwrap
+
+        self._activate(authorized=True)
+        (self.gov / "plan-tracker.md").write_text("# Tracker\n", encoding="utf-8")
+        script = textwrap.dedent("""
+            from pathlib import Path
+            import sys
+            from unittest.mock import patch
+
+            sys.path.insert(0, sys.argv[1])
+            root, mode = Path(sys.argv[2]), sys.argv[3]
+            import decision_repository as repository
+            import loop_workflow
+            import verify_workflow
+
+            if mode == "stale":
+                (root / ".governance" / repository.MD_FILE_NAME).write_text(
+                    "# Stale projection\\n", encoding="utf-8")
+            with patch.object(loop_workflow, "release_issues", return_value=[]):
+                sys.exit(verify_workflow.main([
+                    "--project-root", str(root), "check-release",
+                    "--skip-execution-gates", "--json",
+                ]) or 0)
+        """)
+
+        def check_release(mode):
             result = subprocess.run(
-                [sys.executable, "-I", "-X", "utf8", str(INFRA / "verify_workflow.py"),
-                 "--project-root", str(self.root), "check-release", "--skip-execution-gates", "--json"],
+                [sys.executable, "-I", "-X", "utf8", "-c", script,
+                 str(INFRA), str(self.root), mode],
                 capture_output=True, encoding="utf-8", timeout=45,
             )
             return result, json.loads(result.stdout)
 
-        self._activate(authorized=True)
-        _, fresh = check_release()
+        _, fresh = check_release("fresh")
         self.assertEqual(fresh["details"]["decision_projection"]["status"], "fresh")
-        self.md.write_text("# Stale projection\n", encoding="utf-8")
-        result, stale = check_release()
-        self.assertEqual(result.returncode, 1)
-        self.assertFalse(stale["pass"])
+        result, stale = check_release("stale")
+        # FIX-709 (design 6.1 / 9.1 rewrite 4; DEC-639, DEC-640): a stale
+        # whole-ledger projection is report-only (exit 0).  Only the release
+        # decision row for THIS version can FAIL, and this run carries no
+        # --version, so the row check is not applicable (asserted below).
+        self.assertEqual(result.returncode, 0, stale)
+        self.assertTrue(stale["pass"], stale)
         self.assertEqual(stale["details"]["decision_projection"]["status"], "stale")
-        self.assertTrue(any(issue.startswith("decision projection: ") for issue in stale["issues"]))
+        self.assertTrue(any(issue.startswith("decision projection: ")
+                            for issue in stale["report_only"]))
+        self.assertFalse(any(issue.startswith("decision projection: ")
+                             for issue in stale["issues"]))
+        row = stale["details"]["decision_projection"]["release_decision_row"]
+        self.assertEqual(row["status"], "not_applicable")
+        self.assertEqual(row["issues"], [])
 
 
 class QualityProbeTests(unittest.TestCase):

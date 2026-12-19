@@ -193,7 +193,7 @@ class ReleaseScopeTests(unittest.TestCase):
         self.assertEqual(scope.fail_only("11", "WARN", 3), 3)
         self.assertEqual(scope.fail_only("9", "WARN", 3), 3)
 
-    def test_release_execution_scopes_only_its_governance_health_run(self):
+    def test_release_execution_scopes_governance_health_and_e2e_runs(self):
         import release_execution
 
         def commands_for(release_version):
@@ -214,8 +214,13 @@ class ReleaseScopeTests(unittest.TestCase):
                          ["--release-scope", "0.103.4"])
         daily = commands_for(None)
         self.assertNotIn("--release-scope", daily["governance health"])
-        # Only the governance run is scoped (e2e keeps G4's own wiring).
-        self.assertNotIn("--release-scope", scoped["e2e check"])
+        # FIX-709 (design 6.6; DEC-639/DEC-640/P11 — the e2e source-root
+        # proxies read project state, so the release gate scopes them too):
+        # the scoped run passes the option to e2e-check; the daily run does
+        # not.
+        self.assertEqual(scoped["e2e check"][-2:],
+                         ["--release-scope", "0.103.4"])
+        self.assertNotIn("--release-scope", daily["e2e check"])
 
     def test_main_activates_the_scope_for_the_scoped_command(self):
         import registry
@@ -371,7 +376,12 @@ class ReleaseScopeTests(unittest.TestCase):
         self.assertTrue(any(finding.startswith(
                                 "no_conclusion — 本版发布单元集为空")
                             for finding in findings))
-        self.assertFalse(any(finding.startswith("本版任务集为空")
+        # Review G2N N-1: both no-conclusion wordings share the
+        # ``no_conclusion — `` prefix, so the discriminating assertion must
+        # name the task-set wording it rules out (previously the prefix
+        # alone made this assertion always true).
+        self.assertFalse(any(finding.startswith(
+                                 "no_conclusion — 本版任务集为空")
                              for finding in findings))
 
     def test_build_marks_a_table_without_a_target_version_column(self):
@@ -514,7 +524,8 @@ class ReleaseScopeDisclosureTests(unittest.TestCase):
         range instead of printing the empty table's size as "任务数=0"."""
         release_scope.activate(release_scope.ReleaseScope(
             version="0.103.4",
-            source={"task_source": "active_version", "task_count": 0,
+            source={"task_source": "active_version", "task_scope": "all_tasks",
+                    "task_count": 0,
                     "unit_count": 2}))
         line = release_scope.summary_line()
         self.assertIn("任务集来源=活动版本（任务表不可读）", line)
@@ -600,9 +611,11 @@ class ReleaseScopeCheck3ReceiptTests(unittest.TestCase):
         with redirect_stdout(io.StringIO()) as out:
             count = health_governance_sections.section_3_gate_consistency(check)
         self.assertEqual(count, 1)
-        # Review R5 N-4: uniform machine marker + the actual cause (runtime
-        # ledger unreadable), not the execution gates' environment sentence.
-        self.assertIn("no_conclusion — 运行台账读不了", out.getvalue())
+        # Review R5 N-4 / G2N N-5: uniform machine marker + the possible
+        # causes (the adapter cannot tell an unreadable ledger from an
+        # unrecognized receipt shape), never the execution gates' sentence.
+        self.assertIn("no_conclusion — 回执条目无法归属到发布单元", out.getvalue())
+        self.assertIn("运行台账读不了，或条目形态未识别", out.getvalue())
         self.assertNotIn("environment", out.getvalue())
         self.assertIn("[ERROR]", out.getvalue())
 
@@ -774,16 +787,27 @@ class ReleaseScopeFailureOnlyCountTests(unittest.TestCase):
                 ledger_identifiers._print_sequential_id_check)
         scoped_input = self._sequential_result()
         self._activate()
+        # Review G2N N-2: the section hands the printer a NEW dict built by
+        # ``narrow`` — asserting on ``scoped_input`` cannot tell an in-place
+        # mutation of the printer's argument from the new no-mutation
+        # contract.  Wrap the printer and capture exactly what it receives.
+        received = []
+
+        def capture(result):
+            received.append(result)
+            return ledger_identifiers._print_sequential_id_check(result)
+
         with redirect_stdout(io.StringIO()) as out:
             scoped = health_governance_sections.section_13_sequential_ids(
                 lambda: scoped_input,
-                ledger_identifiers._print_sequential_id_check)
+                capture)
         self.assertEqual(daily, 3)      # 1 gap + 2 evidence findings
         self.assertEqual(scoped, 0)
-        # R5 N-5: the report no longer mutates its input; the arm counts
-        # ride on the printer's return value instead.
-        self.assertNotIn("gap_issue_count", scoped_input)
-        self.assertNotIn("evidence_issue_count", scoped_input)
+        # R5 N-5: the report no longer mutates what the printer receives; the
+        # arm counts ride on the printer's return value instead.
+        self.assertEqual(len(received), 1)
+        self.assertNotIn("gap_issue_count", received[0])
+        self.assertNotIn("evidence_issue_count", received[0])
         # The display stays WARN: the scope filters the count, not the label.
         # (The task-scoped adapter has already narrowed the evidence arm, so
         # the scoped display names this release's one task.)
@@ -1041,7 +1065,8 @@ class ReleaseScopeAttributionBoundaryTests(unittest.TestCase):
     def test_task_id_of_cell_accepts_only_a_single_bare_id(self):
         self.assertEqual(release_scope.task_id_of_cell("FIX-901"), "FIX-901")
         self.assertEqual(release_scope.task_id_of_cell(" `FIX-901` "), "FIX-901")
-        for cell in ("FIX-900, FIX-901", "FIX-900~902", "FIX-901（备注）",
+        for cell in ("FIX-900, FIX-901", "FIX-900、FIX-901", "FIX-900/FIX-901",
+                     "FIX-900~902", "FIX-901（备注）",
                      "待补", "", None, "—"):
             with self.subTest(cell=cell):
                 self.assertIsNone(release_scope.task_id_of_cell(cell))
@@ -1137,6 +1162,41 @@ class ReleaseScopeAttributionBoundaryTests(unittest.TestCase):
             source={"task_source": "task_table"})
         self.assertEqual(scope.narrow("14", row_issues), row_issues)
 
+    def test_check14_attributes_through_the_id_column_header(self):
+        """G2N N-8 (G4a I-6): table attribution follows the header's ID
+        column and the shared ``task_id_of_cell`` reader — not the first
+        cell that happens to look like a task id; an unparseable ID cell
+        stays unattributed (the row is kept and disclosed)."""
+        from checks.version import extract_skill_version
+        from governance_readers import markdown_table_cells
+        from ledger_identifiers import check_structural_validity
+
+        with tempfile.TemporaryDirectory() as tmp:
+            governance_dir = Path(tmp) / ".governance"
+            governance_dir.mkdir()
+            # The ID column is the SECOND one; the first column carries a
+            # decoy token in the same shape.
+            (governance_dir / "plan-tracker.md").write_text(
+                "# Plan\n\n"
+                "| 优先级 | ID | 事项 | 状态 |\n"
+                "|---|---|---|---|\n"
+                "| FIX-999 | FIX-901 | a | 进行中 | extra |\n"
+                "| P1 | 待补 | b | 进行中 | extra |\n",
+                encoding="utf-8")
+            (governance_dir / "evidence-log.md").write_text(
+                "| EVD-1 | FIX-901 | 实现 | d | f | skills/x.py | manual | "
+                "2026-09-01 | G6 | n |\n", encoding="utf-8")
+            issues = check_structural_validity(
+                governance_dir=governance_dir,
+                skill_file=lambda: INFRA.parent / "SKILL.md",
+                manifest_file=lambda: INFRA.parent / "core" / "manifest.json",
+                extract_skill_version=extract_skill_version,
+                split_markdown_table_row=markdown_table_cells)
+        mismatches = [issue for issue in issues
+                      if issue.get("type") == "table_column_mismatch"]
+        self.assertEqual([issue["task_id"] for issue in mismatches],
+                         ["FIX-901", None])
+
 
 class ReleaseScopeDisclosureR5Tests(unittest.TestCase):
     """Review R5 N-4 and the check 4 / check 36 disclosure legs."""
@@ -1162,6 +1222,13 @@ class ReleaseScopeDisclosureR5Tests(unittest.TestCase):
         self.assertIn("unattributed evidence row (not counted)",
                       out.getvalue())
         self.assertIn("EVD-3", out.getvalue())
+        # Review G2N N-4 (G4a I-4): with unattributed rows present, the
+        # "No … found." PASS lines would contradict the disclosure above —
+        # none of the three empty-arm PASS lines may be printed.
+        for pass_line in ("No '会话上下文' references found.",
+                          "No circular references found.",
+                          "No empty evidence locations found."):
+            self.assertNotIn(pass_line, out.getvalue())
 
     def test_check36_no_conclusion_marker_and_no_full_verdict(self):
         import io
@@ -1187,11 +1254,73 @@ class ReleaseScopeDisclosureR5Tests(unittest.TestCase):
         text = out.getvalue()
         self.assertEqual(count, 1)          # the no-conclusion ERROR counts
         self.assertIn("no_conclusion — R-1", text)
-        # R5 N-8: the full-run verdict/statistics lines do not sit next to
-        # the disclosed item when nothing in scope remains.
+        # R5 N-8 / G4a I-3: the full-run verdict line does not sit next to
+        # the disclosed item when nothing in scope remains; the statistics
+        # line stays and is marked 全量.
         self.assertNotIn("Verdict: FAIL", text)
+        self.assertNotIn("Verdict（全量）: FAIL", text)
+        self.assertIn("Risks scanned（全量）", text)
         self.assertNotIn("[FAIL] 2 violation(s)", text)
         self.assertIn("no in-scope risk violation/warning remains", text)
+
+    def test_check36_warnings_only_suppresses_the_full_run_verdict(self):
+        """G4a I-3: warnings remain, no violation — the full-run verdict
+        (possibly another release's FAIL) is not shown; the scoped warning
+        lines are the conclusion and the statistics line says 全量."""
+        import io
+        from contextlib import redirect_stdout
+        from checks.risk_domain import emit_risk_mitigation_closure
+
+        result = {
+            "violations": [{"risk_id": "R-2", "rule": "R2",
+                            "task_refs": ["FIX-900"],
+                            "reason": "out-of-scope violation"}],
+            "warnings": [{"risk_id": "R-1", "rule": "R1",
+                          "task_refs": ["FIX-901"],
+                          "reason": "in-scope warning"}],
+            "no_conclusion": [], "unattributed": [],
+            "stats": {"risks_scanned": 2, "closed_skipped": 0,
+                      "exempted_skipped": 0, "ragged_skipped": 0,
+                      "judged": 2, "pass": 0},
+            "verdict": "FAIL", "reason": "2 violation(s)",
+        }
+        narrowed = release_scope.narrow("36", result)
+        with redirect_stdout(io.StringIO()) as out:
+            count = emit_risk_mitigation_closure(narrowed)
+        text = out.getvalue()
+        self.assertEqual(count, 0)          # WARN never counts under a scope
+        self.assertIn("Risks scanned（全量）", text)
+        self.assertIn("R-1", text)
+        self.assertNotIn("Verdict: FAIL", text)
+        self.assertNotIn("Verdict（全量）: FAIL", text)
+
+    def test_full_scope_marker_only_with_an_active_scope(self):
+        release_scope.activate(None)
+        self.assertEqual(release_scope.full_scope_marker(), "")
+        release_scope.activate(release_scope.ReleaseScope(
+            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            source={"task_source": "task_table"}))
+        self.assertEqual(release_scope.full_scope_marker(), "（全量）")
+
+    def test_section_22_marks_full_run_totals_under_scope(self):
+        """G2 review N-8 (G4a G): totals and coverage stay full-run readings
+        and are marked 全量; the unreviewed list is the scoped set."""
+        import io
+        from contextlib import redirect_stdout
+        import health_review_sections
+
+        result = {"total_tasks": 3, "reviewed": 1, "coverage_pct": 33,
+                  "unreviewed": 2,
+                  "unreviewed_tasks": ["FIX-900", "FIX-901"]}
+        with redirect_stdout(io.StringIO()) as out:
+            count = health_review_sections.section_22_review_coverage(
+                lambda: result)
+        text = out.getvalue()
+        self.assertEqual(count, 0)          # WARN never counts under a scope
+        self.assertIn("Product code tasks（全量）: 3", text)
+        self.assertIn("Coverage（全量）: 33%", text)
+        self.assertIn("FIX-901", text)
+        self.assertNotIn("FIX-900", text)
 
 
 class ReleaseScopeRealProducerTests(unittest.TestCase):

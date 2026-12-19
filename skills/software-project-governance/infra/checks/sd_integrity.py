@@ -29,6 +29,7 @@ __all__ = [
     "REMEDIATION_TEMPLATE_FILE",
     "REMEDIATION_TEMPLATE_DIR",
     "hooks_face_paths",
+    "local_hook_state_paths",
     "projection_face_paths",
     "release_face_paths",
     "remediation_for",
@@ -74,15 +75,36 @@ def hooks_face_paths(root):
     return [hooks_dir, *(hooks_dir / name for name in HOOK_FACE)]
 
 
+def local_hook_state_paths(root):
+    """The worktree-local hook state — disclosed, never part of the release face.
+
+    Design 6.2: ``.git/hooks`` belongs to THIS worktree's local state, not to
+    the published plugin; it is reported as ``[INFO]`` beside the release
+    face, never judged as release content.
+    """
+    return hooks_face_paths(root)
+
+
 def release_face_paths(host_root, plugin_root=None):
+    """The RELEASE face only: the projection targets (design 6.2).
+
+    Hooks moved to :func:`local_hook_state_paths` — a damaged local hook must
+    not fail the release gate, and a release must not claim to ship them.
+
+    The hook LOCATION is still probed for its error face: an invalid
+    ``.git`` file must surface ``could not resolve Git hooks`` instead of
+    silently falling back to a parent repository (the committed G3N
+    contract, ``test_verify_workflow.ReleaseHookLocationTests``).  The
+    resolved hook paths themselves never enter ``paths``.
+    """
     face = projection_face_paths(plugin_root) if plugin_root else {"paths": []}
     try:
-        hooks = hooks_face_paths(host_root)
+        hooks_face_paths(host_root)
     except (OSError, ValueError) as exc:
-        errors = [message for message in (face.get("error"), str(exc)) if message]
+        errors = [message for message in (face.get("error"), str(exc))
+                  if message]
         return refused("; ".join(errors), paths=face["paths"])
-    paths = hooks if plugin_root else [path for path in hooks if os.path.lexists(path)]
-    return {**face, "paths": [*face["paths"], *paths]}
+    return dict(face)
 
 
 def projection_face_paths(root, config_path=None):

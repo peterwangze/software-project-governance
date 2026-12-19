@@ -473,13 +473,17 @@ def emit_evidence_quality(result):
     import release_scope
 
     issue_count = 0
+    # Review G2N N-4: with unattributed rows present, "No … found." PASS
+    # lines would contradict the INFO disclosures right below them; the
+    # PASS lines are printed only when nothing remains to disclose.
+    described = bool(result.get("unattributed"))
     if result["session_context"]:
         issue_count += release_scope.fail_only(
             "4", "WARN", len(result["session_context"]))
         emit_health_issue("4", "WARN", f"{len(result['session_context'])} evidence with '会话上下文' reference:")
         for item in result["session_context"]:
             print(f"│    - {item}")
-    else:
+    elif not described:
         print(f"│  [PASS] No '会话上下文' references found.")
     if result["circular_refs"]:
         issue_count += release_scope.fail_only(
@@ -487,7 +491,7 @@ def emit_evidence_quality(result):
         emit_health_issue("4", "WARN", f"{len(result['circular_refs'])} circular reference(s):")
         for item in result["circular_refs"]:
             print(f"│    - {item}")
-    else:
+    elif not described:
         print(f"│  [PASS] No circular references found.")
     if result["empty_output"]:
         issue_count += release_scope.fail_only(
@@ -495,7 +499,7 @@ def emit_evidence_quality(result):
         emit_health_issue("4", "WARN", f"{len(result['empty_output'])} empty/incomplete evidence location(s):")
         for item in result["empty_output"]:
             print(f"│    - {item}")
-    else:
+    elif not described:
         print(f"│  [PASS] No empty evidence locations found.")
     for finding in result.get("unattributed") or ():
         print(f"│  [INFO] unattributed evidence row (not counted): {finding}")

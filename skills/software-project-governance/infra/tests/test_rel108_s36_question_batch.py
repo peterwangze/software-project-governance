@@ -14,7 +14,7 @@ if str(INFRA) not in sys.path:
     sys.path.insert(0, str(INFRA))
 
 from question_batch import question_batch
-from question_shapes import build_sheet, check_sheet
+from question_shapes import FIXED_SHAPES, build_sheet, check_sheet
 
 
 def why_user(count=1):
@@ -75,20 +75,53 @@ class BatchTests(unittest.TestCase):
     def new(self, sheet, **kwargs):
         return self.ok("new", sheet=sheet, **kwargs)["item"]["id"]
 
-    def test_eight_shapes_and_recommendation_variations(self):
-        for n in range(1, 9):
+    def ad_hoc_pair(self, ref="sample"):
+        """A two-question ad-hoc sheet.
+
+        FIX-690 K4 (DEC-592 (1); P11): F-02 was the only two-question fixed
+        shape; ad-hoc sheets still carry any count, so cases that need two
+        questions build their own pair instead of borrowing the deleted shape.
+        """
+        sheet = self.draft("F-01", "ad_hoc", ref=ref)
+        second = copy.deepcopy(sheet["questions"][0])
+        second["question"] = "第二件要您定的事是什么？"
+        sheet["questions"].append(second)
+        sheet["why_user"] = why_user(2)
+        return sheet
+
+    def test_escalation_shape_and_conflict_path_are_gone(self):
+        # FIX-690 K4 (DEC-592 (1); P11): the fixed shape used for review-limit
+        # escalation and its two-question conflict/re-ask handling are deleted.
+        self.assertNotIn("F-02", FIXED_SHAPES)
+        item = self.new(self.draft())
+        asked = self.ok("ask", ids=[item])
+        self.assertNotIn("conflicts", asked)
+        # K4R review N-1: the domain refuses the removed conflict outcome too.
+        refused = self.refuse("record", id=item, result="conflicting", raw_reply="答复")
+        self.assertEqual(refused["details"]["cause_key"], "question_state_invalid")
+        # K-09: new items keep the transitional field a 0.103.3 reader needs.
+        self.assertIn(b'"conflict_count":0', self.path.read_bytes())
+        row = self.ok("list")["items"][0]
+        self.assertEqual(row.get("conflict_count"), 0)
+
+    def test_seven_shapes_and_recommendation_variations(self):
+        # FIX-690 K4 (DEC-592 (1); P11): F-02 was the review-limit escalation
+        # shape; the fixed table now has seven shapes and each still passes the
+        # structural check unchanged.
+        self.assertEqual(sorted(FIXED_SHAPES), ["F-01", "F-03", "F-04", "F-05", "F-06", "F-07", "F-08"])
+        for n in (1, 3, 4, 5, 6, 7, 8):
             key = f"F-{n:02}"
             with self.subTest(shape=key):
                 sheet = build_sheet(key)
                 self.assertEqual(check_sheet(sheet), [])
-        sheet = build_sheet("F-02", display_name="结算页重构", refs={"id": "FIX-568"})
-        a, b = sheet["questions"]
-        self.assertEqual(a["question"], "「结算页重构」经多轮复审仍未通过，下一步怎么走？")
-        self.assertEqual(len(a["options"]), 4)
-        self.assertEqual(len(b["options"]), 2)
-        self.assertTrue(build_sheet("F-02")["questions"][0]["question"].startswith("这项工作"))
-        a["recommended"] = a["options"][1]["label"]
-        self.assertEqual(check_sheet(sheet), [])
+        # K4R review must-fix 1 (P11): the baseline case also pinned that a
+        # fixed-shape draft still passes the structural check after the
+        # coordinator fills the recommendation (F-04..F-08 ship no preset).
+        varied = build_sheet("F-04")
+        first = varied["questions"][0]
+        self.assertIsNone(first["recommended"])
+        first["recommended"] = first["options"][1]["label"]
+        self.assertEqual(check_sheet(varied), [])
 
     def test_source_fields_language_and_provisional_rules(self):
         good = self.draft()
@@ -155,7 +188,7 @@ class BatchTests(unittest.TestCase):
         # FIX-708 R3 (DEC-640/P11): every sheet asks directly; the cancelled
         # per-question review no longer gates ask.
         fixed = self.new(self.draft("F-03", "navigation"))
-        adhoc = self.draft("F-02", "ad_hoc")
+        adhoc = self.draft("F-04", "ad_hoc")
         item = self.new(adhoc)
         self.ok("revise", id=item, sheet=adhoc, allowed_terms=["名词"])
         self.ok("ask", ids=[fixed, item])
@@ -164,7 +197,9 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(result["details"]["cause_key"], "question_state_invalid")
 
     def test_duplicates_checksum_results_and_ghost(self):
-        sheet = self.draft("F-02")
+        # FIX-690 K4 (DEC-592 (1); P11): F-02 is gone, so this state-machine
+        # coverage uses a surviving single-question shape instead.
+        sheet = self.draft("F-01")
         item = self.new(sheet, blocking=True)
         self.assertIn(item, str(self.refuse("new", sheet=sheet)))
         self.ok("ask", ids=[item])
@@ -179,7 +214,7 @@ class BatchTests(unittest.TestCase):
         self.ok("record", id=item, result="unanswered", raw_reply="")
         self.refuse("ask", ids=[item])
         self.ok("ask", ids=[item], user_requested=True)
-        answers = {1: "您介入定方向", 2: "不接受"}
+        answers = {1: "按现状收下"}
         item_result = self.ok(
             "record", id=item, result="answered", answers=answers, raw_reply=" 答复原文\n"
         )["item"]
@@ -191,20 +226,9 @@ class BatchTests(unittest.TestCase):
         self.path.write_text(json.dumps(reg), encoding="utf-8")
         self.refuse("ask", ids=[item])
 
-    def test_two_real_conflicts_escalate_without_selecting_a_direction(self):
-        item = self.new(build_sheet("F-02", why_user=why_user(2)))
-        for pick, risk in [("您介入定方向", "接受降级"), ("按降级收下、不再返工", "不接受")]:
-            self.ok("ask", ids=[item])
-            v = self.ok(
-                "record",
-                id=item,
-                result="answered",
-                answers={1: pick, 2: risk},
-                raw_reply=pick + " " + risk,
-            )["item"]
-            self.assertEqual(v["state"], "asked")
-            self.assertEqual(v["last_result"], "conflicting")
-        self.assertIn("Architect", str(self.refuse("ask", ids=[item], user_requested=True)))
+    # FIX-690 K4 (DEC-592 (1); P11): the F-02 conflict/re-ask case
+    # (test_two_real_conflicts_escalate_without_selecting_a_direction) was
+    # deleted with the shape and the two-question conflict path it guarded.
 
     def test_handling_host_errors_and_assumptions(self):
         item = self.new(self.draft())
@@ -262,7 +286,7 @@ class BatchTests(unittest.TestCase):
     def test_revision_and_withdrawal_without_review_rounds(self):
         # FIX-708 R3 (DEC-640/P11): revise is limited to unasked items; the
         # review round neither blocks nor increments.
-        sheet = self.draft("F-02", "ad_hoc")
+        sheet = self.ad_hoc_pair("head-removal")
         qid = self.new(sheet, blocking=True)
         revised = copy.deepcopy(sheet)
         revised["questions"].pop(0)
@@ -343,14 +367,9 @@ class BatchTests(unittest.TestCase):
         self.assertEqual(row["link"], {"type": "assumption", "id": disposable})
         self.assertEqual(row["assumption"], valid)
 
-    def test_conflict_reask_names_both_choices(self):
-        qid = self.new(self.draft("F-02"))
-        self.ok("ask", ids=[qid])
-        answers = {"1": "拆小后重做并重新送审", "2": "接受降级"}
-        self.ok("record", id=qid, result="answered", answers=answers, raw_reply="原文两问相抵")
-        issue = self.ok("ask", ids=[qid])["conflicts"][0]
-        self.assertEqual(issue["answers"], answers)
-        self.assertIn("相抵", issue["explanation"])
+    # FIX-690 K4 (DEC-592 (1); P11): test_conflict_reask_names_both_choices and
+    # test_f02_dispositions_use_selected_options_from_the_frozen_wording were
+    # deleted with the F-02 conflict signing path they guarded.
 
     def test_approved_names_cannot_be_assembled_into_an_unapproved_file_or_path(self):
         for index, (text, terms, allowed) in enumerate(
@@ -377,71 +396,11 @@ class BatchTests(unittest.TestCase):
                     self.refuse("check", sheet=sheet, allowed_terms=terms)
                     self.refuse("new", sheet=sheet, allowed_terms=terms)
 
-    def test_f02_dispositions_use_selected_options_from_the_frozen_wording(self):
-        for direction, risk, conflicts in ((0, 0, True), (2, 1, True), (0, 1, False), (2, 0, False)):
-            with self.subTest(direction=direction, risk=risk):
-                sheet = self.draft("F-02", ref=f"{direction}/{risk}")
-                first, second = sheet["questions"]
-                first["options"][0]["label"] = "请您决定调整方向"
-                first["options"][2]["label"] = "接受降低要求的交付，不再返工"
-                second["options"][0]["label"] = "同意降低要求"
-                second["options"][1]["label"] = "不同意降低要求"
-                second["recommended"] = second["options"][1]["label"]
-                qid = self.new(sheet)
-                sent = self.ok("ask", ids=[qid])["questions"]
-                answers = {
-                    str(i): {"selected": q["options"][n]["label"]}
-                    for i, (q, n) in enumerate(zip(sent, (direction, risk)), 1)
-                }
-                raw = "  " + "，".join(v["selected"] for v in answers.values()) + "\r\n"
-                row = self.ok("record", id=qid, result="answered", answers=answers, raw_reply=raw)["item"]
-                self.assertEqual(row["raw_reply"], raw)
-                self.assertEqual(
-                    (row["state"], row["conflict_count"]), ("asked", 1) if conflicts else ("answered", 0)
-                )
-                if conflicts:
-                    self.assertFalse(row["answers"])
-                    self.assertEqual(self.ok("ask", ids=[qid])["conflicts"][0]["answers"], answers)
-                    self.ok("record", id=qid, result="answered", answers=answers, raw_reply=raw)
-                    self.assertIn("Architect", str(self.refuse("ask", ids=[qid])))
-
-    def test_f02_frozen_choices_and_free_text_are_distinct(self):
-        sheet = self.draft("F-02")
-        # The actual, previously supported labels still identify their choices after a move.
-        first = sheet["questions"][0]["options"]
-        first[0], first[2] = first[2], first[0]
-        qid = self.new(sheet)
-        sent = self.ok("ask", ids=[qid])["questions"]
-        risk = sent[1]["options"][1]["label"]
-        raw = "保留原话，不认作已给定选项。"
-        self.refuse(
-            "record",
-            id=qid,
-            result="answered",
-            raw_reply=raw,
-            answers={1: {"selected": "不是送出的选项"}, 2: {"selected": risk}},
-        )
-        coherent = self.ok(
-            "record",
-            id=qid,
-            result="answered",
-            raw_reply=raw,
-            answers={1: {"free_text": raw}, 2: {"selected": risk}},
-        )["item"]
-        self.assertEqual(coherent["answers"]["1"], {"free_text": raw})
-        self.assertEqual(coherent["state"], "answered")
-        cloned = self.draft("F-02", ref="reordered")
-        cloned["questions"][0]["options"] = first
-        qid = self.new(cloned)
-        self.ok("ask", ids=[qid])
-        row = self.ok(
-            "record",
-            id=qid,
-            result="answered",
-            raw_reply="保留原答复",
-            answers={1: first[0]["label"], 2: risk},
-        )["item"]
-        self.assertEqual((row["state"], row["conflict_count"]), ("asked", 1))
+    # FIX-690 K4 (DEC-592 (1); P11): test_f02_frozen_choices_and_free_text_are_distinct
+    # was deleted too. Its "a selected label must match one of the sent options"
+    # refusal lived in the F-02 conflict matcher (_agrees_to_downgrade), which is
+    # gone; the surviving answer-shape handling (selected/free_text dicts) is
+    # still pinned by test_mixed_host_reply_is_atomic_and_keeps_verbatim_answers.
 
 
 class QuestionBatchCliTests(unittest.TestCase):
@@ -469,7 +428,9 @@ class QuestionBatchCliTests(unittest.TestCase):
         return json.loads(process.stdout) if process.stdout and "--help" not in args else None
 
     def test_public_draft_file_stdin_and_ask_use_the_same_frozen_sheet(self):
-        draft = build_sheet("F-02", display_name="支付页", refs={"unit": "invoice"}, why_user=why_user(2))
+        # FIX-690 K4 (DEC-592 (1); P11): F-02 is gone; the same frozen-sheet
+        # contract runs on a surviving single-question shape.
+        draft = build_sheet("F-01", refs={"unit": "invoice"}, why_user=why_user(1))
         raw = json.dumps(draft, ensure_ascii=False).encode("utf-8")
         self.assertEqual(self.call("check", input_bytes=raw)["issues"], [])
         invalid = self.call("check", input_bytes=b'{"questions": [], "questions": []}', expect=2)
@@ -484,8 +445,7 @@ class QuestionBatchCliTests(unittest.TestCase):
         self.assertEqual(issued["questions"], draft["questions"])
         reply = "确认\r\n保留这段答复\n"
         (self.root / "reply.txt").write_bytes(reply.encode())
-        answers = {"1": draft["questions"][0]["options"][0]["label"],
-                   "2": draft["questions"][1]["options"][1]["label"]}
+        answers = {"1": draft["questions"][0]["options"][0]["label"]}
         (self.root / "answers.json").write_text(json.dumps(answers), encoding="utf-8")
         final = self.call("record", "answered", "--id", qid, "--raw-reply-file", "reply.txt",
                           "--answers", "answers.json")["item"]
@@ -495,7 +455,7 @@ class QuestionBatchCliTests(unittest.TestCase):
     def test_record_review_cli_is_cancelled_with_the_named_error(self):
         # FIX-708 R3 (DEC-640/P11): the public CLI reports the named
         # cancellation error instead of recording a review.
-        draft = build_sheet("F-02", refs={}, why_user=why_user(2))
+        draft = build_sheet("F-01", refs={}, why_user=why_user(1))
         qid = self.call("new", input_bytes=json.dumps(draft).encode())["item"]["id"]
         failed = self.call(
             "record", "review", "--id", qid, "--review", "review.md",
@@ -503,3 +463,28 @@ class QuestionBatchCliTests(unittest.TestCase):
         )
         self.assertEqual(failed["details"]["cause_key"], "question_review_cancelled")
         self.assertIn("逐问复核已取消（DEC-640）；请直接 ask", failed["error"])
+
+    def test_record_conflicting_subcommand_is_gone(self):
+        # FIX-690 K4R / K-07(6) (DEC-592 (1); P11): the domain refuses
+        # conflicting records, so the orphan CLI subcommand is removed too.
+        # K4R review N-8: pin the C locale so argparse's gettext message is
+        # stable across hosts.
+        import os
+        import subprocess
+
+        env = {**os.environ, "LANGUAGE": "C", "LC_ALL": "C"}
+        help_process = subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "utf8", str(INFRA / "verify_workflow.py"),
+             "--project-root", str(self.root), "question-batch", "record", "--help"],
+            capture_output=True, env=env,
+        )
+        self.assertEqual(help_process.returncode, 0, help_process.stderr)
+        self.assertNotIn("conflicting", help_process.stdout.decode("utf-8"))
+        process = subprocess.run(
+            [sys.executable, "-I", "-B", "-X", "utf8", str(INFRA / "verify_workflow.py"),
+             "--project-root", str(self.root), "question-batch", "record", "conflicting",
+             "--id", "Q-0001"],
+            capture_output=True, env=env,
+        )
+        self.assertEqual(process.returncode, 2, (process.stdout, process.stderr))
+        self.assertIn("invalid choice", process.stderr.decode("utf-8"))

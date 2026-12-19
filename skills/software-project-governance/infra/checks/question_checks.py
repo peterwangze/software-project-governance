@@ -326,7 +326,16 @@ def check_question_channel(root, *, now=None):
     except (OSError, ValueError) as exc:
         seconds = None
         warnings.append(f"无法核对无人值守等待时限：{exc}")
+    from question_shapes import RETIRED_SHAPE_NOTICE
+
     for item in items:
+        if item.get("shape_retired") and item["state"] in _ACTIVE_STATES:
+            # FIX-690 K4R / K-07: the text face names the retired shape so a
+            # live item is not silently carried as if the shape still existed.
+            warnings.append(
+                f"{item['id']} {item.get('shape_notice') or RETIRED_SHAPE_NOTICE}；"
+                "仍需要用户裁决的，请按现行固定形状重新登记"
+            )
         if item["state"] == "asked":
             _check_asked(root, item, now, seconds, failures, warnings)
         elif item["state"] == "provisional":

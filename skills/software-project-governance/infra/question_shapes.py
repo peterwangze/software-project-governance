@@ -57,41 +57,6 @@ FIXED_SHAPES = {
             )
         ],
     },
-    "F-02": {
-        "name": "复审未通过的升级出口",
-        "questions": [
-            _question(
-                "what",
-                "下一步",
-                "这项工作经多轮复审仍未通过，下一步怎么走？",
-                [
-                    ("您介入定方向", "按您的判断改", "要占您的时间"),
-                    ("拆小后重做并重新送审", "不需要您投入", "多花时间"),
-                    (
-                        "按降级收下、不再返工",
-                        "省下返工时间",
-                        "这次改动没有独立审查通过的记录；与第二问的「接受降级」同选才作数",
-                    ),
-                    ("撤回这项工作", "不再投入", "这项成果没有"),
-                ],
-                reason="推荐项按最后一轮未解决阻断的性质定：指向需求或范围的选您介入定方向，指向实现复杂度的选拆小后重做并重新送审；由协调者按审查回执填",
-            ),
-            _question(
-                "risk",
-                "收不收下",
-                "审查没有通过，要不要照样收下这次改动？",
-                [
-                    (
-                        "接受降级",
-                        "省下返工时间",
-                        "这次改动没有独立审查通过的记录；与第一问的「按降级收下、不再返工」同选才作数",
-                    ),
-                    ("不接受", "这次改动保留返工后通过审查的机会", "要再花时间"),
-                ],
-                "不接受",
-            ),
-        ],
-    },
     # F-03 is generated only when the next step truly needs new authorization.
     # An already-authorized step must not be wrapped in this shape.
     "F-03": {
@@ -198,6 +163,26 @@ FIXED_SHAPES = {
     },
 }
 
+# FIX-690 K4R / K-07: the fixed-shape table constrains new writes only. Stored
+# items may still carry a shape deleted from the live table; the register
+# reader accepts them and marks them as retired, while new writes stay strict.
+RETIRED_SHAPE_NOTICE = "该提问形状已取消"
+RETIRED_SHAPE_REFUSAL = (
+    "该提问形状已取消：到限不再停下问用户，改为自动换做法并披露；"
+    "仍需要用户裁决的，请按现行固定形状重新登记"
+)
+
+
+def shape_is_retired(sheet):
+    """A shape the live fixed-shape table no longer defines.
+
+    FIX-690 K4R / K-07; K4R review N-5: the register reader and the new-write
+    check share this single predicate. New sheets of any source carrying such
+    a shape are refused; stored items carrying it stay readable.
+    """
+    shape = sheet.get("shape")
+    return isinstance(shape, str) and bool(shape.strip()) and shape not in FIXED_SHAPES
+
 
 def build_sheet(shape, display_name="", refs=None, why_user=None):
     """Make an independent editable draft; identifying information stays in refs.
@@ -205,10 +190,11 @@ def build_sheet(shape, display_name="", refs=None, why_user=None):
     FIX-708 R3: fixed shapes no longer carry a preset ``why_user``. The caller
     must supply the per-question reason (or fill it in the draft) so the same
     machine rules apply to fixed and ad-hoc sheets (design §4.3).
+
+    FIX-690 K4: the deleted F-02 escalation shape was the only user of
+    ``display_name``; the argument stays for existing callers and is ignored.
     """
     questions = copy.deepcopy(FIXED_SHAPES[shape]["questions"])
-    if shape == "F-02" and display_name.strip():
-        questions[0]["question"] = f"「{display_name}」经多轮复审仍未通过，下一步怎么走？"
     sheet = {
         "shape": shape,
         "source": "fixed",
@@ -356,9 +342,6 @@ _NEW_GAIN = re.compile(
     "失去|删除|不可恢复|改为|改用|变成|提高|降低|避免|支持|允许|多一个|少一个|"
     "多一轮|少一轮|增加|减少|交接件|导出包|规程|备份|有最小"  # 弱标记，见上
 )
-# Only the display_name interpolated by build_sheet into the F-02 first
-# question is masked before scanning; a rewritten sentence is scanned whole.
-_F02_TEMPLATE = re.compile(r"「(?P<name>.*)」经多轮复审仍未通过，下一步怎么走？")
 
 
 def _normal(text):
@@ -425,8 +408,17 @@ def _shape_matches(shape, questions):
     return True
 
 
-def check_sheet(sheet, allowed_terms=()):
-    """Return actionable issues in question order, without I/O or mutation."""
+def check_sheet(sheet, allowed_terms=(), *, allow_retired_shape=False):
+    """Return actionable issues in question order, without I/O or mutation.
+
+    ``allow_retired_shape`` belongs to the register reader: the fixed table
+    constrains new writes only, so stored items whose shape was deleted stay
+    valid (FIX-690 K4R / K-07). For such an item the reader skips the
+    shape-table match and also widens the per-question
+    ``in_scope == "not_applicable"`` fixed-shape whitelist to the retired
+    shape (old F-02 items need that to load); every other structural check
+    still applies, and the new-write path is unaffected (K4R review N-9).
+    """
     if not isinstance(sheet, dict):
         return ["提问单必须是对象"]
     if not isinstance(allowed_terms, (tuple, list)) or not all(_text(t) for t in allowed_terms):
@@ -442,8 +434,13 @@ def check_sheet(sheet, allowed_terms=()):
     ):
         return ["提问单须包含一至三问"]
     issues = []
+    retired = shape_is_retired(sheet)
+    if retired and not allow_retired_shape:
+        # N-5: one predicate covers every source, so an ad-hoc or navigation
+        # draft carrying the cancelled shape is refused too.
+        issues.append(RETIRED_SHAPE_REFUSAL)
     if source == "fixed" or source == "navigation" and shape == "F-03":
-        if (
+        if not retired and (
             not isinstance(shape, str)
             or shape not in FIXED_SHAPES
             or not _shape_matches(shape, questions)
@@ -462,7 +459,7 @@ def check_sheet(sheet, allowed_terms=()):
                 or (
                     dec.get("in_scope") == "not_applicable"
                     and source == "fixed"
-                    and shape in ("F-02", "F-04", "F-06", "F-07")
+                    and (shape in ("F-04", "F-06", "F-07") or (allow_retired_shape and retired))
                     and action == WAIT
                     and not dec["reversible"]
                 )
@@ -532,14 +529,6 @@ def trim_why_user(why_user, count):
         str(key) for key in why_user if not (isinstance(key, str) and key in slots)
     )
     return kept, dropped
-
-
-def _mask_f02_name(text):
-    """Replace only the display_name that build_sheet interpolated into F-02."""
-    match = _F02_TEMPLATE.fullmatch(text)
-    if not match:
-        return text
-    return "「」经多轮复审仍未通过，下一步怎么走？"
 
 
 def _term_in(text, vocabulary, approved_terms):
@@ -631,16 +620,9 @@ def _why_user_consequence(index, why_user):
     return consequence if isinstance(consequence, str) else None
 
 
-def _word_issue(index, question, sheet, why_user, approved_terms):
+def _word_issue(index, question, why_user, approved_terms):
     """Rules 4 and 5: technical-choice words first, then internal vocabulary."""
     prompt = question.get("question")
-    if (
-        sheet.get("source") == "fixed"
-        and sheet.get("shape") == "F-02"
-        and index == 1
-        and isinstance(prompt, str)
-    ):
-        prompt = _mask_f02_name(prompt)
     consequence = _why_user_consequence(index, why_user)
     for field, text in (
         ("问题", prompt),
@@ -712,7 +694,7 @@ def review_registration(sheet, allowed_terms=()):
         if disclosure:
             result["disclosures"].append(disclosure)
             continue
-        problem = _word_issue(index, question, sheet, why_user, approved_terms)
+        problem = _word_issue(index, question, why_user, approved_terms)
         if problem:
             result["issues"].append(problem)
     return result

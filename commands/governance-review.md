@@ -7,7 +7,7 @@
 ## 触发条件
 
 用户说以下任意一句即触发：
-- `/governance-review` — 交互式选择审查类型
+- `/governance-review` — 触发独立审查（类型按单元阶段与改动路径推定，可显式指定）
 - `/governance-review code` — 代码审查
 - `/governance-review requirement` — 需求审查
 - `/governance-review design` — 设计审查
@@ -108,7 +108,7 @@ Reviewer runtime 不可用时输出：
 
 ## 自校验
 
-- [ ] 审查类型已确定（用户指定或交互选择）
+- [ ] 审查类型已按单元阶段与改动路径推定（用户显式指定时按指定）
 - [ ] Reviewer Agent 已派生且加载正确 SKILL，或已尝试平台支持的 Reviewer fallback
 - [ ] Coordinator 未自行执行审查
 - [ ] 审查结论已写入 evidence-log

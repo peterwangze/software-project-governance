@@ -50,9 +50,9 @@ python "<plugin_home>/infra/cleanup.py" --target "<plugin_root>" --dry-run
 - **P1（建议移除）**: 文件不在 canonical 集中，但所在目录被 manifest 声明（已知目录中的额外文件）
 - **P2（谨慎处理）**: 无法确定来源的文件
 
-### Step 3: 用户确认
+### Step 3: 用户确认（删除/清空仍确认）
 
-通过 AskUserQuestion 展示选项：
+本命令只做不可恢复的删除与清空，仍须确认；可逆归档由 Scenario C 自动执行并通知，不在本命令的确认范围。通过 AskUserQuestion 展示选项：
 
 - (1) 一键清理全部（P0 + P1 + P2）
 - (2) 仅清理 P0 必须移除的
@@ -107,7 +107,7 @@ python "<plugin_home>/infra/cleanup.py" --target "<plugin_root>"
 
 - **目标根**：缺省目标根是当前目录。工具认出项目目录时拒绝文本真删；未认出时，已声明子树内的冗余文件与边界内的空目录仍可被删。请显式指定插件独占安装根。
 - **受保护目录**：目标根最外层的 `.git/` 与 `.governance/` 受保护。清空目录时，边界内嵌套的同名空目录仍可被删。
-- **dry-run 先展示**：所有清理前必须通过 `--dry-run` 展示待删列表，用户确认后才执行
+- **dry-run 先展示**：所有清理前必须通过 `--dry-run` 展示待删列表；删除/清空仍须用户确认后才执行
 - **排除清单**：`node_modules/`、`__pycache__/`、`*.pyc`、`.env*`、`*.log` 等永远不被视为冗余
 - **可跳过**：用户始终可以选择不清理
 

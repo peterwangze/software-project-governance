@@ -115,7 +115,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 **5. 工作流升级**。`migration.required` 表示安装版本高于项目固定版本。只读查询直接答复；与本次版本及范围匹配的已有裁决沿用。若恢复或交付取决于尚未授权的版本选择，直接用 AskUserQuestion 列出保留项目版本和升级到安装版本两种结果，说明当前单元已知的变化、写入目标与回滚方式。只在这些事实有实质缺口时，定向核对本项目或已解析安装根内的原件（如 CHANGELOG）；仍缺则询问该事实。用户选择暂缓或尚未确认时保持待升级状态，零升级写入。获准后先完成 full 深检及 §B2 交叉验证，再执行：
 - 仅将平台入口的受管段更新为所选 profile 的新模板，保留用户正文。版本或模板无法核实时停止迁移并展示诊断。
 - 补全计划中缺少的权限、版本规划、需求和变更控制字段。仅对本插件独占的安装根运行 `python "<plugin_home>/infra/cleanup.py" --target "<plugin_root>" --dry-run`，单独确认该清单后才清理同一目标。从本次安装信息确认 `<plugin_root>`，勿从宿主工作目录或共享技能父目录推定。无法确认归属、拒绝或跳过清理，均可继续其余步骤。
-- 更新计划中的工作流版本。在已确认的宿主根运行 `python "<plugin_home>/infra/archive.py" migrate --auto --dry-run` 取得实际归档清单。仅在有候选且用户确认该清单后执行同一命令去掉 `--dry-run`，再运行 `python "<plugin_home>/infra/verify_workflow.py" check-archive-integrity`。校验失败记录风险并阻断发布或版本收尾。
+- 更新计划中的工作流版本。在已确认的宿主根运行 `python "<plugin_home>/infra/archive.py" migrate --auto --dry-run` 取得实际归档清单；有候选就直接去掉 `--dry-run` 执行，dry-run 报告留存并随升级摘要并列清单通知；再运行 `python "<plugin_home>/infra/verify_workflow.py" check-archive-integrity`。校验失败记录风险并阻断发布或版本收尾。
 
 完整安装的[升级规程](../../commands/governance/scenario-c.md)列出模板字段、归档触发条件和交付摘要。以上路径相对于当前安装的技能，项目事实从已确认的宿主根读取。
 
@@ -125,7 +125,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 1. **证据完整性**：a. plan-tracker 热数据中标记为"已完成"的任务 → 先查 evidence-log.md 热数据；b. 缺失 → 查 `.governance/archive/index.md`（如存在）→ 定位归档文件；c. 归档文件中存在 = 有效证据——不标记为缺失；d. 热文件 + 归档文件中均缺失 → **检查 profile**。
 2. **Gate 一致性**：当前工作单元的 Gate、轮次和审查回执是否匹配？通过声明缺同轮依据时报告并保留未决。
 3. **风险过期**：risk-log 中活跃风险超过 7 天未更新？是 = 标记为过期风险，告知用户。
-任一检查失败 → 列出差距 → 征求用户是否立即修复（AskUserQuestion）。
+任一检查失败 → 列出差距 → 程序性缺口立即修；实质性缺口按验收契约返工；只有接受风险、绕过 Gate、改范围才按 B3 问。
 
 **优先级确认**。从当前用户目标、受阻的父子单元和已受理的 P0 中确定下一步；核实原目标的授权与范围。
 

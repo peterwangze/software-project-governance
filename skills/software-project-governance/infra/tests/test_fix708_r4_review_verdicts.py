@@ -4,15 +4,11 @@ Basis: redo-rules.r0.md §5.1-5.3; DEC-638, DEC-640 and P11. These are text
 contracts: the machine-readable persistence path and field syntax are unchanged.
 """
 
-import sys
 import unittest
 from pathlib import Path
 
 
-INFRA = Path(__file__).resolve().parents[1]
-ROOT = INFRA.parents[2]
-if str(INFRA) not in sys.path:
-    sys.path.insert(0, str(INFRA))
+ROOT = Path(__file__).resolve().parents[4]
 
 PROTOCOL = ROOT / "skills/software-project-governance/references/behavior-protocol.md"
 STANDARD = ("结论标准按 M7.4 C4：必改限错误/不安全/违反裁决；完整性、一致性、措辞记备注；"
@@ -70,6 +66,7 @@ class ReviewVerdictStandardTests(unittest.TestCase):
             with self.subTest(skill=rel):
                 text = (ROOT / rel).read_text(encoding="utf-8")
                 self.assertIn("M7.4 C4", text)
+                self.assertIn("必改限错误/不安全/违反裁决", text)
                 self.assertIn("不收敛换做法或换人", text)
 
 

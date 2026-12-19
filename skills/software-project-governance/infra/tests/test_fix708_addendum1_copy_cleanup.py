@@ -76,29 +76,33 @@ class RestPointNavigationStep6Tests(unittest.TestCase):
 
     def test_6c_card_and_option_conditions(self):
         protocol = read(PROTOCOL)
-        # FIX-708 R12N N-2 (DEC-638/P11), strengthened by RN N-2: cards are
-        # shown with the navigation briefing whenever candidates exist; only
-        # when asking is the card required before AskUserQuestion.
+        # FIX-708 R12N N-2 (DEC-638/P11): cards are shown with the navigation
+        # briefing whenever candidates exist; only when asking is the card
+        # required before AskUserQuestion.
         self.assertIn("有候选时，MUST 随导航简报为每项候选呈现一张三要素推荐卡", protocol)
         self.assertIn("确实要提问时，卡片 MUST 在调用 AskUserQuestion 前", protocol)
         self.assertIn("确实要提问时，MUST 通过 AskUserQuestion 呈现短选项", protocol)
         self.assertIn("需要新授权的候选 MUST NOT 默认自主执行", protocol)
         self.assertNotIn("由用户确认或改选；MUST NOT 默认自主执行", protocol)
-        # FIX-708 R12N N-3 (DEC-640/P11), extended by RN N-3: the rule text
-        # uses the three labels the narrowed F-03 accepts, and every surface
-        # that names that option uses the same label.
+        # FIX-708 R12N N-3 (DEC-640/P11): the rule text uses the three labels
+        # the narrowed F-03 accepts, and every surface that names that option
+        # uses the same label.
         self.assertIn("「授权并继续」「先暂停」「换次会话继续」", protocol)
         self.assertNotIn("自主执行推荐项", protocol)
         self.assertNotIn("选项含「先收工换 session」「暂停」", protocol)
         self.assertNotIn('用户明确选择"暂停"或"先收工换 session"', protocol)
         for path in (PROTOCOL, DETAILS, ROOT / "commands/governance.md",
                      ROOT / "project/e2e-test-project/commands/governance.md"):
-            with self.subTest(path=path.name):
+            with self.subTest(path=path.relative_to(ROOT)):
                 self.assertNotIn("先收工换 session", read(path))
 
+
+class M76ExpiredLockTakeoverTests(unittest.TestCase):
+    """M7.6 lock TTL takeover; FIX-709 G5 N-12."""
+
     def test_m76_expired_lock_takeover_is_stated(self):
-        # FIX-708 RN N-6 / FIX-709 G5 N-12: the protocol matches the committed
-        # takeover behavior and the remaining active_tasks entry.
+        # FIX-709 G5 N-12: the protocol matches the committed takeover
+        # behavior and the remaining active_tasks entry.
         protocol = read(PROTOCOL)
         self.assertIn("过期的锁可以直接接管，并在取锁回执中写 `reclaimed_expired_lock` 披露行",
                       protocol)

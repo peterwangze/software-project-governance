@@ -7289,34 +7289,41 @@ class GovernanceStatusContractTests(unittest.TestCase):
         self.assertIn("../../commands/governance/scenario-c.md", source)
         scenario = governance_doc("commands/governance/scenario-c.md")
         self.assertIn("commands/governance/scenario-c.md", governance_doc(GOVERNANCE_ROUTER_DOC))
-        for guard in ("用户未响应前零写操作", "回滚方式", "check-governance --summary-only", "归档完整性失败"):
+        for guard in ("用户未响应前零写操作", "回滚方式", "check-governance --summary-only",
+                      "归档完整性失败", "可逆归档（移动＋完整性校验、留副本）自动执行",
+                      "不可恢复删除、清空仍先确认"):
             self.assertIn(guard, scenario)
+        # FIX-708 R6 (design §2 item 33; DEC-638/DEC-639/P11): reversible
+        # archive no longer asks a second time; only irreversible cleanup does.
         sequence = ("AskUserQuestion 呈现升级摘要", "用户确认后执行升级序列",
                     'cleanup.py" --target "<plugin_root>" --dry-run', "确认该清单后才执行",
-                    'archive.py" migrate --auto --dry-run', "呈现 dry-run 报告并通过 AskUserQuestion 确认",
+                    'archive.py" migrate --auto --dry-run',
                     'verify_workflow.py" check-archive-integrity')
         locations = [scenario.index(step) for step in sequence]
         self.assertEqual(locations, sorted(locations))
         for guard in ("安装版本", "零写入", "回滚方式", "full 深检", "独占", "单独确认该清单", "校验失败记录风险"):
             self.assertIn(guard, source)
-    def test_governance_update_command_ask_confirmed_no_silent_semantics(self):
-        """FEAT-035 R1 (D3): the deprecated manual governance-update command
-        must not carry the old silent-upgrade mental model ("自动检测版本变
-        化并自升级" / "自动升级失败") — its behavior description and Steps
-        5/6 follow the ask-confirm gate.  This closes the guard-net gap where
-        the live command sat outside every stale-wording anti-assertion scan."""
+    def test_governance_update_command_auto_after_dry_run_without_second_ask(self):
+        """FIX-708 R6 (design §2 item 34; DEC-639/P11): the deprecated manual
+        governance-update command performs only a reversible managed-section
+        update. It shows the dry-run plan and rollback, then executes and
+        notifies; only irreversible deletion still asks. The old per-item
+        ask-confirm gate is not the design outcome here."""
         update = (vw.ROOT / "commands" / "governance-update.md").read_text(encoding="utf-8")
         for stale in ("自动检测版本变化并自升级", "自动升级失败", "自动升级序列", "已自动升级", "自动删除"):
             self.assertNotIn(stale, update)
         for required in (
-            "AskUserQuestion",
-            "将执行的写操作清单",
+            "升级前一次确认",
+            "先 dry-run 展示写入清单",
+            "可逆的受管段更新展示后自动执行并通知",
+            "不发起 AskUserQuestion",
+            "不可恢复删除仍先确认",
             "回滚方式",
-            "用户确认前不执行任何写操作",
-            "确认后替换 bootstrap 段",
-            "确认后更新 plan-tracker 工作流版本",
+            "自动替换 bootstrap 段",
+            "自动更新 plan-tracker 工作流版本",
         ):
             self.assertIn(required, update)
+        self.assertNotIn("用户确认前不执行任何写操作", update)
 
 
 class FlowUnitRuntimeCommandTests(unittest.TestCase):

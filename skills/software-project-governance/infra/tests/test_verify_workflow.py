@@ -25717,7 +25717,7 @@ class TestFeat095EnforcementBoundaries(unittest.TestCase):
         self.assertEqual(payload_bad["review_debt_limit_reason_code"],
                          "review-debt-limit-unverified")
         self.assertIn("DEC-99", payload_bad["review_debt_limit_reason"])
-        self.assertIn("state.review_debt_budget_source",
+        self.assertIn("state.review_debt_budget_user_limit",
                       payload_bad["review_debt_limit_remedy"])
         self.assertEqual(payload_bad["review_debt_limit_disclosures"], [])
         view_bad = payload_bad["review_debt"]

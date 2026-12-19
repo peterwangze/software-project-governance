@@ -176,6 +176,9 @@ class _CliTestCase(unittest.TestCase):
         self.assertEqual(payload["review_debt"]["limit_state"], "unset")
         self.assertIsNone(payload["review_debt"]["user_limit"])
         self.assertIsNone(payload["review_debt"]["source"])
+        # FIX-708 R9N N-10: the unverified output always carries the
+        # disclosures field (a stable shape, empty when there is nothing).
+        self.assertIn("review_debt_limit_disclosures", payload)
 
 
 class DefaultLineTests(_CliTestCase):
@@ -319,6 +322,7 @@ class LimitApplicabilityTests(_CliTestCase):
         self.assertTrue(payload["review_debt"]["over"])
 
     def test_admission_with_wip_marker_and_unverified_source_is_disclosed(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         gov = self._gov()
         _write_hot(gov, [_live5()])
         facts = _facts(obligations=_HEAVY)
@@ -381,6 +385,7 @@ class LimitApplicabilityTests(_CliTestCase):
         self.assertIs(payload3["limit_applicable"], False)
 
     def test_unreadable_governance_dir_stat_is_a_disclosed_read_error(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         # FIX-708 R9: a stat error no longer hard-blocks; it stays inside the
         # 0/2/3/4 family as a disclosed unverified limit on the default line.
         gov = self._gov()
@@ -412,6 +417,7 @@ class LimitApplicabilityTests(_CliTestCase):
         self.assertFalse(gov.exists())
 
     def test_admission_with_unverified_limit_is_disclosed_not_blocked(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         gov = self._gov()
         _write_hot(gov, [_live5()])
         facts = _facts(obligations=_HEAVY)
@@ -519,7 +525,11 @@ class LimitBoundaryTests(_CliTestCase):
 
 
 class UserLimitHotTests(_CliTestCase):
-    """The verified user limit is the only hard admission stop (DEC-592)."""
+    """The verified user limit is the only hard admission stop (DEC-592).
+
+    FIX-708 R9/R9N: an unverified limit no longer stops admission — it is
+    disclosed on the default line and re-verified on the next admission.
+    """
 
     def _hot_gov(self, rows=None):
         gov = self._gov()
@@ -557,6 +567,7 @@ class UserLimitHotTests(_CliTestCase):
         self.assertIsNone(view["disclosure"])
 
     def test_only_one_field_is_disclosed_with_both_fields_named(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         gov = self._hot_gov()
         facts = _facts()
         facts["state"]["review_debt_budget_user_limit"] = 50
@@ -579,6 +590,7 @@ class UserLimitHotTests(_CliTestCase):
                          "review-debt-limit-unverified")
 
     def test_source_must_be_a_decision_id(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         gov = self._hot_gov()
         facts = _facts()
         facts["state"].update(_limits(source="user:Q-0051 原话"))
@@ -587,6 +599,7 @@ class UserLimitHotTests(_CliTestCase):
         self.assertIn("DEC-", payload["review_debt_limit_reason"])
 
     def test_limit_must_be_a_positive_integer(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         gov = self._hot_gov()
         for bad in (0, -5, True, "50", 5.5):
             with self.subTest(limit=bad):
@@ -598,6 +611,7 @@ class UserLimitHotTests(_CliTestCase):
                               payload["review_debt_limit_remedy"])
 
     def test_missing_decision_is_unverified(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         gov = self._hot_gov()
         rc, payload, _ = self._run_cli(
             self._facts_with_limit(_SIXTY, source="DEC-99"), gov=gov)
@@ -607,6 +621,7 @@ class UserLimitHotTests(_CliTestCase):
                       payload["review_debt_limit_remedy"])
 
     def test_duplicate_hot_records_are_disclosed(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         gov = self._hot_gov([_live5(), _live5(content="用户上限 50（重复）")])
         rc, payload, _ = self._run_cli(
             self._facts_with_limit(_SIXTY), gov=gov)
@@ -618,6 +633,7 @@ class UserLimitHotTests(_CliTestCase):
         self.assertIn("facts", payload["review_debt_limit_remedy"])
 
     def test_decider_not_starting_with_user_is_unverified(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         # FIX-708 R9 follow-up: only a decider cell that STARTS with 用户 is
         # a user decision row. A coordinator cell that merely mentions the
         # user (e.g. 协调者（用户经对话裁决委托）) does not qualify.
@@ -628,8 +644,14 @@ class UserLimitHotTests(_CliTestCase):
                     self._facts_with_limit(_SIXTY), gov=gov)
                 self._assert_unverified(rc, payload)
                 self.assertIn("用户", payload["review_debt_limit_remedy"])
+                # FIX-708 R9N N-6: after the action is allowed the way out
+                # describes what the workflow does next — it never sends the
+                # coordinator to ask the user again.
+                self.assertNotIn("让用户", payload["review_debt_limit_remedy"])
+                self.assertIn("下一次准入", payload["review_debt_limit_remedy"])
 
     def test_content_must_carry_the_full_arabic_token(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         cases = (
             (_live5(content="用户上限 500"), 50),
             (_live5(content="用户上限 1000"), 100),
@@ -645,6 +667,7 @@ class UserLimitHotTests(_CliTestCase):
                               payload["review_debt_limit_remedy"])
 
     def test_limit_matches_content_only_not_the_id_or_date_cell(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         # DEC-608 item (3): DEC-592 / 2026-12-16 / 0.103.4 must not satisfy
         # the numeric check; only the decision's content cell counts.
         cases = (
@@ -670,6 +693,7 @@ class UserLimitHotTests(_CliTestCase):
         self.assertEqual(payload["review_debt"]["limit_state"], "set")
 
     def test_missing_governance_dir_is_disclosed_with_zero_writes(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         # DEC-608 item (4) / review G: no ledger read when the governance
         # dir is absent — the verification must not create lock dirs.
         gov = self._gov("missing-gov")
@@ -682,6 +706,7 @@ class UserLimitHotTests(_CliTestCase):
         self.assertFalse(gov.exists())
 
     def test_string_limit_is_disclosed(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         gov = self._hot_gov()
         facts = _facts()
         facts["state"].update(_limits(limit="50"))
@@ -742,6 +767,7 @@ class UserLimitArchiveTests(_CliTestCase):
         self.assertEqual(payload["review_debt"]["source"], "DEC-9002")
 
     def test_duplicate_original_and_erratum_in_archive_is_disclosed(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         gov = self._gov()
         _write_hot(gov, ["| DEC-2 | 2026-12-16 | 用户 | 其他决定 | 依据 |"])
         _write_archive(gov, [
@@ -756,6 +782,7 @@ class UserLimitArchiveTests(_CliTestCase):
         self.assertIn("新的决定", payload["review_debt_limit_remedy"])
 
     def test_hot_and_archive_duplicate_is_disclosed(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         gov = self._gov()
         _write_hot(gov, [_live5("DEC-1")])
         _write_archive(gov, [_legacy11("DEC-1")])
@@ -765,6 +792,7 @@ class UserLimitArchiveTests(_CliTestCase):
         self.assertIn("duplicate", payload["review_debt_limit_reason"])
 
     def test_mention_only_inside_a_decision_is_not_a_record(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         gov = self._gov()
         _write_hot(gov, ["| DEC-2 | 2026-12-16 | 用户 | 其他决定 | 依据 |"])
         _write_archive(gov, [
@@ -777,6 +805,7 @@ class UserLimitArchiveTests(_CliTestCase):
         self.assertIn("found 0", payload["review_debt_limit_reason"])
 
     def test_variant_archive_shape_is_unverified(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         gov = self._gov()
         _write_hot(gov, ["| DEC-2 | 2026-12-16 | 用户 | 其他决定 | 依据 |"])
         _write_archive(gov, [
@@ -813,6 +842,7 @@ class UserLimitArchiveTests(_CliTestCase):
         self.assertEqual(disclosures[0]["line"], 3)
 
     def test_archive_decisions_path_that_is_a_file_is_a_disclosed_read_error(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         gov = self._gov()
         _write_hot(gov, [_live5()])
         bad = gov / "archive" / "decisions"
@@ -827,6 +857,7 @@ class UserLimitArchiveTests(_CliTestCase):
         self.assertIn("权限", payload["review_debt_limit_remedy"])
 
     def test_missing_decision_snapshot_is_a_disclosed_read_error(self):
+        # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
         gov = self._gov()
         gov.mkdir(parents=True)
         facts = _facts(obligations=_SIXTY)

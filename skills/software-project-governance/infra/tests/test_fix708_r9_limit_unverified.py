@@ -31,6 +31,7 @@ _INFRA = _REPO_ROOT / "skills" / "software-project-governance" / "infra"
 sys.path.insert(0, str(_INFRA))
 
 import enforcement as enf  # noqa: E402
+import governance_store as gstore  # noqa: E402
 
 
 def _facts(obligations=None, limit=50, source="DEC-1"):
@@ -156,6 +157,53 @@ class UnverifiedLimitTests(unittest.TestCase):
                         "unverified")
                     self.assertEqual(payload["review_debt"]["limit_state"],
                                      "unset")
+
+    def test_decide_accepts_only_the_real_failure_receipt(self):
+        # FIX-708 R9N N-7: a bypass attempt must not smuggle limit fields
+        # through — only the verification function's ok=false receipt is
+        # accepted, and it is mutually exclusive with a verified limit.
+        facts = _facts(_SIXTY)
+        for receipt in ({}, {"ok": True}, {"ok": False}, "unverified", []):
+            with self.subTest(receipt=receipt):
+                payload = enf.decide(facts,
+                                     limit_verification_unverified=receipt)
+                self.assertEqual(payload["decision"],
+                                 enf.DECISION_HARD_BLOCK)
+                self.assertEqual(payload["reason_code"],
+                                 "enforcement-fail-closed")
+        real = enf._limit_failure("review-debt-limit-unverified",
+                                  "missing record", "fix the facts")
+        payload = enf.decide(facts, verified_user_limit=50,
+                             limit_verification_unverified=real)
+        self.assertEqual(payload["decision"], enf.DECISION_HARD_BLOCK)
+        self.assertIn("mutually exclusive", payload["reason"])
+        payload = enf.decide(facts, limit_verification_unverified=real)
+        self.assertEqual(payload["decision"], enf.DECISION_ALLOW)
+
+    def test_retryable_read_classes_continue_on_the_default_line(self):
+        # FIX-708 R9N N-9: lock contention and mid-read authority switches
+        # reach the same ALLOW + disclosure path through the CLI, with a way
+        # out that leaves the retry to the next admission.
+        self.write_hot([_live5()])
+        for code in ("lock_contention", "revision_conflict"):
+            with self.subTest(code=code):
+                with mock.patch(
+                        "decision_repository.read_snapshot",
+                        side_effect=gstore.StoreError(
+                            {"code": code, "detail": "flip"})):
+                    rc, payload = self.run_cli(_facts(_SIXTY))
+                self.assertEqual(rc, enf.EXIT_ALLOW)
+                self.assertEqual(payload["decision"], "ALLOW")
+                self.assertEqual(payload["review_debt_limit_verification"],
+                                 "unverified")
+                self.assertEqual(payload["review_debt_limit_reason_code"],
+                                 "review-debt-limit-read-timeout")
+                self.assertIn(code, payload["review_debt_limit_reason"])
+                self.assertIn("下一次准入",
+                              payload["review_debt_limit_remedy"])
+                self.assertNotIn("重试同一准入动作",
+                                 payload["review_debt_limit_remedy"])
+                self.assertIn("review_debt_limit_disclosures", payload)
 
 
 if __name__ == "__main__":

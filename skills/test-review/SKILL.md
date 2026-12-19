@@ -24,4 +24,4 @@ description: 独立审查测试策略、用例与运行回执能否证明验收�
 
 ## 审查结论
 
-对每项发现标注 BLOCKING、WARNING 或 SUGGESTION，列出依据、用户影响和消除疑点所需的验证。缺少必需证据时标明具体缺口及责任方。范围内可补证的阻塞返回 `NEEDS_CHANGE`；必须升级裁决或已达复审熔断条件时返回 `BLOCKED`。已满足约定条件时返回 `APPROVED`；保留非阻塞备注时使用 `APPROVED_WITH_NOTES` 并给出独立字段 `unresolved_blockers=0`。结论交给 Coordinator，由其按前述协议登记、派返工或升级。
+必改只限会让结果错误、不安全或违反用户裁决/验收读数的发现；完整性、一致性、措辞类发现记备注。对每项发现标注 BLOCKING、WARNING 或 SUGGESTION，列出依据、用户影响和消除疑点所需的验证。缺少必需证据时标明具体缺口及责任方。范围内可补证的阻塞返回 `NEEDS_CHANGE`；必须升级裁决或已达复审熔断条件时返回 `BLOCKED`。已满足约定条件时返回 `APPROVED`；保留非阻塞备注时使用 `APPROVED_WITH_NOTES` 并给出独立字段 `unresolved_blockers=0`。结论标准按 M7.4 C4：复审看前轮处理与改动；不收敛换做法或换人。结论交给 Coordinator，由其按前述协议登记、派返工或升级。

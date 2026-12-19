@@ -4,10 +4,11 @@
 FEAT-007 (ADR-014 §5.3, §5.4, 0.68.0). Product code, authorized by Design Review
 APPROVED_WITH_NOTES/0 (EVD-841~843).
 
-This module makes the dependency graph **executable** and enforces a per-tier
-**WIP (work-in-progress) budget** — the executable form of the architecture
+This module makes the dependency graph **executable** and records a per-tier
+**WIP (work-in-progress) line** — the executable form of the architecture
 ADR's "stacked loops / parallel review loops" discipline (bounded concurrency,
-no unbounded fan-out).
+no unbounded fan-out). The module default line is disclosure-only; a project
+override or an explicit caller budget is the enforced cap.
 
 As of 0.102.1, first work claims a slot. Only active units in the tier with a
 committed positive integer CAS version occupy a slot.
@@ -19,8 +20,11 @@ committed positive integer CAS version occupy a slot.
     is denied admission (a ``dependency_block`` event is recorded). If all
     dependencies pass, the WIP budget is checked.
   - :func:`check_wip_budget` — the §5.4 WIP cap. Counts active units in the
-    unit's tier; if at/over budget, denies (a ``wip_deny`` event is recorded);
-    else admits (a ``wip_admit`` event is recorded).
+    unit's tier; a project override (or an explicit caller budget) at/over its
+    limit denies (a ``wip_deny`` event is recorded); otherwise admits (a
+    ``wip_admit`` event is recorded). The module default line itself is
+    disclosure-only (FIX-708 R7, design L2): going over it admits with
+    ``payload.over_default_budget = true`` and the reason 「默认线只披露」.
   - :class:`AdmissionResult` / :class:`WIPResult` — the frozen result dataclasses.
 
 **Constraints honored:**
@@ -39,7 +43,7 @@ Usage:
 
     result = check_admission("shitu.story.Skeleton", runtime_file=path)
     if result.admitted:
-        ...  # activate the unit (all deps passed, WIP under budget)
+        ...  # activate the unit (deps passed; WIP admitted — the default line discloses)
     else:
         ...  # result.reason / result.blocking_dependencies / result.wip_tier
 
@@ -69,9 +73,9 @@ import loop_event_log  # noqa: E402
 # WIP budget defaults (ADR-014 §5.4 table)
 # ═══════════════════════════════════════════════════════════════════════════
 
-# Default max concurrent ``active`` units per tier (§5.4). Tunable per
-# project-type preset in principle; this is the conservative baseline the
-# architecture ADR's risk-profile reasoning derived.
+# Default disclosure line per tier (§5.4; FIX-708 R7). At/over it admission
+# still proceeds and the event discloses ``over_default_budget``; a project
+# override or an explicit caller budget is the enforced cap.
 WIP_BUDGET_DEFAULTS = {
     "setup": 1,
     "inner": 5,
@@ -89,8 +93,8 @@ class WIPResult:
     """Outcome of :func:`check_wip_budget` (§5.4).
 
     Attributes:
-        admitted: True iff the tier is under budget (a new active unit may
-            join).
+        admitted: True iff the unit may join (under budget, or over the
+            disclosure-only default line).
         reason: short diagnostic.
         tier: the tier this check was for.
         active_count: the measured number of occupants, or None when unmeasured.
@@ -114,7 +118,7 @@ class AdmissionResult:
 
     Attributes:
         admitted: True iff the unit may activate (all deps passed AND WIP
-            under budget).
+            admitted — the default line discloses over-budget admission).
         reason: short diagnostic (which check denied admission, if any).
         blocking_dependencies: list of dep ``flow_unit_id``s whose gates have
             not passed (empty when the unit was not dependency-blocked).
@@ -196,11 +200,16 @@ def check_wip_budget(tier, *, runtime_file, budgets=None, actor="admission",
                      unit_id=None, log_path=None, count_self=False, enclosing_unit=None):
     """Check whether a new active unit may join ``tier`` (§5.4).
 
-    Counts the active units in ``tier`` that have committed a positive CAS. When the count is
-    at or above the tier's budget, admission is DENIED (the unit would exceed
-    the WIP cap); a ``wip_deny`` event is recorded (or returned in
-    :attr:`WIPResult.event`). When the count is below budget, admission is
-    GRANTED and a ``wip_admit`` event is recorded.
+    Counts the active units in ``tier`` that have committed a positive CAS.
+
+    A **project override** (``.governance/loop-wip-budget.json``) or an
+    **explicit caller budget** is a deliberate cap: at/over its limit admission
+    is DENIED and a ``wip_deny`` event is recorded (or returned in
+    :attr:`WIPResult.event`). The module **default line** is disclosure-only
+    (FIX-708 R7, design §7 L2): at/over it admission is GRANTED, the event is
+    ``wip_admit`` with ``payload.over_default_budget = true``, and the reason
+    is 「默认线只披露」. Under every line admission is GRANTED with
+    ``wip_admit``.
 
     Args:
         tier: the loop tier (``setup|inner|middle|outer``).
@@ -229,12 +238,12 @@ def check_wip_budget(tier, *, runtime_file, budgets=None, actor="admission",
     if not isinstance(budgets, dict) and runtime_path is not None:
         from loop_wip_budget import budget_for_runtime
         project_budget = budget_for_runtime(runtime_path)
-    budget, source = _budget_limit(budgets, tier, project_budget)
+    budget, source, known = _budget_limit(budgets, tier, project_budget)
     payload = _load_runtime(runtime_path)
 
     if payload is _UNREADABLE:
         return WIPResult(
-            admitted=isinstance(tier, str) and tier in WIP_BUDGET_DEFAULTS,
+            admitted=known,
             reason="runtime file missing/corrupt; WIP occupancy unknown",
             tier=tier, budget=budget, budget_source=source,
         )
@@ -308,39 +317,54 @@ def wip_occupants(payload, tier, *, unit_id=None, count_self=False, enclosing_un
 
 
 def _budget_limit(budgets, tier, project_budget):
+    """Return (limit, source, known_tier) — the one place tier knowledge is computed."""
     known = isinstance(tier, str) and tier in WIP_BUDGET_DEFAULTS
     if isinstance(budgets, dict):
-        return (budgets.get(tier, 0) if known else 0), "explicit"
+        return (budgets.get(tier, 0) if known else 0), "explicit", known
     if not known:
-        return 0, "default"
+        return 0, "default", known
     if project_budget is not None:
-        return project_budget.limits[tier], project_budget.source(tier)
-    return WIP_BUDGET_DEFAULTS[tier], "default"
+        return project_budget.limits[tier], project_budget.source(tier), known
+    return WIP_BUDGET_DEFAULTS[tier], "default", known
 
 
 def evaluate_wip_budget(payload, tier, *, budgets=None, actor="admission", unit_id=None,
                         count_self=False, enclosing_unit=None, display="flow-unit-runtime.json",
                         project_budget=None):
-    """Decide using the caller's snapshot. The caller owns the commit and audit write."""
-    budget, source = _budget_limit(budgets, tier, project_budget)
+    """Decide using the caller's snapshot. The caller owns the commit and audit write.
+
+    Only the module default line is disclosure-only. A project or explicit
+    budget still denies at/over its limit.
+    """
+    budget, source, known = _budget_limit(budgets, tier, project_budget)
     try:
         occupants = wip_occupants(payload, tier, unit_id=unit_id, count_self=count_self, enclosing_unit=enclosing_unit)
     except ValueError as exc:
         return WIPResult(admitted=False, reason=f"{display}: WIP occupancy unknown: {exc}",
                          tier=tier, budget=budget, budget_source=source)
     count = len(occupants)
-    allowed = count < budget
+    # FIX-708 R7 (design §7 L2 / DEC-638, DEC-639, DEC-640, P11): the default
+    # line is one every admission would be continued past, so it only
+    # discloses. A project override or an explicit caller budget denies.
+    over_default = known and source == "default" and count >= budget
+    allowed = count < budget or over_default
     facts = {"tier": tier, "budget": budget, "occupants": occupants,
              "effective_budget": budget, "budget_source": source}
     if allowed:
         facts["active_count_after"] = count + 1
-        reason = f"tier {tier!r} active={count} < budget={budget}; admit"
+        if over_default:
+            facts["active_count"] = count
+            facts["over_default_budget"] = True
+            reason = f"tier {tier!r} active={count} >= default budget={budget}; 默认线只披露; occupants={occupants}"
+        else:
+            reason = f"tier {tier!r} active={count} < budget={budget}; admit"
     else:
         facts["active_count"] = count
         reason = f"tier {tier!r} active={count} >= budget={budget}; deny; occupants={occupants}; budget_source={source}"
     ev = loop_event_log.build_event(unit_id or "(unspecified)", "wip_admit" if allowed else "wip_deny",
                                     cas_version=None, from_version=None, actor=actor, tier=tier, payload=facts,
-                                    reason="WIP under budget" if allowed else "WIP over budget")
+                                    reason=("默认线只披露" if over_default else
+                                            "WIP under budget" if allowed else "WIP over budget"))
     return WIPResult(admitted=allowed, reason=reason, tier=tier, active_count=count,
                      budget=budget, occupants=occupants, event=ev, budget_source=source)
 

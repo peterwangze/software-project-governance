@@ -25707,18 +25707,30 @@ class TestFeat095EnforcementBoundaries(unittest.TestCase):
         self.assertEqual(view["limit_state"], "set")
         self.assertEqual(view["user_limit"], 50)
         self.assertEqual(view["source"], "DEC-1")
-        # An unverifiable source fails closed (exit 2), not silently
-        # degraded to "no user limit".
-        facts_bad = self._debt_facts()
+        # FIX-708 R9/R9S (design §7 user-limit row; DEC-638, DEC-639,
+        # DEC-640, P11): an unverifiable source is no longer a hard block.
+        # The action proceeds on the default disclosure line and the decision
+        # output keeps the failure receipt (unverified + reason + remedy +
+        # disclosures). The verified user limit above still throttles.
+        facts_bad = self._debt_facts()  # 125 > default line 100
         facts_bad["state"].update({
             "review_debt_budget_user_limit": 50,
             "review_debt_budget_source": "DEC-99"})
         rc_bad, payload_bad = self._run_with_gov(facts_bad, gov)
-        self.assertEqual(rc_bad, self.enf.EXIT_HARD_BLOCK)
-        self.assertEqual(payload_bad["reason_code"],
+        self.assertEqual(rc_bad, self.enf.EXIT_ALLOW)
+        self.assertEqual(payload_bad["decision"], "ALLOW")
+        self.assertEqual(payload_bad["review_debt_limit_verification"],
+                         "unverified")
+        self.assertEqual(payload_bad["review_debt_limit_reason_code"],
                          "review-debt-limit-unverified")
+        self.assertIn("DEC-99", payload_bad["review_debt_limit_reason"])
         self.assertIn("state.review_debt_budget_user_limit",
-                      payload_bad["remedy"])
+                      payload_bad["review_debt_limit_remedy"])
+        self.assertEqual(payload_bad["review_debt_limit_disclosures"], [])
+        view_bad = payload_bad["review_debt"]
+        self.assertEqual(view_bad["limit_state"], "unset")
+        self.assertIsNone(view_bad["user_limit"])
+        self.assertTrue(view_bad["over"])  # 125 > default line 100
 
     def test_enforcement_m57_review_debt_display_is_conditional(self):
         protocol = (_INFRA_DIR.parent / "references"

@@ -18,7 +18,9 @@ DEC-330 arch 联合裁定「检查必须影响执行权限否则 advisory 无效
        min(age_days,30)（未闭合义务按严重性×年龄）。默认线 100 只披露并
        排期补审（不拦无关新工作）；用户明示上限经命令行核对决定记录后，
        超上限才限流新工作准入（dispatch-execute / goal-resume 两个
-       admission 面）；
+       admission 面）。核验失败不硬阻断（FIX-708 R9）：该次决定按默认线
+       披露并在输出写 review_debt_limit_verification="unverified" 与出路，
+       下次准入动作自然重试核验；
     3. 提示重建 STALE_NOTICE：展示性冷面（gate/overview/TPA/risk touch
        时效）过期 → 非阻断提示重建（exit 4，动作仍放行）。
 
@@ -270,7 +272,22 @@ def review_debt_points(obligations):
     return sum(_obligation_score(item) for item in obligations or [])
 
 
-def decide(facts, strategy=None, verified_user_limit=None):
+def _accepted_limit_receipt(receipt):
+    """Return the verification failure receipt when it has the accepted shape.
+
+    One predicate for both the ``_decide`` guard and ``decide``'s fail-closed
+    branch (FIX-708 RNB3 N-1): only ``ok=false`` with non-empty string
+    reason_code/reason/remedy is the verification function's receipt.
+    """
+    if (isinstance(receipt, dict) and receipt.get("ok") is False
+            and all(isinstance(receipt.get(key), str) and receipt.get(key).strip()
+                    for key in ("reason_code", "reason", "remedy"))):
+        return receipt
+    return None
+
+
+def decide(facts, strategy=None, verified_user_limit=None,
+           limit_verification_unverified=None):
     """Judge one boundary action from facts — pure, synchronous, fast.
 
     ``verified_user_limit`` is the CLI-verified user limit (DEC-592):
@@ -280,9 +297,18 @@ def decide(facts, strategy=None, verified_user_limit=None):
     的动作才适用；WIP 提交、白名单通道、非准入边界不核验，按默认线判定，
     绕过 CLI 不会被静默放行仅指适用动作).
 
+    ``limit_verification_unverified`` is the CLI's failed-verification
+    receipt (FIX-708 R9, design §7). When supplied, the limit fields are
+    treated as unverified rather than a bypass: the action is judged on the
+    default disclosure line and the decision attaches the receipt's reason,
+    remedy and disclosure keys itself (FIX-708 RNB3 N-3). Only the
+    verification function's ``ok=false`` receipt shape is accepted, and it
+    cannot coexist with a verified user limit (FIX-708 R9N N-7).
+
     Returns a decision dict (decision / reason_code / reason / remedy /
     debt_points / review_debt / limit_applicable / stale_surfaces /
-    boundary / channel / task_id / actor / mode).  ANY internal fault
+    boundary / channel / task_id / actor / mode, plus the four
+    ``review_debt_limit_*`` keys when an unverified receipt was accepted).  ANY internal fault
     (shape violation, unknown boundary under the active strategy,
     unexpected error) fails CLOSED: conservative HARD_BLOCK with
     reason_code=enforcement-fail-closed and a disclosure — never a silent
@@ -290,7 +316,9 @@ def decide(facts, strategy=None, verified_user_limit=None):
     """
     table = strategy if strategy is not None else STRATEGY
     try:
-        return _decide(facts, table, verified_user_limit=verified_user_limit)
+        payload = _decide(facts, table,
+                          verified_user_limit=verified_user_limit,
+                          limit_verification_unverified=limit_verification_unverified)
     except Exception as exc:  # fail-closed：执法器异常保守阻断并披露
         field = getattr(exc, "field", None)
         reason = (
@@ -308,7 +336,7 @@ def decide(facts, strategy=None, verified_user_limit=None):
             limit_applicable = _limit_applies_to(facts, table)
         except Exception:
             limit_applicable = True  # unclassifiable facts stay fail-closed
-        return {
+        payload = {
             "decision": DECISION_HARD_BLOCK,
             "reason_code": "enforcement-fail-closed",
             "reason": reason,
@@ -323,9 +351,24 @@ def decide(facts, strategy=None, verified_user_limit=None):
             "stale_surfaces": [],
             "mode": _MODE_ENFORCED,
         }
+        # FIX-708 RNB3 N-1: a valid receipt is still disclosed when the
+        # executor faults — the shape predicate is the same one _decide uses,
+        # so an invalid receipt cannot raise outside the try/except.
+        receipt = _accepted_limit_receipt(limit_verification_unverified)
+        if receipt is not None:
+            payload = _attach_limit_verification(payload, receipt)
+        return payload
+    # R9N review N-6: the decision that accepts the failure receipt attaches
+    # its four disclosure keys itself, so a direct caller cannot silently
+    # drop the unverified limit. The CLI must not write them a second time.
+    receipt = _accepted_limit_receipt(limit_verification_unverified)
+    if receipt is not None:
+        payload = _attach_limit_verification(payload, receipt)
+    return payload
 
 
-def _decide(facts, table, *, verified_user_limit=None):
+def _decide(facts, table, *, verified_user_limit=None,
+            limit_verification_unverified=None):
     if not isinstance(facts, dict):
         raise EnforcementInputError("facts must be a JSON object",
                                     field="facts")
@@ -341,16 +384,34 @@ def _decide(facts, table, *, verified_user_limit=None):
                                     field="action/state")
 
     # 上限字段只认 CLI 核验过的关键字；直接调用 decide 绕过 CLI 时
-    # fail-closed（设计 v3 1.2.1：绕过 CLI 不被静默放行）。上限不可能
-    # 生效的动作不读台账，也不因字段存在而阻断（DEC-609）。
+    # fail-closed（设计 v3 1.2.1：绕过 CLI 不被静默放行）。例外是 CLI
+    # 产出的核验失败回执（limit_verification_unverified）：那表示核验已
+    # 尝试并失败，动作按默认线放行并披露。上限不可能生效的动作不读台账，
+    # 也不因字段存在而阻断（DEC-609）。
     limit_applicable = _limit_applies_to(facts, table)
+    if limit_verification_unverified is not None:
+        # N-7: only the verification function's failure receipt is accepted,
+        # and it cannot coexist with a verified limit.
+        if _accepted_limit_receipt(limit_verification_unverified) is None:
+            raise EnforcementInputError(
+                "limit_verification_unverified must be the verification "
+                "failure receipt (a mapping with ok=false and non-empty "
+                "reason_code/reason/remedy)",
+                field=REVIEW_DEBT_LIMIT_FIELD)
+        if verified_user_limit is not None:
+            raise EnforcementInputError(
+                "a verified user limit and an unverified failure receipt "
+                "are mutually exclusive",
+                field=REVIEW_DEBT_LIMIT_FIELD)
     if ((_LIMIT_FIELD_KEY in state or _SOURCE_FIELD_KEY in state)
             and limit_applicable
-            and verified_user_limit is None):
+            and verified_user_limit is None
+            and limit_verification_unverified is None):
         raise EnforcementInputError(
             "facts carry state.review_debt_budget_user_limit but no "
-            "CLI-verified limit was supplied — the user limit must be "
-            "verified against its decision record by enforcement-check",
+            "CLI-verified limit or unverified failure receipt was supplied — "
+            "the user limit must be verified against its decision record by "
+            "enforcement-check",
             field=REVIEW_DEBT_LIMIT_FIELD)
     if verified_user_limit is not None:
         if (isinstance(verified_user_limit, bool)
@@ -885,11 +946,20 @@ def _emit(payload, record_dir, record_filename=None):
         payload["record_error"] = (
             f"{existing}; {write_error}" if existing else write_error)
     print(json.dumps(payload, ensure_ascii=False))
+    # FIX-708 R9N N-4: a human reading only this line must see that the limit
+    # was not verified — the top-level reason_code is empty on an ALLOW.
+    verification = (""
+                    if payload.get("review_debt_limit_verification") != "unverified"
+                    else (" :: review-debt user limit unverified ("
+                          f"{payload.get('review_debt_limit_reason_code')}) — "
+                          "judged on the default disclosure line; the next "
+                          "admission retries verification"))
     print(
         f"[{RECORD_ANCHOR}] boundary={payload.get('boundary')} "
         f"decision={payload.get('decision')} "
         f"reason_code={payload.get('reason_code')} :: "
-        f"{payload.get('reason')} :: remedy: {payload.get('remedy')}",
+        f"{payload.get('reason')} :: remedy: {payload.get('remedy')}"
+        f"{verification}",
         file=sys.stderr)
     return payload
 
@@ -905,9 +975,13 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
       * ``{"ok": True, "limit": N|None, "source": "DEC-n"|None,
         "disclosures": [...]}``
       * ``{"ok": False, "reason_code": ..., "reason": ..., "remedy": ...,
-        "disclosures": [...]}`` — fail-closed classes: unverified /
+        "disclosures": [...]}`` — failure classes: unverified /
         read-timeout (retryable: lock contention or mid-read authority
-        switch) / read-error (environment/path).
+        switch) / read-error (environment/path).  The CLI no longer blocks
+        on these (FIX-708 R9): it keeps the receipt in the decision output
+        (``review_debt_limit_verification = "unverified"``) and judges the
+        action on the default disclosure line; the next admission retries
+        verification.
 
     Both fields absent means "no user limit" — no I/O happens and the
     normal judgment continues.
@@ -925,8 +999,9 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             "review-debt user limit needs both fields together: "
             f"{REVIEW_DEBT_LIMIT_FIELD} and {REVIEW_DEBT_SOURCE_FIELD} "
             "(exactly one is missing)",
-            f"provide both {REVIEW_DEBT_LIMIT_FIELD} (positive integer) and "
-            f"{REVIEW_DEBT_SOURCE_FIELD} (DEC-<number>)")
+            f"facts 需同时携带 {REVIEW_DEBT_LIMIT_FIELD}（正整数）与 "
+            f"{REVIEW_DEBT_SOURCE_FIELD}（DEC-<number>，当前缺一个）；"
+            "由协调者更正 facts")
     limit = state.get(_LIMIT_FIELD_KEY)
     if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
         return _limit_failure(
@@ -934,10 +1009,9 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             f"{REVIEW_DEBT_LIMIT_FIELD} must be a positive integer in "
             f"Arabic digits (got {limit!r}; booleans and strings are not "
             "accepted)",
-            f"fix {REVIEW_DEBT_LIMIT_FIELD} to a positive integer (e.g. 50) "
-            f"and make {REVIEW_DEBT_SOURCE_FIELD} point at the user decision "
-            "whose content cell contains the same Arabic-digit number as a "
-            "complete token")
+            f"facts 的 {REVIEW_DEBT_LIMIT_FIELD} 需为正整数（如 50），并让 "
+            f"{REVIEW_DEBT_SOURCE_FIELD} 指向正文含同一阿拉伯数字 token 的"
+            "决定记录；由协调者修正 facts")
     source = state.get(_SOURCE_FIELD_KEY)
     if (not isinstance(source, str)
             or _REVIEW_DEBT_SOURCE_RE.fullmatch(source) is None):
@@ -946,17 +1020,18 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             f"{REVIEW_DEBT_SOURCE_FIELD} must be a decision id matching "
             f"DEC-<number> (got {source!r}); user:<quote> forms cannot be "
             "machine-verified and are not accepted",
-            f"set {REVIEW_DEBT_SOURCE_FIELD} to the id of the user decision "
-            f"record that carries the limit, and keep "
-            f"{REVIEW_DEBT_LIMIT_FIELD} as a positive integer")
+            f"facts 的 {REVIEW_DEBT_SOURCE_FIELD} 需指向承载该上限的决定编号"
+            f"（DEC-<number>），并保持 {REVIEW_DEBT_LIMIT_FIELD} 为正整数；"
+            "由协调者修正 facts")
 
     gov_dir = _resolve_governance_dir(governance_dir, repo_root)
     # DEC-608 item (4) / review G: a missing governance dir is a read error
     # BEFORE any reader runs — read_snapshot would create the lock directory
     # (governance_store._TargetLock mkdir), so this path must stay zero-write.
     # DEC-609 N2: the stat itself may raise (permission/IO errors other than
-    # ENOENT/ENOTDIR) — that must stay inside the exit family as read-error,
-    # not escape as a traceback.
+    # ENOENT/ENOTDIR) — that must surface as a read-error receipt the CLI
+    # discloses on the default line (FIX-708 R9N N-5), not escape as a
+    # traceback.
     try:
         gov_dir_ok = gov_dir.is_dir()
     except OSError as exc:
@@ -964,25 +1039,25 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             REVIEW_DEBT_LIMIT_READ_ERROR,
             f"governance directory cannot be inspected: {gov_dir} "
             f"({type(exc).__name__}: {exc})",
-            f"修复治理目录路径（{gov_dir}）与读取权限后重试；"
+            f"检查治理目录路径（{gov_dir}）与读取权限；"
             f"{REVIEW_DEBT_SOURCE_FIELD} 指向的决定记录当前读不到")
     if not gov_dir_ok:
         return _limit_failure(
             REVIEW_DEBT_LIMIT_READ_ERROR,
             f"governance directory is missing or not a directory: {gov_dir}",
-            f"修复治理目录路径（{gov_dir}）与读取权限后重试；"
+            f"检查治理目录路径（{gov_dir}）与读取权限；"
             f"{REVIEW_DEBT_SOURCE_FIELD} 指向的决定记录当前读不到")
     try:
         hot_matches = _hot_limit_matches(gov_dir, source, timeout_seconds)
         archive_matches, disclosures = _archive_limit_matches(gov_dir, source)
     except _LimitReadError as exc:
         return _limit_failure(exc.reason_code, exc.reason, exc.remedy)
-    except Exception as exc:  # fail-closed: 读取面任何意外按环境错误处理
+    except Exception as exc:  # 读取面任何意外按环境错误处理（披露，不硬阻断）
         return _limit_failure(
             REVIEW_DEBT_LIMIT_READ_ERROR,
             f"decision snapshot read failed unexpectedly under {gov_dir}: "
             f"{type(exc).__name__}: {exc}",
-            f"fix the governance path/permissions ({gov_dir}) and retry")
+            f"检查治理路径与读取权限（{gov_dir}）")
 
     matches = hot_matches + archive_matches
     if not matches:
@@ -991,10 +1066,9 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             f"no decision record with id {source} in the hot decision log "
             "or the archive volumes (found 0 record rows; exactly one is "
             "required)",
-            f"check {REVIEW_DEBT_SOURCE_FIELD}: the id must name exactly "
-            f"one record row (first cell starts with the id) in "
-            f"{gov_dir}/decision-log.md or its archive volumes, and "
-            f"{REVIEW_DEBT_LIMIT_FIELD} must be a positive integer",
+            f"核对 {REVIEW_DEBT_SOURCE_FIELD}：该编号必须恰好点名一条记录行"
+            f"（首格以该编号开头，见 {gov_dir}/decision-log.md 或其归档卷）；"
+            f"{REVIEW_DEBT_LIMIT_FIELD} 须为正整数",
             disclosures=disclosures)
     if len(matches) > 1:
         locations = ", ".join(
@@ -1005,8 +1079,10 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             f"review-debt limit source {source} is duplicate: found "
             f"{len(matches)} record rows across the hot decision log and "
             f"archive volumes ({locations}); exactly one is required",
-            "由用户补一条新的决定（新编号，正文含同一上限，阿拉伯数字），"
-            f"facts 改指新编号（{REVIEW_DEBT_SOURCE_FIELD}）；不改写日志。",
+            "重复行的处理：由协调者按 M9 补一条新的决定（新编号，正文含同一上限，"
+            f"阿拉伯数字）并把 facts 指向新编号（{REVIEW_DEBT_SOURCE_FIELD}）；"
+            "新决定的决策人格（决策人栏的取值）必须以「用户」开头，否则上限留在默认线；"
+            "不改写日志",
             disclosures=disclosures)
     match = matches[0]
     shape = match.get("shape")
@@ -1016,17 +1092,26 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             f"decision {source} was found but its row shape {shape!r} "
             "cannot reliably provide the decider and content (canonical "
             "live5/legacy11 shape required)",
-            f"改用规范形状的用户决定记录（live5 或 legacy11），再让 "
-            f"{REVIEW_DEBT_SOURCE_FIELD} 指向它",
+            "由协调者按 M9 另记一条新的决定（新编号，规范形状 live5 或 "
+            "legacy11，正文含同一上限的完整阿拉伯数字），并把 facts 的来源"
+            f"指向新编号（{REVIEW_DEBT_SOURCE_FIELD}）；不改写原记录；"
+            "新决定的决策人格必须以「用户」开头，否则上限留在默认线",
             disclosures=disclosures)
-    decider = str(match.get("decider") or "")
-    if "用户" not in decider:
+    decider = str(match.get("decider") or "").strip()
+    # Only a record whose decider cell STARTS with 用户 is a user decision
+    # row (FIX-708 R9 follow-up). The three M9 spellings and the ledger's
+    # historical forms all start with 用户; a coordinator cell that merely
+    # mentions the user (e.g. 协调者（用户经对话裁决委托）) is not one.
+    if not decider.startswith("用户"):
         return _limit_failure(
             REVIEW_DEBT_LIMIT_UNVERIFIED,
-            f"decision {source} decider {decider!r} does not contain 用户 — "
-            "a user limit needs a record decided by the user",
-            "决策人字段（记录行的决策人单元）必须含「用户」；让用户补一条"
-            f"规范决定，并改 {REVIEW_DEBT_SOURCE_FIELD} 指向它",
+            f"decision {source} decider {decider!r} does not start with 用户 "
+            "— a user limit needs a record decided by the user",
+            "决策人格必须以「用户」开头；由协调者按 M9 "
+            "另记一条新的决定（新编号，决策人格以「用户」开头，正文含同一上限"
+            f"的完整阿拉伯数字），并把 facts 的来源指向新编号"
+            f"（{REVIEW_DEBT_SOURCE_FIELD}）；不改写原记录；"
+            "新决定不满足条件时上限留在默认线",
             disclosures=disclosures)
     text = str(match.get("content") or "")
     token = re.compile(rf"(?<!\d){limit}(?!\d)")
@@ -1036,8 +1121,11 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             f"decision {source} content does not contain the limit {limit} "
             "as a complete Arabic-digit token (the id/date/other cells do "
             "not count; 100 does not match 1000)",
-            "上限与正文都必须用阿拉伯数字（如 50），且决定的正文单元含同一"
-            f"完整数字 token；核对 {REVIEW_DEBT_LIMIT_FIELD} 与决定正文",
+            "以决定记录为准核对并更正 facts 里的上限"
+            f"（{REVIEW_DEBT_LIMIT_FIELD} 与正文都须用阿拉伯数字，正文单元含"
+            "同一完整 token）；决定正文确有笔误时由协调者按 M9 另记一条"
+            "新决定（新编号，决策人格以「用户」开头，正文含同一上限的完整"
+            "阿拉伯数字），不改写原记录；新决定不满足条件时上限留在默认线",
             disclosures=disclosures)
     return _limit_ok(limit, source, disclosures)
 
@@ -1055,9 +1143,16 @@ def _limit_ok(limit, source, disclosures):
             "disclosures": disclosures or []}
 
 
+# A failed verification never blocks; every remedy therefore describes what
+# the workflow does next, not a user action (FIX-708 R9N N-6).
+_LIMIT_RETRY_NOTE = ("；本次上限按默认线判定，不因上限阻断；"
+                     "下一次准入动作会自动重新核验。")
+
+
 def _limit_failure(reason_code, reason, remedy, disclosures=None):
     return {"ok": False, "reason_code": reason_code, "reason": reason,
-            "remedy": remedy, "disclosures": disclosures or [],
+            "remedy": remedy + _LIMIT_RETRY_NOTE,
+            "disclosures": disclosures or [],
             "limit": None, "source": None}
 
 
@@ -1083,27 +1178,26 @@ def _hot_limit_matches(gov_dir, source, timeout_seconds):
                 REVIEW_DEBT_LIMIT_READ_TIMEOUT,
                 "decision snapshot lock contention (lock_contention): "
                 f"{exc}",
-                "重试同一准入动作（可重试类：锁竞争；这不是决定无效，"
-                "不要修改决定记录）") from exc
+                "锁竞争属可重试类（不是决定无效，不要修改决定记录）") from exc
         if code == "revision_conflict":
             raise _LimitReadError(
                 REVIEW_DEBT_LIMIT_READ_TIMEOUT,
                 "decision snapshot read hit a mid-read authority switch "
                 f"(cause=revision_conflict): {exc}",
-                "重试同一准入动作（可重试类：读快照期间后端切换；"
+                "读快照期间后端切换属可重试类（不是决定无效，"
                 "不要修改决定记录）") from exc
         raise _LimitReadError(
             REVIEW_DEBT_LIMIT_READ_ERROR,
             f"decision snapshot read failed ({code or 'store_error'}): "
             f"{exc}",
-            f"修复治理路径与读取权限（{gov_dir}）后重试") from exc
+            f"检查治理路径与读取权限（{gov_dir}）") from exc
     except (OSError, UnicodeError) as exc:
         raise _LimitReadError(
             REVIEW_DEBT_LIMIT_READ_ERROR,
             f"decision snapshot unreadable under {gov_dir}: "
             f"{type(exc).__name__}: {exc}",
-            f"修复 {gov_dir}/decision-log.md 的路径与读取权限，以及锁目录 "
-            f"{gov_dir}/{LOCK_DIR_NAME} 的创建权限后重试") from exc
+            f"检查 {gov_dir}/decision-log.md 的路径与读取权限，以及锁目录 "
+            f"{gov_dir}/{LOCK_DIR_NAME} 的创建权限") from exc
     records = snapshot.get("records") or []
     return [dict(record, origin="hot", file="decision-log.md")
             for record in records if record.get("id") == source]
@@ -1125,7 +1219,7 @@ def _archive_limit_matches(gov_dir, source):
         raise _LimitReadError(
             REVIEW_DEBT_LIMIT_READ_ERROR,
             f"archive decisions path is not a directory: {archive_dir}",
-            f"修复 {archive_dir} 的路径与读取权限后重试")
+            f"检查 {archive_dir} 的路径与读取权限")
     try:
         volumes = sorted(path for path in archive_dir.glob("*.md")
                          if path.name != ".gitkeep")
@@ -1134,7 +1228,7 @@ def _archive_limit_matches(gov_dir, source):
             REVIEW_DEBT_LIMIT_READ_ERROR,
             f"archive decisions directory unreadable ({archive_dir}): "
             f"{type(exc).__name__}: {exc}",
-            f"修复 {archive_dir} 的读取权限后重试") from exc
+            f"检查 {archive_dir} 的读取权限") from exc
     for volume in volumes:
         try:
             text = volume.read_text(encoding="utf-8")
@@ -1143,7 +1237,7 @@ def _archive_limit_matches(gov_dir, source):
                 REVIEW_DEBT_LIMIT_READ_ERROR,
                 f"archive decision volume unreadable ({volume}): "
                 f"{type(exc).__name__}: {exc}",
-                f"修复 {volume} 的路径与读取权限后重试") from exc
+                f"检查 {volume} 的路径与读取权限") from exc
         # Archive volumes write rows as reference blocks (`> | ... |`);
         # strip the leading quote marker per line before classification.
         # The classifier strips leading whitespace itself, so `>  |` works.
@@ -1276,26 +1370,19 @@ def _attach_over_line_streak(payload, record_dir):
     return payload
 
 
-def _limit_rejection_payload(facts, result):
-    payload = {
-        "decision": DECISION_HARD_BLOCK,
-        "boundary": _safe_boundary(facts),
-        "channel": _safe_channel(facts),
-        "task_id": _safe_task_id(facts),
-        "actor": _safe_actor(facts),
-        # 走到这里说明该动作本可适用上限（CLI 只在适用动作上核验）。
-        "limit_applicable": True,
-        "reason_code": result["reason_code"],
-        "reason": result["reason"],
-        "remedy": result["remedy"],
-        "debt_points": None,
-        "review_debt": None,
-        "stale_surfaces": [],
-        "mode": _MODE_ENFORCED,
-    }
-    disclosures = result.get("disclosures") or []
-    if disclosures:
-        payload["review_debt_limit_disclosures"] = disclosures
+def _attach_limit_verification(payload, result):
+    """Carry a failed limit verification into the decision output (FIX-708 R9).
+
+    A verification failure no longer hard-blocks: the decision is made on the
+    default disclosure line and this receipt keeps the reason and the way out
+    visible. ``decide`` calls this helper for both its normal and fail-closed
+    returns; the CLI entry no longer calls it (FIX-708 RNB3 N-3). The
+    disclosures list is written once by the caller (FIX-708 R9N N-8).
+    """
+    payload["review_debt_limit_verification"] = "unverified"
+    payload["review_debt_limit_reason_code"] = result["reason_code"]
+    payload["review_debt_limit_reason"] = result["reason"]
+    payload["review_debt_limit_remedy"] = result["remedy"]
     return payload
 
 
@@ -1395,21 +1482,32 @@ def cmd_enforcement_check(args, governance_dir=None, repo_root=None):
     # 字段不静默丢弃：决定输出带 limit_fields_disclosure。
     limit_applicable = _limit_applies_to(facts)
     verification = _limit_ok(None, None, [])
+    unverified = None
     if limit_applicable:
         verification = _verify_user_limit(
             facts, governance_dir=governance_dir, repo_root=repo_root)
     if not verification["ok"]:
-        payload = _limit_rejection_payload(facts, verification)
-        payload = _emit(payload, record_dir)
-        return EXIT_HARD_BLOCK
+        # FIX-708 R9 (design §7): a failed verification does not hard-block.
+        # Keep the failure receipt, continue on the default disclosure line
+        # with verified_user_limit=None, and retry verification on the next
+        # admission (no failure cache).
+        unverified = verification
+        verification = _limit_ok(None, None,
+                                 verification.get("disclosures") or [])
 
     ignored_fields = None if limit_applicable else \
         _limit_fields_disclosure(facts)
-    payload = decide(facts, verified_user_limit=verification["limit"])
+    payload = decide(facts, verified_user_limit=verification["limit"],
+                     limit_verification_unverified=unverified)
+    # decide() attaches the four unverified disclosure keys itself (R9N
+    # review N-6); the CLI only writes the disclosures list below, once.
     if ignored_fields:
         payload["limit_fields_disclosure"] = ignored_fields
+    # One write for both the verified path's archive disclosures and the
+    # unverified failure receipt (FIX-708 R9N N-8); an unverified decision
+    # always carries the field so its output shape stays stable (N-10).
     disclosures = verification.get("disclosures") or []
-    if disclosures:
+    if disclosures or unverified is not None:
         payload["review_debt_limit_disclosures"] = disclosures
     payload = _attach_over_line_streak(payload, record_dir)
     payload = _emit(payload, record_dir)

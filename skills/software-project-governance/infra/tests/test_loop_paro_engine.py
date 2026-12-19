@@ -191,12 +191,24 @@ def _race_first_transition(runtime, journal, uid, barrier, queue):
 
 
 class FirstWorkQuotaTests(unittest.TestCase):
+    """First-work quota behavior under one class-level runtime location.
+
+    FIX-708 R7 (RNB2 follow-up): the class-level setUp keeps the runtime
+    file at ``.governance/flow-unit-runtime.json`` so a project override can
+    be read; tests that need a real denial write
+    ``.governance/loop-wip-budget.json``, while the default-line tests leave
+    it absent.
+    """
+
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
         self.addCleanup(folder.cleanup)
         self.root = Path(folder.name)
-        self.runtime = _write_payload(self.root, _valid_payload([_valid_unit(k) for k in ("a", "b")]))
-        self.log = self.root / "loop-event-log.jsonl"
+        # FIX-708 R7: keep the runtime at its standard location so a project
+        # cap can be read from ``.governance/loop-wip-budget.json``.
+        self.runtime = _write_payload(self.root / ".governance",
+                                      _valid_payload([_valid_unit(k) for k in ("a", "b")]))
+        self.log = self.runtime.with_name("loop-event-log.jsonl")
         for uid in ("a", "b"):
             result = paro.activate_unit(uid, runtime_file=self.runtime, tier="outer",
                                         fuse_max_rounds=3, event_log=self.log)
@@ -210,23 +222,27 @@ class FirstWorkQuotaTests(unittest.TestCase):
         import loop_event_log
         return loop_event_log.read_events(log_path=self.log)
 
-    def test_first_continued_denied_then_released(self):
+    def test_first_continued_over_default_line_admits_and_discloses(self):
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): outer's default line is 1;
+        # the second continued unit is admitted with a disclosure instead of
+        # being denied, and the withdrawal still releases the slot accounting.
         import loop_admission
         import loop_event_log
         first = loop_admission.check_wip_budget("outer", runtime_file=self.runtime)
         self.assertEqual((first.active_count, first.admitted), (0, True))
         self.assertTrue(self.step("a", "act").success)
         self.assertTrue(self.step("a", "observe").success)
-        previous = self.runtime.read_bytes()
-        denied = self.step("b", "act")
-        self.assertFalse(denied.success)
-        self.assertIn("a", denied.reason)
-        self.assertEqual(self.runtime.read_bytes(), previous)
+        admitted = self.step("b", "act")
+        self.assertTrue(admitted.success, admitted.reason)
         self.assertTrue(self.step("a", "withdrawn").success)
-        self.assertTrue(self.step("b", "act").success)
+        self.assertTrue(self.step("b", "observe").success)
         events = self.events()
         self.assertEqual([(r["unit_id"], r["event_type"]) for r in events if r["event_type"].startswith("wip_")],
-                         [("a", "wip_admit"), ("b", "wip_deny"), ("b", "wip_admit")])
+                         [("a", "wip_admit"), ("b", "wip_admit")])
+        disclosure = next(r for r in events if r["unit_id"] == "b" and r["event_type"] == "wip_admit")
+        self.assertIs(disclosure["payload"]["over_default_budget"], True)
+        self.assertEqual(disclosure["payload"]["occupants"], ["a"])
+        self.assertIn("默认线只披露", disclosure["reason"])
         for uid in ("a", "b"):
             rows = [r for r in events if r["unit_id"] == uid]
             self.assertEqual(loop_event_log.check_cas_monotonicity(rows) + loop_event_log.check_phase_legality(rows), [])
@@ -250,15 +266,27 @@ class FirstWorkQuotaTests(unittest.TestCase):
                     child.join(5)
             queue.close()
 
-    def test_different_processes_compete_for_last_slot(self):
+    def test_different_processes_over_the_default_line_both_commit_with_disclosure(self):
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): both first-work transitions
+        # commit over outer's default line of 1; exactly the second one sees
+        # the line already exceeded and records the disclosure.
         results = self._race(("a", "b"))
-        won, = [uid for uid, status, _ in results if status == paro.STATUS_SUCCESS]
-        lost, = [reason for uid, status, reason in results if uid != won]
-        self.assertIn(won, lost)
+        self.assertEqual([status for _, status, _ in results], [paro.STATUS_SUCCESS, paro.STATUS_SUCCESS])
         events = self.events()
         self.assertCountEqual([r["event_type"] for r in events],
-                              ["phase_enter", "phase_enter", "phase_transition", "wip_admit", "wip_deny"])
-        self.assertEqual(next(r for r in events if r["event_type"] == "wip_deny")["payload"]["occupants"], [won])
+                              ["phase_enter", "phase_enter", "phase_transition", "phase_transition",
+                               "wip_admit", "wip_admit"])
+        admitted = [r for r in events if r["event_type"] == "wip_admit"]
+        disclosures = [r for r in admitted if r["payload"].get("over_default_budget")]
+        self.assertEqual(len(disclosures), 1)
+        self.assertEqual(disclosures[0]["payload"]["occupants"], [next(
+            uid for uid in ("a", "b") if uid != disclosures[0]["unit_id"])])
+        # FIX-708 R7N N-4: the committed bytes must be built from the
+        # under-lock re-read — both units keep their own CAS advance. A stale
+        # pre-lock snapshot would drop one of the two versions to 0.
+        versions = {unit["flow_unit_id"]: unit["loop_state"]["cas_version"]
+                    for unit in json.loads(self.runtime.read_bytes())["flow_units"]}
+        self.assertEqual(versions, {"a": 1, "b": 1})
 
     def test_same_unit_contention_reports_cas_not_budget(self):
         results = self._race(("a", "a"))
@@ -623,7 +651,10 @@ class FirstWorkQuotaTests(unittest.TestCase):
                                    unit("kid", 1, parent="parent"), unit("sibling", 1, parent="parent"),
                                    unit("free", 0), unit("finished", 7, status="completed"),
                                    unit("other", 2, tier="middle")])
-        _write_payload(self.root, snapshot)
+        # FIX-708 R7: the class setUp moved the runtime to .governance/ so a
+        # project cap can be read; write this fixture beside it so every
+        # adapter call below measures the same snapshot.
+        _write_payload(self.runtime.parent, snapshot)
         adapter = loop_admission.check_wip_budget
         self.assertEqual(adapter("inner", runtime_file=self.runtime).occupants, ["grand", "kid", "parent", "sibling"])
         self.assertEqual(adapter("inner", runtime_file=self.runtime, unit_id="kid").occupants, ["kid", "sibling"])
@@ -725,6 +756,10 @@ class FirstWorkQuotaTests(unittest.TestCase):
                     self.assertIsNone(result.diagnostics)
                 self.assertEqual(self.log.read_bytes(), journal)
         self.runtime.write_bytes(original)
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): the default line no longer
+        # denies, so the denial-event failure branch uses a project cap.
+        (self.runtime.parent / "loop-wip-budget.json").write_text(
+            json.dumps({"schema_version": 1, "budgets": {"outer": 1}, "history": []}), encoding="utf-8")
         self.assertTrue(self.step("a", "act", event_log=None).success)
         self.assertEqual(self.log.read_bytes(), journal)
         before_deny = self.runtime.read_bytes()

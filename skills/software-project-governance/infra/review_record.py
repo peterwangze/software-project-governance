@@ -60,8 +60,8 @@ FEAT-094 — 审查可信链 (five-step indivisible review transaction):
   ③ **CONFLICT, never the optimistic winner** — when the report clearly
   carries verdict token(s) and the claimed result disagrees, the write is
   REFUSED with a manual-resolution disposition (nothing written).
-  Supervisor escalation states (BLOCKED — the T2 round≥3 escalation;
-  ABORTED / UNKNOWN — agent death) are exempt: an escalation RECORDING a
+  Supervisor terminal states (BLOCKED — the supervisor's blocked terminal;
+  ABORTED / UNKNOWN — agent death) are exempt: a terminal RECORDING a
   harsher state than the report is the designed trigger semantics, not an
   inconsistency.
   ⑤ **Agent death** — the supervisor records ABORTED / UNKNOWN terminal
@@ -144,10 +144,10 @@ _SOURCE_BLOCKER_TABLE_ROW_RE = re.compile(
     re.MULTILINE | re.IGNORECASE)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _GIT_OID = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
-# FEAT-094 ③: conflict-check exemptions — BLOCKED is the T2 round≥3
-# escalation verdict (recording ABOVE the report's NEEDS_CHANGE is
-# designed trigger semantics); ABORTED/UNKNOWN are supervisor facts about
-# the agent. No optimistic uplift is possible through this set.
+# FEAT-094 ③: conflict-check exemptions — BLOCKED is a supervisor terminal
+# (recording ABOVE the report's NEEDS_CHANGE is designed trigger semantics);
+# ABORTED/UNKNOWN are supervisor facts about the agent. No optimistic uplift
+# is possible through this set.
 _CONFLICT_EXEMPT_RESULTS = frozenset(("BLOCKED", "ABORTED", "UNKNOWN"))
 # FEAT-094: results that DISCHARGE an open recheck obligation for their
 # own round (agent death deliberately does not discharge the owed recheck).
@@ -1524,7 +1524,7 @@ def _evidence_pins(report_sha256, commit, obligations=()):
 
 def _evidence_row(task_id, round_n, result, reviewer, report_path,
                   review_file_name, date_str, review_id=None, pins=None,
-                  gate_id=None, line_reopen=None):
+                  gate_id=None):
     """Evidence-log row in the Check 30 live-scan contract.
 
     Column shape mirrors existing rows: | id | task_ref | type | description |
@@ -1537,8 +1537,7 @@ def _evidence_row(task_id, round_n, result, reviewer, report_path,
     way the Check 30/30c row scans keep matching its canonical prefix.
     ``pins`` (FEAT-094) appends short grep-able trust pins to the artifacts
     cell (full hashes live in the review record; the row carries the
-    12-char identification prefix). ``line_reopen`` (FIX-664) appends the
-    explicit reopen decision id to the same cell as plain text.
+    12-char identification prefix).
     """
     cells = [
         review_id or "REVIEW-{0}-R{1}".format(task_id, round_n),
@@ -1554,8 +1553,6 @@ def _evidence_row(task_id, round_n, result, reviewer, report_path,
     ]
     if pins:
         cells[5] = "{0}; {1}".format(cells[5], pins)
-    if line_reopen:
-        cells[5] = "{0}; line_reopen={1}".format(cells[5], line_reopen)
     if result == "APPROVED_WITH_NOTES":
         cells.append("unresolved_blockers=0")
     return "| " + " | ".join(cells) + " |\n", cells
@@ -1624,8 +1621,7 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
                                report_path, report_sha256, binding,
                                scope_norm, review_file_name, today, gate_id,
                                native_binding=None, observed_loop=None,
-                               awaiting_user=False, line_reopen=None,
-                               record_only=False):
+                               awaiting_user=False, record_only=False):
     """FEAT-094 steps 3+4 — the ATOMIC ledger core of the review
     transaction: the ``review_recorded`` event and the recheck-obligation
     lifecycle events land in ONE ``transact`` batch (validation atomicity,
@@ -1766,8 +1762,7 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
     row, cells = _evidence_row(
         task_id, round_n, result_norm, reviewer, report_path,
         review_file_name, today, review_id=review_id, pins=pins,
-        gate_id=native_binding["gate"] if native_binding else gate_id,
-        line_reopen=line_reopen)
+        gate_id=native_binding["gate"] if native_binding else gate_id)
     from governance_store import validate_machine_evidence_row
     validate_machine_evidence_row(row, with_notes=result_norm == "APPROVED_WITH_NOTES",
                                   source_cells=cells)
@@ -2377,8 +2372,8 @@ def write_review_record(
                 return _line_refusal(
                     "a record-only BLOCKED must name the review line: pass "
                     "--unit <open-unit> or, on a single-line task, --bind-file "
-                    "<reviewed path>; this receipt is used by the 4a(ii) "
-                    "recovery check.",
+                    "<reviewed path>; this receipt is kept as an observation "
+                    "record for review coverage and the machine trail.",
                     "record_only_unbound")
             line_gate = next(iter(gate_lines))
             record_only_gate = line_gate
@@ -2393,33 +2388,9 @@ def write_review_record(
             task_id, line_gate, round_n, governance_dir=evidence_dir)
         if parked_guard is not None:
             return parked_guard
-    line_reopen = None
-    if line_gate and result_norm not in ("ABORTED", "UNKNOWN"):
-        from checks.review_fuse import (
-            _UNVERIFIABLE, _line_reopen_decision, accepted_degraded_line)
-        closure = accepted_degraded_line(evidence_dir, task_id, line_gate,
-                                         ledger=original_ledger)
-        if closure is not None:
-            if closure[0] is _UNVERIFIABLE:
-                return _line_refusal(
-                    "cannot verify whether this line was closed by an accepted "
-                    "degraded delivery: {0}; repair pending-questions.json / "
-                    "the decision snapshot and re-run".format(closure[1]),
-                    "degraded_line_unverified")
-            sheet, decision = closure
-            line_reopen = _line_reopen_decision(
-                evidence_dir, sheet, decision, review_id)
-            if line_reopen is None:
-                refs = sheet.get("refs") or {}
-                pass_id = (refs.get("trigger_review")
-                           or refs.get("escalation_record") or "-")
-                return _line_refusal(
-                    "this line was closed by an accepted degraded delivery "
-                    "({0}, {1}, {2}); a further review round needs a new "
-                    "task/line or an explicit reopen decision naming {3}".format(
-                        pass_id, sheet.get("id"), decision.get("id"),
-                        review_id),
-                    "degraded_line_closed")
+    # FIX-690 K2: the accepted-degraded line chain (FIX-664 C5) is retired
+    # with the escalation face — a further round on the same line is judged
+    # by the path window / V7 instead of a reopen decision.
     fuse_guidance = None
     limit_hit = False
     path_window_face = None
@@ -2489,7 +2460,7 @@ def write_review_record(
                 "禁乐观者胜出: report/machine-record divergence is never "
                 "auto-resolved). Disposition (manual): align the two (fix "
                 "the report's conclusion or the --result claim) and re-run; "
-                "a supervisor escalation may instead record BLOCKED / "
+                "a supervisor may instead record BLOCKED / "
                 "ABORTED / UNKNOWN without a matching token".format(
                     report_path, sorted(report_verdicts), result_norm),
                 code="conflict_report_vs_record",
@@ -2507,9 +2478,7 @@ def write_review_record(
             binding=binding, scope_norm=scope_norm, review_file_name=review_file.name,
             today=today, gate_id=record_only_gate,
             native_binding=native_binding, observed_loop=observed_loop,
-            awaiting_user=awaiting_user, record_only=record_only,
-            line_reopen=(str(line_reopen.get("id"))
-                         if line_reopen is not None else None))
+            awaiting_user=awaiting_user, record_only=record_only)
     except Refusal as exc:
         return refused_exc(exc)
     except Exception as exc:
@@ -2719,8 +2688,6 @@ def write_review_record(
     if result_norm == "NEEDS_CHANGE":
         summary["next_round"] = "REVIEW-{0}-R{1}".format(task_id, round_n + 1)
         summary["prev_report"] = str(report_path)
-    if line_reopen is not None:
-        summary["line_reopen"] = str(line_reopen.get("id"))
     if fuse_guidance:
         summary["next_round_guidance"] = fuse_guidance
         print("review-record: FUSE GUIDANCE: " + fuse_guidance,

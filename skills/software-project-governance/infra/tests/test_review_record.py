@@ -10,7 +10,6 @@ Run:
     python -m pytest skills/software-project-governance/infra/tests/test_review_record.py -v
 """
 
-import copy
 import hashlib
 import io
 import os
@@ -807,21 +806,13 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
         self.assertIn("next_round", content)
 
     def test_check30_live_scan_passes_on_machine_row(self):
-        # FIX-657: the fixture row is a legal single-round machine pass —
-        # judgment table row 1 (legal, zero output) on EVERY date side, so
-        # the fuse face stays silent and this test keeps its intent (a clean
-        # machine row passes Check 30). The effective date is pinned to the
-        # past anyway so the judged path runs deterministically and the test
-        # never depends on where the real "today" sits relative to the
-        # effective-date constant.
-        from datetime import date as _date
-        from checks import review_fuse as _review_fuse
+        # FIX-690 K2: the fixture row is a legal single-round machine pass;
+        # the retired escalation face emits nothing, so a clean machine row
+        # still passes Check 30.  (The old FIX-657 effective-date pin is
+        # gone with V3/V3E — DEC-592 item (1), P11.)
         self._write()
         gov = self.root / ".governance"
-        with mock.patch.object(_review_fuse,
-                               "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
-                               _date(2026, 1, 1)), \
-             mock.patch.object(vw, "SAMPLE_PATH", gov / "plan-tracker.md"), \
+        with mock.patch.object(vw, "SAMPLE_PATH", gov / "plan-tracker.md"), \
              mock.patch.object(vw, "EVIDENCE_PATH", gov / "evidence-log.md"), \
              mock.patch.object(vw, "GOVERNANCE_DIR", gov):
             result = vw.check_review_closure()
@@ -834,12 +825,9 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
         self.assertFalse((self.root / ".governance" / "review-FIX-236-R0.md").exists())
 
     def test_round_continuity_r0_then_r1_passes_check30(self):
-        # FIX-657: see test_check30_live_scan_passes_on_machine_row — the
-        # effective date is pinned to the past so the judged path runs
-        # deterministically (the R0→R1 chain itself is row-1/row-2 legal
-        # closure with zero fuse output on every date side).
-        from datetime import date as _date
-        from checks import review_fuse as _review_fuse
+        # FIX-690 K2: see test_check30_live_scan_passes_on_machine_row — the
+        # R0→R1 chain is a legal closure and the retired escalation face no
+        # longer needs an effective-date pin.
         self._write(result="NEEDS_CHANGE")
         self._write(task_id="FIX-236", round_n=1, result="APPROVED")
         gov = self.root / ".governance"
@@ -850,10 +838,7 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
             "| P1 | FIX-236 | review-record fixture | — | 0.73.0 | ✅ 完成 |\n",
             encoding="utf-8",
         )
-        with mock.patch.object(_review_fuse,
-                               "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
-                               _date(2026, 1, 1)), \
-             mock.patch.object(vw, "SAMPLE_PATH", gov / "plan-tracker.md"), \
+        with mock.patch.object(vw, "SAMPLE_PATH", gov / "plan-tracker.md"), \
              mock.patch.object(vw, "EVIDENCE_PATH", gov / "evidence-log.md"), \
              mock.patch.object(vw, "GOVERNANCE_DIR", gov):
             result = vw.check_review_closure()
@@ -1056,60 +1041,10 @@ class ReviewLineGovernanceTests(unittest.TestCase):
         kwargs.update(overrides)
         return review_record.write_review_record(**kwargs)
 
-    def _write_questions(self, sheets):
-        from question_batch import _fingerprint
-        from question_shapes import FIXED_SHAPES
-        items = []
-        for extra in sheets:
-            questions = copy.deepcopy(FIXED_SHAPES["F-02"]["questions"])
-            items.append({
-                "id": extra.get("id", "Q-0001"),
-                "source": "fixed",
-                "shape": "F-02",
-                "questions": questions,
-                "refs": {
-                    "task": self.TASK,
-                    "trigger_review": extra.get("trigger", "REVIEW-FIX-664-R0"),
-                    "gate": extra.get("gate", "G6"),
-                },
-                "registered_at": extra.get("registered_at",
-                                           self.DAY + "T08:30:00+00:00"),
-                "blocking": True,
-                "allowed_terms": [],
-                "question_sha256": _fingerprint(questions),
-                "state": "answered",
-                "review_round": 1,
-                "review": None,
-                "unanswered_count": 0,
-                "conflict_count": 0,
-                "last_asked_at": extra.get("last_asked_at",
-                                           self.DAY + "T08:31:00+00:00"),
-                "awaiting_result": False,
-                "last_result": "answered",
-                "answers": extra.get(
-                    "answers",
-                    {"1": "按降级收下、不再返工", "2": "接受降级"}),
-                "history": [{
-                    "at": extra.get("answered_at",
-                                    self.DAY + "T08:32:00+00:00"),
-                    "result": "answered", "raw_reply": "已答复"}],
-                "raw_reply": "已答复",
-            })
-        (self.root / ".governance" / "pending-questions.json").write_text(
-            json.dumps({"schema": "pending-questions/1", "items": items},
-                       ensure_ascii=False),
-            encoding="utf-8")
-
-    def _write_decisions(self, rows):
-        header = (
-            "| 编号 | 日期 | 主题 | 背景 | 决策内容 | 备选方案 | 选择原因 | "
-            "影响范围 | 决策人 | 关联任务 | 后续动作 |\n"
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
-        body = "".join(
-            "| {0} | {1} | {2} | {3} | 事实依据 |\n".format(*row)
-            for row in rows)
-        (self.root / ".governance" / "decision-log.md").write_text(
-            "# 当前项目决策记录\n\n" + header + body, encoding="utf-8")
+    # FIX-690 K2 / K-07: the F-02 pending-question fixture helpers
+    # (``_write_questions`` and ``_write_decisions``) are DELETED with the
+    # accepted-degraded chain they fed.  This file no longer constructs an
+    # F-02 sheet; F-02 is being retired by K4 (no new registration/ask).
 
     def _append_gate_event(self, round_n, verdict="APPROVED", gate="G6", *,
                            task_id=None, unit=None):
@@ -1140,123 +1075,14 @@ class ReviewLineGovernanceTests(unittest.TestCase):
         return [event for event in LedgerWriter(self.root / ".governance").events
                 if event.get("kind") == "review_recorded"]
 
-    # ── rule 1: C5 accepted-degraded line isolation ────────────────────────
-    def test_accepted_degraded_line_rejects_every_new_conclusion(self):
-        first = self._register("APPROVED", round_n=0)
-        self.assertNotIn("error", first, first)
-        self._write_questions([{}])
-        self._write_decisions([
-            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。")])
-        for round_n, result in enumerate(
-                ("APPROVED", "NEEDS_CHANGE", "BLOCKED"), 1):
-            with self.subTest(result=result):
-                refused = self._register(result, round_n=round_n)
-                self.assertEqual(refused.get("code"), "degraded_line_closed",
-                                 refused)
-                self.assertIn("accepted degraded delivery", refused["error"])
-                self.assertIn("DEC-900", refused["error"])
-                self.assertIn("Q-0001", refused["error"])
-                self.assertIn(f"REVIEW-{self.TASK}-R{round_n}",
-                              refused["error"])
-        self.assertEqual(
-            [event["payload"]["review_id"] for event in self._review_events()],
-            [f"REVIEW-{self.TASK}-R0"])
-        # N-12: supervisor terminal facts are not review rounds — they stay
-        # recordable on a closed line.
-        for round_n, result in ((4, "ABORTED"), (5, "UNKNOWN")):
-            with self.subTest(result=result):
-                allowed = self._register(result, round_n=round_n,
-                                         abort_reason="supervisor terminal")
-                self.assertNotIn("error", allowed, allowed)
-
-    def test_c5_rejects_gate_review_registrations_as_well(self):
-        import loop_workflow
-        self._register("APPROVED", round_n=0)
-        self._write_questions([{}])
-        self._write_decisions([
-            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。")])
-        binding = {"unit": self.TASK, "gate": "G6",
-                   "iteration": 0, "attempt": 1}
-        for round_n, result in enumerate(
-                ("APPROVED", "NEEDS_CHANGE", "BLOCKED"), 1):
-            with self.subTest(result=result):
-                report = self._report(result, round_n)
-                with mock.patch.object(loop_workflow, "review_binding",
-                                       return_value=binding):
-                    refused = review_record.write_review_record(
-                        root=self.root, task_id=self.TASK, round_n=round_n,
-                        result=result, report_path=report,
-                        reviewer="Code Reviewer", unit_id=self.TASK,
-                        gate_id="G6", require_loop=True)
-                self.assertEqual(refused.get("code"), "degraded_line_closed",
-                                 refused)
-
-    def test_reopen_decision_allows_one_round_then_closes_again(self):
-        self._register("APPROVED", round_n=0)
-        self._write_questions([{}])
-        self._write_decisions([
-            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。"),
-            ("DEC-901", self.DAY, "用户",
-             "重开审查线：按 Q-0001 重开 REVIEW-FIX-664-R1。"),
-        ])
-        with redirect_stderr(io.StringIO()):
-            reopened = self._register("APPROVED", round_n=1)
-        self.assertNotIn("error", reopened, reopened)
-        self.assertEqual(reopened["line_reopen"], "DEC-901")
-        self.assertEqual(reopened["line"]["gate"], "G6")
-        self.assertIn(
-            "line_reopen=DEC-901",
-            (self.root / ".governance/evidence-log.md").read_text(
-                encoding="utf-8"))
-        refused = self._register("APPROVED", round_n=2)
-        self.assertEqual(refused.get("code"), "degraded_line_closed", refused)
-
-    def test_reopen_decision_naming_another_round_does_not_reopen(self):
-        self._register("APPROVED", round_n=0)
-        self._write_questions([{}])
-        self._write_decisions([
-            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。"),
-            ("DEC-901", self.DAY, "用户",
-             "重开审查线：Q-0001；REVIEW-FIX-664-R1 REVIEW-FIX-664-R2。"),
-        ])
-        refused = self._register("APPROVED", round_n=1)
-        self.assertEqual(refused.get("code"), "degraded_line_closed", refused)
-
-    def test_accepted_degraded_closure_rejects_the_same_line_on_another_unit(self):
-        self._register("APPROVED", round_n=0)
-        from loop_workflow import start
-        start(self.root, unit_id="unit-b", task=self.TASK, tier="inner",
-              goal="Second unit on the same line",
-              acceptance="The same line stays closed")
-        self._write_questions([{}])
-        self._write_decisions([
-            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。")])
-        for round_n, result in enumerate(
-                ("APPROVED", "NEEDS_CHANGE", "BLOCKED"), 1):
-            with self.subTest(result=result):
-                refused = self._register(
-                    result, round_n=round_n, unit_id="unit-b")
-                self.assertEqual(refused.get("code"), "degraded_line_closed",
-                                 refused)
-
-    def test_unreadable_originals_on_a_machine_line_fail_closed(self):
-        self._register("APPROVED", round_n=0)
-        gov = self.root / ".governance"
-        (gov / "pending-questions.json").write_text("{not json", encoding="utf-8")
-        refused = self._register("APPROVED", round_n=1)
-        self.assertEqual(refused.get("code"), "degraded_line_unverified",
-                         refused)
-        self.assertIn("cannot verify whether this line was closed",
-                      refused["error"])
-        self.assertIn("pending-questions.json", refused["error"])
-
-        self._write_questions([{}])
-        (gov / ".decision-store-state.json").write_text(
-            "{bad json", encoding="utf-8")
-        refused = self._register("APPROVED", round_n=2)
-        self.assertEqual(refused.get("code"), "degraded_line_unverified",
-                         refused)
-        self.assertIn("decision snapshot", refused["error"])
+    # ── rule 1: C5 accepted-degraded line isolation — DELETED (FIX-690 K2) ──
+    # Six cases removed with the accepted-degraded chain: the C5 closure, the
+    # reopen decision, the cross-unit closure and the unreadable-originals
+    # fail-closed arms all tested behavior that no longer exists
+    # (DEC-592 item (1)「不问了，自动换做法并告诉我」, DEC-638, DEC-640, P11;
+    # design redo-k2.r5 §4「降级接受链」).  A further round on a line is now
+    # judged by the path window / Check 30 V7, not by a reopen decision.
+    # The deleted case names are listed in the K2 implementation receipt.
 
     # ── rule 2: segment boundary guidance ──────────────────────────────────
     def test_boundary_r3_without_earlier_rework_has_no_guidance(self):
@@ -1522,11 +1348,12 @@ class ReviewLineGovernanceTests(unittest.TestCase):
         self.assertIn("| G6 |", (self.root / ".governance/evidence-log.md")
                       .read_text(encoding="utf-8"))
 
-    def test_existing_record_branch_precedes_the_c5_rule(self):
+    def test_existing_record_refused_before_the_line_hooks(self):
+        # FIX-690 K2: the C5 reopen rule is gone; the existing-record
+        # refusal still precedes the best-effort line hooks, and no F-02
+        # sheet fixture is involved any more (K-07: F-02 must not be
+        # constructed by this branch's tests).
         self._register("APPROVED", round_n=0)
-        self._write_questions([{}])
-        self._write_decisions([
-            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。")])
         before = [event["payload"]["review_id"]
                   for event in self._review_events()]
         replay = self._register("APPROVED", round_n=0)

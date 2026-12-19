@@ -1060,15 +1060,19 @@ class AntiBacklogTests(_CliTestCase):
         self.assertEqual(result["verdict"], "FAIL")
         self.assertIn("V6", {v["rule"] for v in result["violations"]})
 
-    def test_v1_blocked_terminal_still_fails(self):
+    def test_v1_blocked_terminal_defers_to_v7a(self):
+        # FIX-690 K2: a BLOCKED final state is no longer a V1 violation by
+        # itself — the at-limit exit judgment is V7a (design redo-k2.r5
+        # §3.9; DEC-592 item (1), DEC-638, DEC-640, P11).  No goal line
+        # exists in this fixture, so V7 is silent too.
         sequence = [{"id": "REVIEW-FIX-902-R0", "task_ref": "FIX-902",
                      "conclusion": "BLOCKED",
                      "date": date.today().isoformat()}]
         result = vw.check_review_closure(
             review_sequence=sequence,
             plan_tracker_completed={"FIX-902": True})
-        self.assertEqual(result["verdict"], "FAIL")
-        self.assertIn("V1", {v["rule"] for v in result["violations"]})
+        self.assertNotIn("V1", {v["rule"] for v in result["violations"]})
+        self.assertEqual(result["verdict"], "PASS", result["reason"])
 
     def test_v1_completed_task_with_nonterminal_round_still_fails(self):
         sequence = [{"id": "REVIEW-FIX-903-R0", "task_ref": "FIX-903",

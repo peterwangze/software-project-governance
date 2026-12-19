@@ -192,8 +192,11 @@ class ParkingReceiptTests(unittest.TestCase):
         self.assertEqual(status["runtime_status"], "blocked")
         self.assertEqual(self.checks(), checks)
         self.assert_coverage(parked["review_id"], counted=False)
-        violation, = self.closure()
-        self.assertIn("BLOCKED", violation["reason"])
+        # FIX-690 K2: the --awaiting-user BLOCKED waits for the user and is
+        # not a V1 violation by itself (the arm is deleted; the at-limit
+        # exit is V7a, design redo-k2.r5 §3.9).  The receipt still pays no
+        # review coverage and the obligation stays open — checked above.
+        self.assertFalse(self.closure())
         (self.root / "decision.md").write_text("用户确认原交付范围。\n", encoding="utf-8")
         self.driver.cli(self.root, "loop", "resume", "--unit", self.task, "--evidence", "decision.md",
                         "--actor", "coordinator")

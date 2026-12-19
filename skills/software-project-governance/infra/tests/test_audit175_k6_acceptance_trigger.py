@@ -490,7 +490,7 @@ class TechnicalAcceptanceWordTests(unittest.TestCase):
 
 
 class FixedShapeRegressionTests(unittest.TestCase):
-    """Eight fixed shapes carry no preset reason and share the machine gate."""
+    """Seven fixed shapes carry no preset reason and share the machine gate."""
 
     @staticmethod
     def supplied(shape):
@@ -502,22 +502,25 @@ class FixedShapeRegressionTests(unittest.TestCase):
             for index in range(1, len(FIXED_SHAPES[shape]["questions"]) + 1)
         }
 
-    def test_eight_shapes_and_no_presets(self):
+    def test_seven_shapes_and_no_presets(self):
         # FIX-708 R3 (DEC-640/P11): fixed shapes carry no preset why_user.
+        # FIX-690 K4 (DEC-592 (1); P11): the F-02 escalation shape is deleted
+        # with the escalation chain it served, so the table now has seven.
         import question_shapes
 
-        self.assertEqual(8, len(FIXED_SHAPES))
+        self.assertEqual(7, len(FIXED_SHAPES))
+        self.assertNotIn("F-02", FIXED_SHAPES)
         self.assertFalse(hasattr(question_shapes, "FIXED_WHY_USER"))
         for shape in FIXED_SHAPES:
             with self.subTest(shape=shape):
-                draft = build_sheet(shape, display_name="交付示例" if shape == "F-02" else "")
+                draft = build_sheet(shape)
                 self.assertNotIn("why_user", draft)
 
     def test_every_fixed_sheet_requires_its_own_why_user(self):
         # FIX-708 R3 (DEC-640/P11): fixed and ad-hoc sheets share one gate.
         for shape in FIXED_SHAPES:
             with self.subTest(shape=shape):
-                sheet = build_sheet(shape, display_name="交付示例" if shape == "F-02" else "")
+                sheet = build_sheet(shape)
                 missing = review_registration(sheet)
                 self.assertTrue(
                     any("缺少或无效的 why_user" in issue for issue in missing["issues"]), missing
@@ -529,7 +532,7 @@ class FixedShapeRegressionTests(unittest.TestCase):
                 self.assertNotIn("expected_why_user", result)
                 self.assertEqual([], result["trimmed_why_user_keys"])
                 # None of the fixed recommendations is a status-quo label, so the
-                # status-quo disclosure rule must stay silent for all eight shapes.
+                # status-quo disclosure rule must stay silent for all seven shapes.
                 self.assertEqual([], result["disclosures"], result["disclosures"])
 
 

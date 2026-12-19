@@ -205,7 +205,10 @@ class QuestionSurfaceTests(unittest.TestCase):
 
     def test_overdue_warns_consistently_with_native_ghost_and_keeps_forecasts_clean(self):
         registered = self._new("must ask", blocking=True)
-        waiting = self._new("wait", shape="F-02")
+        # FIX-690 K4R / K-07 (DEC-592 (1); DEC-638; DEC-640; P11): the
+        # review-limit shape F-02 is deleted; F-04 is the current fixed WAIT
+        # shape, which is all this overdue-warning case needs.
+        waiting = self._new("wait", shape="F-04")
         any_answer = self._new("ghost")
         risk = self._new("already acted")
         rollback_risk = self._new("already rolled back")

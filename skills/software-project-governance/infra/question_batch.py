@@ -11,11 +11,13 @@ from cli_diagnostics import refused
 from governance_store import StoreError, _atomic_write_bytes, _TargetLock
 from interruption_contracts import validate_assumption_record
 from question_shapes import (
-    FIXED_SHAPES,
     PROCEED,
+    RETIRED_SHAPE_NOTICE,
+    RETIRED_SHAPE_REFUSAL,
     WAIT,
     check_sheet,
     review_registration,
+    shape_is_retired,
     trim_why_user,
 )
 
@@ -62,6 +64,19 @@ def _sheet(item):
     return {key: item.get(key) for key in _SHEET_FIELDS}
 
 
+def _persisted(data):
+    """Return the register without read-side derived markers.
+
+    ``_load`` marks stored items whose fixed shape was deleted (FIX-690 K4R /
+    K-07). The marker is display-only and must never be written back.
+    """
+    clean = deepcopy(data)
+    for entry in clean["items"]:
+        entry.pop("shape_retired", None)
+        entry.pop("shape_notice", None)
+    return clean
+
+
 def _initial():
     return {"schema": SCHEMA, "items": []}
 
@@ -99,14 +114,17 @@ def _load(path):
                 or type(entry["awaiting_result"]) is not bool
                 or type(entry["review_round"]) is not int
                 or entry["review_round"] not in (1, 2)
-                or any(
-                    type(entry[key]) is not int or entry[key] < 0
-                    for key in ("unanswered_count", "conflict_count")
-                )
+                or type(entry["unanswered_count"]) is not int
+                or entry["unanswered_count"] < 0
+                # Legacy items may still carry ``conflict_count`` from the
+                # deleted F-02 conflict path (FIX-690 K4); it is read back
+                # verbatim and has no meaning anymore.
                 or not isinstance(entry["allowed_terms"], list)
                 or not isinstance(entry["history"], list)
                 or not isinstance(entry["answers"], dict)
-                or check_sheet(_sheet(entry), entry["allowed_terms"])
+                or check_sheet(
+                    _sheet(entry), entry["allowed_terms"], allow_retired_shape=True
+                )
                 or _fingerprint(entry["questions"]) != entry["question_sha256"]
                 # ``why_user`` and its digest come as a pair; a legacy item has
                 # neither and stays readable (design section 4, path A).
@@ -137,6 +155,14 @@ def _load(path):
                 _time(entry["last_asked_at"])
         except (KeyError, ValueError, TypeError) as exc:
             _fail("question_file_invalid", f"{path} 中的 {qid!r} 无效：{exc}")
+        # FIX-690 K4R / K-07; K4R review N-6: strictly derived. Drop any stale
+        # keys first so a stray marker can never mark a current shape retired;
+        # ``_persisted`` strips the pair before writing.
+        entry.pop("shape_retired", None)
+        entry.pop("shape_notice", None)
+        if shape_is_retired(_sheet(entry)):
+            entry["shape_retired"] = True
+            entry["shape_notice"] = RETIRED_SHAPE_NOTICE
         seen.add(qid)
     return data
 
@@ -146,6 +172,18 @@ def _lookup(data, qid):
         if item["id"] == qid:
             return item
     _fail("question_unknown", f"没有登记事项 {qid!r}")
+
+
+def _refuse_retired_shape(item):
+    """Refuse new answers, revisions and asks for a stored retired shape."""
+    if not item.get("shape_retired"):
+        return
+    message = RETIRED_SHAPE_REFUSAL
+    if item["state"] not in TERMINAL:
+        # K4R review N-4: a terminal item cannot be withdrawn, so the notice
+        # must not offer that way out.
+        message += "；这条旧事项可用撤回（带原因）结束"
+    _fail("question_state_invalid", message)
 
 
 def _duplicate(data, sheet, digest, skip=None):
@@ -247,6 +285,9 @@ def _new(data, args, stamp):
         "review_round": 1,
         "review": None,
         "unanswered_count": 0,
+        # K-09: a transitional compatibility field for the 0.103.3 reader,
+        # which still requires it; nothing in this version reads it. Drop it
+        # once rolling back to 0.103.3 is no longer supported.
         "conflict_count": 0,
         "last_asked_at": None,
         "awaiting_result": False,
@@ -285,6 +326,7 @@ def _shifted_why_user_keys(item, sheet):
 
 
 def _revise(data, item, args):
+    _refuse_retired_shape(item)
     if item["state"] != "registered":
         _fail("question_revision_limit",
               f"{item['id']} 已无法改写；只有已登记且尚未问出的事项可改写（停放的同样不能改写）")
@@ -324,37 +366,28 @@ def _ask(data, args, stamp):
     requested = args.get("user_requested", False)
     if type(requested) is not bool:
         _fail("question_batch_invalid", "主动重问须有明确的用户请求")
-    questions, assignments, conflicts = [], [], []
+    questions, assignments = [], []
     for qid in ids:
         item = _lookup(data, qid)
+        _refuse_retired_shape(item)
         if (
             item["state"] not in ("registered", "asked", "parked", "provisional")
             or item["awaiting_result"]
         ):
             _fail("question_state_invalid", f"{qid} 目前不能问出；先登记上次调用结果")
-        if item["conflict_count"] >= 2:
-            _fail("question_conflict_limit", f"{qid} 答复再次相抵，升级 Architect")
         if item["unanswered_count"] >= 2 and not requested:
             _fail("question_unanswered_limit", f"{qid} 已两次无应答；等待用户主动要求")
         for number, q in enumerate(item["questions"], 1):
             if str(number) not in item["answers"]:
                 questions.append(deepcopy(q))
                 assignments.append({"id": qid, "number": number})
-        if item["last_result"] == "conflicting":
-            conflicts.append(
-                {
-                    "id": qid,
-                    "answers": deepcopy(item["history"][-1]["answers"]),
-                    "explanation": "您选择的下一步与是否接受降级相抵，请重新确认两问。",
-                }
-            )
         item["ask_batch"] = list(ids)
         item["last_asked_at"] = stamp
         item["awaiting_result"] = True
         item["state"] = "asked"
     if not 1 <= len(questions) <= 3:
         _fail("question_batch_invalid", "本批提问合计须为一至三问")
-    return {"questions": questions, "assignments": assignments, "conflicts": conflicts}
+    return {"questions": questions, "assignments": assignments}
 
 
 def _answers(item, args):
@@ -388,40 +421,6 @@ def _answers(item, args):
     return answered, unanswered
 
 
-def _agrees_to_downgrade(question, answer, template, agreement_index):
-    # Explicit free text conveys a reply, without selecting any of the predefined directions.
-    selected = answer.get("selected") if isinstance(answer, dict) else answer
-    labels = [option["label"] for option in question["options"]]
-    if selected not in labels or labels.count(selected) != 1:
-        if isinstance(answer, dict) and selected is not None and not answer.get("free_text"):
-            _fail("question_answers_invalid", "选择须唯一对应实际问出的选项；自填答复请保留原文")
-        return None
-    official = [option["label"] for option in template["options"]]
-    if selected in official:
-        return selected == official[agreement_index]
-    # If the original agreement label still exists in the sent choices, other
-    # labels cannot acquire the same meaning merely by moving into its old slot.
-    if official[agreement_index] in labels:
-        return False
-    if len(labels) == len(official):
-        if labels[agreement_index] not in official:
-            return labels.index(selected) == agreement_index
-        if sum(label not in official for label in labels) == 1:
-            return True
-    return None
-
-
-def _conflict(item, answers):
-    if item["source"] != "fixed" or item["shape"] != "F-02":
-        return False
-    first, second = item["questions"]
-    next_step, risk_choice = FIXED_SHAPES["F-02"]["questions"]
-    # In F-02 only direction three accepts a degraded delivery; the first risk choice agrees.
-    direction = _agrees_to_downgrade(first, answers.get("1"), next_step, 2)
-    risk = _agrees_to_downgrade(second, answers.get("2"), risk_choice, 0)
-    return direction is not None and risk is not None and direction != risk
-
-
 def _provisional(item, args, stamp):
     if item["state"] not in ("registered", "asked", "parked") or not all(
         q["no_answer"] == PROCEED
@@ -453,35 +452,30 @@ def _record(item, args, stamp):
         _fail("question_state_invalid", f"{item['id']} 已处于终态")
     if result == "review":
         _fail("question_review_cancelled", "逐问复核已取消（DEC-640）；请直接 ask")
+    if result == "answered":
+        # FIX-690 K4R / K-07: a retired shape is history; its answers cannot
+        # be recorded anymore, but it can still be read and withdrawn.
+        _refuse_retired_shape(item)
     raw = args.get("raw_reply")
-    if result in ("answered", "unanswered", "host_cannot_ask", "conflicting") and not isinstance(
+    if result in ("answered", "unanswered", "host_cannot_ask") and not isinstance(
         raw, str
     ):
         _fail("question_reply_missing", "须按原样提供宿主返回的原文")
     if (
-        result in ("unanswered", "not_sent", "host_cannot_ask", "conflicting")
+        result in ("unanswered", "not_sent", "host_cannot_ask")
         and not item["awaiting_result"]
     ):
         _fail("question_state_invalid", "没有等待该次调用的结果")
     if result == "not_sent":
         item["state"] = "registered"
-    elif result in ("answered", "conflicting"):
+    elif result == "answered":
         answers, missing = _answers(item, args)
-        proposed = {**item["answers"], **answers}
-        if _conflict(item, proposed):
-            result = "conflicting"
-            item["state"] = "asked"
-            item["answers"] = {}
-            item["conflict_count"] += 1
-        elif result == "conflicting":
-            _fail("question_answers_invalid", "给出的答复没有构成该两问的相抵")
+        item["answers"] = {**item["answers"], **answers}
+        if missing:
+            result = "unanswered"
+            item["unanswered_count"] += 1
         else:
-            item["answers"] = proposed
-            if missing:
-                result = "unanswered"
-                item["unanswered_count"] += 1
-            else:
-                item["state"] = "answered"
+            item["state"] = "answered"
     elif result in ("unanswered", "host_cannot_ask"):
         error = args.get("error")
         if error is not None and (not isinstance(error, str) or not error.strip()):
@@ -520,8 +514,6 @@ def _record(item, args, stamp):
     for field in ("answers", "error"):
         if field in args:
             event[field] = deepcopy(args[field])
-    if result == "conflicting":
-        event["answers"] = proposed
     item["history"].append(event)
     return {"item": item}
 
@@ -552,7 +544,7 @@ def _apply(data, op, args, now):
                 not item["awaiting_result"]
                 or set(item.get("ask_batch", [])) != set(ids)
                 or row.get("result")
-                not in ("answered", "unanswered", "host_cannot_ask", "not_sent", "conflicting")
+                not in ("answered", "unanswered", "host_cannot_ask", "not_sent")
             ):
                 _fail("question_batch_invalid", f"{item['id']} 不属于本次待登记的宿主调用")
             items.append(_record(item, {**row, "raw_reply": args["raw_reply"]}, stamp)["item"])
@@ -596,11 +588,11 @@ def question_batch(project_root, operation, *, now=None, **arguments):
         if operation == "list":
             return 0, result
         # Check serializability before the native target lock can create its directory.
-        _json(data)
+        _json(_persisted(data))
         with _TargetLock(path):
             data = _load(path)
             result = _apply(data, operation, arguments, clock)
-            _atomic_write_bytes(path, _json(data) + b"\n")
+            _atomic_write_bytes(path, _json(_persisted(data)) + b"\n")
         return 0, result
     except _Refusal as exc:
         return 2, refused(str(exc), cause_key=exc.key, details=exc.details)

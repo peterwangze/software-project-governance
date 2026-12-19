@@ -57,7 +57,9 @@ def _register_question_actions(parser):
         help="Persist the outcome or disposition; per-question review is cancelled (DEC-640)",
     )
     results = record.add_subparsers(dest="result", required=True)
-    for result in ("review", "provisional", "answered", "conflicting", "unanswered", "host_cannot_ask",
+    # FIX-690 K4R / K-07(6): the conflict path is gone, so ``conflicting`` is
+    # no longer a result subcommand (the domain refuses it as state-invalid).
+    for result in ("review", "provisional", "answered", "unanswered", "host_cannot_ask",
                    "not_sent", "ratified", "parked", "withdrawn", "batch"):
         outcome = results.add_parser(result)
         if result == "batch":
@@ -65,10 +67,10 @@ def _register_question_actions(parser):
                                  help="UTF-8 JSON array of item outcomes; '-' reads stdin")
         else:
             outcome.add_argument("--id", required=True, metavar="Q-ID")
-        if result in ("answered", "conflicting"):
+        if result == "answered":
             outcome.add_argument("--answers", metavar="FILE",
                                  help="JSON object keyed by question number; '-' reads stdin")
-        if result in ("answered", "conflicting", "unanswered", "host_cannot_ask", "ratified", "batch"):
+        if result in ("answered", "unanswered", "host_cannot_ask", "ratified", "batch"):
             raw = outcome.add_mutually_exclusive_group(required=True)
             raw.add_argument("--raw-reply", help="The host's complete, unmodified reply")
             raw.add_argument("--raw-reply-file", metavar="FILE", help="Read the exact UTF-8 reply from a file")

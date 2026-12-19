@@ -19,7 +19,11 @@ INFRA = Path(__file__).resolve().parents[1]
 if str(INFRA) not in sys.path:
     sys.path.insert(0, str(INFRA))
 
-from checks.question_checks import check_question_channel, pending_questions_summary
+from checks.question_checks import (
+    _read_pending_questions,
+    check_question_channel,
+    pending_questions_summary,
+)
 from question_batch import (
     _fingerprint,
     _load,
@@ -228,6 +232,57 @@ def options(*rows):
     ]
 
 
+def retired_f02_questions():
+    """The 0.103.3 F-02 sheet, copied verbatim from baseline 364eb229.
+
+    FIX-690 K4R / K-07; K4R review N-7: the fixture must match the real old
+    template byte-for-byte, including both "接受降级" option descriptions and
+    both recommendation reasons. The fixed table constrains new writes only;
+    stored registers may still carry this deleted shape and must stay readable.
+    """
+    return [
+        {
+            "category": "what",
+            "header": "下一步",
+            "question": "这项工作经多轮复审仍未通过，下一步怎么走？",
+            "options": options(
+                ("您介入定方向", "按您的判断改", "要占您的时间"),
+                ("拆小后重做并重新送审", "不需要您投入", "多花时间"),
+                (
+                    "按降级收下、不再返工",
+                    "省下返工时间",
+                    "这次改动没有独立审查通过的记录；与第二问的「接受降级」同选才作数",
+                ),
+                ("撤回这项工作", "不再投入", "这项成果没有"),
+            ),
+            "no_answer": "wait",
+            "recommended": None,
+            "recommendation_reason": (
+                "推荐项按最后一轮未解决阻断的性质定：指向需求或范围的选您介入定方向，"
+                "指向实现复杂度的选拆小后重做并重新送审；由协调者按审查回执填"
+            ),
+            "declarations": {"reversible": False, "in_scope": "not_applicable"},
+        },
+        {
+            "category": "risk",
+            "header": "收不收下",
+            "question": "审查没有通过，要不要照样收下这次改动？",
+            "options": options(
+                (
+                    "接受降级",
+                    "省下返工时间",
+                    "这次改动没有独立审查通过的记录；与第一问的「按降级收下、不再返工」同选才作数",
+                ),
+                ("不接受", "这次改动保留返工后通过审查的机会", "要再花时间"),
+            ),
+            "no_answer": "wait",
+            "recommended": "不接受",
+            "recommendation_reason": None,
+            "declarations": {"reversible": False, "in_scope": "not_applicable"},
+        },
+    ]
+
+
 class QuestionAuthorityTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -360,6 +415,7 @@ class QuestionAuthorityTests(unittest.TestCase):
         unanswered_count=0,
         conflict_count=0,
         review_round=1,
+        why_user=None,
     ):
         return {
             "id": qid,
@@ -383,6 +439,11 @@ class QuestionAuthorityTests(unittest.TestCase):
             "history": [] if history is None else history,
             "raw_reply": raw_reply,
             **({"assumption": assumption, "link": link} if assumption is not None else {}),
+            **(
+                {"why_user": why_user, "why_user_sha256": legacy_why_user_digest(why_user)}
+                if why_user is not None
+                else {}
+            ),
         }
 
     def write_items(self, items):
@@ -456,7 +517,13 @@ class QuestionAuthorityTests(unittest.TestCase):
         result = self.refuse("check", sheet=missing)
         self.assertIn("缺少或无效的 why_user", str(result["details"]["issues"]))
 
-        two = build_sheet("F-02", refs={"case": "two"}, why_user=supplied_why_user(2))
+        # FIX-690 K4 (DEC-592 (1); P11): F-02 was the only two-question fixed
+        # shape; a two-question ad-hoc sheet still exercises the second slot.
+        two = self.base_sheet(ref="two")
+        second = copy.deepcopy(two["questions"][0])
+        second["question"] = "第二件要您定的事是什么？"
+        two["questions"].append(second)
+        two["why_user"] = supplied_why_user(2)
         del two["why_user"]["2"]
         result = self.refuse("new", sheet=two)
         self.assertIn("第 2 问：缺少或无效的 why_user", str(result["details"]["issues"]))
@@ -500,12 +567,14 @@ class QuestionAuthorityTests(unittest.TestCase):
     def test_extra_why_user_keys_trimmed_and_revise_after_question_removal(self):
         # FIX-708 R3 (DEC-640/P11): the old review gate is replaced by a scope
         # refusal; trimming, shifting and digest assertions remain unchanged.
+        # FIX-690 K4 (DEC-592 (1); P11): F-02, the former two-question fixed
+        # fixture, is gone; build the pair as an ad-hoc sheet instead.
         reason = supplied_why_user(2)
-        sheet = build_sheet("F-02", refs={"case": "trim"}, why_user=reason)
-        sheet["source"] = "ad_hoc"
-        sheet["shape"] = None
-        for question in sheet["questions"]:
-            question["declarations"]["in_scope"] = False
+        sheet = self.base_sheet(ref="trim")
+        second = copy.deepcopy(sheet["questions"][0])
+        second["question"] = "第二件要您定的事是什么？"
+        sheet["questions"].append(second)
+        sheet["why_user"] = reason
         qid = self.ok("new", sheet=sheet)["item"]["id"]
         # A revise may replace the questions and reasons but not the scope.
         other_scope = copy.deepcopy(sheet)
@@ -570,7 +639,10 @@ class QuestionAuthorityTests(unittest.TestCase):
         return sheet
 
     def test_handwritten_fixed_sheet_requires_its_own_why_user(self):
-        draft = build_sheet("F-02", refs={"case": "handwritten"})
+        # FIX-690 K4 (DEC-592 (1); P11): the fixture moves off the deleted
+        # F-02 shape; the fixed sheet still needs its own why_user and extra
+        # keys are still trimmed.
+        draft = build_sheet("F-01", refs={"case": "handwritten"})
         result = self.refuse("check", sheet=draft)
         details = result["details"]
         self.assertEqual(details["cause_key"], "question_sheet_invalid")
@@ -600,7 +672,7 @@ class QuestionAuthorityTests(unittest.TestCase):
         self.assertFalse(self.path.exists())
         self.refuse("new", sheet=draft)
         self.assertFalse(self.path.exists())
-        reason = supplied_why_user(2)
+        reason = supplied_why_user(1)
         repaired = copy.deepcopy(draft)
         repaired["why_user"] = copy.deepcopy(reason)
         self.ok("check", sheet=repaired)
@@ -609,15 +681,15 @@ class QuestionAuthorityTests(unittest.TestCase):
         self.assertEqual(self.ok("list")["items"][0]["why_user"], reason)
         extra = copy.deepcopy(repaired)
         extra["refs"] = {"case": "handwritten-extra"}
-        extra["why_user"]["3"] = {
+        extra["why_user"]["2"] = {
             "criterion": "what",
-            "consequence": "多余的第三问说明，只用于验证裁剪。",
+            "consequence": "多余的第二问说明，只用于验证裁剪。",
         }
         checked = self.ok("check", sheet=extra)
-        self.assertEqual(checked["trimmed_why_user_keys"], ["3"])
+        self.assertEqual(checked["trimmed_why_user_keys"], ["2"])
         created = self.ok("new", sheet=extra)
-        self.assertEqual(created["trimmed_why_user_keys"], ["3"])
-        self.assertEqual(sorted(created["item"]["why_user"]), ["1", "2"])
+        self.assertEqual(created["trimmed_why_user_keys"], ["2"])
+        self.assertEqual(sorted(created["item"]["why_user"]), ["1"])
 
     def test_category_declaration_consistency(self):
         bad = self.base_sheet(ref="irreversible", category="irreversible", reversible=True)
@@ -631,9 +703,9 @@ class QuestionAuthorityTests(unittest.TestCase):
         accepted = self.base_sheet(ref="what-reversible-false", category="what", reversible=False)
         self.ok("check", sheet=accepted)
         self.ok("new", sheet=accepted)
-        # F-02 and F-08 already declare what + reversible=false; the two
-        # implications above must not reject them.
-        self.ok("check", sheet=build_sheet("F-02", refs={"case": "f02"}, why_user=supplied_why_user(2)))
+        # F-08 already declares what + reversible=false; the two implications
+        # above must not reject it. (F-02 carried the same pair until FIX-690
+        # K4 deleted the shape.)
         self.ok("check", sheet=build_sheet("F-08", refs={"case": "f08"}, why_user=supplied_why_user(1)))
 
     # ── rule 3: status quo is a disclosure, not a question ───────────────
@@ -821,84 +893,44 @@ class QuestionAuthorityTests(unittest.TestCase):
         named = self.base_sheet(ref="whitelist", question="热账本项目要留多久")
         self.ok("check", sheet=named, allowed_terms=["热账本项目"])
 
-    def test_fixed_display_name_terms_not_scanned_and_editable_fields_scanned(self):
-        sheet = build_sheet(
-            "F-02", display_name="状态输出落盘瘦身", refs={"case": "mask"},
-            why_user=supplied_why_user(2),
-        )
-        self.ok("check", sheet=sheet)
-        self.ok("new", sheet=sheet)
-        editable = build_sheet("F-02", refs={"case": "editable"}, why_user=supplied_why_user(2))
-        editable["questions"][0]["header"] = "状态输出"
-        result = self.refuse("check", sheet=editable)
-        self.assertIn("技术判断用词", str(result["details"]["issues"]))
-        editable_option = build_sheet(
-            "F-02", refs={"case": "editable-option"}, why_user=supplied_why_user(2)
-        )
-        editable_option["questions"][1]["options"][0]["description"] = (
-            "得到：热账本里的记录更少；失去：要多花一轮时间"
-        )
-        result = self.refuse("check", sheet=editable_option)
-        self.assertIn("内部术语", str(result["details"]["issues"]))
-        # The mask covers only the interpolated display_name; text appended
-        # after the template sentence is still scanned as a whole.
-        appended = build_sheet(
-            "F-02", display_name="支付页", refs={"case": "mask-tail"},
-            why_user=supplied_why_user(2),
-        )
-        appended["questions"][0]["question"] = (
-            "「支付页」经多轮复审仍未通过，下一步怎么走？按技术路线分两步做？"
-        )
-        result = self.refuse("check", sheet=appended)
-        self.assertIn("技术判断用词", str(result["details"]["issues"]))
-        # When the question is not exactly the template, the mask must not
-        # apply: the whole sentence, including the display_name, is scanned
-        # (review R1 P3-新4).
-        named_tail = build_sheet(
-            "F-02", display_name="状态输出", refs={"case": "mask-name-tail"},
-            why_user=supplied_why_user(2),
-        )
-        named_tail["questions"][0]["question"] = (
-            "「状态输出」经多轮复审仍未通过，下一步怎么走？这次按您说的时间安排。"
-        )
-        result = self.refuse("check", sheet=named_tail)
-        self.assertIn("技术判断用词", str(result["details"]["issues"]))
-        # Only source=="fixed" earns the F-02 template mask (review R0 P3-3).
-        ad_hoc = self.base_sheet(ref="mask-source")
-        ad_hoc["shape"] = "F-02"
-        ad_hoc["questions"][0]["question"] = "「状态输出」经多轮复审仍未通过，下一步怎么走？"
-        result = self.refuse("check", sheet=ad_hoc)
-        self.assertIn("技术判断用词", str(result["details"]["issues"]))
+    # FIX-690 K4 (DEC-592 (1); P11): the deleted
+    # test_fixed_display_name_terms_not_scanned_and_editable_fields_scanned
+    # guarded only the F-02 template mask (the display_name interpolation in
+    # build_sheet). With F-02 gone there is no masked template; the surviving
+    # editable-field scanning rules are pinned by the two vocabulary tests above.
 
     # ── old items stay readable without a review intercept ──────────────
 
     def test_old_item_revise_ignores_legacy_review_round(self):
-        questions = copy.deepcopy(FIXED_SHAPES["F-02"]["questions"])
+        # FIX-690 K4 (DEC-592 (1); P11): the legacy item and the revise sheet
+        # move off the deleted F-02 shape; the legacy review-round behaviour
+        # under test is unchanged.
+        questions = copy.deepcopy(FIXED_SHAPES["F-01"]["questions"])
         self.write_items(
             [
                 self.old_item(
                     "Q-0001",
                     "fixed",
-                    "F-02",
+                    "F-01",
                     questions,
                     review={
                         "round": 1,
                         "path": "review.md",
                         "sha256": "0" * 64,
-                        "conclusions": {"1": "review_technical", "2": "review_needs_change"},
+                        "conclusions": {"1": "review_technical"},
                     },
                 )
             ]
         )
         sheet = build_sheet(
-            "F-02", refs={"case": "Q-0001"}, why_user=supplied_why_user(2)
+            "F-01", refs={"case": "Q-0001"}, why_user=supplied_why_user(1)
         )
         revised = copy.deepcopy(sheet)
-        revised["questions"][0]["question"] = "这项改动经多轮复审仍未通过，要不要按您的方向改？"
+        revised["questions"][0]["question"] = "这项交付要不要按您说的方向改？"
         changed = self.ok("revise", id="Q-0001", sheet=revised)
         self.assertEqual(changed["item"]["review_round"], 1)
         self.assertIsNone(changed["item"]["review"])
-        self.assertEqual(changed["item"]["why_user"], supplied_why_user(2))
+        self.assertEqual(changed["item"]["why_user"], supplied_why_user(1))
         # A legacy item carries no retained reasons, so no key can shift even
         # though question 1 changed (review R0 P3-2).
         self.assertEqual(changed["why_user_shifted_keys"], [])
@@ -1470,9 +1502,12 @@ class QuestionAuthorityTests(unittest.TestCase):
     # ── read side, old ledgers and integrity ─────────────────────────────
 
     def old_ledger(self):
+        # FIX-690 K4 (DEC-592 (1); P11): the four former F-02 fixtures now use
+        # a surviving fixed shape; the read-side contract under test (sources,
+        # shapes, states, fingerprints) is unchanged.
         navigation = copy.deepcopy(FIXED_SHAPES["F-03"]["questions"])
         fixed_f03 = copy.deepcopy(FIXED_SHAPES["F-03"]["questions"])
-        f02 = copy.deepcopy(FIXED_SHAPES["F-02"]["questions"])
+        f04 = copy.deepcopy(FIXED_SHAPES["F-04"]["questions"])
         f05 = copy.deepcopy(FIXED_SHAPES["F-05"]["questions"])
         f07 = copy.deepcopy(FIXED_SHAPES["F-07"]["questions"])
         f01 = copy.deepcopy(FIXED_SHAPES["F-01"]["questions"])
@@ -1494,21 +1529,21 @@ class QuestionAuthorityTests(unittest.TestCase):
             self.old_item(
                 "Q-0005",
                 "fixed",
-                "F-02",
-                f02,
+                "F-04",
+                f04,
                 blocking=True,
                 review={
                     "round": 1,
                     "path": "review.md",
                     "sha256": "0" * 64,
-                    "conclusions": {"1": "review_pass", "2": "review_pass"},
+                    "conclusions": {"1": "review_pass"},
                 },
             ),
             self.old_item(
                 "Q-0006",
                 "fixed",
-                "F-02",
-                copy.deepcopy(f02),
+                "F-04",
+                copy.deepcopy(f04),
                 state="asked",
                 awaiting_result=True,
                 last_asked_at="2026-12-16T09:50:00+00:00",
@@ -1517,14 +1552,14 @@ class QuestionAuthorityTests(unittest.TestCase):
             self.old_item(
                 "Q-0007",
                 "fixed",
-                "F-02",
-                copy.deepcopy(f02),
+                "F-04",
+                copy.deepcopy(f04),
                 state="answered",
-                answers={"1": "您介入定方向", "2": "不接受"},
+                answers={"1": "缩小范围"},
                 history=history,
                 last_result="answered",
             ),
-            self.old_item("Q-0008", "fixed", "F-02", copy.deepcopy(f02)),
+            self.old_item("Q-0008", "fixed", "F-04", copy.deepcopy(f04)),
             self.old_item(
                 "Q-0009",
                 "fixed",
@@ -1561,7 +1596,7 @@ class QuestionAuthorityTests(unittest.TestCase):
         shapes = [(item["source"], item["shape"]) for item in items]
         self.assertEqual(shapes.count(("navigation", "F-03")), 3)
         self.assertEqual(shapes.count(("fixed", "F-03")), 1)
-        self.assertEqual(shapes.count(("fixed", "F-02")), 4)
+        self.assertEqual(shapes.count(("fixed", "F-04")), 4)
         self.assertEqual(shapes.count(("fixed", "F-05")), 1)
         self.assertEqual(shapes.count(("fixed", "F-07")), 2)
         self.assertEqual(shapes.count(("ad_hoc", None)), 3)
@@ -1613,9 +1648,194 @@ class QuestionAuthorityTests(unittest.TestCase):
             [item["id"] for item in items],
         )
 
+    def retired_ledger(self):
+        """A 0.103.3-shaped register: retired F-02 items plus current shapes.
+
+        FIX-690 K4R / K-07: the fixed table constrains new writes only, so the
+        reader must keep these historical items and mark their shape as retired.
+        """
+        f02 = retired_f02_questions()
+        f01 = copy.deepcopy(FIXED_SHAPES["F-01"]["questions"])
+        f05 = copy.deepcopy(FIXED_SHAPES["F-05"]["questions"])
+        history = [{"at": "2026-12-15T08:32:00+00:00", "result": "answered", "raw_reply": "已答复"}]
+        return [
+            self.old_item(
+                "Q-0001", "fixed", "F-02", copy.deepcopy(f02), state="answered",
+                answers={"1": "您介入定方向", "2": "不接受"}, history=history,
+                last_result="answered",
+            ),
+            self.old_item(
+                "Q-0002", "fixed", "F-02", copy.deepcopy(f02), state="asked",
+                awaiting_result=True, last_asked_at="2026-12-16T09:50:00+00:00",
+                last_result="unanswered", why_user=supplied_why_user(2),
+            ),
+            self.old_item("Q-0003", "fixed", "F-01", f01),
+            self.old_item(
+                "Q-0004", "fixed", "F-05", f05, state="answered",
+                answers={"1": "升级"}, history=history, last_result="answered",
+            ),
+            self.old_item("Q-0005", "ad_hoc", None, copy.deepcopy(f01), conflict_count=2),
+            self.old_item("Q-0006", "fixed", "F-02", copy.deepcopy(f02)),
+        ]
+
+    def test_retired_shape_items_are_readable_and_marked(self):
+        # FIX-690 K4R / K-07 (DEC-592 (1); DEC-639; DEC-640; P11): historical
+        # F-02 items stay readable; the marker is derived and never written back.
+        items = self.retired_ledger()
+        self.write_items(items)
+        before = self.path.read_bytes()
+        code, listed = question_batch(self.root, "list", now=self.date)
+        self.assertEqual(code, 0, listed)
+        rows = {row["id"]: row for row in listed["items"]}
+        for qid in ("Q-0001", "Q-0002", "Q-0006"):
+            self.assertTrue(rows[qid]["shape_retired"])
+            self.assertEqual(rows[qid]["shape_notice"], "该提问形状已取消")
+        self.assertNotIn("shape_retired", rows["Q-0003"])
+        self.assertNotIn("shape_retired", rows["Q-0005"])
+        # The public CLI must list the same register and exit 0.
+        process = subprocess.run(
+            [
+                sys.executable,
+                "-I",
+                "-B",
+                "-X",
+                "utf8",
+                str(INFRA / "verify_workflow.py"),
+                "--project-root",
+                str(self.root),
+                "question-batch",
+                "list",
+                "--json",
+            ],
+            capture_output=True,
+        )
+        self.assertEqual(process.returncode, 0, process.stderr)
+        cli_rows = {row["id"]: row for row in json.loads(process.stdout)["items"]}
+        for qid in ("Q-0001", "Q-0002", "Q-0006"):
+            self.assertEqual(cli_rows[qid]["shape_notice"], "该提问形状已取消")
+        state, loaded, error = _read_pending_questions(self.root)
+        self.assertEqual((state, error), ("ok", None))
+        self.assertEqual([item["id"] for item in loaded], [item["id"] for item in items])
+        failures, warnings = check_question_channel(self.root, now=self.date)
+        self.assertEqual(failures, [])
+        self.assertTrue(any("Q-0002" in text and "该提问形状已取消" in text for text in warnings))
+        self.assertTrue(any("Q-0006" in text and "该提问形状已取消" in text for text in warnings))
+        self.assertFalse(any("Q-0001" in text for text in warnings))
+        self.assertEqual(self.path.read_bytes(), before)
+
+    def test_retired_shape_item_operations_offer_the_way_out(self):
+        # FIX-690 K4R / K-07 (DEC-592 (1); DEC-639; DEC-640; P11): answer and
+        # revise are refused, ask is refused, withdraw (with a reason) works.
+        self.write_items(self.retired_ledger())
+        expected = ("该提问形状已取消", "自动换做法", "重新登记")
+        result = self.refuse(
+            "record", id="Q-0002", result="answered",
+            answers={1: "您介入定方向", 2: "不接受"}, raw_reply="答复",
+        )
+        self.assertEqual(result["details"]["cause_key"], "question_state_invalid")
+        for text in expected:
+            self.assertIn(text, result["error"])
+        self.assertIn("可用撤回", result["error"])
+        # K4R review N-4: a terminal item cannot be withdrawn, so its notice
+        # must not offer the withdrawal way out.
+        result = self.refuse("ask", ids=["Q-0001"])
+        self.assertEqual(result["details"]["cause_key"], "question_state_invalid")
+        self.assertIn("该提问形状已取消", result["error"])
+        self.assertNotIn("可用撤回", result["error"])
+        result = self.refuse("ask", ids=["Q-0006"])
+        self.assertEqual(result["details"]["cause_key"], "question_state_invalid")
+        for text in expected:
+            self.assertIn(text, result["error"])
+        self.assertIn("可用撤回", result["error"])
+        draft = {
+            "source": "fixed",
+            "shape": "F-02",
+            "questions": retired_f02_questions(),
+            "refs": {"case": "Q-0006"},
+        }
+        result = self.refuse("revise", id="Q-0006", sheet=draft)
+        self.assertEqual(result["details"]["cause_key"], "question_state_invalid")
+        for text in expected:
+            self.assertIn(text, result["error"])
+        self.assertIn("可用撤回", result["error"])
+        row = self.ok(
+            "record", id="Q-0006", result="withdrawn", raw_reply="形状已取消，撤回"
+        )["item"]
+        self.assertEqual(row["state"], "withdrawn")
+        self.assertEqual(row["raw_reply"], "形状已取消，撤回")
+        self.assertTrue(row["shape_retired"])
+        # The derived marker stays out of the register bytes even after a write.
+        stored = self.path.read_bytes()
+        self.assertNotIn(b"shape_retired", stored)
+        self.assertNotIn(b"shape_notice", stored)
+
+    def test_cancelled_shape_new_registration_is_refused_with_the_notice(self):
+        # FIX-690 K4R / K-07(4); K4R review N-5: one predicate covers every
+        # source, so a new sheet carrying the cancelled shape is refused with
+        # the same cancellation notice and the way out.
+        for source in ("fixed", "navigation", "ad_hoc"):
+            with self.subTest(source=source):
+                questions = retired_f02_questions()
+                for question in questions:
+                    question["declarations"] = {"reversible": False, "in_scope": False}
+                sheet = {
+                    "source": source,
+                    "shape": "F-02",
+                    "questions": questions,
+                    "refs": {"case": f"retired-new-{source}"},
+                    "why_user": supplied_why_user(2),
+                }
+                result = self.refuse("new", sheet=sheet)
+                self.assertEqual(result["details"]["cause_key"], "question_sheet_invalid")
+                issues = " ".join(result["details"]["issues"])
+                for text in ("该提问形状已取消", "自动换做法", "重新登记"):
+                    self.assertIn(text, issues)
+
+    def test_derived_marks_are_recomputed_on_every_read(self):
+        # K4R review N-6: the marker is strictly derived; stray keys in the
+        # register are dropped on read and never mark a current shape retired.
+        items = self.retired_ledger()
+        current = next(item for item in items if item["id"] == "Q-0003")
+        current["shape_retired"] = True
+        current["shape_notice"] = "stale"
+        self.write_items(items)
+        code, listed = question_batch(self.root, "list", now=self.date)
+        self.assertEqual(code, 0, listed)
+        rows = {row["id"]: row for row in listed["items"]}
+        self.assertNotIn("shape_retired", rows["Q-0003"])
+        self.assertNotIn("shape_notice", rows["Q-0003"])
+        row = self.ok("record", id="Q-0003", result="withdrawn")["item"]
+        self.assertEqual(row["state"], "withdrawn")
+        stored = self.path.read_bytes()
+        self.assertNotIn(b"shape_retired", stored)
+        self.assertNotIn(b"shape_notice", stored)
+
+    def test_retired_read_compatibility_keeps_structural_refusals(self):
+        # K4R review N-10: read-side shape compatibility must not swallow
+        # structural errors; each one still rejects the whole register.
+        self.write_items(self.retired_ledger())
+        code, listed = question_batch(self.root, "list", now=self.date)
+        self.assertEqual(code, 0, listed)
+        cases = {
+            "non_object": lambda items: items.insert(1, "not-an-item"),
+            "missing_key": lambda items: items[2].pop("state"),
+            "duplicate_id": lambda items: items[1].update(id=items[0]["id"]),
+            "fingerprint": lambda items: items[0].update(question_sha256="0" * 64),
+        }
+        for name, corrupt in cases.items():
+            with self.subTest(case=name):
+                items = self.retired_ledger()
+                corrupt(items)
+                self.write_items(items)
+                result = self.refuse("list")
+                self.assertEqual(result["details"]["cause_key"], "question_file_invalid")
+
     def test_fingerprint_and_old_reader_new_item_compat(self):
-        old_questions = copy.deepcopy(FIXED_SHAPES["F-02"]["questions"])
-        self.write_items([self.old_item("Q-0001", "fixed", "F-02", old_questions)])
+        # FIX-690 K4 (DEC-592 (1); P11): the old-reader fixture uses a
+        # surviving fixed shape; the fingerprint and legacy-read contract is
+        # unchanged.
+        old_questions = copy.deepcopy(FIXED_SHAPES["F-05"]["questions"])
+        self.write_items([self.old_item("Q-0001", "fixed", "F-05", old_questions)])
         new_fixed = build_sheet("F-01", refs={"case": "new-fixed"}, why_user=supplied_why_user(1))
         new_adhoc = self.base_sheet(ref="new-adhoc")
         self.ok("new", sheet=new_fixed)
@@ -1636,7 +1856,7 @@ class QuestionAuthorityTests(unittest.TestCase):
             self.assertEqual(check_sheet(legacy_sheet, item["allowed_terms"]), [])
             self.assertEqual(_fingerprint(item["questions"]), item["question_sha256"])
         duplicate = self.refuse(
-            "new", sheet=build_sheet("F-02", refs={"case": "Q-0001"}, why_user=supplied_why_user(2))
+            "new", sheet=build_sheet("F-05", refs={"case": "Q-0001"}, why_user=supplied_why_user(1))
         )
         self.assertEqual(duplicate["details"]["existing_id"], "Q-0001")
 

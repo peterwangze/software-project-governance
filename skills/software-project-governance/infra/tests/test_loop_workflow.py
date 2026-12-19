@@ -13,21 +13,22 @@ from review_record import write_review_record
 
 
 class _MonotonicClock:
-    """Stand-in for the time module with only monotonic.
+    """A controllable clock for the acceptance-command timeout tests.
 
-    The first call is the start; every later call returns start + elapsed, so
-    additional monotonic reads in the same path do not exhaust a side_effect
-    list.
+    FIX-708 R9T: rather than assuming "the first monotonic read is the
+    start", the test advances the clock explicitly inside the
+    ``subprocess.run`` stand-in. The elapsed time is then exactly what the
+    stand-in consumed and does not depend on a read order.
     """
 
-    def __init__(self, start=100.0, elapsed=130.0):
-        self.start = start
-        self.elapsed = elapsed
-        self.calls = 0
+    def __init__(self, start=100.0):
+        self.now = start
+
+    def advance(self, seconds):
+        self.now += seconds
 
     def monotonic(self):
-        self.calls += 1
-        return self.start if self.calls == 1 else self.start + self.elapsed
+        return self.now
 
 
 class NativeWorkflowTest(unittest.TestCase):
@@ -1081,12 +1082,19 @@ class NativeWorkflowTest(unittest.TestCase):
     def test_verify_long_running_command_discloses_instead_of_killing_at_120(self):
         # FIX-708 R8/R8N (design L5; DEC-587 R5, DEC-639, DEC-640/P11): the
         # fallback is 1800 seconds; crossing the old 120-second mark only
-        # discloses progress on the success path.
+        # discloses progress on the success path. R9T: all four timeout keys
+        # are asserted on the returned receipt, not only on the observation.
         from unittest.mock import patch
         self._acceptance_probe()
         completed = subprocess.CompletedProcess(["actual-check.py"], 0, b"certified\n", b"")
-        with patch.object(loop_workflow.subprocess, "run", return_value=completed) as run, \
-             patch.object(loop_workflow, "time", _MonotonicClock(100.0, 130.0)):
+        clock = _MonotonicClock()
+
+        def finish(*args, **kwargs):
+            clock.advance(130.0)
+            return completed
+
+        with patch.object(loop_workflow.subprocess, "run", side_effect=finish) as run, \
+             patch.object(loop_workflow, "time", clock):
             result = loop_workflow.verify_command(self.root, "probe")
         self.assertEqual(result["decision"], "exit")
         self.assertEqual(run.call_args.kwargs["timeout"], 1800)
@@ -1100,16 +1108,25 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(result["disclosure"], observation["disclosure"])
         self.assertIs(result["timed_out"], False)
         self.assertEqual(result["elapsed_seconds"], 130.0)
+        self.assertEqual(result["timeout_seconds"], 1800)
+        self.assertEqual(result["timeout_source"], "fallback")
 
     def test_verify_uses_the_1800_second_fallback_and_records_it_on_timeout(self):
         # FIX-708 R8/R8N (design L5; DEC-587 R5, DEC-639, DEC-640/P11): no
         # explicit timeout uses the 1800-second fallback; the observation names
         # it, keeps elapsed time, and does not claim the command is still running.
+        # R9T: all four timeout keys are asserted on the returned receipt.
         from unittest.mock import patch
         self._acceptance_probe()
         expired = subprocess.TimeoutExpired(["actual-check.py"], 1800)
-        with patch.object(loop_workflow.subprocess, "run", side_effect=expired) as run, \
-             patch.object(loop_workflow, "time", _MonotonicClock(100.0, 1800.0)):
+        clock = _MonotonicClock()
+
+        def expire(*args, **kwargs):
+            clock.advance(1800.0)
+            raise expired
+
+        with patch.object(loop_workflow.subprocess, "run", side_effect=expire) as run, \
+             patch.object(loop_workflow, "time", clock):
             result = loop_workflow.verify_command(self.root, "probe")
         self.assertEqual(result["decision"], "iterate")
         self.assertEqual(run.call_args.kwargs["timeout"], 1800)
@@ -1122,17 +1139,26 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(observation["disclosure"],
                          "到时未见结果，已用时 1800 秒；超时判定使用兜底值 1800 秒")
         self.assertIs(result["timed_out"], True)
+        self.assertEqual(result["elapsed_seconds"], 1800.0)
+        self.assertEqual(result["timeout_seconds"], 1800)
         self.assertEqual(result["timeout_source"], "fallback")
 
     def test_verify_explicit_timeout_controls_the_deadline(self):
         # FIX-708 R8/R8N (design L5; DEC-587 R5, DEC-639, DEC-640/P11): an
         # explicit --timeout value replaces the fallback and the observation
         # names that source; explicit values have no upper bound.
+        # R9T: all four timeout keys are asserted on the returned receipt.
         from unittest.mock import patch
         self._acceptance_probe()
         expired = subprocess.TimeoutExpired(["actual-check.py"], 5)
-        with patch.object(loop_workflow.subprocess, "run", side_effect=expired) as run, \
-             patch.object(loop_workflow, "time", _MonotonicClock(100.0, 5.0)):
+        clock = _MonotonicClock()
+
+        def expire(*args, **kwargs):
+            clock.advance(5.0)
+            raise expired
+
+        with patch.object(loop_workflow.subprocess, "run", side_effect=expire) as run, \
+             patch.object(loop_workflow, "time", clock):
             result = loop_workflow.verify_command(self.root, "probe", timeout_seconds=5)
         self.assertEqual(result["decision"], "iterate")
         self.assertEqual(run.call_args.kwargs["timeout"], 5)
@@ -1144,15 +1170,25 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(observation["disclosure"],
                          "到时未见结果，已用时 5 秒；超时判定使用命令行 --timeout 5 秒")
         self.assertIs(result["timed_out"], True)
+        self.assertEqual(result["elapsed_seconds"], 5.0)
+        self.assertEqual(result["timeout_seconds"], 5)
+        self.assertEqual(result["timeout_source"], "cli")
 
     def test_verify_success_within_120_seconds_has_no_disclosure(self):
         # FIX-708 R8N N-5 (DEC-639, DEC-640/P11): a fast success carries the
         # same timeout fields but writes no long-running disclosure.
+        # R9T: all four timeout keys are asserted on the returned receipt.
         from unittest.mock import patch
         self._acceptance_probe()
         completed = subprocess.CompletedProcess(["actual-check.py"], 0, b"certified\n", b"")
-        with patch.object(loop_workflow.subprocess, "run", return_value=completed), \
-             patch.object(loop_workflow, "time", _MonotonicClock(100.0, 5.0)):
+        clock = _MonotonicClock()
+
+        def finish(*args, **kwargs):
+            clock.advance(5.0)
+            return completed
+
+        with patch.object(loop_workflow.subprocess, "run", side_effect=finish), \
+             patch.object(loop_workflow, "time", clock):
             result = loop_workflow.verify_command(self.root, "probe")
         self.assertEqual(result["decision"], "exit")
         ref = self.state("probe")["gate_history"][-1]["evidence_ref"]
@@ -1164,7 +1200,37 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertNotIn("disclosure", observation)
         self.assertIs(result["timed_out"], False)
         self.assertEqual(result["elapsed_seconds"], 5.0)
+        self.assertEqual(result["timeout_seconds"], 1800)
+        self.assertEqual(result["timeout_source"], "fallback")
         self.assertNotIn("disclosure", result)
+
+    def test_verify_long_running_disclosure_threshold_is_strictly_over_120_seconds(self):
+        # FIX-708 R9T N-2 (design L5): the disclosure rule is "超过" — exactly
+        # 120.0 seconds writes no disclosure, 120.5 seconds does.
+        from unittest.mock import patch
+        completed = subprocess.CompletedProcess(["actual-check.py"], 0, b"certified\n", b"")
+        for uid, elapsed, disclosed in (("probe-at-line", 120.0, False),
+                                        ("probe-over-line", 120.5, True)):
+            with self.subTest(uid=uid, elapsed=elapsed):
+                self._acceptance_probe(uid=uid)
+                clock = _MonotonicClock()
+
+                def finish(*args, **kwargs):
+                    clock.advance(elapsed)
+                    return completed
+
+                with patch.object(loop_workflow.subprocess, "run", side_effect=finish), \
+                     patch.object(loop_workflow, "time", clock):
+                    result = loop_workflow.verify_command(self.root, uid)
+                self.assertEqual(result["decision"], "exit")
+                self.assertEqual(result["elapsed_seconds"], elapsed)
+                self.assertIs(result["timed_out"], False)
+                self.assertEqual(result["timeout_seconds"], 1800)
+                self.assertEqual(result["timeout_source"], "fallback")
+                if disclosed:
+                    self.assertIn("disclosure", result)
+                else:
+                    self.assertNotIn("disclosure", result)
 
     def test_verify_rejects_invalid_timeouts_without_side_effects(self):
         # FIX-708 R8N N-5 (DEC-639, DEC-640/P11): zero, negative, non-integer,
@@ -1174,7 +1240,7 @@ class NativeWorkflowTest(unittest.TestCase):
         before = path.read_bytes()
         for bad in (0, -1, 5.5, "5", True):
             with self.subTest(timeout=bad):
-                with self.assertRaises(ValueError):
+                with self.assertRaisesRegex(ValueError, "positive integer"):
                     loop_workflow.verify_command(self.root, "probe", timeout_seconds=bad)
         self.assertEqual(path.read_bytes(), before)
         self.assertFalse((self.root / "command-marker.json").exists())

@@ -1104,6 +1104,91 @@ class K2RReviewFixesTests(unittest.TestCase):
                         violations)
 
 
+class K2R3ReviewFixesTests(unittest.TestCase):
+    """K2R3 must fix 1: a parked task-level line does not owe a first review.
+
+    K5 writes the ``换路径-停放`` row in the same write as the third
+    consecutive path row; ``line_parked_guard`` then refuses every new round
+    for the task, so V7c (first review after each path) can never be
+    satisfied for a path followed by a parking row.  The parking row is the
+    recorded exit — V7c is silent for such paths, while V7b/V7d stay live
+    and a NEW switch row after the park is judged as before.
+    """
+
+    def _face(self, gov):
+        from checks import review_domain
+        return review_domain._review_limit_path_face(gov)
+
+    def _tail(self, op="op-1"):
+        return (" （机器写入：governance-store evidence-append {0}；"
+                "schema v1）".format(op))
+
+    def _parked_rows(self):
+        return "".join((
+            _task_row("EVD-1", "T1", trigger_review="REVIEW-T1-R3",
+                      switch_type="narrow-step", unresolved="finding A",
+                      machine_tail=self._tail("op-1")),
+            _task_row("EVD-2", "T1", trigger_review="REVIEW-T1-R7",
+                      switch_type="probe-prototype", unresolved="finding B",
+                      machine_tail=self._tail("op-2")),
+            _task_row("EVD-3", "T1", trigger_review="REVIEW-T1-R11",
+                      switch_type="research-precedent", unresolved="finding C",
+                      machine_tail=self._tail("op-3")),
+            "| EVD-4 | T1 | 换路径-停放 | line parked after three switches "
+            "| 事实依据 （机器写入：governance-store evidence-append op-4；"
+            "schema v1） | - | coordinator | 2026-06-15 | G6 | 已停放 |\n",
+        ))
+
+    def test_parked_task_line_does_not_require_a_first_review(self):
+        # (a)/(b): with the effective date filled, the old judgment reported
+        # V7c for the third path ("补送第一轮审查" — impossible after the
+        # park); now the parking row is the exit and the clean fixture has
+        # no V7 FAIL at all.
+        root, gov = _project()
+        _write_reviews(gov, _seeded_limit_line(12))
+        (gov / "evidence-log.md").write_text(
+            self._parked_rows(), encoding="utf-8")
+        with _patch_path_effective(date(2026, 1, 1)):
+            violations, _disclosures, _suppressed = self._face(gov)
+        self.assertEqual([v for v in violations
+                          if "补送第一轮审查" in v["reason"]], [], violations)
+        self.assertEqual([v for v in violations if v["rule"] == "V7"], [],
+                         violations)
+
+    def test_parked_task_line_still_reports_v7b_field_problems(self):
+        # (b): the exemption is V7c-only — a malformed pre-park row is still
+        # reported by V7b.
+        root, gov = _project()
+        _write_reviews(gov, _seeded_limit_line(12))
+        text = self._parked_rows().replace(
+            "switch_type=probe-prototype", "switch_type=not-a-menu-type", 1)
+        (gov / "evidence-log.md").write_text(text, encoding="utf-8")
+        with _patch_path_effective(date(2026, 1, 1)):
+            violations, _disclosures, _suppressed = self._face(gov)
+        self.assertTrue(any("字段非法" in v["reason"] and "not-a-menu-type"
+                            in v["reason"] for v in violations), violations)
+        self.assertEqual([v for v in violations
+                          if "补送第一轮审查" in v["reason"]], [], violations)
+
+    def test_new_switch_after_a_park_still_requires_its_first_review(self):
+        # (d): a re-registration after the parking row ends the parked
+        # state; its own path still owes the first review, so V7c names the
+        # new row (and only it).
+        root, gov = _project()
+        _write_reviews(gov, _seeded_limit_line(16))
+        text = self._parked_rows() + _task_row(
+            "EVD-5", "T1", trigger_review="REVIEW-T1-R15",
+            switch_type="narrow-step", unresolved="finding D",
+            description="re-entry with EVD-9", machine_tail=self._tail("op-5"))
+        (gov / "evidence-log.md").write_text(text, encoding="utf-8")
+        with _patch_path_effective(date(2026, 1, 1)):
+            violations, _disclosures, _suppressed = self._face(gov)
+        v7c = [v for v in violations if "补送第一轮审查" in v["reason"]]
+        self.assertEqual(len(v7c), 1, violations)
+        self.assertIn("EVD-5", v7c[0]["reason"])
+        self.assertNotIn("EVD-3", v7c[0]["reason"])
+
+
 class LimitFaceIntegrationTests(unittest.TestCase):
     """Check 30 wires the V7 face on the fixture directory too."""
 

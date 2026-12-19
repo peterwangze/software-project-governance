@@ -3595,6 +3595,19 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
     if not switch_rows:
         return False
     parked = bool(rows) and rows[-1]["type"] == "换路径-停放"
+    # K2R3 must fix 1: a parking row after a path is that path's recorded
+    # exit.  K5 writes the parking row in the same write as the third
+    # consecutive path, and the line's guard then refuses EVERY new round —
+    # so V7c cannot demand a first review for paths that precede a parking
+    # row.  A path registered after the park (new information) has no later
+    # parking row and stays judged.
+    park_after = set()
+    seen_park = False
+    for row in reversed(rows):
+        if seen_park:
+            park_after.add(row["id"])
+        if row["type"] == "换路径-停放":
+            seen_park = True
     parsed_rows = [(row, _parse_switch_marker(*_row_marker_text(row)))
                    for row in switch_rows]
     window_rows = [
@@ -3684,6 +3697,12 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
                 "reason": "[FAIL] {0} [line -] 任务级路径行 {1} 字段非法：{2}。"
                           "不问用户，出路由工作流自己补记录（补字段后重登）"
                           .format(task, row["id"], "；".join(row_problems))})
+            continue
+        if row["id"] in park_after:
+            # K2R3 must fix 1: the parking row is the recorded exit, and the
+            # guard refuses the denied first review; V7b above and the V7d
+            # count below stay live.
+            valid_rows.append(fields)
             continue
         sent, detail = _first_review_after(governance_dir, task, "",
                                            trigger_review)

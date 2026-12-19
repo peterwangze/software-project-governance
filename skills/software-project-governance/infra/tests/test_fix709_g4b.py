@@ -309,6 +309,24 @@ class ArchiveStopApplicabilityTests(unittest.TestCase):
         self.assertEqual(len(notes), 1, notes)
         self.assertIn("before the archive stop's effective date", notes[0])
 
+    def test_negative_offset_start_is_taken_in_utc(self):
+        # Review R19 N-2: the start date is the UTC date, not the date of the
+        # timestamp's own offset.  2026-01-01T23:00-05:00 is 2026-01-02 UTC,
+        # so at an effective date of the 2nd the stop APPLIES (and the missing
+        # row blocks) instead of being disclosed as a pre-effective unit.
+        self._fixture(started="2026-01-01T23:00:00-05:00")
+        self._patch_effective(date(2026, 1, 2))
+        self.assertEqual(
+            date(2026, 1, 2),
+            loop_workflow._release_unit_started_on(self.root, "REL-1"))
+        self.assertEqual(
+            (True, ""),
+            loop_workflow.archive_stop_applicability(
+                self.root, {"flow_unit_id": "REL-1"}))
+        self.assertEqual([], self._disclosure())
+        issues = self._release_issues()
+        self.assertIn("missing archive evidence row", issues[0])
+
     def test_no_readable_start_time_is_disclosed_in_every_shape(self):
         # Review R17 N-3: the fourth not-applicable case — the start time
         # cannot be read.  Four shapes: log missing, log unreadable, no event
@@ -349,7 +367,8 @@ class ArchiveStopApplicabilityTests(unittest.TestCase):
     def test_mis_typed_effective_date_degrades_to_a_disclosure(self):
         # Review R17 N-1/N-2: a string or datetime in the effective-date slot
         # is a configuration error; the disclosure faces must report it, not
-        # abort the release check or check 37.
+        # abort the release check or check 37.  Review R19 N-1: an unreadable
+        # applicability is NOT "not applicable" — it gets its own prefix.
         for label, value in (("string", "2026-01-01"),
                              ("datetime", datetime(2026, 1, 1, 0, 0))):
             with self.subTest(value=label):
@@ -357,26 +376,41 @@ class ArchiveStopApplicabilityTests(unittest.TestCase):
                 self._patch_effective(value)
                 notes = self._disclosure()
                 self.assertEqual(len(notes), 1, notes)
-                self.assertIn("applicability could not be read", notes[0])
+                self.assertTrue(
+                    notes[0].startswith(
+                        "archive stop applicability unreadable:"), notes[0])
+                self.assertNotIn("archive stop not applicable", notes[0])
+                self.assertIn("could not be read", notes[0])
 
     def test_check_37_discloses_an_unreadable_applicability(self):
+        # Review R19 N-3: both mis-typed values (string and datetime) reach
+        # the check-37 face, not just the release precheck face.
         from checks import gate_domain
 
-        self._fixture()
-        self._patch_effective("2026-01-01")
         view = {"state": "ready", "units": [{
             "flow_unit_id": "REL-1", "release_version": "1.2.0",
             "runtime_status": "completed", "gate_state": {"gate_id": "G9"},
         }]}
-        with patch.object(governance_readers, "loop_state", return_value=view):
-            notes = gate_domain.release_unit_disclosures(
-                self.root, active_version="1.2.0")
-        self.assertEqual(len(notes), 1, notes)
-        self.assertIn("applicability could not be read", notes[0])
+        for label, value in (("string", "2026-01-01"),
+                             ("datetime", datetime(2026, 1, 1, 0, 0))):
+            with self.subTest(value=label):
+                self._fixture()
+                self._patch_effective(value)
+                with patch.object(governance_readers, "loop_state",
+                                  return_value=view):
+                    notes = gate_domain.release_unit_disclosures(
+                        self.root, active_version="1.2.0")
+                self.assertEqual(len(notes), 1, notes)
+                self.assertTrue(
+                    notes[0].startswith(
+                        "archive stop applicability unreadable:"), notes[0])
+                self.assertIn("could not be read", notes[0])
 
     def test_check_37_discloses_a_failing_disclosure_call(self):
         # The check-37 face keeps its own capture around the producer so an
-        # unreadable applicability can never abort the daily check.
+        # unreadable applicability can never abort the daily check.  Review
+        # R19 N-1: this path also uses the own "applicability unreadable"
+        # prefix, never the "not applicable" one.
         from checks import gate_domain
 
         self._fixture()
@@ -390,7 +424,10 @@ class ArchiveStopApplicabilityTests(unittest.TestCase):
             notes = gate_domain.release_unit_disclosures(
                 self.root, active_version="1.2.0")
         self.assertEqual(len(notes), 1, notes)
-        self.assertIn("applicability could not be read", notes[0])
+        self.assertTrue(
+            notes[0].startswith("archive stop applicability unreadable:"),
+            notes[0])
+        self.assertIn("could not be read", notes[0])
 
     def test_release_readiness_details_carry_the_disclosure(self):
         import release_readiness
@@ -765,6 +802,22 @@ class ReleaseTextRenderingTests(unittest.TestCase):
         }
         text = self._render(payload)
         self.assertIn("[INFO] archive stop not applicable: REL-1", text)
+
+    def test_unreadable_applicability_gets_its_own_info_prefix(self):
+        # Review R19 N-1: "applicability unreadable" is not "not applicable";
+        # the text face must keep the two apart (the gate already fails on
+        # the former, so the same prefix would misreport the reason).
+        payload = self._payload()
+        payload["details"]["release_loop"] = {
+            "pass": True, "unit": None, "issues": [],
+            "archive_stop_disclosures": [
+                "archive stop applicability unreadable: REL-1 (1.2.0) — "
+                "bad effective date"],
+        }
+        text = self._render(payload)
+        self.assertIn(
+            "[INFO] archive stop applicability unreadable: REL-1", text)
+        self.assertNotIn("[INFO] archive stop not applicable: REL-1", text)
 
     def test_unresolvable_local_hook_state_is_disclosed_as_info(self):
         # Review R11 N-13 consumer half (delivered with G4b): the producer

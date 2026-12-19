@@ -66,8 +66,10 @@ def release_unit_disclosures(root=None, active_version=None):
             except (ValueError, OSError, TypeError, KeyError) as exc:
                 # Same capture as ``release_issues`` (review R17 N-1/N-2): the
                 # daily check discloses an unreadable applicability instead of
-                # aborting with a traceback.
+                # aborting with a traceback.  Review R19 N-1: this is NOT
+                # "not applicable" — keep the distinct prefix.
                 notes.append(
-                    f"archive stop not applicable: {unit_id} ({version}) — "
-                    f"applicability could not be read ({exc})")
+                    f"archive stop applicability unreadable: {unit_id} "
+                    f"({version}) — the effective date or start time could "
+                    f"not be read ({exc})")
     return notes

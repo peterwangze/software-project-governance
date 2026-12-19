@@ -772,7 +772,8 @@ def _release_unit_started_on(root, unit_id):
     ``…Z``, so a naive stamp comes from another writer and comparing it with
     an aware one would raise TypeError (review R17 N-1).  A comparison that
     still raises TypeError skips that row instead of aborting the release
-    gate or the daily check.
+    gate or the daily check.  The returned date is the UTC date (review R19
+    N-2).
     """
     if not isinstance(unit_id, str) or not unit_id:
         return None
@@ -793,7 +794,10 @@ def _release_unit_started_on(root, unit_id):
                 earliest = moment
         except TypeError:
             continue
-    return earliest.date() if earliest is not None else None
+    # Review R19 N-2: the start date is the UTC date — a timestamp's own
+    # offset must not shift the day around the effective date.
+    return (earliest.astimezone(timezone.utc).date()
+            if earliest is not None else None)
 
 
 def archive_stop_applicability(root, unit):
@@ -982,9 +986,12 @@ def release_archive_stop_disclosure(root, unit_id, version):
             # The same capture ``release_issues`` uses (review R17 N-1/N-2):
             # a mis-typed effective date or a corrupt start-time row degrades
             # to a disclosure, never aborts the release check or check 37.
+            # Review R19 N-1: this is NOT "not applicable" — the gate fails
+            # on the same condition, so it gets its own prefix.
             notes.append(
-                f"archive stop not applicable: {unit['flow_unit_id']} "
-                f"({version}) — applicability could not be read ({exc})")
+                f"archive stop applicability unreadable: "
+                f"{unit['flow_unit_id']} ({version}) — the effective date or "
+                f"start time could not be read ({exc})")
             continue
         if not applicable:
             notes.append(

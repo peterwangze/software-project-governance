@@ -38,6 +38,9 @@ class RulingEffectiveTests(unittest.TestCase):
             with self.subTest(rule=rule):
                 self.assertIn(rule, m9)
 
+        for label in ("**用户裁决立即改变协调者行为。**", "**DEC-635 的那一句**"):
+            with self.subTest(label=label):
+                self.assertIn(label, m9)
         retired = "若这条线再次到限，按协议再次升级请用户裁决"
         self.assertEqual(m9.count(retired), 1)
         self.assertIn("自 DEC-638 第 (1) 项起失效，不得再引用", m9)
@@ -46,6 +49,7 @@ class RulingEffectiveTests(unittest.TestCase):
     def test_decision_maker_column_has_three_forms_and_the_template_rule(self):
         protocol = PROTOCOL.read_text(encoding="utf-8")
         m9 = section(protocol, "M9.")
+        self.assertIn("**决定记录的决策人栏**", m9)
         self.assertIn(
             "协调者起草、用户在提问单里选选项的，写「用户经提问单选选项，正文由协调者起草」；"
             "用户原话裁决写「用户（原话）」；协调者自定写「协调者」。"

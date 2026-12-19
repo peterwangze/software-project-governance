@@ -103,6 +103,12 @@ class BatchFlowTests(unittest.TestCase):
                          "这次交付是否可以按现状直接收下？")
         self.assertEqual(result["item"]["question_sha256"], _fingerprint(revised["questions"]))
         self.assertNotEqual(result["item"]["question_sha256"], old_sha)
+        # FIX-708 RN N-8: re-read the persisted sheet through list and check
+        # the revised question, covering the write/read path as well.
+        code, listed = self.run_op("list")
+        self.assertEqual(code, 0, listed)
+        self.assertEqual(listed["items"][0]["questions"][0]["question"],
+                         "这次交付是否可以按现状直接收下？")
 
     def test_record_review_is_cancelled_with_the_named_error(self):
         good = build_sheet("F-01", why_user=reasons())

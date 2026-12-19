@@ -84,7 +84,9 @@ class QuestionProtocolTests(unittest.TestCase):
             self.assertIn(rule, outlet)
         locks = section(self.protocol, "M7.6a ")
         self.assertIn("只有用户明确指示强制重新 dispatch 时才覆盖锁", locks)
-        self.assertIn("决策人写用户", locks)
+        # FIX-708 R6 (DEC-638/P11): the decision-maker column follows M9; a
+        # direct user instruction is recorded as the user's original words.
+        self.assertIn("决策人写「用户（原话）」", locks)
 
     def test_reviewer_role_and_inter_agent_communication(self):
         # FIX-708 R3 (design §4.1-§4.2; DEC-640/P11): the Design Reviewer no

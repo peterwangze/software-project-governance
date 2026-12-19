@@ -344,10 +344,10 @@ Reviewer 复审 MUST：
 
 ### escalation 上下文区分（两种触发源）
 
-Coordinator 通过 AskUserQuestion 处理 escalation 时，MUST 根据触发源区分选项集：
+Coordinator 通过 AskUserQuestion 处理 escalation 时，MUST 根据触发源区分选项集；Agent 丢失不走 AskUserQuestion：
 
 - **复审熔断 escalation**（审查段退改 4 份或更多仍 NEEDS_CHANGE，或到限转 BLOCKED）：题面以行为协议 M7.4 第 4.6 步的两问为准，不再另列选项
-- **Agent 丢失 escalation**（degraded 超限/spawn 失败）：(1) 修复宿主能力 (2) 接受永久降级 (3) 放弃任务 (4) 重试一次
+- **Agent 丢失 escalation**（degraded 超限/spawn 失败）：工作流换通道或换做法继续并披露——重试一次、换 general-purpose、按 C8 记降级证据；不让用户选自己做不到的办法。
 
 ### 证据字段约定
 
@@ -365,7 +365,7 @@ round 完全由 evidence-log 中已存在 R{n} 的最大值派生，无内存状
 | 场景 | 处理 |
 |------|------|
 | Agent 产出不满足 Gate | Coordinator 退回给 Agent 修复，附带具体差距 |
-| Agent 需要澄清 | Agent 向 Coordinator 提问（不直接问用户），Coordinator 向用户确认后回答 |
+| Agent 需要澄清 | Agent 向 Coordinator 提问（不直接问用户）；Coordinator 先查材料、按技术判断回答，只有缺的确实是 B3 场景集里的东西才向用户问 |
 | Agent 产出有跨 Agent 矛盾 | Coordinator 验证一致性——发现矛盾则回退给两个 Agent 协调 |
 | Agent 丢失/超时 | Coordinator **MUST** 先检查 `agent-locks.json` 中是否仍有该 task 的活跃锁 → 检查 `git diff` 是否有该 Agent 的新产出 → 根据结果决定：锁已释放且有产出 → 收集产出不重新 dispatch；锁未释放但 git diff 有新产出 → 等待锁释放或超时后收集；锁未释放且无产出 → 等待 TTL 过期后强制释放锁并重新 dispatch；不确定 → MUST 先在进度简报里披露检查结果（锁在不在、有没有新产出），等锁释放或租约过期后按上面三支重判一次，租约未过期时不自行强制重新 dispatch；只有要取消任务时才按 M5.3「提问单」问用户（要什么类，不答等到答复） |
 

@@ -76,7 +76,7 @@
    ```
 
 3. 初次测得预算、验收证据或预算区间变化，以及跨会话恢复时，运行 `verify_workflow.py next-candidates --goal <id>`。命令从当前验收结论、任务表、工作包、代理锁和持久化 goal 状态重排，不写推荐快照。`--top-n` 在排序后截取。同一准则已被真实在途任务处理时，其他关联任务候选让位，独立缺口仍可并行。警戒时按剩余至收口边界的实测轮次排除未知估算和不可负担动作，其他预算维度以独立记录的当前状态判断，`unmeasured_dimensions` 明示缺项。既有优先级、需求来源和依赖约束仍适用。
-4. 恢复时用结果中的 `original_intent`、`obligations` 和 `task_ref` 对照当前契约及预算。执行确实已开始时可在原有 `goal-bridge --action record --goal <id> --task <task_id>` 中携带实测累计预算和任务 ID。`mode=resume` 指已有工作可续办的建议，`in_flight` 指有锁的在途任务。`HOLD` 按预算停止状态及 `checkpoint_materialized` 提示收尾、保存 checkpoint 或等待授权。`HOLD`、`CONTRACT_CHANGED` 和各待证状态禁止从通用推荐补选该目标的新工作。所有实际派发仍须经既有预算、范围裁决和锁检查。`CHECK_COMPLETION` 表示交付证据返回 PASS，仍须核对恢复的义务和授权，再按 FEAT-114 执行完成前检查。
+4. 恢复时用结果中的 `original_intent`、`obligations` 和 `task_ref` 对照当前契约及预算。执行确实已开始时可在原有 `goal-bridge --action record --goal <id> --task <task_id>` 中携带实测累计预算和任务 ID。`mode=resume` 指已有工作可续办的建议，`in_flight` 指有锁的在途任务。`HOLD` 只披露预算停止状态并保存 checkpoint，不等待授权；默认线不禁止补选该目标的新工作；用户明示上限按其决定处理。`CONTRACT_CHANGED` 和各待证状态禁止从通用推荐补选该目标的新工作。（HOLD 状态机本身由 K 链的目标桥核对）。所有实际派发仍须经既有预算、范围裁决和锁检查。`CHECK_COMPLETION` 表示交付证据返回 PASS，仍须核对恢复的义务和授权，再按 FEAT-114 执行完成前检查。
 
 `next-candidates --goal` 是调用时执行的只读建议。该 CLI 不调度、不更新宿主目标、不授权续跑。未加 `--goal` 的普通推荐保留原行为。
 

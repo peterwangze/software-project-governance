@@ -169,7 +169,8 @@ class UnverifiedLimitTests(unittest.TestCase):
                  "reason": "missing record", "remedy": "correct the facts"}
         samples = ({}, {"ok": True}, {"ok": False}, "unverified", [],
                    {**valid, "ok": 0}, {**valid, "reason_code": " "},
-                   {**valid, "reason": "  "}, {**valid, "remedy": "\t"})
+                   {**valid, "reason": "  "}, {**valid, "remedy": "\t"},
+                   {**valid, "reason": b"x"})
         for receipt in samples:
             with self.subTest(receipt=receipt):
                 payload = enf.decide(facts,
@@ -194,6 +195,29 @@ class UnverifiedLimitTests(unittest.TestCase):
                          real["reason_code"])
         self.assertEqual(payload["review_debt_limit_reason"], real["reason"])
         self.assertEqual(payload["review_debt_limit_remedy"], real["remedy"])
+
+    def test_failure_receipt_survives_the_fail_closed_branch(self):
+        # FIX-708 RNB3 N-1: a valid receipt plus an executor fault still
+        # carries the four disclosure keys; the decision stays fail-closed.
+        facts = _facts(_SIXTY)
+        facts["state"]["review_obligations"] = "broken"
+        receipt = enf._limit_failure("review-debt-limit-unverified",
+                                     "missing record", "fix the facts")
+        payload = enf.decide(facts, limit_verification_unverified=receipt)
+        self.assertEqual(payload["decision"], enf.DECISION_HARD_BLOCK)
+        self.assertEqual(payload["reason_code"], "enforcement-fail-closed")
+        self.assertEqual(payload["review_debt_limit_verification"],
+                         "unverified")
+        self.assertEqual(payload["review_debt_limit_reason_code"],
+                         receipt["reason_code"])
+        self.assertEqual(payload["review_debt_limit_reason"],
+                         receipt["reason"])
+        self.assertEqual(payload["review_debt_limit_remedy"],
+                         receipt["remedy"])
+        # An invalid receipt adds nothing and does not raise outside decide.
+        payload = enf.decide(facts, limit_verification_unverified={})
+        self.assertEqual(payload["decision"], enf.DECISION_HARD_BLOCK)
+        self.assertNotIn("review_debt_limit_verification", payload)
 
     def test_human_readable_line_marks_an_unverified_limit(self):
         # FIX-708 RNB2 (R9N review N-4): the stderr line alone must show an

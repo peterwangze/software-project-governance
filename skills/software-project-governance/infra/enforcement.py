@@ -272,6 +272,20 @@ def review_debt_points(obligations):
     return sum(_obligation_score(item) for item in obligations or [])
 
 
+def _accepted_limit_receipt(receipt):
+    """Return the verification failure receipt when it has the accepted shape.
+
+    One predicate for both the ``_decide`` guard and ``decide``'s fail-closed
+    branch (FIX-708 RNB3 N-1): only ``ok=false`` with non-empty string
+    reason_code/reason/remedy is the verification function's receipt.
+    """
+    if (isinstance(receipt, dict) and receipt.get("ok") is False
+            and all(isinstance(receipt.get(key), str) and receipt.get(key).strip()
+                    for key in ("reason_code", "reason", "remedy"))):
+        return receipt
+    return None
+
+
 def decide(facts, strategy=None, verified_user_limit=None,
            limit_verification_unverified=None):
     """Judge one boundary action from facts — pure, synchronous, fast.
@@ -286,14 +300,15 @@ def decide(facts, strategy=None, verified_user_limit=None,
     ``limit_verification_unverified`` is the CLI's failed-verification
     receipt (FIX-708 R9, design §7). When supplied, the limit fields are
     treated as unverified rather than a bypass: the action is judged on the
-    default disclosure line and the caller carries the reason/remedy/
-    disclosures into the decision output. Only the verification function's
-    ``ok=false`` receipt shape is accepted, and it cannot coexist with a
-    verified user limit (FIX-708 R9N N-7).
+    default disclosure line and the decision attaches the receipt's reason,
+    remedy and disclosure keys itself (FIX-708 RNB3 N-3). Only the
+    verification function's ``ok=false`` receipt shape is accepted, and it
+    cannot coexist with a verified user limit (FIX-708 R9N N-7).
 
     Returns a decision dict (decision / reason_code / reason / remedy /
     debt_points / review_debt / limit_applicable / stale_surfaces /
-    boundary / channel / task_id / actor / mode).  ANY internal fault
+    boundary / channel / task_id / actor / mode, plus the four
+    ``review_debt_limit_*`` keys when an unverified receipt was accepted).  ANY internal fault
     (shape violation, unknown boundary under the active strategy,
     unexpected error) fails CLOSED: conservative HARD_BLOCK with
     reason_code=enforcement-fail-closed and a disclosure — never a silent
@@ -321,7 +336,7 @@ def decide(facts, strategy=None, verified_user_limit=None,
             limit_applicable = _limit_applies_to(facts, table)
         except Exception:
             limit_applicable = True  # unclassifiable facts stay fail-closed
-        return {
+        payload = {
             "decision": DECISION_HARD_BLOCK,
             "reason_code": "enforcement-fail-closed",
             "reason": reason,
@@ -336,11 +351,19 @@ def decide(facts, strategy=None, verified_user_limit=None,
             "stale_surfaces": [],
             "mode": _MODE_ENFORCED,
         }
+        # FIX-708 RNB3 N-1: a valid receipt is still disclosed when the
+        # executor faults — the shape predicate is the same one _decide uses,
+        # so an invalid receipt cannot raise outside the try/except.
+        receipt = _accepted_limit_receipt(limit_verification_unverified)
+        if receipt is not None:
+            payload = _attach_limit_verification(payload, receipt)
+        return payload
     # R9N review N-6: the decision that accepts the failure receipt attaches
     # its four disclosure keys itself, so a direct caller cannot silently
     # drop the unverified limit. The CLI must not write them a second time.
-    if limit_verification_unverified is not None:
-        payload = _attach_limit_verification(payload, limit_verification_unverified)
+    receipt = _accepted_limit_receipt(limit_verification_unverified)
+    if receipt is not None:
+        payload = _attach_limit_verification(payload, receipt)
     return payload
 
 
@@ -369,10 +392,7 @@ def _decide(facts, table, *, verified_user_limit=None,
     if limit_verification_unverified is not None:
         # N-7: only the verification function's failure receipt is accepted,
         # and it cannot coexist with a verified limit.
-        receipt = limit_verification_unverified
-        if (not isinstance(receipt, dict) or receipt.get("ok") is not False
-                or not all(isinstance(receipt.get(key), str) and receipt.get(key).strip()
-                           for key in ("reason_code", "reason", "remedy"))):
+        if _accepted_limit_receipt(limit_verification_unverified) is None:
             raise EnforcementInputError(
                 "limit_verification_unverified must be the verification "
                 "failure receipt (a mapping with ok=false and non-empty "
@@ -1061,7 +1081,7 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             f"archive volumes ({locations}); exactly one is required",
             "重复行的处理：由协调者按 M9 补一条新的决定（新编号，正文含同一上限，"
             f"阿拉伯数字）并把 facts 指向新编号（{REVIEW_DEBT_SOURCE_FIELD}）；"
-            "新决定的决策人格必须以「用户」开头，否则上限留在默认线；"
+            "新决定的决策人格（决策人栏的取值）必须以「用户」开头，否则上限留在默认线；"
             "不改写日志",
             disclosures=disclosures)
     match = matches[0]
@@ -1072,8 +1092,10 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             f"decision {source} was found but its row shape {shape!r} "
             "cannot reliably provide the decider and content (canonical "
             "live5/legacy11 shape required)",
-            f"由协调者按 M9 把决定记录修正为规范形状（live5 或 legacy11），"
-            f"再让 {REVIEW_DEBT_SOURCE_FIELD} 指向它",
+            "由协调者按 M9 另记一条新的决定（新编号，规范形状 live5 或 "
+            "legacy11，正文含同一上限的完整阿拉伯数字），并把 facts 的来源"
+            f"指向新编号（{REVIEW_DEBT_SOURCE_FIELD}）；不改写原记录；"
+            "新决定的决策人格必须以「用户」开头，否则上限留在默认线",
             disclosures=disclosures)
     decider = str(match.get("decider") or "").strip()
     # Only a record whose decider cell STARTS with 用户 is a user decision
@@ -1085,8 +1107,11 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             REVIEW_DEBT_LIMIT_UNVERIFIED,
             f"decision {source} decider {decider!r} does not start with 用户 "
             "— a user limit needs a record decided by the user",
-            "决策人字段（记录行的决策人单元）必须以「用户」开头；由协调者按 "
-            f"M9 修正决定记录的写法并改 {REVIEW_DEBT_SOURCE_FIELD} 指向它",
+            "决策人格必须以「用户」开头；由协调者按 M9 "
+            "另记一条新的决定（新编号，决策人格以「用户」开头，正文含同一上限"
+            f"的完整阿拉伯数字），并把 facts 的来源指向新编号"
+            f"（{REVIEW_DEBT_SOURCE_FIELD}）；不改写原记录；"
+            "新决定不满足条件时上限留在默认线",
             disclosures=disclosures)
     text = str(match.get("content") or "")
     token = re.compile(rf"(?<!\d){limit}(?!\d)")
@@ -1099,7 +1124,8 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             "以决定记录为准核对并更正 facts 里的上限"
             f"（{REVIEW_DEBT_LIMIT_FIELD} 与正文都须用阿拉伯数字，正文单元含"
             "同一完整 token）；决定正文确有笔误时由协调者按 M9 另记一条"
-            "新决定，不改写原记录",
+            "新决定（新编号，决策人格以「用户」开头，正文含同一上限的完整"
+            "阿拉伯数字），不改写原记录；新决定不满足条件时上限留在默认线",
             disclosures=disclosures)
     return _limit_ok(limit, source, disclosures)
 
@@ -1349,8 +1375,9 @@ def _attach_limit_verification(payload, result):
 
     A verification failure no longer hard-blocks: the decision is made on the
     default disclosure line and this receipt keeps the reason and the way out
-    visible. The disclosures list is written once by the caller (FIX-708 R9N
-    N-8).
+    visible. ``decide`` calls this helper for both its normal and fail-closed
+    returns; the CLI entry no longer calls it (FIX-708 RNB3 N-3). The
+    disclosures list is written once by the caller (FIX-708 R9N N-8).
     """
     payload["review_debt_limit_verification"] = "unverified"
     payload["review_debt_limit_reason_code"] = result["reason_code"]

@@ -85,6 +85,33 @@ class ProjectWipBudgetTests(unittest.TestCase):
         self.assertEqual(restored["budgets"]["middle"], empty["budgets"]["middle"])
         self.assertEqual(restored["history"][0]["change_id"], changed["receipt"]["change_id"])
 
+    def _fill_inner_and_keep_a_candidate(self):
+        for i in range(5):
+            self.start(f"holder-{i}")
+            self.step(f"holder-{i}")
+        self.start("candidate")
+
+    def test_status_default_full_line_discloses_and_keeps_the_slot_requestable(self):
+        # FIX-708 R7S (DEC-639, DEC-640, P11): budget_full stays the occupancy
+        # fact; the default line adds a disclosure-only effect and wording.
+        self._fill_inner_and_keep_a_candidate()
+        wip = self.cli("loop", "status", "--unit", "candidate")["wip"]
+        self.assertEqual(wip["state"], "budget_full")
+        self.assertEqual(wip["line_effect"], "disclosure_only")
+        self.assertIn("default line only discloses", wip["reason"])
+        self.assertIn("still request a slot", wip["reason"])
+
+    def test_status_project_full_line_keeps_the_admission_limit_wording(self):
+        # FIX-708 R7S: a project override still limits admission; the original
+        # reason is unchanged and the effect field names the limit.
+        self.change("--set", "inner=5")
+        self._fill_inner_and_keep_a_candidate()
+        wip = self.cli("loop", "status", "--unit", "candidate")["wip"]
+        self.assertEqual(wip["state"], "budget_full")
+        self.assertEqual(wip["line_effect"], "limits_admission")
+        self.assertEqual(wip["reason"],
+                         "No slot is available for this unit in the current tier.")
+
     def test_invalid_request_and_unsafe_repair_do_not_write(self):
         clean = self.footprint(self.root)
         for arguments in (

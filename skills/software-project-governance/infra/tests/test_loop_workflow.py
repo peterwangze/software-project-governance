@@ -342,7 +342,11 @@ class NativeWorkflowTest(unittest.TestCase):
             self.assertEqual(machine.read_bytes(), receipt)
             self.assertEqual((gov / "evidence-log.md").read_bytes(), hot)
 
-    def test_full_tier_refuses_review_before_registering_any_review_fact(self):
+    def test_full_default_tier_admits_review_and_discloses_the_default_line(self):
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): at the default WIP line the
+        # review is admitted with a disclosure instead of refused. A project
+        # override still denies (test_fix708_r7_wip_default_line covers that
+        # contrast at the admission layer).
         from authority_ledger import LedgerWriter
 
         for i in range(5):
@@ -350,13 +354,18 @@ class NativeWorkflowTest(unittest.TestCase):
             self.start(unit, "inner")
             loop_workflow.step(self.root, unit, "act")
         self.start("waiting", "inner")
-        refusal = self.review("waiting", "APPROVED")
-        self.assertIn("budget=5", refusal["error"])
-        self.assertEqual(0, self.state("waiting")["loop_state"]["cas_version"])
+        recorded = self.review("waiting", "APPROVED")
+        self.assertNotIn("error", recorded)
+        self.assertGreaterEqual(self.state("waiting")["loop_state"]["cas_version"], 1)
         gov = self.root / ".governance"
-        self.assertFalse(list(gov.glob("review-*.md")))
-        self.assertFalse(LedgerWriter(gov).state["reviews"])
-        self.assertFalse((gov / "evidence-log.md").exists())
+        self.assertTrue(list(gov.glob("review-*.md")))
+        self.assertTrue(LedgerWriter(gov).state["reviews"])
+        self.assertTrue((gov / "evidence-log.md").exists())
+        events = [json.loads(row) for row in (gov / "loop-event-log.jsonl").read_bytes().splitlines()]
+        admitted = [e for e in events if e["unit_id"] == "waiting" and e["event_type"] == "wip_admit"]
+        self.assertEqual(len(admitted), 1)
+        self.assertIs(admitted[0]["payload"]["over_default_budget"], True)
+        self.assertIn("默认线只披露", admitted[0]["reason"])
 
     def test_interrupted_registration_reuses_only_the_original_transaction(self):
         from unittest.mock import patch
@@ -556,7 +565,9 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(before, {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
         self.assertNotIn("wip_by_tier", loop_state(self.root)["summary"])
 
-    def test_start_registers_at_capacity_and_step_uses_the_slot(self):
+    def test_start_registers_at_capacity_and_the_default_line_admits_first_work(self):
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): the sixth unit's first work
+        # over the default line is admitted with ``over_default_budget``.
         from checks.flow_unit_runtime_v2 import validate_loop_runtime_v2_with_transitions
         from loop_admission import check_wip_budget
         from loop_event_log import read_events
@@ -591,27 +602,31 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertIn("loop status --unit sixth --json", replay["remedy"])
         self.assertEqual({k: v for k, v in replay.items() if k not in ("note", "remedy")}, fresh)
         self.assertEqual((runtime.read_bytes(), log.read_bytes()), (original, journal))
-        rejected = self.cli("loop", "step", "--unit", "sixth", "--phase", "act", ok=False)
-        for uid in holders:
-            self.assertIn(uid, rejected["error"])
-        self.assertEqual(runtime.read_bytes(), original)
-        denied = read_events(log_path=log)
-        self.assertEqual(denied[:-1], after)
-        self.assertEqual((denied[-1]["event_type"], denied[-1]["payload"]["occupants"]), ("wip_deny", holders))
-        self.assertNotIn("error", self.review(holders[0], "APPROVED"))
-        self.assertEqual(self.cli("loop", "step", "--unit", "sixth", "--phase", "act")["loop_state"]["cas_version"], 1)
+        admitted = self.cli("loop", "step", "--unit", "sixth", "--phase", "act")
+        self.assertEqual(admitted["loop_state"]["cas_version"], 1)
         events = read_events(log_path=log)
         self.assertEqual([e["event_type"] for e in events if e["unit_id"] == "sixth"],
-                         ["phase_enter", "wip_deny", "wip_admit", "phase_transition"])
+                         ["phase_enter", "wip_admit", "phase_transition"])
+        disclosure = next(e for e in events if e["unit_id"] == "sixth" and e["event_type"] == "wip_admit")
+        self.assertIs(disclosure["payload"]["over_default_budget"], True)
+        self.assertIn("默认线只披露", disclosure["reason"])
+        self.assertNotIn("error", self.review(holders[0], "APPROVED"))
+        self.assertEqual(self.cli("loop", "step", "--unit", "sixth", "--phase", "act")["loop_state"]["cas_version"], 1)
         self.assertEqual(validate_loop_runtime_v2_with_transitions(json.loads(runtime.read_bytes()), log), [])
 
     def test_ordinary_step_discloses_event_write_failures(self):
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): the default line no longer
+        # denies, so the uncommitted-denial branch below is exercised under an
+        # explicit project cap, which still denies.
         from types import SimpleNamespace
         from unittest.mock import patch
         from loop_commands import cmd_loop
 
         runtime = loop_workflow.runtime_path(self.root)
         log = runtime.with_name("loop-event-log.jsonl")
+        (self.root / ".governance").mkdir(parents=True, exist_ok=True)
+        (self.root / ".governance" / "loop-wip-budget.json").write_text(
+            json.dumps({"schema_version": 1, "budgets": {"inner": 5}, "history": []}), encoding="utf-8")
         for index in range(4):
             holder = f"holder-{index}"
             self.start(holder, "inner")
@@ -1335,6 +1350,11 @@ class NativeWorkflowTest(unittest.TestCase):
         return unit
 
     def test_resume_reclaims_capacity_once_and_replays_resolution_before_quota(self):
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): a denial now needs an
+        # explicit project cap; the default line only discloses.
+        (self.root / ".governance").mkdir(parents=True, exist_ok=True)
+        (self.root / ".governance" / "loop-wip-budget.json").write_text(
+            json.dumps({"schema_version": 1, "budgets": {"inner": 5}, "history": []}), encoding="utf-8")
         command = self._blocked_recovery()
         runtime = loop_workflow.runtime_path(self.root)
         log = runtime.with_name("loop-event-log.jsonl")
@@ -1386,6 +1406,11 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(validate_loop_runtime_v2_with_transitions(json.loads(original), log), [])
 
     def test_recheck_counts_a_peer_who_committed_before_the_cas_lock(self):
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): keep the denial branch under
+        # an explicit project cap; the default line only discloses.
+        (self.root / ".governance").mkdir(parents=True, exist_ok=True)
+        (self.root / ".governance" / "loop-wip-budget.json").write_text(
+            json.dumps({"schema_version": 1, "budgets": {"inner": 5}, "history": []}), encoding="utf-8")
         from contextlib import contextmanager
         from unittest.mock import patch
         import loop_alignment
@@ -1726,6 +1751,11 @@ class NativeWorkflowTest(unittest.TestCase):
         return self.start(uid, "inner", check_command=command, expect_output="certified", dependencies=dependencies)
 
     def test_verify_owns_its_slot_before_executing_the_declared_command(self):
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): the default line no longer
+        # denies; keep the no-slot refusal under an explicit project cap.
+        (self.root / ".governance").mkdir(parents=True, exist_ok=True)
+        (self.root / ".governance" / "loop-wip-budget.json").write_text(
+            json.dumps({"schema_version": 1, "budgets": {"inner": 5}, "history": []}), encoding="utf-8")
         self._acceptance_probe(challenger=True)
         self.start("rival", "inner")
         for i in range(5):
@@ -1752,6 +1782,10 @@ class NativeWorkflowTest(unittest.TestCase):
         self.addCleanup(product.doCleanups)
         self.root = product.root
         product.start()
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): the default line no longer
+        # denies; keep the two-slot middle refusal under an explicit project cap.
+        (self.root / ".governance" / "loop-wip-budget.json").write_text(
+            json.dumps({"schema_version": 1, "budgets": {"middle": 2}, "history": []}), encoding="utf-8")
         for uid in ("busy-0", "busy-1"):
             self.start(uid, "middle")
             loop_workflow.step(self.root, uid, "act")

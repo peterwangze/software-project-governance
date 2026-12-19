@@ -23,6 +23,12 @@ class DormantFirstStepTests(unittest.TestCase):
         self.log = self.runtime.with_name("loop-event-log.jsonl")
         self.start("source", check_command=[sys.executable, "-c", "print('ready')"], expect_output="ready")
         self.start("deferred", dependencies=["source"])
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): the lost-slot scenario in
+        # test_real_competing_writer_wins_last_slot_without_activating_loser
+        # needs a real denial, which now only a project cap supplies; the
+        # default line of 5 only discloses.
+        (self.runtime.parent / "loop-wip-budget.json").write_text(
+            json.dumps({"schema_version": 1, "budgets": {"inner": 5}, "history": []}), encoding="utf-8")
 
     def start(self, unit, **fields):
         return loop_workflow.start(self.root, unit_id=unit, tier="inner", gate=None,

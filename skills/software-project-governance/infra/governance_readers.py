@@ -147,6 +147,7 @@ def _project_wip(view, runtime, config, *, coherent):
         except ValueError:
             owns_slot = None
         status = item["runtime_status"]
+        line_effect = None
         if status in ("unverified", "blocked", "withdrawn", "completed"):
             reason = item["next_action"]
         elif item.get("dependency_evidence_issue"):
@@ -158,12 +159,22 @@ def _project_wip(view, runtime, config, *, coherent):
         elif owns_slot:
             status, reason = "occupying", "This unit already holds a slot for continued work."
         elif slots["available"] == 0:
-            status, reason = "budget_full", "No slot is available for this unit in the current tier."
+            # FIX-708 R7S (DEC-639, DEC-640): budget_full is the occupancy
+            # fact in both cases; only the line's effect on admission differs.
+            if slots["budget_source"] == "default":
+                status, line_effect = "budget_full", "disclosure_only"
+                reason = ("Tier {0} is at the default WIP line; the default line only "
+                          "discloses (it does not block admission) — this unit can still "
+                          "request a slot.").format(tier)
+            else:
+                status, line_effect = "budget_full", "limits_admission"
+                reason = "No slot is available for this unit in the current tier."
         elif unit.get("recheck"):
             status, reason = "waiting_for_recheck", "The historical recheck can request a slot to resume."
         else:
             status, reason = "waiting_for_first_work", "Waiting to request a slot at the first work step."
-        item["wip"] = dict(slots, tier=tier, occupies_slot=owns_slot, state=status, reason=reason)
+        item["wip"] = dict(slots, tier=tier, occupies_slot=owns_slot, state=status, reason=reason,
+                           **({"line_effect": line_effect} if line_effect else {}))
 
 
 def _read_loop_runtime(path):

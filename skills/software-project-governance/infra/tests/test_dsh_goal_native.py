@@ -590,6 +590,41 @@ class NativeGoalTests(unittest.TestCase):
         self.assertEqual("h" * 16, verdict["handoff"]["handoff_id"])
         self.assertIn("switch_menu", verdict)
 
+    # ── FIX-690 §3.1 (N-16): the adapter's optional ``line_key`` ──────
+    def test_line_key_refuses_only_the_parked_line_and_absent_mapping_passes(self):
+        """Design §3.1 / N-16/§3.8: exact refusal by line, adapter tier.
+
+        The host may map a unit or child session to ``<task>:<gate>``; a
+        request carrying the parked line is refused for THAT request only,
+        while a request without any line attribution is a target-level
+        public usage record and passes (the parked line's work is already
+        blocked by the task row and the review registration guard).
+        """
+        self.native("ALLOW", "ADMITTED", usage={"rounds": 1})
+        artifact = self.state()
+        artifact["path_state"]["line_parked"] = {
+            "FIX-690:G6": {"trigger_id": "t" * 12,
+                           "parked_at": "2026-12-19T00:00:00",
+                           "handoff": {"trigger_review": "REVIEW-FIX-690-R3"}},
+        }
+        self.write_json(self.state_path, artifact)
+        self.native("HOLD", "PATH_SWITCH_REQUIRED", revision=2,
+                    usage={"rounds": 2}, line_key="FIX-690:G6")
+        allowed = self.native("ALLOW", "ADMITTED", revision=2,
+                              usage={"rounds": 2})
+        self.assertEqual("RUNNING", allowed["goal_state"])
+
+    def test_line_key_request_field_is_validated(self):
+        self.native("ALLOW", "ADMITTED", usage={"rounds": 1})
+        raw = json.dumps({**self.request, "revision": 2,
+                          "usage": {"rounds": 2},
+                          "line_key": "not-a-line-key"}).encode("utf-8")
+        verdict = self.subprocess(
+            "dsh_goal_native.py", "--project-root", str(self.root),
+            input=raw, exit_code=2)
+        self.assertEqual({"schema_version": 1, "status": "HOLD",
+                          "code": "INVALID_REQUEST"}, verdict)
+
     def test_invalid_direct_repair_evidence_keeps_ordinary_admission(self):
         hint = self.direct_repair()
         for update in ({"sessionId": "wrong-session"}, {"sourceSha256": "b" * 64},

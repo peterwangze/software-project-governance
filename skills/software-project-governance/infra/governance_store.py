@@ -1275,12 +1275,14 @@ def _validate_before_append(target, op_id, expected_revision, prepare_cells, *, 
 
 
 def _post_write_append_check(target, original, row_text, op_id, marker,
-                             validator):
+                             validator, extra_rows=()):
     """DoD 4 — re-read; prefix comparison + SAME validator (no second schema).
 
     A prefix mismatch means a concurrent writer changed the file between our
     read and the replace — disclosed, never auto-restored (arch round-2 §5:
-    恢复受版本检查保护).
+    恢复受版本检查保护).  ``extra_rows`` are the additional rows of the same
+    write (FIX-690 §3.8: the parking row rides along); each is checked and
+    validated like the primary row.
     """
     current = _read_bytes(target)
     if not current.startswith(original):
@@ -1298,38 +1300,52 @@ def _post_write_append_check(target, original, row_text, op_id, marker,
             "detail": f"post-write reread: appended row (operation "
                       f"{op_id}) not found in {target}",
         })
-    appended_line = row_text.strip()
-    if appended_line not in text:
-        _refuse({
-            "code": "manual_intervention",
-            "detail": f"post-write reread: row text mismatch in {target}",
-        })
-    validator(appended_line, op_id)
+    appended_lines = [row_text.strip()]
+    appended_lines.extend(str(row).strip() for row in extra_rows)
+    for appended_line in appended_lines:
+        if appended_line not in text:
+            _refuse({
+                "code": "manual_intervention",
+                "detail": f"post-write reread: row text mismatch in {target}",
+            })
+        validator(appended_line, op_id)
 
 
 def _append_row_bytes(original: bytes, row_text: str) -> bytes:
+    return _append_rows_bytes(original, [row_text])
+
+
+def _append_rows_bytes(original: bytes, row_texts):
+    """Append one or more rendered rows in ONE write, keeping the ending."""
     ending = _line_ending_of(original)
     prefix_newline = b"" if original.endswith(b"\n") else b"\n"
-    return original + prefix_newline + (row_text + ending).encode("utf-8")
+    chunk = b"".join((row_text + ending).encode("utf-8")
+                     for row_text in row_texts)
+    return original + prefix_newline + chunk
 
 
 def _dry_run_append(target, row_builder, *, validator, op_id,
                     fingerprint, checked_refs):
     """DoD 5 — full parse + validation, ZERO writes (no lock, no ledger).
 
-    The row is built through the SAME collision-checked id assignment as a
-    real write (``row_builder`` calls ``_next_row_id``), so a dry-run PASS
-    predicts the real write on the id-continuity leg too (P2-1).
+    The rows are built through the SAME collision-checked id assignment as
+    a real write (``row_builder`` calls ``_next_row_id``), so a dry-run
+    PASS predicts the real write on the id-continuity leg too (P2-1).  A
+    builder may return one row or a list (FIX-690 §3.8's two-row write);
+    every row is validated.
     """
     text = _decode_utf8(target, _read_bytes(target))
-    row_text = row_builder(text)
-    validator(row_text, op_id)
+    built = row_builder(text)
+    rows = list(built) if isinstance(built, (list, tuple)) else [built]
+    for row_text in rows:
+        validator(row_text, op_id)
     return {
         "dry_run": True,
         "operation_id": op_id,
         "input_fingerprint": fingerprint,
-        "next_id": _split_row(row_text)[0],
-        "row": row_text,
+        "next_id": _split_row(rows[0])[0],
+        "row": rows[0],
+        "rows": rows,
         "refs": checked_refs,
         "target": str(target),
         "bytes_written": 0,
@@ -1584,6 +1600,14 @@ def _validate_refs(refs, repo_root, governance_dir):
 
 
 # ── evidence-append (B-5) ────────────────────────────────────────────────────
+
+#: FIX-690 §3.8: the task-level review line's evidence row types. The same
+#: closed vocabulary as ``goal_bridge.TASK_LINE_PATH_TYPE`` /
+#: ``TASK_LINE_PARKED_TYPE`` (the reader is the bridge; a regression test
+#: pins the two definitions equal).
+PATH_SWITCH_EVD_TYPE = "换路径"
+PATH_SWITCH_PARKED_EVD_TYPE = "换路径-停放"
+PATH_SWITCH_PARKING_ARTIFACTS = "evidence-log.md"
 
 
 def _evidence_artifacts(artifacts, refs):
@@ -1933,6 +1957,162 @@ def _validate_correction_target(text, corrects_id, task_id, root,
         })
 
 
+def _task_row_state(governance_dir, task_id):
+    """The task row's governed state (``triaged``/``dev``/...) or None.
+
+    FIX-690 §3.8: the parking receipt names the flip command only for the
+    three states that have an edge to ``blocked``; the writer never flips
+    the row itself (the coordinator runs the existing command).
+    """
+    path = Path(governance_dir) / "plan-tracker.md"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None
+    from task_priority import parse_task_dependencies, read_task_state
+    try:
+        tasks = parse_task_dependencies(text)
+    except (RecursionError, ValueError):
+        return None
+    for task in tasks:
+        if task.task_id == str(task_id):
+            return read_task_state(task.status)
+    return None
+
+
+def _task_line_parking_receipt(governance_dir, task_id, evd_id):
+    """FIX-690 §3.8 — what the coordinator must do with the task row.
+
+    The task row flips only ``triaged``/``dev``/``review`` -> ``blocked``
+    (contracts.TASK_TRANSITIONS); a terminal row keeps the evidence row and
+    the disclosure only (design 5.3 item 17).  The writer never runs the
+    flip: the command rides the receipt.
+    """
+    state = _task_row_state(governance_dir, task_id)
+    reason = "换路径用尽停放，等待新信息（见 {0}）".format(evd_id)
+    if state in ("triaged", "dev", "review"):
+        command = ('task-row-update --task {0} --from {1} --to blocked '
+                   '--reason "{2}" --refs governance_id={3}').format(
+                       task_id, state, reason, evd_id)
+        disclosure = ("任务行需要落到 blocked：执行 task_row_update_command"
+                      "（只有 triaged/dev/review 可转）。")
+    elif state in ("approved", "completed", "committed"):
+        command = None
+        disclosure = ("任务行状态 {0} 没有到 blocked 的边：不改任务行，只留"
+                      "证据行与披露；V7d 仍能看到停放记录。".format(state))
+    else:
+        command = None
+        disclosure = ("任务行状态未知（无该任务行或追踪文件不可读）：停放已记录，"
+                      "任务行是否落到 blocked 由协调者核对。")
+    return {"task_row_state": state,
+            "task_row_update_required": state in ("triaged", "dev", "review"),
+            "task_row_update_command": command,
+            "parking_reason": reason,
+            "disclosure": disclosure}
+
+
+def _task_line_parking_cell_texts(task_id, switch_type, count, evd_id):
+    """The parking row's description/basis (one physical line each)."""
+    return {
+        "description": (
+            "目标对齐：任务 {0} 的审查线按任务连续换路径 {1} 次或换思路菜单"
+            "用尽，已自动停放（换路径-停放）并留交接；解除停放要用 "
+            "evidence-append --type 换路径 再登记并在 --description 或 "
+            "--basis 写上新的用户裁决号 DEC-<n> 或新证据号 EVD-<n>。"
+            "见 {2}。").format(task_id, count, evd_id),
+        "basis": (
+            "事实依据：任务 {0} 的连续换路径行达到阈值（{1} 次，最近一次用 "
+            "{2}），该任务没有被接受的审查轮清零，按设计 3.8 停放并等待"
+            "新信息（{3}）；解除通道是 evidence-append --type 换路径").format(
+                task_id, count, switch_type, evd_id),
+    }
+
+
+def _path_line_decision(governance_dir, task_id, fields, evidence_text):
+    """FIX-690 §3.3/§3.8 — the task-level line's decision at the write point.
+
+    Reads the evidence ledger (the source of truth) and answers what this
+    registration means: the new count, the used switch types and whether the
+    parking row belongs to this write.  The caller runs it UNDER the target
+    lock (N-5): a decision taken outside could go stale between two
+    concurrent registrations and let a no-new-information path row follow
+    the parking row, lifting the parking.  Raises ``StoreError`` for a
+    refused registration (no new information on a parked line, unreadable
+    state).
+    """
+    from goal_bridge import (
+        LINE_PARK_AFTER_SWITCHES as path_park_limit,
+        SWITCH_MENU as path_menu,
+        task_line_new_information,
+        task_line_state,
+    )
+    state = task_line_state(governance_dir, task_id)
+    if not state.get("ok"):
+        _refuse({
+            "code": "manual_intervention",
+            "detail": ("任务级审查线的状态无法核实（{0}）：证据账本是"
+                       "事实源，修复后重试").format(state.get("reason")),
+        })
+    if state["parked_row"]:
+        new_info = task_line_new_information(
+            state, evidence_text, governance_dir=governance_dir,
+            task_id=task_id)
+        if not new_info["ok"]:
+            _refuse({
+                "code": "schema_violation",
+                "detail": (
+                    "该任务级审查线已停放（{0}）：再登记必须带新的用户"
+                    "裁决号 DEC-<n> 或新证据号 EVD-<n>（写进 "
+                    "--description 或 --basis）；补一条决定/证据行后"
+                    "重试（{1}）").format(state["parked_row"],
+                                       new_info["reason"]),
+            })
+    new_count = int(state["count"]) + 1
+    used_types = set(state["used_types"]) | {fields["switch_type"]}
+    # A parked line re-entered with NEW information is the way out: the row
+    # is accepted and the parking row is NOT re-appended (the count still
+    # grows, so the next registration without new information parks again —
+    # the count never resets, design §3.3).
+    parking_needed = (not state["parked_row"]
+                      and (new_count >= path_park_limit
+                           or len(used_types) >= len(path_menu)))
+    task_line = {
+        "count": new_count,
+        "switch_type": fields["switch_type"],
+        "used_types": sorted(used_types),
+        "parked": parking_needed,
+        "parked_evidence_id": None,
+    }
+    return task_line, parking_needed
+
+
+def _recovered_task_line(governance_dir, task_id, fields):
+    """N-8: the recovery payload's line disclosure, read from the world.
+
+    The row is already in the evidence ledger but the operation ledger
+    missed it; that ledger's own count/parking state decides what to report
+    (the parking row id and the task-row command ride the receipt when the
+    parking row is present).  Returns ``None`` when the state cannot be
+    read — a recovery must still record the completed operation.
+    """
+    from goal_bridge import task_line_state
+    state = task_line_state(governance_dir, task_id)
+    if not state.get("ok"):
+        return None
+    task_line = {
+        "count": state["count"],
+        "switch_type": fields["switch_type"],
+        "used_types": list(state["used_types"]),
+        "parked": bool(state["parked_row"]),
+        "parked_evidence_id": state["parked_row"],
+        "recovered": True,
+    }
+    if state["parked_row"]:
+        task_line.update(_task_line_parking_receipt(
+            governance_dir, task_id, state["parked_row"]))
+    return task_line
+
+
 @_returns_payload
 def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
                     actor="governance-store", date=None, gate="G11",
@@ -1940,7 +2120,9 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
                     repo_root=None, operation_id=None, dry_run=False,
                     now=None, expected_revision=None, timeout_seconds=10.0,
                     review_records=(), review_base=None, review_commit=None,
-                    corrects=None):
+                    corrects=None, path_trigger_id="", path_trigger_review="",
+                    path_switch_type="", path_unresolved_findings="",
+                    path_line=""):
     """B-5: append one machine EVD row — skeleton hard-validated.
 
     Mechanical skeleton only: ID continuity (max hot + 1, archive collision
@@ -1954,6 +2136,15 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
     task, selected by Check 17, and currently FAILing a missing user-impact
     passage. The corrector row itself must be selected and PASS/WARN under
     the READ side's judge (``plan_impact.judge_user_impact_row``).
+
+    FIX-690 §3.8 (K5): ``--type 换路径`` is the task-level review line's
+    registration channel.  It requires the five path fields, runs the SAME
+    ``goal_bridge.validate_path_record_fields`` validation as
+    ``goal-bridge --action path-switch``, writes the machine marker
+    segment, and counts the task's consecutive path rows; the third
+    switch (or an exhausted menu) appends the ``换路径-停放`` row in the
+    SAME write, and a parked line refuses a registration without a new
+    DEC-<n>/EVD-<n>.  Direct-write rows without the marker never count.
     """
     now = now if now is not None else datetime.now()
     op_id = require_operation_id("evidence_append", operation_id) \
@@ -2012,6 +2203,62 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
     governance_dir, target, root = _append_context(
         governance_dir, repo_root, EVIDENCE_FILE_NAME)
     checked_refs = _validate_refs(typed_refs, root, governance_dir)
+    # ── FIX-690 §3.3/§3.8: the task-level review line's path channel ────
+    # 直写 evidence-log.md 不是常规通道; this branch runs the SAME field
+    # validation as goal-bridge --action path-switch, writes the machine
+    # marker, and lets the WRITER decide the count/parking in the same
+    # locked write (the ledger is the source of truth).
+    path_mode = evd_type.strip() == PATH_SWITCH_EVD_TYPE
+    if evd_type.strip() == PATH_SWITCH_PARKED_EVD_TYPE:
+        # N-4: the parking row is a writer-produced record of the SAME write
+        # that reaches the limit; a direct write of that type would satisfy
+        # every later parked-line guard and lift a parking without new
+        # information.
+        _refuse({
+            "code": "schema_violation",
+            "detail": ("--type 换路径-停放 由写入器在换路径行达到阈值时同一笔"
+                       "写入里产出，不能直接登记（直写会伪造停放、拦截所有"
+                       "审查登记）；要解除停放，用 --type 换路径 并带上新的"
+                       "用户裁决 DEC-<n> 或新证据 EVD-<n>"),
+        })
+    path_fields = None
+    task_line = None
+    parking_needed = False
+    path_evidence_text = None
+    if path_mode:
+        from goal_bridge import (
+            render_path_switch_marker,
+            validate_path_record_fields,
+        )
+        if not all(str(value or "").strip() for value in (
+                path_trigger_id, path_trigger_review, path_switch_type,
+                path_unresolved_findings, path_line)):
+            _refuse({
+                "code": "schema_violation",
+                "detail": "--type 换路径 requires --path-trigger-id, "
+                          "--path-trigger-review, --path-switch-type, "
+                          "--path-unresolved-findings and --path-line "
+                          "(the same fields goal-bridge --action "
+                          "path-switch validates)",
+            })
+        fields, problem = validate_path_record_fields(
+            trigger_id=path_trigger_id,
+            trigger_review=path_trigger_review,
+            switch_type=path_switch_type,
+            line=path_line,
+            unresolved_findings=path_unresolved_findings)
+        if problem:
+            _refuse({"code": "schema_violation", "detail": problem})
+        path_fields = fields
+        # The declaration scan keeps the pre-fix input shape: the marker
+        # (which carries caller-supplied finding text) is appended after
+        # this snapshot, so the marker itself can never count as the new
+        # DEC/EVD information it is supposed to name.
+        path_evidence_text = " ".join([
+            description, basis, artifacts,
+            " ".join(str(item.value) for item in typed_refs)])
+        basis = (str(basis).rstrip() + " "
+                 + render_path_switch_marker(fields)).strip()
     # FIX-665 F6/F18: ONE judgment-set computation per append — the paragraph
     # requirement (validator), the correction self-check and the target check
     # all read the same read-side active/completed predicate.
@@ -2049,6 +2296,12 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
         # Only the presence of a relation changes the operation fingerprint;
         # rows without --corrects keep the pre-fix fingerprint shape.
         request["corrects"] = corrects_id
+    if path_fields is not None:
+        # The path fields change the written rows, so they are part of the
+        # idempotency fingerprint.  The parking DECISION is state-dependent
+        # and deliberately absent (N-5): it is recomputed under the target
+        # lock, and a replay compares the request, not a stale decision.
+        request["path_switch"] = dict(path_fields)
     if not review_records and (review_base is not None or review_commit is not None):
         _refuse({"code": "schema_violation", "detail": "--review-base/--review-commit require --review-record"})
     if review_records:
@@ -2098,7 +2351,24 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
 
     cells = _validate_before_append(target, op_id, expected_revision, prepare_cells, dry_run=dry_run)
 
-    def build(text):
+    def parking_cells(evd_id):
+        texts = _task_line_parking_cell_texts(
+            task_id, path_fields["switch_type"], task_line["count"], evd_id)
+        return _evidence_cells(
+            evd_id=evd_id, task_id=task_id,
+            evd_type=PATH_SWITCH_PARKED_EVD_TYPE,
+            description=texts["description"], basis=texts["basis"],
+            artifacts=PATH_SWITCH_PARKING_ARTIFACTS, actor=actor,
+            date_str=date_str, gate=gate, conclusion="已停放",
+            refs=[], op_id=op_id)
+
+    def build_rows(text):
+        """The primary row and, when the line is exhausted, the parking row.
+
+        FIX-690 §3.8: the parking row is appended in the SAME write; its id
+        is the next free EVD number after the primary row (archive
+        collisions refused like every other id assignment).
+        """
         # FIX-665 F4: the SAME target validation as the real write path runs
         # on the full decoded ledger before the row id is even assigned.
         if corrects_id is not None:
@@ -2106,11 +2376,25 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
                 text, corrects_id, task_id, root, active_task_ids,
                 completed_task_ids, governance_dir)
         cells[0] = _next_row_id(governance_dir, text, EVD_ROW_PREFIX)
-        return _render_evidence_row(cells)
+        rows = [_render_evidence_row(cells)]
+        if not parking_needed:
+            return rows
+        # The parking row is the NEXT free id after the primary row; feed
+        # the id scan the ledger with the primary row appended (a missing
+        # file-final newline must not glue the row onto the previous line).
+        base = text if text.endswith(("\n", "\r")) else text + "\n"
+        rows.append(_render_evidence_row(parking_cells(_next_row_id(
+            governance_dir, base + rows[0], EVD_ROW_PREFIX))))
+        return rows
 
     if dry_run:
+        if path_fields is not None:
+            # A preview, not the decision of record: the real write decides
+            # again under the target lock (N-5).
+            task_line, parking_needed = _path_line_decision(
+                governance_dir, task_id, path_fields, path_evidence_text)
         return _dry_run_append(
-            target, build,
+            target, build_rows,
             validator=validator, op_id=op_id,
             fingerprint=fingerprint, checked_refs=checked_refs)
 
@@ -2148,12 +2432,23 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
             _recover_append(
                 governance_dir, op_id, "evidence-append", task_id,
                 fingerprint, marker, len(original), now)
-            return _replay_payload(
-                {"result": {"operation_id": op_id, "code": RESULT_OK,
-                            "new_revision": len(original),
-                            "observed_revision": None,
-                            "execution": "succeeded", "detail": None}},
-                source="world_recovery")
+            recovered = {"operation_id": op_id, "code": RESULT_OK,
+                         "new_revision": len(original),
+                         "observed_revision": None,
+                         "execution": "succeeded", "detail": None}
+            if path_fields is not None:
+                # N-8: the row (and possibly the parking row) is in the
+                # world; the receipt names the parking row id and the
+                # task-row command when that row is present.
+                recovered_line = _recovered_task_line(
+                    governance_dir, task_id, path_fields)
+                if recovered_line is not None:
+                    recovered["task_line"] = recovered_line
+            payload = _replay_payload(
+                {"result": recovered}, source="world_recovery")
+            if "task_line" in recovered:
+                payload["task_line"] = recovered["task_line"]
+            return payload
         if cells is None:
             _refuse(_error_result(op_id, "revision_conflict",
                                   "review evidence disappeared before replay; re-read the target and retry",
@@ -2165,9 +2460,15 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
             _validate_correction_target(
                 text, corrects_id, task_id, root, active_task_ids,
                 completed_task_ids, governance_dir)
-        evd_id = _next_row_id(governance_dir, text, EVD_ROW_PREFIX)
-        cells[0] = evd_id
-        row_text = _render_evidence_row(cells)
+        if path_fields is not None:
+            # N-5: the count/parking/new-information decision is taken HERE,
+            # under the same lock as the write, from the ledger that the
+            # write is about to extend — never from a pre-lock read another
+            # registration may have invalidated.
+            task_line, parking_needed = _path_line_decision(
+                governance_dir, task_id, path_fields, path_evidence_text)
+        rows = build_rows(text)
+        evd_id = _split_row(rows[0])[0]
         # FIX-439: the FULL row validator runs BEFORE any byte is written
         # (DoD 1 as written: fully validated before the target is opened for
         # writing). Until this fix the content checks (目标对齐 skeleton,
@@ -2177,12 +2478,13 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
         # surviving in the evidence log (incident-20261006 §5). The post-write
         # reread below still re-runs the same validator, but only for
         # structural parity (DoD 4), never as the first line of defense.
-        validator(row_text, op_id)
-        new_bytes = _append_row_bytes(original, row_text)
+        for row_text in rows:
+            validator(row_text, op_id)
+        new_bytes = _append_rows_bytes(original, rows)
         _atomic_write_bytes(target, new_bytes)
         _post_write_append_check(
-            target, original, row_text, op_id, marker,
-            validator=validator)
+            target, original, rows[0], op_id, marker,
+            validator=validator, extra_rows=rows[1:])
         revision = len(_read_bytes(target))
 
         def record(operation_ledger):
@@ -2191,10 +2493,18 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
                 status="ok", revision=revision, now=now)
 
         _ledger_transaction(governance_dir, record, timeout_seconds)
-        return _ok_result(
+        result = _ok_result(
             op_id, revision, detail=f"appended {evd_id} to {target}",
             row_id=evd_id, command="evidence-append",
             idempotency_model=IDEMPOTENCY_MODEL)
+        if task_line is not None:
+            if parking_needed:
+                parking_id = _split_row(rows[1])[0]
+                task_line["parked_evidence_id"] = parking_id
+                task_line.update(_task_line_parking_receipt(
+                    governance_dir, task_id, parking_id))
+            result["task_line"] = task_line
+        return result
 
 
 def _recover_append(governance_dir, op_id, command, task_id, fingerprint,
@@ -3492,6 +3802,24 @@ def add_evidence_append_arguments(parser: argparse.ArgumentParser) -> None:
                              "currently FAILing a missing 用户影响 passage. "
                              "One --corrects per row; the relation rides the "
                              "machine marker tail (；corrects=EVD-<n>）")
+    parser.add_argument("--path-trigger-id", dest="path_trigger_id", default="",
+                        help="FIX-690: review-limit trigger id for "
+                             "--type 换路径 (required for that type)")
+    parser.add_argument("--path-trigger-review", dest="path_trigger_review",
+                        default="",
+                        help="FIX-690: REVIEW-<task>-R<n> the path answers "
+                             "(required for --type 换路径)")
+    parser.add_argument("--path-switch-type", dest="path_switch_type",
+                        default="",
+                        help="FIX-690: one switch-menu id (required for "
+                             "--type 换路径)")
+    parser.add_argument("--path-unresolved-findings",
+                        dest="path_unresolved_findings", default="",
+                        help="FIX-690: the unresolved findings carried into "
+                             "the new approach (required for --type 换路径)")
+    parser.add_argument("--path-line", dest="path_line", default="",
+                        help="FIX-690: record_only or goal=<goal_id> "
+                             "(required for --type 换路径)")
     parser.add_argument("--timeout", type=float, default=10.0)
 
 
@@ -3635,6 +3963,12 @@ def cmd_evidence_append(args) -> int:
         dry_run=args.dry_run,
         expected_revision=args.expected_revision,
         corrects=getattr(args, "corrects", ()),
+        path_trigger_id=getattr(args, "path_trigger_id", ""),
+        path_trigger_review=getattr(args, "path_trigger_review", ""),
+        path_switch_type=getattr(args, "path_switch_type", ""),
+        path_unresolved_findings=getattr(
+            args, "path_unresolved_findings", ""),
+        path_line=getattr(args, "path_line", ""),
         timeout_seconds=args.timeout))
     return _emit(payload)
 

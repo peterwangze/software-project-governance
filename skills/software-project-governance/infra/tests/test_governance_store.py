@@ -273,10 +273,14 @@ class EvidenceAppendTests(StoreTestCase):
             seen["validator"] = recording
             return recording
 
-        def spy(target, original_bytes, row_text, op_id, marker, validator):
+        def spy(target, original_bytes, row_text, op_id, marker, validator,
+                **kwargs):
+            # K5 (FIX-690 §3.8): the two-row path write passes extra_rows
+            # (the parking row) — the spy forwards it and still records the
+            # SAME validator object the pre-write leg used.
             seen["post"] = validator
             return original_post(target, original_bytes, row_text, op_id,
-                                 marker, validator)
+                                 marker, validator, **kwargs)
 
         with mock.patch.object(gs, "_evidence_row_validator_for", factory), \
                 mock.patch.object(gs, "_post_write_append_check", spy):

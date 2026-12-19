@@ -284,31 +284,48 @@ def _read_goal_line_artifacts(governance_dir, task_id):
 
 
 def _task_line_parked_row(governance_dir, task_id):
-    """The task-level line's parked evidence row (``换路径-停放``), if any."""
-    path = Path(governance_dir) / "evidence-log.md"
-    if not path.is_file():
-        return None
+    """The task-level line's parked evidence row (``换路径-停放``), if any.
+
+    K5 (design §3.8): the read covers the evidence archives through the
+    shared row reader — K1's hot-only read lost the parking row after it
+    was archived, silently reopening the task line.  The task cell is
+    compared WHOLE (N-8); a read failure returns
+    ``{"unreadable": True, ...}`` so the guard stays fail-closed.  When the
+    bridge module itself is unavailable (a packaging problem, or the
+    post-commit fixture that removes it), the same hot+archive read runs
+    here directly — the bridge is optional for the guard.
+    """
     try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeDecodeError) as exc:
-        return {"unreadable": True, "path": str(path), "error": str(exc)}
-    parked = None
-    wanted_task = str(task_id)
-    for line in lines:
-        stripped = line.strip()
-        if not stripped.startswith("| EVD-"):
-            continue
-        cells = [cell.strip() for cell in stripped.strip("|").split("|")]
-        # N-8: the task cell is compared WHOLE (``FIX-690-1`` is not
-        # ``FIX-690``).  The hot-only read is disclosed for K5: task-level
-        # line storage across the evidence archives is K5's scope.
-        if len(cells) < 3 or cells[1] != wanted_task:
-            continue
-        if cells[2] == "换路径-停放":
-            parked = cells[0]
-        elif cells[2] == "换路径":
-            parked = None
-    return parked
+        from goal_bridge import task_line_parked_row
+    except (ImportError, AttributeError):
+        task_line_parked_row = None
+    try:
+        if task_line_parked_row is not None:
+            return task_line_parked_row(governance_dir, task_id)
+        # Direct hot+archive scan (same source, append order and type cells
+        # as ``goal_bridge.task_line_rows``); only the parking state matters.
+        from governance_archive_data import GovernanceDataSource
+        from governance_store import (PATH_SWITCH_EVD_TYPE,
+                                      PATH_SWITCH_PARKED_EVD_TYPE)
+        rows = GovernanceDataSource(
+            Path(governance_dir)).get_all_family_rows("EVD")
+        ordered = ([item for item in rows if item.get("source") == "cold"]
+                   + [item for item in rows if item.get("source") != "cold"])
+        parked = None
+        for item in ordered:
+            cells = [cell.strip() for cell in
+                     (item.get("line") or "").strip().strip("|").split("|")]
+            if len(cells) < 3 or cells[1] != str(task_id):
+                continue
+            if cells[2] == PATH_SWITCH_PARKED_EVD_TYPE:
+                parked = cells[0]
+            elif cells[2] == PATH_SWITCH_EVD_TYPE:
+                parked = None
+        return parked
+    except (OSError, ValueError, UnicodeError, ImportError) as exc:
+        return {"unreadable": True,
+                "path": str(Path(governance_dir) / "evidence-log.md"),
+                "error": str(exc)}
 
 
 def line_parked_guard(task_id, gate, round_n, *, governance_dir):
@@ -394,8 +411,11 @@ def line_parked_guard(task_id, gate, round_n, *, governance_dir):
         return refused(
             "the task-level review line for {0} is parked ({1}): review "
             "rounds are refused until new information is registered with "
-            "goal-bridge --action path-switch (a new user decision DEC-<n> "
-            "or a new EVD-<n> row)".format(task_id, parked_row),
+            "evidence-append --type 换路径 --path-trigger-id <id> "
+            "--path-trigger-review REVIEW-<task>-R<n> --path-switch-type "
+            "<menu id> --path-unresolved-findings <text> --path-line "
+            "record_only, with a new user decision DEC-<n> or a new EVD-<n> "
+            "row named in its description or basis".format(task_id, parked_row),
             code="command_refused", cause_key="line_parked")
     return None
 

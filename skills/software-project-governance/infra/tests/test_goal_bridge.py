@@ -832,9 +832,10 @@ class BoundIntentTests(GoalBridgeTestCase):
         self.assertEqual("RUNNING", self.ruling(decision="continue", authorized_by="DEC-904")["state"])
 
     def test_bind_preserves_a_materialized_legacy_checkpoint(self):
-        # FIX-690 3.6 (DEC-592 (1), P11): binding intent on a legacy
-        # CHECKPOINTED goal preserves the materialized checkpoint, its
-        # task_ref and its obligations — line-level state adds markers only.
+        # FIX-690 3.4 (DEC-592 (1), P11): the fixture pins the legacy
+        # CHECKPOINTED state (already materialized) — binding intent
+        # preserves the materialized checkpoint, its task_ref and its
+        # obligations; line-level state adds markers only.
         self.checkpoint(task_ref="FEAT-115", obligations=[{"obligation_id": "normal-entry"}])
         self.legacy_state("CHECKPOINTED", materialized=True)
         self.assertFalse(self.bind().get("error", False))
@@ -1379,6 +1380,35 @@ class LineReviewMechanismTests(GoalBridgeTestCase):
         self.assertTrue(gb.verify_user_decision(
             "DEC-934", governance_dir=self.gov, scope_token="goal-x")["ok"])
 
+    def test_decider_predicate_is_one_startswith_judgment(self):
+        """K2 R21 N-1 / 规则补充台账 补充 6: ONE user-decider judgment.
+
+        Stripping outer whitespace, only a cell that STARTS WITH 「用户」 is
+        a user decision; a coordinator cell mentioning 用户 in parentheses
+        is not.
+        """
+        self.assertTrue(gb.decider_is_user("用户（原话）"))
+        self.assertTrue(gb.decider_is_user(" 用户（Q-1234） "))
+        self.assertTrue(gb.decider_is_user("用户（2026-12-19 对话原话）"))
+        self.assertFalse(gb.decider_is_user("协调者（转述用户原话）"))
+        self.assertFalse(gb.decider_is_user(""))
+        self.assertFalse(gb.decider_is_user(None))
+
+    def test_coordinator_cell_mentioning_user_is_not_a_user_decision(self):
+        self.write_user_decision(dec_id="DEC-936",
+                                 decider="协调者（用户原话转述）")
+        verdict = gb.verify_user_decision(
+            "DEC-936", governance_dir=self.gov, scope_token="goal-x")
+        self.assertFalse(verdict["ok"], verdict)
+        self.assertIn("start with 用户", verdict["reason"])
+        for decider in ("用户（原话）", "用户（Q-1234）",
+                        "用户（2026-12-19 对话原话）"):
+            with self.subTest(decider=decider):
+                self.write_user_decision(dec_id="DEC-937", decider=decider)
+                self.assertTrue(gb.verify_user_decision(
+                    "DEC-937", governance_dir=self.gov,
+                    scope_token="goal-x")["ok"])
+
     def test_blocked_resume_requires_a_real_user_decision(self):
         self.patch_artifact(state="BLOCKED")
         self.assertRefused(self.ruling(decision="continue",
@@ -1435,6 +1465,114 @@ class LineReviewMechanismTests(GoalBridgeTestCase):
                       status["disclosures"])
         self.assertIn("LINE_ROUNDS_UNVERIFIED", status["disclosures"])
         self.assertEqual(before, self.artifact_path().read_bytes())
+
+    # ── K5/A2 (K1R 备注 1-3, 13): status false positives and disclosure ─
+    def seed_unattributed_review(self, round_n, verdict="NEEDS_CHANGE"):
+        """One review event with neither a binding nor an observed unit."""
+        import authority_ledger
+        payload = {
+            "review_id": "REVIEW-{0}-R{1}".format(self.TASK, round_n),
+            "task_id": self.TASK, "round": round_n, "verdict": verdict,
+            "reviewer": "Code Reviewer", "report_path": "report.md",
+            "report_sha256": "0" * 64, "commit": "git:unavailable",
+            "worktree": "clean", "bindings": [], "scope": "full",
+        }
+        authority_ledger.LedgerWriter(
+            self.gov, actor="review_record").transact(
+                [("review_recorded", payload)])
+
+    def test_non_running_goal_is_never_reported_as_a_stale_marker(self):
+        """K1R 备注 1: the hook writes markers for RUNNING goals only.
+
+        A non-RUNNING artifact can never carry the marker the ledger would
+        imply; comparing anyway reported a permanent LINE_MARKER_STALE.
+        """
+        self.patch_artifact(state="DRAINING")
+        self.seed_nc_block(0)
+        before = self.artifact_path().read_bytes()
+        status = self.status()
+        self.assertNotIn("LINE_MARKER_STALE:{}".format(self.LINE),
+                         status["disclosures"])
+        self.assertEqual(before, self.artifact_path().read_bytes())
+
+    def test_multiple_goals_disclose_the_hook_target_instead_of_stale(self):
+        """K1R 备注 1: the hook writes only the max-revision artifact."""
+        second = self.gov / "goal-bridge" / "goal-y.json"
+        artifact = self.load_artifact()
+        artifact.update({"goal_id": "goal-y", "revision": 5})
+        artifact["path_state"] = {}
+        second.write_text(json.dumps(artifact), encoding="utf-8")
+        self.seed_nc_block(0)
+        status = self.status()  # goal-x (revision 1) is NOT the hook target
+        self.assertNotIn("LINE_MARKER_STALE:{}".format(self.LINE),
+                         status["disclosures"])
+        self.assertIn("LINE_MARKER_MULTI_GOAL:goal-y", status["disclosures"])
+        multiple = status["line_review"]["reconcile"]["multiple_goals"]
+        self.assertEqual("goal-y", multiple["hook_goal_id"])
+
+    def test_status_reads_the_review_ledger_once(self):
+        """K1R 备注 2: one ledger read per status, reused by every line."""
+        self.seed_nc_block(0)
+        self.trigger(3)  # writes the G6 marker before the status is read
+        calls = []
+        original = gb._review_event_rows
+
+        def counting(governance_dir):
+            calls.append(str(governance_dir))
+            return original(governance_dir)
+
+        with mock.patch.object(gb, "_review_event_rows", counting):
+            status = self.status()
+        self.assertEqual(1, len(calls), calls)
+        self.assertIn(self.LINE, status["line_review"]["line_pending"])
+
+    def test_stale_disclosure_carries_the_expected_round(self):
+        """K1R 备注 3: the retry can start from the disclosed round."""
+        self.seed_nc_block(0)
+        status = self.status()
+        detail = status["line_review"]["reconcile"]["lines"][self.LINE]
+        self.assertEqual("pending", detail["result"])
+        self.assertEqual("REVIEW-FIX-690-R3", detail["trigger_review"])
+        self.assertIsNone(detail["marker_trigger_review"])
+        self.assertIn("LINE_MARKER_STALE:{}".format(self.LINE),
+                      status["disclosures"])
+
+    def test_stale_marker_discloses_both_rounds_without_a_fake_token(self):
+        artifact = self.load_artifact()
+        artifact["path_state"]["line_pending"] = {
+            self.LINE: {"trigger_id": "old-token",
+                        "trigger_review": "REVIEW-FIX-690-R1",
+                        "trigger_source": "review_segment_limit"}}
+        self.artifact_path().write_text(json.dumps(artifact),
+                                        encoding="utf-8")
+        self.seed_nc_block(0)
+        status = self.status()
+        detail = status["line_review"]["reconcile"]["lines"][self.LINE]
+        self.assertEqual("REVIEW-FIX-690-R3", detail["trigger_review"])
+        self.assertEqual("REVIEW-FIX-690-R1", detail["marker_trigger_review"])
+        self.assertEqual("old-token", detail["marker_trigger_id"])
+        # A write refreshes the token, so the old one is not the expected one.
+        self.assertIsNone(detail["trigger_id"])
+
+    def test_segment_limit_import_failure_falls_back_without_crashing(self):
+        """K1R 备注 6: the fallback is a commented mirror constant."""
+        import sys
+        with mock.patch.dict(sys.modules, {"checks.review_fuse": None}):
+            self.assertEqual(3, gb._review_segment_limit())
+            status = self.status()
+        self.assertFalse(status.get("error"), status)
+        self.assertEqual("RUNNING", status["state"])
+
+    def test_status_text_displays_stale_and_unattributed_disclosures(self):
+        """K1R 备注 13: the text face carries the JSON face's disclosures."""
+        self.seed_nc_block(0)
+        self.seed_unattributed_review(4)
+        status = self.status()
+        text = gb.render_status_text(status)
+        self.assertIn("LINE_MARKER_STALE:{}".format(self.LINE), text)
+        self.assertIn("LINE_ROUNDS_UNATTRIBUTED:1", text)
+        self.assertIn("line_stale={0}".format(self.LINE), text)
+        self.assertIn("REVIEW-FIX-690-R3", text)
 
     # ── K1R 必改 2(a): the registration-entry exhaustion branch ───────
     def test_registration_entry_parks_when_the_count_is_exhausted(self):
@@ -1582,6 +1720,8 @@ class LineReviewMechanismTests(GoalBridgeTestCase):
         self.assertEqual(gb.CODE_UNAUTHORIZED_RESUME, refused["code"], refused)
         self.assertIn("非空署名", refused["detail"])
         self.assertNotIn("existing user decision", refused["detail"])
+        # K5/A3 (K1R2 备注 7): the text lists the code's ACTUAL accepted set.
+        self.assertIn("continue", refused["detail"])
         import argparse
         inner = argparse.ArgumentParser(prog="goal-bridge")
         gb.add_goal_bridge_arguments(inner)
@@ -1659,16 +1799,17 @@ class LineAttributionTests(GoalBridgeTestCase):
         self.record(rounds=1, tokens=100, seconds=10, cost=0.0)
         self.patch_artifact(task_ref=self.TASK)
 
-    def _register(self, round_n, result="NEEDS_CHANGE", **kw):
+    def _register(self, round_n, result="NEEDS_CHANGE", task=None, **kw):
         import review_record
+        task = task or self.TASK
         reviewer = kw.pop("reviewer", "Code Reviewer")
-        report = self.gov / "report-{0}.md".format(round_n)
+        report = self.gov / "report-{0}-{1}.md".format(task, round_n)
         # Canonical declaration line: a scoped approval needs the report's
         # unambiguous verdict (K1R2 gate-pass fixtures are real approvals).
         report.write_text(
             "**审查结论**: **{0}**\n".format(result), encoding="utf-8")
         return review_record.write_review_record(
-            task_id=self.TASK, round_n=round_n, result=result,
+            task_id=task, round_n=round_n, result=result,
             report_path=str(report), root=self.tmp,
             reviewer=reviewer, require_loop=True, **kw)
 
@@ -1692,7 +1833,7 @@ class LineAttributionTests(GoalBridgeTestCase):
                     if unit["flow_unit_id"] == unit_id)
 
     def seed_observed_event(self, round_n, unit, attempt=None,
-                            verdict="NEEDS_CHANGE"):
+                            verdict="NEEDS_CHANGE", task=None):
         """Hand-write an observed review event shape (supplement fixtures).
 
         The real producer always writes ``attempt``; the two no-conclusion
@@ -1700,12 +1841,13 @@ class LineAttributionTests(GoalBridgeTestCase):
         produced as literal event shapes.
         """
         import authority_ledger
+        task = task or self.TASK
         observed = {"unit": unit, "cas_version": 1}
         if attempt is not None:
             observed["attempt"] = attempt
         payload = {
-            "review_id": "REVIEW-{0}-R{1}".format(self.TASK, round_n),
-            "task_id": self.TASK, "round": round_n, "verdict": verdict,
+            "review_id": "REVIEW-{0}-R{1}".format(task, round_n),
+            "task_id": task, "round": round_n, "verdict": verdict,
             "reviewer": "Code Reviewer", "report_path": "report.md",
             "report_sha256": "0" * 64, "commit": "git:unavailable",
             "worktree": "clean", "bindings": [], "scope": "full",
@@ -1891,6 +2033,84 @@ class LineAttributionTests(GoalBridgeTestCase):
         import contextlib
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(2, gb._emit(refused))
+
+    # ── K5/A3 (K-06, K1R2 备注 1-3): attribution scope and reasons ─────
+    def test_observed_unit_missing_from_the_runtime_is_unattributed(self):
+        """K-06: that event's own shape is "neither", never a stop point.
+
+        The unit is simply not in today's runtime ledger (a deleted or
+        foreign unit); the round belongs to no line and is disclosed as
+        unattributed WITH its reason.  Treating it as "no conclusion"
+        (K1R2) would have stopped every registration on one such event.
+        """
+        self.assertFalse(self._register(0, unit_id="unit-native",
+                                        gate_id="G6").get("error"))
+        self.seed_observed_event(1, "unit-ghost")
+        window = gb.review_path_window(self.TASK, "G6",
+                                       governance_dir=self.gov)
+        self.assertTrue(window["ok"], window)
+        self.assertEqual(1, window["nc"], window)
+        coverage = gb.line_review_coverage(self.gov, self.TASK)
+        self.assertTrue(coverage["available"], coverage)
+        self.assertEqual(1, coverage["unattributed_rounds"])
+        self.assertTrue(any("not in the loop runtime" in reason
+                            for reason in coverage["unattributed_reasons"]),
+                        coverage)
+        status = self.status()
+        self.assertIn("LINE_ROUNDS_UNATTRIBUTED:1", status["disclosures"])
+        # K5S N-11: the text face lists the reasons, not only the count.
+        text = gb.render_status_text(status)
+        self.assertIn("unattributed_reason=", text)
+        for reason in coverage["unattributed_reasons"]:
+            self.assertIn(reason, text)
+
+    def test_no_conclusion_is_scoped_to_the_affected_task(self):
+        """K1R2 备注 2: one bad event no longer poisons every task's line."""
+        other = "FIX-699"
+        from loop_workflow import start
+        start(self.tmp, unit_id="unit-other", task=other,
+              goal="A second task's line", tier="inner",
+              acceptance="The other task's review rounds count")
+        self.assertFalse(self._register(0, task=other,
+                                        unit_id="unit-other",
+                                        gate_id="G6").get("error"))
+        self.assertFalse(self._register(1, unit_id="unit-native",
+                                        gate_id="G6").get("error"))
+        self.seed_observed_event(2, "unit-native", attempt=9)
+        bad = gb.review_path_window(self.TASK, "G6",
+                                    governance_dir=self.gov)
+        self.assertFalse(bad["ok"], bad)
+        self.assertIn("attempt=9", bad.get("detail", ""))
+        good = gb.review_path_window(other, "G6", governance_dir=self.gov)
+        self.assertTrue(good["ok"], good)
+        self.assertEqual(1, good["nc"], good)
+        self.assertFalse(gb.line_review_coverage(self.gov, self.TASK)
+                        ["available"])
+        self.assertTrue(gb.line_review_coverage(self.gov, other)
+                        ["available"])
+
+    def test_no_conclusion_detail_names_the_actual_reason(self):
+        """K1R2 备注 3: the prefix states the real cause, not the ledger."""
+        self.assertFalse(self._register(0, unit_id="unit-native",
+                                        gate_id="G6").get("error"))
+        self.seed_observed_event(1, "unit-native", attempt=5)
+        window = gb.review_path_window(self.TASK, "G6",
+                                       governance_dir=self.gov)
+        self.assertFalse(window["ok"], window)
+        self.assertIn("attempt=5", window["detail"])
+        self.assertNotIn("review ledger unreadable", window["detail"])
+
+    def test_runtime_unreadable_detail_names_the_runtime(self):
+        registered = self._register(0, record_only=True,
+                                    unit_id="unit-native")
+        self.assertFalse(registered.get("error"), registered)
+        (self.gov / "flow-unit-runtime.json").write_text(
+            "{not json", encoding="utf-8")
+        window = gb.review_path_window(self.TASK, "G6",
+                                       governance_dir=self.gov)
+        self.assertFalse(window["ok"], window)
+        self.assertIn("loop runtime", window["detail"])
+        self.assertNotIn("review ledger unreadable", window["detail"])
 
 
 if __name__ == "__main__":

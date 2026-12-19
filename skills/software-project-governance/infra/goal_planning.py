@@ -225,9 +225,9 @@ def plan_goal_candidates(project_root: Path, goal_id: str, *, load_packets, top_
     switch_pending = bool((goal.get("path_state") or {}).get("switch_pending"))
     if goal["state"] != "RUNNING" or switch_pending:
         next_step = {
-            "DRAINING": "旧记录收口中：不再等用户；再登记须带新的 DEC-<n> 或 EVD-<n>，用 goal-bridge --action path-switch（带 --unresolved-findings）登记新路径恢复 RUNNING",
-            "CHECKPOINTED": "旧记录已收口：不再等用户范围裁决；再登记须带新的 DEC-<n> 或 EVD-<n>，用 goal-bridge --action path-switch（带 --unresolved-findings）登记新路径恢复 RUNNING（无需 --authorized-by）",
-            "PARKED": "目标停放（PARKED）：交接见 handoff；再登记须带新的 DEC-<n> 或 EVD-<n>，用 goal-bridge --action path-switch（带 --unresolved-findings）登记新路径恢复运行，其他目标照常推进",
+            "DRAINING": "旧记录收口中：不再等用户；再登记须带新的 DEC-<n> 或 EVD-<n>（写进 --stagnation-evidence）和既有的 trigger_id=，用 goal-bridge --action path-switch（带 --unresolved-findings）登记新路径恢复 RUNNING",
+            "CHECKPOINTED": "旧记录已收口：不再等用户范围裁决；再登记须带新的 DEC-<n> 或 EVD-<n>（写进 --stagnation-evidence）和既有的 trigger_id=，用 goal-bridge --action path-switch（带 --unresolved-findings）登记新路径恢复 RUNNING（无需 --authorized-by）",
+            "PARKED": "目标停放（PARKED）：交接见 handoff；再登记须带新的 DEC-<n> 或 EVD-<n>（写进 --stagnation-evidence）和既有的 trigger_id=，用 goal-bridge --action path-switch（带 --unresolved-findings）登记新路径恢复运行，其他目标照常推进",
             "BLOCKED": "目标已阻断：仅用户经 goal-bridge --action ruling --authorized-by DEC-<n> 授权后可恢复（authorized_by must be an existing user decision DEC-<n> naming this goal）",
         }.get(goal["state"],
               "当前路径已结束：按换思路菜单用 goal-bridge --action path-switch（带 --unresolved-findings）登记新路径（不要停下等用户）")

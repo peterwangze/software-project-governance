@@ -55,6 +55,12 @@ def _request(stream):
     action = request.get("action") if isinstance(request, dict) else None
     tree = action in _TREE_ACTIONS
     fields = _REQUEST_FIELDS | {"tree"} if tree else _REQUEST_FIELDS
+    # FIX-690 §3.1 (N-16): the host may map a unit or child session to a
+    # review line ``<task>:<gate>``; the field is optional, and a request
+    # without it stays a target-level public usage record (the adapter
+    # tier of the record refusal).
+    if isinstance(request, dict) and "line_key" in request:
+        fields = fields | {"line_key"}
     if action == "admit" and "direct_repair" in request:
         fields |= {"direct_repair"}
     if action == "admit" and "adapter_round_limit_edit" in request:
@@ -66,7 +72,10 @@ def _request(stream):
             or not isinstance(request["goal_id"], str)
             or not bridge._GOAL_ID_RE.fullmatch(request["goal_id"])
             or not bridge._valid_native_revision(request["revision"])
-            or not isinstance(request["objective"], str) or not request["objective"].strip()):
+            or not isinstance(request["objective"], str) or not request["objective"].strip()
+            or ("line_key" in request
+                and (not isinstance(request["line_key"], str)
+                     or not bridge._LINE_KEY_RE.fullmatch(request["line_key"])))):
         raise ValueError("invalid native goal request")
     acceptance._project_path_parts(request["goal_id"] + ".json")
     request["objective"].encode("utf-8")
@@ -477,6 +486,7 @@ def _run_locked(root, target, request):
                                              governance_dir=governance_dir, config=config, artifact=artifact,
                                              usage_source="host", progress=progress,
                                              include_acceptance=True,
+                                             line_key=request.get("line_key"),
                                              rounds=request["usage"]["rounds"], tokens=request["usage"].get("tokens"),
                                              seconds=request["usage"].get("seconds"))
     if record.get("error"):

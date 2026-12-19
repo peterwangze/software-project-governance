@@ -243,13 +243,15 @@ class GoalPlanningTests(unittest.TestCase):
         path.write_text(json.dumps(artifact), encoding="utf-8")
 
     def test_non_running_guidance_matches_the_registration_checks(self):
-        """K1R2 必改 1 (备注 8): the guidance states what the code checks.
+        """K1R2 必改 1 (备注 8) + 备注 5 (K5): guidance states what is checked.
 
         DRAINING/CHECKPOINTED/PARKED re-registration all run the legacy
         branch of ``_record_path_switch_locked``, which requires new
-        DEC/EVD information; ``--unresolved-findings`` is mandatory for
-        every path switch.  A line-level (``--line-key``) registration is
-        RUNNING-only, so none of these lines may point at it.
+        DEC/EVD information carried in ``--stagnation-evidence`` and the
+        existing ``trigger_id=`` token; ``--unresolved-findings`` is
+        mandatory for every path switch.  A line-level (``--line-key``)
+        registration is RUNNING-only, so none of these lines may point at
+        it.
         """
         self.bind_and_record()
         for state in ("DRAINING", "CHECKPOINTED", "PARKED"):
@@ -260,6 +262,8 @@ class GoalPlanningTests(unittest.TestCase):
                 note = plan["diagnostics"][0]
                 self.assertIn("path-switch", note)
                 self.assertIn("--unresolved-findings", note)
+                self.assertIn("--stagnation-evidence", note)
+                self.assertIn("trigger_id=", note)
                 self.assertIn("DEC-<n>", note)
                 self.assertIn("EVD-<n>", note)
                 self.assertNotIn("--line-key", note)

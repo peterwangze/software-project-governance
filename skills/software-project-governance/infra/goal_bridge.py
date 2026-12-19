@@ -85,6 +85,7 @@ __all__ = [
     "main",
     "note_review_accepted",
     "note_review_segment_limit",
+    "parse_path_switch_marker",
     "reconcile_line_markers",
     "record_advance_round_limit_edit",
     "record_execution",
@@ -92,10 +93,14 @@ __all__ = [
     "record_path_switch",
     "record_ruling",
     "render_mapping_text",
+    "render_path_switch_marker",
     "render_status_text",
     "render_switch_menu_text",
     "render_thresholds_text",
     "review_path_window",
+    "task_line_parked_row",
+    "task_line_state",
+    "validate_path_record_fields",
     "verify_user_decision",
     "write_checkpoint",
 ]
@@ -163,6 +168,18 @@ LINE_PARK_AFTER_SWITCHES = 3
 #: FIX-690 §1.3: the third trigger source recorded on line markers.
 LINE_TRIGGER_SOURCE = "review_segment_limit"
 
+#: FIX-690 §3.8: the task-level (no goal artifact) line's EVD row types.
+#: K1's parked-line guard reads the SECOND literal — the type cell of the
+#: parking row — so the writer must keep it exact.
+TASK_LINE_PATH_TYPE = "换路径"
+TASK_LINE_PARKED_TYPE = "换路径-停放"
+
+#: FIX-690 §3.8: the machine marker segment every path record carries
+#: (evidence rows put it in the 事实依据 cell BEFORE the writer's own
+#: trailing machine marker; the rendered text is one physical line — the
+#: row validator refuses breaks).
+PATH_SWITCH_MARKER_PREFIX = "path-switch evidence: "
+
 #: FIX-690 §2.1: a line key is ``<task>:<gate>`` (the review line identity).
 _LINE_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*:[A-Za-z0-9][A-Za-z0-9._-]*$")
 _DEC_ID_RE = re.compile(r"^DEC-\d+$")
@@ -170,6 +187,21 @@ _EVD_ID_RE = re.compile(r"\bEVD-\d+\b")
 _TECH_DEC_ID_RE = re.compile(r"\bDEC-\d+\b")
 _REVIEW_ROUND_RE = re.compile(r"^REVIEW-[A-Za-z0-9._-]+-R(\d+)(?:-[A-Za-z0-9-]+)?$")
 _UNRESOLVED_DISCLOSURE_LIMIT = 200
+_PATH_TRIGGER_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]*$")
+_PATH_SWITCH_MARKER_RE = re.compile(
+    re.escape(PATH_SWITCH_MARKER_PREFIX)
+    + r"trigger_id=(?P<trigger_id>[A-Za-z0-9._:-]+); "
+      r"trigger_review=(?P<trigger_review>REVIEW-[A-Za-z0-9._-]+-R\d+"
+      r"(?:-[A-Za-z0-9-]+)?); "
+      r"switch_type=(?P<switch_type>[A-Za-z0-9._-]+); "
+      r"line=(?P<line>record_only|goal=[A-Za-z0-9._-]+); "
+      r"unresolved_findings=(?P<unresolved_findings>.+?)(?:\s*（机器写入：|$)")
+
+#: Mirror of ``checks.review_fuse.FUSE_FALLBACK_LIMIT`` for the case where
+#: that module cannot even be imported (K1R 备注 6): status and the line
+#: registration must not crash on a packaging problem. The value is the
+#: same conservative M the registry fallback uses.
+_SEGMENT_LIMIT_MIRROR = 3
 
 #: 换思路菜单（闭集、配置面数据）.
 SWITCH_MENU = (
@@ -1448,8 +1480,16 @@ def _last_line_unresolved(path_state, line_key) -> str:
 
 
 def _review_segment_limit() -> int:
-    """M from the registry ``review_segment_fuse.max_rework_rounds``."""
-    from checks.review_fuse import FUSE_FALLBACK_LIMIT, load_segment_fuse_limit
+    """M from the registry ``review_segment_fuse.max_rework_rounds``.
+
+    K1R 备注 6: a module that cannot even be imported falls back to the
+    commented mirror constant instead of raising through ``status`` /
+    ``path-switch``; once imported, the registry's own fallback applies.
+    """
+    try:
+        from checks.review_fuse import FUSE_FALLBACK_LIMIT, load_segment_fuse_limit
+    except Exception:  # noqa: BLE001 — packaging problem: mirrored fallback
+        return _SEGMENT_LIMIT_MIRROR
     try:
         limit, _warnings = load_segment_fuse_limit()
         return int(limit)
@@ -1529,8 +1569,11 @@ def _review_event_line_key(payload, unit_views) -> str:
     equal to the count the unit is still on the same gate.  Anything else
     has no conclusion.  An event with neither a binding nor an observed
     unit belongs to no line and returns ``""`` — it is disclosed as
-    unattributed, never silently dropped.  A mapping that cannot be made
-    raises ``ValueError`` (no conclusion).
+    unattributed, never silently dropped.  An observed unit that is not in
+    today's runtime is likewise that EVENT's own shape (K-06): it returns
+    ``""`` and the reader discloses the reason; only a mapping that
+    populates ``observed_loop`` but cannot be decided raises ``ValueError``
+    (no conclusion).
     """
     payload = payload if isinstance(payload, dict) else {}
     task_id = str(payload.get("task_id") or "")
@@ -1540,9 +1583,9 @@ def _review_event_line_key(payload, unit_views) -> str:
         if unit:
             view = (unit_views or {}).get(unit)
             if not isinstance(view, dict):
-                raise ValueError(
-                    "observed unit {0!r} is not in the loop runtime — the "
-                    "round's gate has no conclusion".format(unit))
+                # K-06: not in the runtime ledger — unattributed (the
+                # caller adds the reason), never a no-conclusion stop.
+                return ""
             observed = payload.get("observed_loop")
             attempt = (observed.get("attempt")
                        if isinstance(observed, dict) else None)
@@ -1580,92 +1623,182 @@ def _review_row_task(item) -> str:
     return str(item.get("task_id") or "")
 
 
-def _review_event_rows(governance_dir) -> list:
+def _review_event_rows(governance_dir) -> dict:
     """Ledger review events with their line attribution (read-only).
+
+    Returns ``{"rows", "unattributed", "no_conclusion", "ledger_error"}``:
+
+    - ``rows``: every review event with its parsed facts and ``line_key``
+      (``""`` when it belongs to no line); ``no_conclusion`` is set on an
+      event whose gate cannot be decided.
+    - ``unattributed``: ``{task_id, review_id, reason}`` for the events
+      that belong to no line (neither loop field, or an observed unit that
+      is not in today's runtime — K-06) — disclosed WITH the reason.
+    - ``no_conclusion``: ``{task_id: reason}`` — K-06 limits the "no
+      conclusion" to the affected task, so one undecidable event no longer
+      blanks every task's window (K1R2 备注 2).
+    - ``ledger_error``: the review ledger itself cannot be read (the whole
+      read has no conclusion).  The key is NOT ``error``: this is a data
+      payload consumed by the readers, never a refusal envelope (the CLI
+      diagnostics bypass guard stays untouched).
 
     The runtime gate view is loaded at most once and only when an event
     actually needs the ``observed_loop`` mapping.
     """
     from checks.loop_receipts import checked_review_ledger
 
-    ledger = checked_review_ledger(Path(governance_dir).parent)
+    try:
+        ledger = checked_review_ledger(Path(governance_dir).parent)
+    except (OSError, ValueError) as exc:
+        return {"rows": [], "unattributed": [], "no_conclusion": {},
+                "ledger_error": "review ledger unreadable: {0}".format(exc)}
     unit_views = None
+    runtime_error = None
     rows = []
+    unattributed = []
+    no_conclusion = {}
     for event in ledger.events:
         if event.get("kind") != "review_recorded":
             continue
         payload = event.get("payload")
         if not isinstance(payload, dict):
             payload = {}
+        task_id = str(payload.get("task_id") or "")
+        round_n = payload.get("round")
+        if type(round_n) is not int:
+            parsed = _review_round_number(payload.get("review_id"))
+            round_n = parsed if parsed is not None else 0
+        item = {
+            "payload": payload,
+            "task_id": task_id,
+            "line_key": "",
+            "review_id": payload.get("review_id"),
+            "round": round_n,
+            "verdict": str(payload.get("verdict") or "").strip().upper(),
+            "awaiting_user": bool(payload.get("awaiting_user")),
+            "seq": event.get("seq") if type(event.get("seq")) is int else 0,
+            "timestamp": str(event.get("timestamp") or ""),
+            "unattributed_reason": None,
+            "no_conclusion": None,
+        }
         needs_mapping = (not _review_event_bound_gate(payload)
                          and bool(_review_event_observed_unit(payload)))
-        if needs_mapping and unit_views is None:
-            unit_views = _runtime_unit_gate_views(governance_dir)
-        seq = event.get("seq")
-        rows.append({
-            "payload": payload,
-            "task_id": str(payload.get("task_id") or ""),
-            "line_key": _review_event_line_key(payload, unit_views or {}),
-            "seq": seq if type(seq) is int else 0,
-        })
-    return rows
+        if needs_mapping and unit_views is None and runtime_error is None:
+            try:
+                unit_views = _runtime_unit_gate_views(governance_dir)
+            except ValueError as exc:
+                runtime_error = str(exc)
+                unit_views = {}
+        if needs_mapping:
+            unit = _review_event_observed_unit(payload)
+            if runtime_error is not None:
+                item["no_conclusion"] = runtime_error
+            elif unit not in (unit_views or {}):
+                item["unattributed_reason"] = (
+                    "observed unit {0!r} is not in the loop runtime — the "
+                    "round belongs to no line".format(unit))
+                unattributed.append({
+                    "task_id": task_id, "review_id": item["review_id"],
+                    "reason": item["unattributed_reason"]})
+            else:
+                try:
+                    item["line_key"] = _review_event_line_key(
+                        payload, unit_views)
+                except ValueError as exc:
+                    item["no_conclusion"] = str(exc)
+        else:
+            item["line_key"] = _review_event_line_key(payload, unit_views or {})
+            if not item["line_key"]:
+                item["unattributed_reason"] = (
+                    "no loop binding and no observed unit — the round "
+                    "belongs to no line")
+                unattributed.append({
+                    "task_id": task_id, "review_id": item["review_id"],
+                    "reason": item["unattributed_reason"]})
+        if item["no_conclusion"]:
+            no_conclusion.setdefault(task_id, item["no_conclusion"])
+        rows.append(item)
+    return {"rows": rows, "unattributed": unattributed,
+            "no_conclusion": no_conclusion, "ledger_error": None}
 
 
-def _review_line_events(governance_dir, task_id, gate) -> list:
-    """Read the ledger's review rounds for one line (task+gate)."""
+def _review_line_events(governance_dir, task_id, gate, *, rows=None) -> list:
+    """Read the ledger's review rounds for one line (task+gate).
+
+    ``rows`` is the shared :func:`_review_event_rows` result (status reads
+    the ledger once and reuses it).  A task whose rounds have no
+    conclusion raises ``ValueError`` with the actual reason (runtime
+    unreadable / undecidable observed gate).
+    """
+    data = rows if rows is not None else _review_event_rows(governance_dir)
+    if data.get("ledger_error"):
+        raise ValueError(data["ledger_error"])
+    reason = (data.get("no_conclusion") or {}).get(str(task_id))
+    if reason:
+        raise ValueError(reason)
     wanted = line_key_for(task_id, gate) if gate else None
-    rows = []
-    for item in _review_event_rows(governance_dir):
+    result = []
+    for item in data.get("rows") or []:
+        if item.get("no_conclusion"):
+            continue
         if wanted is not None:
             if item["line_key"] != wanted:
                 continue
         elif _review_row_task(item) != str(task_id):
             continue
-        payload = item["payload"]
-        round_n = payload.get("round")
-        if type(round_n) is not int:
-            parsed = _review_round_number(payload.get("review_id"))
-            round_n = parsed if parsed is not None else 0
-        rows.append({
-            "review_id": payload.get("review_id"),
-            "round": round_n,
-            "verdict": str(payload.get("verdict") or "").strip().upper(),
-            "awaiting_user": bool(payload.get("awaiting_user")),
-            "seq": item["seq"],
+        result.append({
+            "review_id": item.get("review_id"),
+            "round": item.get("round") or 0,
+            "verdict": item.get("verdict") or "",
+            "awaiting_user": bool(item.get("awaiting_user")),
+            "seq": item.get("seq") or 0,
         })
-    rows.sort(key=lambda item: (item["round"], item["seq"]))
-    return rows
+    result.sort(key=lambda item: (item["round"], item["seq"]))
+    return result
 
 
-def line_review_coverage(governance_dir, task_id) -> dict:
+def line_review_coverage(governance_dir, task_id, *, rows=None) -> dict:
     """K1R 必改 4 — how many of the task's review rounds reached a line.
 
     Returns ``{"available": True, "attributed_rounds", "unattributed_rounds",
-    "lines"}``: the attributed/unattributed review-event counts and every
-    line the ledger attributes a round to.  An unreadable review ledger or
-    loop runtime is ``{"available": False, "reason"}`` — no conclusion, not
-    "no rounds".
+    "unattributed_reasons", "lines"}``: the attributed/unattributed counts
+    (the reasons are disclosed, never dropped) and every line the ledger
+    attributes a round to.  An unreadable review ledger, an unreadable loop
+    runtime or a task whose gate attribution has no conclusion is
+    ``{"available": False, "reason"}`` — no conclusion, not "no rounds".
     """
-    try:
-        rows = _review_event_rows(governance_dir)
-    except (OSError, ValueError) as exc:
-        return {"available": False, "reason": str(exc)}
+    data = rows if rows is not None else _review_event_rows(governance_dir)
+    if data.get("ledger_error"):
+        return {"available": False, "reason": data["ledger_error"]}
+    reason = (data.get("no_conclusion") or {}).get(str(task_id))
+    if reason:
+        return {"available": False,
+                "reason": "review rounds have no conclusion: {0}".format(reason)}
     attributed = 0
     unattributed = 0
+    reasons = []
     lines = set()
-    for item in rows:
+    for item in data.get("rows") or []:
+        if item.get("no_conclusion"):
+            continue
         if _review_row_task(item) != str(task_id):
             continue
-        if not str(item["payload"].get("review_id") or "").strip():
+        if not str(item.get("review_id") or "").strip():
             continue
         if item["line_key"]:
             attributed += 1
             lines.add(item["line_key"])
         else:
             unattributed += 1
+            reason = item.get("unattributed_reason") or (
+                "no loop binding and no observed unit — the round belongs "
+                "to no line")
+            if reason not in reasons:
+                reasons.append(reason)
     return {"available": True,
             "attributed_rounds": attributed,
             "unattributed_rounds": unattributed,
+            "unattributed_reasons": reasons,
             "lines": sorted(lines)}
 
 
@@ -1681,7 +1814,7 @@ def _latest_line_trigger_round(line_paths) -> int | None:
 
 
 def review_path_window(task_id, gate, *, governance_dir, line_paths=(),
-                       before_round=None, max_rounds=None) -> dict:
+                       before_round=None, max_rounds=None, rows=None) -> dict:
     """FIX-690 §3.7 — one review path window's rework count (shared).
 
     The window starts after the later of the latest line path record's
@@ -1689,14 +1822,21 @@ def review_path_window(task_id, gate, *, governance_dir, line_paths=(),
     NEEDS_CHANGE counts, a pass resets the count, and a NEEDS_CHANGE whose
     entering count already reached M, or a BLOCKED round without
     ``awaiting_user``, is a limit round.  A ledger that cannot be read is
-    reported as ``no_conclusion`` — separate from "no limit round" (N-32).
+    reported as ``no_conclusion`` — separate from "no limit round" (N-32);
+    the detail names the ACTUAL reason (ledger, runtime or gate
+    attribution), not always "review ledger unreadable".
     """
     limit = _review_segment_limit() if max_rounds is None else int(max_rounds)
     try:
-        events = _review_line_events(governance_dir, task_id, gate)
+        events = _review_line_events(governance_dir, task_id, gate, rows=rows)
     except (OSError, ValueError) as exc:
-        return {"ok": False, "result": "no_conclusion",
-                "detail": "review ledger unreadable: {0}".format(exc)}
+        message = str(exc)
+        if message.startswith("review ledger unreadable"):
+            detail = message
+        else:
+            detail = ("review rounds have no conclusion for {0}: {1}"
+                      .format(line_key_for(task_id, gate), message))
+        return {"ok": False, "result": "no_conclusion", "detail": detail}
     if before_round is not None:
         events = [event for event in events
                   if event["round"] < int(before_round)]
@@ -1731,7 +1871,7 @@ def review_path_window(task_id, gate, *, governance_dir, line_paths=(),
 
 
 def reconcile_line_markers(artifact, line_key, *, governance_dir,
-                           write=True, max_rounds=None) -> dict:
+                           write=True, max_rounds=None, rows=None) -> dict:
     """FIX-690 §1.2 step 8 — bring the line markers in line with the ledger.
 
     (a) a pass after the last line path record archives ``line_paths`` and
@@ -1749,7 +1889,7 @@ def reconcile_line_markers(artifact, line_key, *, governance_dir,
     line_paths = list((path_state.get("line_paths") or {}).get(line_key) or [])
     window = review_path_window(
         task_id, gate, governance_dir=governance_dir, line_paths=line_paths,
-        max_rounds=max_rounds)
+        max_rounds=max_rounds, rows=rows)
     if not window.get("ok"):
         return {"ok": False, "result": "no_conclusion",
                 "detail": window.get("detail", "")}
@@ -1875,6 +2015,150 @@ def line_path_records(task_id, gate, *, governance_dir,
         return list(records) if isinstance(records, list) else []
     except (OSError, ValueError):
         return []
+
+
+def task_line_rows(governance_dir, task_id):
+    """FIX-690 §3.8 — the task-level line's EVD rows, archives included.
+
+    Returns ``(rows, error)``: the ``换路径``/``换路径-停放`` rows whose
+    TASK cell equals ``task_id`` WHOLE (N-8), in APPEND order — the archive
+    volumes (older, in replay order) first, then the hot working set — each
+    ``{"evd_id", "type", "date", "text", "cells", "marker"}`` (``marker``
+    is the parsed machine segment or None — a direct-write row without it
+    is read but never counted).  ``error`` is the read-failure text when the
+    hot ledger or an archive volume cannot be read; callers fail closed on
+    it.  The archive volumes are read through the existing evidence source
+    (the K1 guard's hot-only read lost a parking row after archival).
+    """
+    from governance_archive_data import GovernanceDataSource
+
+    try:
+        rows = GovernanceDataSource(Path(governance_dir)).get_all_family_rows(
+            "EVD")
+    except (OSError, ValueError, UnicodeError) as exc:
+        return [], "evidence ledger unreadable: {0}".format(exc)
+    wanted = str(task_id or "")
+    ordered = ([item for item in rows if item.get("source") == "cold"]
+               + [item for item in rows if item.get("source") != "cold"])
+    selected = []
+    for item in ordered:
+        line = item.get("line") or ""
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) < 3 or cells[1] != wanted:
+            continue
+        if cells[2] not in (TASK_LINE_PATH_TYPE, TASK_LINE_PARKED_TYPE):
+            continue
+        selected.append({
+            "evd_id": cells[0],
+            "type": cells[2],
+            "date": cells[7] if len(cells) > 7 else "",
+            "text": line.strip(),
+            "cells": cells,
+            "marker": parse_path_switch_marker(line),
+        })
+    return selected, None
+
+
+def task_line_parked_row(governance_dir, task_id):
+    """The task-level line's parked row id, or ``None`` (archives covered).
+
+    Raises ``ValueError`` when the evidence ledger cannot be read — the
+    guard converts that to its fail-closed unreadable refusal (K1's
+    contract); the raised text is the read failure, not a refusal payload.
+    """
+    rows, error = task_line_rows(governance_dir, task_id)
+    if error:
+        raise ValueError(error)
+    parked = None
+    for row in rows:
+        if row["type"] == TASK_LINE_PARKED_TYPE:
+            parked = row["evd_id"]
+        else:
+            parked = None
+    return parked
+
+
+def task_review_pass_dates(governance_dir, task_id):
+    """The task's pass review rounds' dates (any line) — the clear fact.
+
+    Returns ``{"ok": True, "dates": [...]}`` or ``{"ok": False, "reason"}``.
+    The task-level line is task-scoped, so only the event's own task and
+    verdict matter; an event whose GATE has no conclusion still carries a
+    decidable verdict and therefore still clears (the gate is the line
+    dimension, not the task dimension).
+    """
+    data = _review_event_rows(governance_dir)
+    if data.get("ledger_error"):
+        return {"ok": False, "reason": data["ledger_error"]}
+    dates = []
+    for item in data.get("rows") or []:
+        if _review_row_task(item) != str(task_id):
+            continue
+        if item.get("verdict") in ("APPROVED", "APPROVED_WITH_NOTES"):
+            date = str(item.get("timestamp") or "")[:10]
+            if len(date) == 10:
+                dates.append(date)
+    return {"ok": True, "dates": sorted(dates)}
+
+
+def task_line_state(governance_dir, task_id):
+    """The task-level line's consecutive path rows.
+
+    Returns ``{"ok": True, "rows", "count", "used_types", "parked_row",
+    "last_pass"}`` or ``{"ok": False, "reason"}``.  ``count`` is the path
+    rows with the machine marker after the task's newest pass round DATE;
+    rows dated on or before that date belong to the closed segment
+    (same-day rows before the pass cannot be ordered by the
+    day-granularity EVD date — they do not count, so a stale segment never
+    parks the line).  ``parked_row`` is the id of the newest
+    ``换路径-停放`` row when no path row follows it.
+    """
+    rows, error = task_line_rows(governance_dir, task_id)
+    if error:
+        return {"ok": False, "reason": error}
+    passes = task_review_pass_dates(governance_dir, task_id)
+    if not passes["ok"]:
+        return {"ok": False, "reason": passes["reason"]}
+    last_pass = passes["dates"][-1] if passes["dates"] else ""
+    # Only ``line=record_only`` rows carrying the machine marker are the
+    # task-level line's records; a goal-backed row or a direct-write row
+    # without the marker is readable but never counted (design §3.8/5.3 #9).
+    window = [row for row in rows
+              if row["type"] == TASK_LINE_PATH_TYPE
+              and row.get("marker")
+              and row["marker"].get("line") == "record_only"
+              and (not last_pass or row["date"] > last_pass)]
+    parked_row = None
+    for row in rows:
+        if row["type"] == TASK_LINE_PARKED_TYPE:
+            parked_row = row["evd_id"]
+        else:
+            parked_row = None
+    used_types = []
+    for row in window:
+        marker = row.get("marker") or {}
+        switch_type = marker.get("switch_type")
+        if switch_type and switch_type not in used_types:
+            used_types.append(switch_type)
+    return {"ok": True, "rows": rows, "count": len(window),
+            "used_types": used_types, "parked_row": parked_row,
+            "last_pass": last_pass,
+            "last_path_row": window[-1] if window else None}
+
+
+def task_line_new_information(state, evidence, *, governance_dir, task_id):
+    """FIX-690 §3.3 — a parked task line re-enters on NEW information.
+
+    The same DEC verifier / EVD row-existence check the line-level
+    registration uses (``_referenced_new_information``); "already tried"
+    is every DEC/EVD id carried by the task line's existing path and
+    parking rows (K-02: an EVD counts only when its own id cell matches).
+    """
+    tried = [{"stagnation_evidence": row.get("text") or ""}
+             for row in state.get("rows") or []]
+    return _referenced_new_information(
+        evidence, {}, {"tried_paths": tried}, goal="",
+        task_ref=str(task_id), governance_dir=governance_dir)
 
 
 def note_review_accepted(task_id, *, gate, trigger_review="",
@@ -2139,16 +2423,28 @@ def _line_review_summary(artifact) -> dict:
     }
 
 
+def decider_is_user(decider_cell) -> bool:
+    """The ONE user-decider judgment (规则补充台账 补充 6; K2 R21 N-1).
+
+    True only when the cell, after stripping outer whitespace, STARTS WITH
+    「用户」 — a coordinator cell that merely mentions 用户 in parentheses is
+    not a user decision.  The review-fuse side and the goal bridge import
+    this single predicate (V7 does too); it depends on no other module.
+    """
+    return str(decider_cell or "").strip().startswith("用户")
+
+
 def verify_user_decision(dec_id, *, governance_dir, scope_token="",
                          task_ref="", timeout_seconds=10.0) -> dict:
     """FIX-690 §3.4 — the shared user-decision verifier.
 
     The id must be ``DEC-<n>``; the decision ledger (hot or archived) must
-    carry exactly one row with that id, its decider cell must contain
-    「用户」, and its content must name the goal (``scope_token``) or the
-    task (``task_ref``) — design §3.4 item 3 — or carry an explicit
-    continue/续跑/恢复 direction.  An unreadable ledger rejects
-    (fail-closed).
+    carry exactly one row with that id, its decider cell must start with
+    「用户」 after stripping outer whitespace (the single judgment of
+    :func:`decider_is_user`), and its content must name the goal
+    (``scope_token``) or the task (``task_ref``) — design §3.4 item 3 — or
+    carry an explicit continue/续跑/恢复 direction.  An unreadable ledger
+    rejects (fail-closed).
     """
     dec_id = str(dec_id or "").strip()
     if not _DEC_ID_RE.fullmatch(dec_id):
@@ -2172,10 +2468,10 @@ def verify_user_decision(dec_id, *, governance_dir, scope_token="",
     record = matches[0]
     decider = str(record.get("decider") or "")
     content = str(record.get("content") or "")
-    if "用户" not in decider:
+    if not decider_is_user(decider):
         return {"ok": False,
-                "reason": "decision {0} decider does not contain 用户".format(
-                    dec_id)}
+                "reason": "decision {0} decider does not start with 用户"
+                          .format(dec_id)}
     scope_tokens = [token for token in (str(scope_token or ""),
                                         str(task_ref or "")) if token]
     named = any(token in content for token in scope_tokens)
@@ -3504,9 +3800,9 @@ def _record_ruling_locked_legacy(goal, path, *, decision, authorized_by,
                 CODE_UNAUTHORIZED_RESUME,
                 "BLOCKED 目标的续跑未获授权——decision={0!r} "
                 "authorized_by={1!r}；回滚面（{2}=off）只要求非空署名："
-                "--decision reduce-scope/extend-budget --authorized-by "
-                "<用户署名>（恢复桥后按决定台账核对 DEC-<n>；未授权尝试"
-                "已留痕）".format(decision, authorized_by, DISABLE_ENV_VAR))
+                "--decision reduce-scope/extend-budget/continue "
+                "--authorized-by <用户署名>（恢复桥后按决定台账核对 DEC-<n>；"
+                "未授权尝试已留痕）".format(decision, authorized_by, DISABLE_ENV_VAR))
         if "intent_sha256" in artifact and not artifact["checkpoint_materialized"]:
             return _error(CODE_SCOPE_RULING_REQUIRED,
                           "materialize the current checkpoint before resuming the goal")
@@ -3598,6 +3894,69 @@ def _validate_unresolved_findings(unresolved_findings, idea):
     return text, None
 
 
+def validate_path_record_fields(*, trigger_id, switch_type, line,
+                                unresolved_findings, trigger_review="",
+                                idea=""):
+    """FIX-690 §3.2/§3.8 — ONE field-shape validation for every channel.
+
+    The task-level ``evidence-append --type 换路径`` channel and both
+    path-switch levels call this pure function, so "不论哪条通道都执行
+    同一套校验代码" (design §3.8).  ``line`` is ``record_only`` (the task
+    line) or ``goal=<goal_id>`` (a goal-backed record); ``trigger_review``
+    is optional for the target-level (budget/stagnation) records, which
+    carry no review-round window.  Returns ``(fields, problem)``.
+    """
+    trigger_id = str(trigger_id or "").strip()
+    trigger_review = str(trigger_review or "").strip()
+    switch_type = str(switch_type or "").strip()
+    line = str(line or "").strip()
+    if not trigger_id or not _PATH_TRIGGER_ID_RE.fullmatch(trigger_id):
+        return None, ("path trigger_id must be nonempty "
+                      "[A-Za-z0-9][A-Za-z0-9._:-]* (got {0!r})".format(
+                          trigger_id))
+    if trigger_review and not _REVIEW_ROUND_RE.fullmatch(trigger_review):
+        return None, ("trigger_review must be REVIEW-<task>-R<n> "
+                      "(got {0!r})".format(trigger_review))
+    if switch_type not in _SWITCH_IDS:
+        return None, "switch_type must be one of {0}".format(list(_SWITCH_IDS))
+    if line == "record_only":
+        pass
+    elif line.startswith("goal=") and _GOAL_ID_RE.fullmatch(line[len("goal="):]):
+        pass
+    else:
+        return None, ("line must be record_only or goal=<goal_id> "
+                      "(got {0!r})".format(line))
+    unresolved, problem = _validate_unresolved_findings(
+        unresolved_findings, idea)
+    if problem:
+        return None, problem
+    return {"trigger_id": trigger_id, "trigger_review": trigger_review,
+            "switch_type": switch_type, "line": line,
+            "unresolved_findings": unresolved}, None
+
+
+def render_path_switch_marker(fields) -> str:
+    """The machine marker segment for one path record (design §3.8).
+
+    One physical line; ``unresolved_findings`` is last so a semicolon in
+    the finding text does not break the earlier fields.
+    """
+    return (PATH_SWITCH_MARKER_PREFIX
+            + "trigger_id={trigger_id}; trigger_review={trigger_review}; "
+              "switch_type={switch_type}; line={line}; "
+              "unresolved_findings={unresolved_findings}").format(**fields)
+
+
+def parse_path_switch_marker(text):
+    """Parse the machine marker segment out of a record text, or ``None``.
+
+    Direct-write evidence rows without this segment are readable but never
+    count as a valid path record (design 5.3 item 9 / V7b's input).
+    """
+    match = _PATH_SWITCH_MARKER_RE.search(str(text or ""))
+    return match.groupdict() if match else None
+
+
 def _line_record_evidence(trigger_review, trigger_id, switch_type, line_key,
                           unresolved_findings, index):
     return ("machine evidence: reason={0}; trigger_id={1}; "
@@ -3677,7 +4036,8 @@ def _record_line_path_switch_locked(goal, path, *, path_id, switch_type,
         expected_review = None
         expected_token = None
     managed_marker = bool(expected_token)
-    match = re.search(r"trigger_review=(REVIEW-[A-Za-z0-9._-]+-R\d+)",
+    match = re.search(r"trigger_review=(REVIEW-[A-Za-z0-9._-]+-R\d+"
+                      r"(?:-[A-Za-z0-9-]+)?)",
                       evidence)
     evidence_review = match.group(1) if match else ""
     if not evidence_review and not expected_review:
@@ -3733,10 +4093,15 @@ def _record_line_path_switch_locked(goal, path, *, path_id, switch_type,
     for records in (path_state.get("line_paths") or {}).values():
         if any((item or {}).get("path_id") == path_id for item in records):
             return _error(CODE_SCHEMA_VIOLATION, "path_id already exists in the goal's line history")
-    switch_type = str(switch_type or "").strip()
-    if switch_type not in _SWITCH_IDS:
-        return _error(CODE_SCHEMA_VIOLATION,
-                      "switch_type must be one of {0}".format(list(_SWITCH_IDS)))
+    token = expected_token or os.urandom(6).hex()
+    fields, problem = validate_path_record_fields(
+        trigger_id=token, trigger_review=trigger_review,
+        switch_type=switch_type, line="goal=" + goal,
+        unresolved_findings=unresolved_findings, idea=idea)
+    if problem:
+        return _error(CODE_SCHEMA_VIOLATION, problem, line_key=line_key)
+    switch_type = fields["switch_type"]
+    unresolved = fields["unresolved_findings"]
     # A parked line re-entered with new information may reuse a menu type
     # (an exhausted menu must stay reopenable, N-30); the idea comparison
     # below still forbids repeating an already tried approach.
@@ -3747,10 +4112,6 @@ def _record_line_path_switch_locked(goal, path, *, path_id, switch_type,
     idea = str(idea or "").strip()
     if not idea:
         return _error(CODE_SCHEMA_VIOLATION, "idea must be nonempty text")
-    unresolved, problem = _validate_unresolved_findings(
-        unresolved_findings, idea)
-    if problem:
-        return _error(CODE_SCHEMA_VIOLATION, problem, line_key=line_key)
     normalized = _normalized_idea(idea)
     if any(_normalized_idea(item.get("idea")) == normalized
            for item in (path_state.get("line_paths") or {}).get(line_key) or []):
@@ -3760,7 +4121,6 @@ def _record_line_path_switch_locked(goal, path, *, path_id, switch_type,
     line_records = list((path_state.get("line_paths") or {}).get(line_key) or [])
     old_ids = [item.get("path_id") for item in line_records]
     index = int(line_index.get(line_key, 0)) + 1
-    token = expected_token or os.urandom(6).hex()
     machine = _line_record_evidence(
         trigger_review, token, switch_type, line_key, unresolved, index)
     record = _new_line_path_record(
@@ -3888,10 +4248,6 @@ def _record_path_switch_locked(goal, path, *, path_id, switch_type, idea,
     idea = str(idea or "").strip()
     if not idea:
         return _error(CODE_SCHEMA_VIOLATION, "idea must be nonempty text")
-    unresolved_findings, problem = _validate_unresolved_findings(
-        unresolved_findings, idea)
-    if problem:
-        return _error(CODE_SCHEMA_VIOLATION, problem)
     normalized = _normalized_idea(idea)
     if any(_normalized_idea(item.get("idea")) == normalized
            for item in path_state["paths"]):
@@ -3912,6 +4268,12 @@ def _record_path_switch_locked(goal, path, *, path_id, switch_type, idea,
     if not token or "trigger_id={0}".format(token) not in evidence:
         return _error(CODE_SCHEMA_VIOLATION,
                       "stagnation_evidence must contain trigger_id={0}".format(token))
+    fields, problem = validate_path_record_fields(
+        trigger_id=token, switch_type=switch_type, line="goal=" + goal,
+        unresolved_findings=unresolved_findings, idea=idea)
+    if problem:
+        return _error(CODE_SCHEMA_VIOLATION, problem)
+    unresolved_findings = fields["unresolved_findings"]
     if state == "PARKED" or legacy:
         # FIX-690 §3.3/§3.6: PARKED and the legacy parked-like states
         # (DRAINING/CHECKPOINTED) require NEW user information; the count/
@@ -4080,48 +4442,102 @@ def _read_only_line_reconcile(artifact, governance_dir) -> dict:
     review ledger WITHOUT writing anything.  Inconsistent markers are
     disclosed as ``LINE_MARKER_STALE:<line_key>``; a ledger/target the
     status cannot verify is ``LINE_MARKER_UNVERIFIED:<line_key>``.
+
+    K1R 备注 1-3 (K5/A2):
+    - the comparison runs for RUNNING goals only — the hook writes markers
+      for RUNNING goals only, so any other state would always look stale;
+    - when several goals share the task, the hook writes only the
+      max-revision artifact: a different goal is disclosed as
+      ``LINE_MARKER_MULTI_GOAL:<hook_goal_id>`` instead of stale;
+    - the review ledger is read ONCE and reused by every line and by the
+      coverage count (``rows=``);
+    - every line's read-only reconcile facts (expected round, trigger id,
+      marker round) ride under ``line_review.reconcile`` so a refused
+      registration can be retried from the disclosure.
     """
     path_state = _as_path_state(artifact)
     artifact_lines = _line_keys_with_state(path_state)
+    data = _review_event_rows(governance_dir)
     coverage = line_review_coverage(
-        governance_dir, str(artifact.get("task_ref") or ""))
+        governance_dir, str(artifact.get("task_ref") or ""), rows=data)
     ledger_lines = (list(coverage.get("lines") or [])
                     if coverage.get("available") else [])
     lines = sorted(set(artifact_lines) | set(ledger_lines))
+    multiple = None
+    compare = artifact.get("state") == "RUNNING"
+    if compare:
+        task_ref = str(artifact.get("task_ref") or "")
+        try:
+            matches, _unreadable = _scan_task_artifacts(task_ref, governance_dir)
+        except (OSError, ValueError):
+            matches = []
+        if matches:
+            hook_path, _picked = _pick_task_artifact(matches)
+            hook_goal = str(hook_path.stem)
+            if len(matches) > 1:
+                multiple = {"hook_goal_id": hook_goal,
+                            "artifacts": [str(item[0]) for item in matches]}
+                compare = hook_goal == str(artifact.get("goal_id") or "")
     stale = []
     unverified = []
+    details = {}
     for line_key in lines:
         reconciled = reconcile_line_markers(
-            artifact, line_key, governance_dir=governance_dir, write=False)
+            artifact, line_key, governance_dir=governance_dir, write=False,
+            rows=data)
+        pending = (path_state.get("line_pending") or {}).get(line_key)
+        pending = pending if isinstance(pending, dict) else {}
+        detail = {
+            "result": (reconciled.get("result") if reconciled.get("ok")
+                       else "no_conclusion"),
+            "trigger_review": (reconciled.get("trigger_review")
+                               if reconciled.get("ok") else None),
+            "trigger_id": None,
+            "marker_trigger_review": pending.get("trigger_review"),
+            "marker_trigger_id": pending.get("trigger_id"),
+            "accepted_round": (reconciled.get("accepted_round")
+                               if reconciled.get("ok") else None),
+            "window": (reconciled.get("window")
+                       if reconciled.get("ok") else None),
+        }
         if not reconciled.get("ok"):
+            detail["detail"] = reconciled.get("detail")
             unverified.append(line_key)
+            details[line_key] = detail
             continue
+        if (detail["result"] == "pending"
+                and detail["marker_trigger_review"] == detail["trigger_review"]):
+            # The marker already names the expected round: a re-registration
+            # can use its token as-is.
+            detail["trigger_id"] = detail["marker_trigger_id"]
+        details[line_key] = detail
         if line_key in (path_state.get("line_parked") or {}):
             # Parking is the line's terminal marker until new information;
             # the reconciler itself never clears or refreshes it.
+            detail["parked"] = True
             continue
-        pending = (path_state.get("line_pending") or {}).get(line_key)
-        marker_round = (_review_round_number((pending or {}).get("trigger_review"))
-                        if isinstance(pending, dict) else None)
-        result = reconciled.get("result")
+        if not compare:
+            continue
+        marker_round = _review_round_number(detail["marker_trigger_review"])
+        result = detail["result"]
         if result == "pending":
-            if not isinstance(pending, dict) \
-                    or pending.get("trigger_review") != reconciled.get(
-                        "trigger_review"):
+            if not pending or pending.get("trigger_review") != reconciled.get(
+                    "trigger_review"):
                 stale.append(line_key)
         elif result == "accepted":
-            accepted_round = reconciled.get("accepted_round")
+            accepted_round = detail["accepted_round"]
             if (path_state.get("line_paths") or {}).get(line_key):
                 stale.append(line_key)
-            elif isinstance(pending, dict) and (
+            elif pending and (
                     marker_round is None
                     or (type(accepted_round) is int
                         and marker_round < accepted_round)):
                 stale.append(line_key)
-        elif result == "no_limit" and isinstance(pending, dict):
+        elif result == "no_limit" and pending:
             stale.append(line_key)
     return {"lines": lines, "stale": stale, "unverified": unverified,
-            "coverage": coverage}
+            "coverage": coverage, "details": details,
+            "multiple_goals": multiple}
 
 
 def _status_from_artifact(artifact, line_faces=None) -> dict:
@@ -4148,6 +4564,19 @@ def _status_from_artifact(artifact, line_faces=None) -> dict:
         marker = "LINE_MARKER_UNVERIFIED:{0}".format(line_key)
         if marker not in disclosures:
             disclosures.append(marker)
+    multiple = line_faces.get("multiple_goals")
+    if isinstance(multiple, dict) and multiple.get("hook_goal_id"):
+        marker = "LINE_MARKER_MULTI_GOAL:{0}".format(multiple["hook_goal_id"])
+        if marker not in disclosures:
+            disclosures.append(marker)
+    # K1R 备注 3 (K5/A2): the read-only reconcile facts and rounds ride
+    # under line_review — a coordinator refused for a stale token can
+    # retry from the disclosure instead of guessing.
+    line_review["reconcile"] = {
+        "lines": line_faces.get("details") or {},
+        "multiple_goals": multiple,
+    }
+    line_review["stale"] = list(line_faces.get("stale") or [])
     for line_key in line_review["line_pending"]:
         marker = "LINE_PENDING:{0}".format(line_key)
         if marker not in disclosures:
@@ -4236,6 +4665,28 @@ def render_status_text(status: dict) -> str:
         lines.append("line_pending={0}".format(line_key))
     for line_key in sorted(line_review.get("line_parked") or {}):
         lines.append("line_parked={0}".format(line_key))
+    # K5S N-11 (K-06): the coordinator reads the text face — an unattributed
+    # round must carry its reason here too, not only the count in the
+    # disclosure (the JSON face already has ``unattributed_reasons``).
+    coverage = line_review.get("coverage") or {}
+    for reason in coverage.get("unattributed_reasons") or []:
+        lines.append("unattributed_reason={0}".format(reason))
+    # K1R 备注 13 (K5/A2): the text face carries the JSON face's line
+    # disclosures (the coordinator reads the text face; the round data is
+    # what makes a refused registration retryable in one step).
+    reconcile = line_review.get("reconcile") or {}
+    detail_lines = reconcile.get("lines") or {}
+    for line_key in line_review.get("stale") or []:
+        detail = detail_lines.get(line_key) or {}
+        lines.append("line_stale={0} expected={1} marker={2}".format(
+            line_key, detail.get("trigger_review") or "-",
+            detail.get("marker_trigger_review") or "-"))
+    for disclosure in status.get("disclosures") or []:
+        if str(disclosure).startswith((
+                "LINE_MARKER_STALE:", "LINE_MARKER_UNVERIFIED:",
+                "LINE_MARKER_MULTI_GOAL:", "LINE_ROUNDS_UNATTRIBUTED:",
+                "LINE_ROUNDS_UNVERIFIED")):
+            lines.append("disclosure={0}".format(disclosure))
     return "\n".join(lines) + "\n"
 
 
@@ -4275,6 +4726,10 @@ def add_goal_bridge_arguments(parser: argparse.ArgumentParser) -> None:
     parser.add_argument("--intent", help="exact original user objective for bind-intent")
     parser.add_argument("--task", default="",
                         help="task ref stamped into the artifact")
+    parser.add_argument("--gate", default="",
+                        help="review gate for --action record: with --task "
+                             "it forms the line key <task>:<gate> so a "
+                             "parked line refuses only its own records")
     parser.add_argument("--rounds", type=int)
     parser.add_argument("--tokens", type=int)
     parser.add_argument("--seconds", type=float,
@@ -4448,13 +4903,30 @@ def cmd_goal_bridge(args, *, governance_dir) -> int:
         return _emit(judged,
                      refused=judged.get("any_danger") if bridge_disabled() else False)
     if action == "record":
+        gate = str(getattr(args, "gate", "") or "").strip()
+        task_ref = str(getattr(args, "task", "") or "").strip()
+        line_key = None
+        if gate:
+            # FIX-690 §3.1 (N-16): the line key is computed from task+gate;
+            # a gate without a task cannot name a line.
+            if not task_ref:
+                return _emit(_error(
+                    CODE_SCHEMA_VIOLATION,
+                    "--gate requires --task: the record line is "
+                    "<task>:<gate>"))
+            if not _LINE_KEY_RE.fullmatch(line_key_for(task_ref, gate)):
+                return _emit(_error(
+                    CODE_SCHEMA_VIOLATION,
+                    "--gate must match [A-Za-z0-9][A-Za-z0-9._-]* "
+                    "(got {0!r})".format(gate)))
+            line_key = line_key_for(task_ref, gate)
         return _emit(record_execution(
             goal, rounds=getattr(args, "rounds", None),
             tokens=getattr(args, "tokens", None),
             seconds=getattr(args, "seconds", None),
             cost=getattr(args, "cost", None),
             in_flight=bool(getattr(args, "in_flight", False)),
-            task_ref=getattr(args, "task", ""),
+            task_ref=task_ref, line_key=line_key,
             governance_dir=governance_dir),
             refused=False)
     if action == "checkpoint":

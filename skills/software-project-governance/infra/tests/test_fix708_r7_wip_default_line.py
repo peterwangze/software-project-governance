@@ -119,6 +119,11 @@ class WipDefaultLineTests(unittest.TestCase):
         self.assertEqual(result.blocking_dependencies, [])
         self.assertEqual([event["event_type"] for event in result.events], ["wip_admit"])
         self.assertIs(result.events[0]["payload"]["over_default_budget"], True)
+        # FIX-708 R7N N-5: pin the counted facts of an over-line admission —
+        # active_count is the measured occupancy, active_count_after the
+        # admitted total.
+        self.assertEqual(result.events[0]["payload"]["active_count"], 5)
+        self.assertEqual(result.events[0]["payload"]["active_count_after"], 6)
         self.assertIn("默认线只披露", result.reason)
         self.assertEqual(loop_event_log.read_events(log_path=self.log), result.events)
 
@@ -133,6 +138,20 @@ class WipDefaultLineTests(unittest.TestCase):
         self.assertEqual((result.events[-1]["payload"]["effective_budget"],
                           result.events[-1]["payload"]["budget_source"]), (5, "project"))
         self.assertIn("budget_source=project", result.reason)
+
+    def test_project_config_without_this_tier_keeps_the_default_line(self):
+        # FIX-708 R7N N-10: a project config only overrides the tiers it
+        # names. A tier without an override stays on the disclosure-only
+        # default line even while the project file exists.
+        self.write([_unit("holder-%d" % n, "inner", 1) for n in range(5)])
+        self.project_budget(outer=1)
+        result = loop_admission.check_wip_budget("inner", runtime_file=self.runtime,
+                                                 unit_id="candidate", log_path=self.log)
+        self.assertTrue(result.admitted)
+        self.assertEqual((result.budget, result.budget_source, result.active_count),
+                         (5, "default", 5))
+        self.assertEqual(result.event["event_type"], "wip_admit")
+        self.assertIs(result.event["payload"]["over_default_budget"], True)
 
     def test_explicit_caller_override_still_denies(self):
         self.write([_unit("holder-%d" % n, "inner", 1) for n in range(2)])

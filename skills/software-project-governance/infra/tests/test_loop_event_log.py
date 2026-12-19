@@ -27,7 +27,9 @@ Coverage (ADR-014 §8.4 + the FEAT-007 task's required cases):
     fuse_trip events are appended after the CAS write.
   - **Dependency blocking**: a unit with an unpassed dependency → denied; all
     passed → admitted (WIP permitting).
-  - **WIP budget**: under budget → admitted; at/over budget → denied.
+  - **WIP line**: under the line → admitted; over the default line → admitted
+    with a disclosure (``over_default_budget``); a project override or an
+    explicit caller budget at/over its limit → denied.
   - **Restart consistency (state==log → OK; state ahead → phase_recovery;
     log ahead → recovery_conflict fail-close)**.
   - **State-first/event-second crash gap**: a crash between the state write
@@ -1283,7 +1285,8 @@ class DependencyBlockTests(unittest.TestCase):
 
 
 class WIPBudgetTests(unittest.TestCase):
-    """Under budget → admitted; at/over budget → denied."""
+    """Under the line → admitted; over the default line → admitted with a
+    disclosure; a project override or explicit caller budget → denied."""
 
     def _active_units(self, n, tier="setup", *, started=True):
         """Registered units or actual occupants in the given tier (setup budget = 1)."""

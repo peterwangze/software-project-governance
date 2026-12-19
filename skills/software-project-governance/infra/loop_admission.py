@@ -4,10 +4,11 @@
 FEAT-007 (ADR-014 §5.3, §5.4, 0.68.0). Product code, authorized by Design Review
 APPROVED_WITH_NOTES/0 (EVD-841~843).
 
-This module makes the dependency graph **executable** and enforces a per-tier
-**WIP (work-in-progress) budget** — the executable form of the architecture
+This module makes the dependency graph **executable** and records a per-tier
+**WIP (work-in-progress) line** — the executable form of the architecture
 ADR's "stacked loops / parallel review loops" discipline (bounded concurrency,
-no unbounded fan-out).
+no unbounded fan-out). The module default line is disclosure-only; a project
+override or an explicit caller budget is the enforced cap.
 
 As of 0.102.1, first work claims a slot. Only active units in the tier with a
 committed positive integer CAS version occupy a slot.
@@ -42,7 +43,7 @@ Usage:
 
     result = check_admission("shitu.story.Skeleton", runtime_file=path)
     if result.admitted:
-        ...  # activate the unit (all deps passed, WIP under budget)
+        ...  # activate the unit (deps passed; WIP admitted — the default line discloses)
     else:
         ...  # result.reason / result.blocking_dependencies / result.wip_tier
 
@@ -117,7 +118,7 @@ class AdmissionResult:
 
     Attributes:
         admitted: True iff the unit may activate (all deps passed AND WIP
-            under budget).
+            admitted — the default line discloses over-budget admission).
         reason: short diagnostic (which check denied admission, if any).
         blocking_dependencies: list of dep ``flow_unit_id``s whose gates have
             not passed (empty when the unit was not dependency-blocked).
@@ -237,7 +238,7 @@ def check_wip_budget(tier, *, runtime_file, budgets=None, actor="admission",
     if not isinstance(budgets, dict) and runtime_path is not None:
         from loop_wip_budget import budget_for_runtime
         project_budget = budget_for_runtime(runtime_path)
-    budget, source = _budget_limit(budgets, tier, project_budget)
+    budget, source, _ = _budget_limit(budgets, tier, project_budget)
     payload = _load_runtime(runtime_path)
 
     if payload is _UNREADABLE:
@@ -316,14 +317,15 @@ def wip_occupants(payload, tier, *, unit_id=None, count_self=False, enclosing_un
 
 
 def _budget_limit(budgets, tier, project_budget):
+    """Return (limit, source, known_tier) — the one place tier knowledge is computed."""
     known = isinstance(tier, str) and tier in WIP_BUDGET_DEFAULTS
     if isinstance(budgets, dict):
-        return (budgets.get(tier, 0) if known else 0), "explicit"
+        return (budgets.get(tier, 0) if known else 0), "explicit", known
     if not known:
-        return 0, "default"
+        return 0, "default", known
     if project_budget is not None:
-        return project_budget.limits[tier], project_budget.source(tier)
-    return WIP_BUDGET_DEFAULTS[tier], "default"
+        return project_budget.limits[tier], project_budget.source(tier), known
+    return WIP_BUDGET_DEFAULTS[tier], "default", known
 
 
 def evaluate_wip_budget(payload, tier, *, budgets=None, actor="admission", unit_id=None,
@@ -334,8 +336,7 @@ def evaluate_wip_budget(payload, tier, *, budgets=None, actor="admission", unit_
     Only the module default line is disclosure-only. A project or explicit
     budget still denies at/over its limit.
     """
-    budget, source = _budget_limit(budgets, tier, project_budget)
-    known = isinstance(tier, str) and tier in WIP_BUDGET_DEFAULTS
+    budget, source, known = _budget_limit(budgets, tier, project_budget)
     try:
         occupants = wip_occupants(payload, tier, unit_id=unit_id, count_self=count_self, enclosing_unit=enclosing_unit)
     except ValueError as exc:

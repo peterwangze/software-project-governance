@@ -163,7 +163,7 @@ def _project_wip(view, runtime, config, *, coherent):
             # fact in both cases; only the line's effect on admission differs.
             if slots["budget_source"] == "default":
                 status, line_effect = "budget_full", "disclosure_only"
-                reason = ("Tier {0} is at the default WIP line; the default line only "
+                reason = ("Tier {0} is at or over the default WIP line; the default line only "
                           "discloses (it does not block admission) — this unit can still "
                           "request a slot.").format(tier)
             else:

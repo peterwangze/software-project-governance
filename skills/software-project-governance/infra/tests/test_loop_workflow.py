@@ -616,8 +616,8 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_ordinary_step_discloses_event_write_failures(self):
         # FIX-708 R7 (design §7 L2, DEC-639/P11): the default line no longer
-        # denies, so the uncommitted-denial branch below is exercised under an
-        # explicit project cap, which still denies.
+        # denies, so the uncommitted-denial branch below is exercised under a
+        # 项目覆盖（project override），which still denies.
         from types import SimpleNamespace
         from unittest.mock import patch
         from loop_commands import cmd_loop
@@ -1350,8 +1350,8 @@ class NativeWorkflowTest(unittest.TestCase):
         return unit
 
     def test_resume_reclaims_capacity_once_and_replays_resolution_before_quota(self):
-        # FIX-708 R7 (design §7 L2, DEC-639/P11): a denial now needs an
-        # explicit project cap; the default line only discloses.
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): a denial now needs a
+        # 项目覆盖（project override）; the default line only discloses.
         (self.root / ".governance").mkdir(parents=True, exist_ok=True)
         (self.root / ".governance" / "loop-wip-budget.json").write_text(
             json.dumps({"schema_version": 1, "budgets": {"inner": 5}, "history": []}), encoding="utf-8")
@@ -1407,7 +1407,7 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_recheck_counts_a_peer_who_committed_before_the_cas_lock(self):
         # FIX-708 R7 (design §7 L2, DEC-639/P11): keep the denial branch under
-        # an explicit project cap; the default line only discloses.
+        # a 项目覆盖（project override）; the default line only discloses.
         (self.root / ".governance").mkdir(parents=True, exist_ok=True)
         (self.root / ".governance" / "loop-wip-budget.json").write_text(
             json.dumps({"schema_version": 1, "budgets": {"inner": 5}, "history": []}), encoding="utf-8")
@@ -1752,7 +1752,7 @@ class NativeWorkflowTest(unittest.TestCase):
 
     def test_verify_owns_its_slot_before_executing_the_declared_command(self):
         # FIX-708 R7 (design §7 L2, DEC-639/P11): the default line no longer
-        # denies; keep the no-slot refusal under an explicit project cap.
+        # denies; keep the no-slot refusal under a 项目覆盖（project override）.
         (self.root / ".governance").mkdir(parents=True, exist_ok=True)
         (self.root / ".governance" / "loop-wip-budget.json").write_text(
             json.dumps({"schema_version": 1, "budgets": {"inner": 5}, "history": []}), encoding="utf-8")
@@ -1783,7 +1783,7 @@ class NativeWorkflowTest(unittest.TestCase):
         self.root = product.root
         product.start()
         # FIX-708 R7 (design §7 L2, DEC-639/P11): the default line no longer
-        # denies; keep the two-slot middle refusal under an explicit project cap.
+        # denies; keep the two-slot middle refusal under a 项目覆盖（project override）.
         (self.root / ".governance" / "loop-wip-budget.json").write_text(
             json.dumps({"schema_version": 1, "budgets": {"middle": 2}, "history": []}), encoding="utf-8")
         for uid in ("busy-0", "busy-1"):

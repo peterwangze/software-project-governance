@@ -272,6 +272,12 @@ class FirstWorkQuotaTests(unittest.TestCase):
         self.assertEqual(len(disclosures), 1)
         self.assertEqual(disclosures[0]["payload"]["occupants"], [next(
             uid for uid in ("a", "b") if uid != disclosures[0]["unit_id"])])
+        # FIX-708 R7N N-4: the committed bytes must be built from the
+        # under-lock re-read — both units keep their own CAS advance. A stale
+        # pre-lock snapshot would drop one of the two versions to 0.
+        versions = {unit["flow_unit_id"]: unit["loop_state"]["cas_version"]
+                    for unit in json.loads(self.runtime.read_bytes())["flow_units"]}
+        self.assertEqual(versions, {"a": 1, "b": 1})
 
     def test_same_unit_contention_reports_cas_not_budget(self):
         results = self._race(("a", "a"))
@@ -636,6 +642,9 @@ class FirstWorkQuotaTests(unittest.TestCase):
                                    unit("kid", 1, parent="parent"), unit("sibling", 1, parent="parent"),
                                    unit("free", 0), unit("finished", 7, status="completed"),
                                    unit("other", 2, tier="middle")])
+        # FIX-708 R7: the class setUp moved the runtime to .governance/ so a
+        # project cap can be read; write this fixture beside it so every
+        # adapter call below measures the same snapshot.
         _write_payload(self.runtime.parent, snapshot)
         adapter = loop_admission.check_wip_budget
         self.assertEqual(adapter("inner", runtime_file=self.runtime).occupants, ["grand", "kid", "parent", "sibling"])

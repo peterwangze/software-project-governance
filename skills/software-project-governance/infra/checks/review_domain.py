@@ -275,11 +275,16 @@ def _record_shape_flags(lines, rel_path):
       - blockquote line (first non-space character ``>``, nesting included);
       - HTML comment: a line-start ``<!--`` whose ``-->`` closes on the same
         line with only whitespace after it, or a line-start ``<!--`` with a
-        later line containing ``-->`` (opener through closer inclusive). An
-        unterminated line-start comment is ordinary text; a mid-line
-        ``<!--``, and a same-line comment followed by prose, are literal
-        text and never span lines or change the context (fail-closed, same
-        direction as an unterminated fence);
+        later line containing ``-->`` (opener through closer). The closing
+        line is a record only when nothing but whitespace follows the first
+        ``-->``: Markdown ends the comment there and trailing prose is
+        rendered as visible text, so that whole line, comment part
+        included, stays ordinary and is scanned — the same rule as for the
+        opener (may over-report, never under-report). An unterminated
+        line-start comment is ordinary text; a mid-line ``<!--``, and a
+        same-line comment followed by prose, are literal text and never
+        span lines or change the context (fail-closed, same direction as an
+        unterminated fence);
       - a fenced code block (``` / ~~~) — opener, body and closer — only
         when its closer exists. An unterminated fence is ordinary text: a
         missing close must not exempt the rest of the document
@@ -310,9 +315,19 @@ def _record_shape_flags(lines, rel_path):
                 fence = None
             continue
         if in_comment:
-            flags[position] = True
-            if "-->" in line:
-                in_comment = False
+            if "-->" not in line:
+                flags[position] = True
+                continue
+            # Closing line (FIX-709 G6N): Markdown ends the comment at the
+            # first ``-->``, and whatever follows it on this line is
+            # rendered as visible text. The line is a record only when
+            # nothing but whitespace follows the close; trailing prose
+            # keeps the whole line ordinary — comment part included — so
+            # it is scanned, the same as for the opener (conservative: it
+            # may over-report, never under-report).
+            in_comment = False
+            if not line.split("-->", 1)[1].strip():
+                flags[position] = True
             continue
         if line.lstrip().startswith(">"):
             flags[position] = True

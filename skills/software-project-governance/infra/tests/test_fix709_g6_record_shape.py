@@ -1,14 +1,28 @@
 """FIX-709 G6: Check 10 (M5) record-shape recognition.
 
 Design: ``.governance/materials/FIX-707/design/redo-gates.r2.md`` section 8
-(DEC-639, DEC-640, P11). Records under ``docs/`` quote past questions and
-option menus inside tables, blockquotes, fenced code blocks and HTML
-comments. Those rows are evidence, not agent runtime instructions. FIX-703
-worked around the literal scan by moving one such record out of
-``docs/architecture``; these tests pin the check-side fix that lets the
-record stay in place.
+(DEC-639, DEC-640, P11), plus ``redo-gates.r2-addendum-1.md`` next to it,
+supplement 7 (the G6R rework: must-fix 1 and ruling G-10). Records under
+``docs/`` quote past questions and option menus inside tables, blockquotes,
+fenced code blocks and HTML comments. Those rows are evidence, not agent
+runtime instructions. FIX-703 worked around the literal scan by moving one
+such record out of ``docs/architecture``; these tests pin the check-side
+fix that lets the record stay in place.
 
-Red before the implementation: every record-shape case returned BLOCKING.
+Red readings differ by class: each class was red on the implementation
+that preceded its own change.
+  - G6, the four shape cases: BLOCKING before the record-shape rule.
+  - G6R fail-closed cases (supplement 7, must-fix 1): an unterminated
+    line-start ``<!--`` (under docs/, or in an entry file before a table
+    row) and a mid-line ``<!--`` exempted the prose that followed; the
+    classifier unit test was red on the same inputs.
+  - G-10 (supplement 7): a blockquote in AGENTS.md and a closed fence in
+    .governance/CLAUDE.md were exempt before the ruling.
+  - G6N (REVIEW-FIX-709-R15 note N-1): a closing line was exempt even
+    with prose after ``-->``.
+Lock cases are green before and after the change they pin, by design:
+``test_fence_marker_inside_comment_is_literal`` and the whitespace-only
+closing line.
 """
 
 import shutil
@@ -37,8 +51,9 @@ _OPTION_LINE = "请输出选项：(a) 继续 (b) 停止"
 
 class Fix709G6RecordShapeTests(unittest.TestCase):
     """Record shapes under docs/ never reach the literal M5 arms; the same
-    text in a plain paragraph, in an entry file table, or after an
-    unclosed fence still does (fail-closed)."""
+    text in a plain paragraph, in an entry file, or after an unclosed
+    fence or comment still does (fail-closed). The three entry files
+    exempt none of the four record shapes (G-10, addendum 1 supplement 7)."""
 
     def _m5_gate_root(self, root, claude_text="safe\n"):
         """Minimal root where the M5 structural checks (2/3/4) pass."""
@@ -228,6 +243,34 @@ class Fix709G6RecordShapeTests(unittest.TestCase):
             (5, "m5_option_list_no_auq"),
         ])
 
+    def test_comment_closing_line_with_trailing_prose_is_scanned(self):
+        """G6N (REVIEW-FIX-709-R15 note N-1): a closing line is a record
+        only when nothing but whitespace follows the first ``-->``. Prose
+        after the close is rendered as visible text, so the whole line —
+        comment part included — is scanned (conservative: it may
+        over-report); the opener line above it stays exempt."""
+        root = self._one_doc_root(
+            "# 记录\n\n"
+            "<!--\n"
+            f"--> {_QUESTION_LINE}\n"
+            f"{_OPTION_LINE}\n")
+        self.assertEqual(self._blocking_pairs(root), [
+            (4, "m5_inline_question_cn"),
+            (5, "m5_option_list_no_auq"),
+        ])
+
+    def test_comment_closing_line_with_only_whitespace_is_exempt(self):
+        """G6N lock: record text on the closing line before ``-->``, with
+        only whitespace after it, is still comment content — nothing is
+        reported. Guards the fix above against over-correction (a closer
+        that stopped being exempt)."""
+        root = self._one_doc_root(
+            "# 记录\n\n"
+            "<!--\n"
+            f"{_QUESTION_LINE}\n"
+            f"{_OPTION_LINE} -->  \n")
+        self.assertEqual(self._blocking(root), [])
+
     def test_entry_file_blockquote_and_closed_fence_still_block(self):
         """G-10: the three entry files are normative sources — none of the
         four record shapes is exempt there. A blockquote in AGENTS.md and
@@ -300,6 +343,22 @@ class Fix709G6RecordShapeTests(unittest.TestCase):
         self.assertTrue(rd._is_record_shape_line(["<!-- 纯注释 -->"], 0, doc))
         self.assertFalse(rd._is_record_shape_line(
             [f"<!-- 注 --> {_QUESTION_LINE}"], 0, doc))
+        # G6N (REVIEW-FIX-709-R15 note N-1): the closing line of a
+        # multi-line comment is a record only when nothing but whitespace
+        # follows the first ``-->``; trailing prose is rendered as visible
+        # text, so that whole line stays ordinary and is scanned.
+        closing_prose = ["<!--", _QUESTION_LINE, f"--> {_QUESTION_LINE}"]
+        self.assertEqual(
+            [rd._is_record_shape_line(closing_prose, i, doc)
+             for i in range(len(closing_prose))],
+            [True, True, False])
+        # Lock: a closing line with record text before ``-->`` and only
+        # whitespace after it stays exempt.
+        closing_blank = ["<!--", _QUESTION_LINE, f"{_OPTION_LINE} -->  \t"]
+        self.assertEqual(
+            [rd._is_record_shape_line(closing_blank, i, doc)
+             for i in range(len(closing_blank))],
+            [True, True, True])
 
 
 if __name__ == "__main__":

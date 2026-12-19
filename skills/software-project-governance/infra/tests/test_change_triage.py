@@ -1578,13 +1578,20 @@ class DispatchLockAcquireTests(unittest.TestCase):
         return self.gov / "agent-locks.json"
 
     def test_write_permission_refusal_resolves_the_actual_governance_path(self):
+        """FIX-709 (review G5 N-6, P11 basis: the write path is now the lock
+        family's atomic ``_atomic_write_bytes``, so the failure is injected
+        there instead of on ``Path.write_text``; the payload contract is
+        unchanged)."""
         from cli_diagnostics import refused
+        import governance_store
 
         # The override, rather than the original repo root, is what failed.
         root = self.root.resolve() / "separate-project"
         path = root / ".governance" / "custom-locks.json"
+        path.parent.mkdir(parents=True)
         exc = PermissionError(13, "Permission denied", str(path))
-        with patch.object(Path, "write_text", autospec=True, side_effect=exc) as write:
+        with patch.object(governance_store, "_atomic_write_bytes",
+                          side_effect=exc) as write:
             payload = self._acquire(locks_path=path)
         write.assert_called_once()
         self.assertEqual(write.call_args.args[0], path)
@@ -1592,7 +1599,8 @@ class DispatchLockAcquireTests(unittest.TestCase):
         expected["details"] = {"root": str(root), "root_source": "project_root"}
         expected["remedy"] = "从用户项目根运行，或传 --project-root <项目根>"
         self.assertEqual(payload, expected)
-        self.assertFalse(path.parent.exists())
+        # The lock scaffolding may exist; the target itself must not.
+        self.assertFalse(path.exists())
 
     def test_write_refusal_for_custom_path_outside_the_governance_directory(self):
         from cli_diagnostics import refused
@@ -1607,16 +1615,21 @@ class DispatchLockAcquireTests(unittest.TestCase):
         self.assertFalse(path.parent.exists())
 
     def test_write_refusal_survives_root_hint_failure(self):
+        """FIX-709 (P11 basis): the write failure is injected on the family's
+        atomic writer; a broken root hint still leaves the plain refusal."""
         from cli_diagnostics import refused
         import governance_store
 
         path = self.root / "unavailable-project" / ".governance" / "agent-locks.json"
-        with self.assertRaises(FileNotFoundError) as failure:
-            path.write_text("unused", encoding="utf-8")
-        with patch.object(governance_store, "_root_hint", side_effect=OSError("cwd unavailable")):
+        path.parent.mkdir(parents=True)
+        exc = PermissionError(13, "Permission denied", str(path))
+        with patch.object(governance_store, "_atomic_write_bytes",
+                          side_effect=exc), \
+                patch.object(governance_store, "_root_hint",
+                             side_effect=OSError("cwd unavailable")):
             payload = self._acquire(locks_path=path)
-        self.assertEqual(payload, refused(f"cannot write agent-locks.json: {failure.exception}"))
-        self.assertFalse(path.parent.exists())
+        self.assertEqual(payload, refused(f"cannot write agent-locks.json: {exc}"))
+        self.assertFalse(path.exists())
 
     def test_missing_path_rejected_no_write(self):
         """Face 1: a lock target that is not an existing file is rejected
@@ -1757,6 +1770,133 @@ class DispatchLockAcquireTests(unittest.TestCase):
                      if warning.startswith("reclaimed_expired_lock:")]
         self.assertEqual(len(reclaimed), 1)
         self.assertIn("FIX-001", reclaimed[0])
+        # Review G5 N-8: the trailer tells the operator the stale holder's
+        # active_tasks entry is kept and how to clear it.
+        self.assertIn("active_tasks entry is KEPT", reclaimed[0])
+        self.assertIn("locks-release", reclaimed[0])
+
+    def test_concurrent_takeover_has_exactly_one_winner(self):
+        """Review G5 N-6: two tasks taking over the same expired lock must
+        not both succeed.  The target lock serializes read/judge/write; the
+        loser re-reads the winner's fresh entry and is refused."""
+        import threading
+
+        self._locks_path().write_text(json.dumps({
+            "active_tasks": {"FIX-001": {
+                "spawned_at": "2026-09-10T08:00:00",
+                "coordinator_session": "s", "target_files": [],
+            }},
+            "file_locks": {"product/existing_a.py": {
+                "locked_by": "FIX-001",
+                "locked_at": "2026-09-10T08:00:00",
+                "ttl_seconds": 3600, "ttl_reason": "held",
+            }},
+        }), encoding="utf-8")
+        barrier = threading.Barrier(2)
+        results = []
+
+        def worker(task_id):
+            barrier.wait()
+            results.append(self._acquire(task_id=task_id))
+
+        threads = [threading.Thread(target=worker, args=(task_id,))
+                   for task_id in ("FIX-210", "FIX-211")]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        self.assertEqual(len(results), 2)
+        winners = [result for result in results if not result.get("error")]
+        self.assertEqual(len(winners), 1, results)
+        data = json.loads(self._locks_path().read_text(encoding="utf-8"))
+        holder = data["file_locks"]["product/existing_a.py"]["locked_by"]
+        self.assertEqual(holder, winners[0]["task_id"])
+        # The stale holder's active_tasks entry is deliberately kept (G5
+        # N-8); only the file_locks entry changed hands.
+        self.assertEqual(set(data["active_tasks"]), {"FIX-001", holder})
+
+    def test_acquire_is_serialized_under_the_target_lock(self):
+        """The read/judge/write sequence runs under the SAME cross-process
+        target lock the locks-extend/amend/release family uses; an outside
+        holder makes acquisition refuse with ``lock_contention`` instead of
+        writing through it (review G5 N-6)."""
+        import os
+        from governance_store import _TargetLock
+
+        self._locks_path().write_text(json.dumps({
+            "active_tasks": {},
+            "file_locks": {},
+        }), encoding="utf-8")
+        lock_path = _TargetLock.path_for(self._locks_path())
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+        try:
+            with patch.object(ct, "_ACQUIRE_LOCK_TIMEOUT_SECONDS", 0.2):
+                summary = self._acquire()
+        finally:
+            try:
+                lock_path.unlink()
+            except OSError:
+                pass
+        self.assertEqual(summary.get("code"), "lock_contention", summary)
+        self.assertIn("target lock busy", summary.get("error", ""))
+        # Nothing was written through the held lock.
+        self.assertEqual(json.loads(self._locks_path().read_text(
+            encoding="utf-8"))["active_tasks"], {})
+
+    def test_strict_expiry_readings_keep_entries_active(self):
+        """Review G5 N-3: entries the expiry judgment cannot establish as
+        positive-and-past stay active — acquisition is refused and the file
+        is byte-identical."""
+        cases = {
+            "no_ttl_field": {"locked_by": "FIX-001",
+                             "locked_at": "2026-09-10T08:00:00"},
+            "no_locked_at": {"locked_by": "FIX-001", "ttl_seconds": 3600},
+            "broken_date": {"locked_by": "FIX-001",
+                            "locked_at": "not-a-date", "ttl_seconds": 3600},
+            "ttl_zero": {"locked_by": "FIX-001",
+                         "locked_at": "2026-09-10T08:00:00",
+                         "ttl_seconds": 0},
+            "ttl_list": {"locked_by": "FIX-001",
+                         "locked_at": "2026-09-10T08:00:00",
+                         "ttl_seconds": [3600]},
+            "ttl_dict": {"locked_by": "FIX-001",
+                         "locked_at": "2026-09-10T08:00:00",
+                         "ttl_seconds": {"seconds": 3600}},
+            "ttl_text": {"locked_by": "FIX-001",
+                         "locked_at": "2026-09-10T08:00:00",
+                         "ttl_seconds": "3600s"},
+            "tz_aware": {"locked_by": "FIX-001",
+                         "locked_at": _LOCK_NOW.isoformat() + "+00:00",
+                         "ttl_seconds": 3600},
+        }
+        for name, entry in cases.items():
+            with self.subTest(case=name):
+                self._locks_path().write_text(json.dumps({
+                    "active_tasks": {"FIX-001": {
+                        "spawned_at": "2026-09-10T08:00:00",
+                        "coordinator_session": "s", "target_files": [],
+                    }},
+                    "file_locks": {"product/existing_a.py": entry},
+                }), encoding="utf-8")
+                before = self._locks_path().read_bytes()
+                summary = self._acquire()
+                self.assertIn("error", summary)
+                self.assertIn("file lock conflict", summary["error"])
+                self.assertEqual(self._locks_path().read_bytes(), before)
+
+    def test_expiry_judgment_never_raises_on_oserror(self):
+        """Review G5 N-7: Windows raises OSError for some pre-1970 naive
+        timestamps; the judgment must report "not expired", not crash."""
+        class _OutOfRangeDatetime(datetime):
+            def timestamp(self):
+                raise OSError("timestamp out of range")
+
+        with patch.object(ct, "datetime", _OutOfRangeDatetime):
+            self.assertFalse(ct._lock_entry_expired(
+                {"locked_at": "1960-01-01T00:00:00", "ttl_seconds": 3600},
+                _LOCK_NOW))
 
     def test_active_file_lock_by_other_task_still_rejected(self):
         """The conflict refusal still protects a LIVE holder: the same
@@ -1791,7 +1931,9 @@ class DispatchLockAcquireTests(unittest.TestCase):
         refusal into a WARN'd write, and the incumbent task's lock file
         is left byte-identical.  FIX-709: the fixture's ``locked_at`` is
         the acquisition clock (TTL not yet reached); the old 08:00 value
-        was expired and would now be takeover-able."""
+        was expired and would now be takeover-able (P11, DEC-639, DEC-640:
+        the old fixture encoded the superseded "expired locks block
+        forever" rule)."""
         rec_dir = self.gov / "change-triage"
         rec_dir.mkdir(exist_ok=True)
         (rec_dir / "FIX-210.json").write_text(json.dumps(
@@ -2014,7 +2156,9 @@ class AgentLocksAcquireCliTests(unittest.TestCase):
         write clobber of a concurrent holder's entries).  FIX-709: the
         fixture lock is stamped at the real CLI clock (the subprocess
         passes no ``now``); the old 2026-09-10 fixture was long expired
-        and would now be takeover-able instead of conflicting."""
+        and would now be takeover-able instead of conflicting (P11,
+        DEC-639, DEC-640: the old fixture encoded the superseded
+        "expired locks block forever" rule)."""
         now = datetime.now().replace(microsecond=0).isoformat()
         (self.gov / "agent-locks.json").write_text(json.dumps({
             "active_tasks": {"FIX-001": {
@@ -2042,6 +2186,41 @@ class AgentLocksAcquireCliTests(unittest.TestCase):
         self.assertEqual(
             (self.gov / "agent-locks.json").read_text(encoding="utf-8"),
             before)
+
+    def test_cli_expired_lock_takeover_exits_0_with_disclosure(self):
+        """Review G5 N-2: the takeover works end to end through the CLI —
+        exit 0, the disclosure line on stderr, the entry rewritten, and the
+        post-write Check 26 self-check passes."""
+        from datetime import timedelta
+
+        past = (datetime.now() - timedelta(hours=5)).replace(
+            microsecond=0).isoformat()
+        (self.gov / "agent-locks.json").write_text(json.dumps({
+            "active_tasks": {"FIX-001": {
+                "agent_role": "Developer", "spawned_at": past,
+                "coordinator_session": "sess-other",
+                "target_files": ["product/existing_a.py"],
+                "description": "other", "acquired": past,
+                "files": ["product/existing_a.py"],
+            }},
+            "file_locks": {"product/existing_a.py": {
+                "locked_by": "FIX-001", "locked_at": past,
+                "ttl_seconds": 3600, "ttl_reason": "held",
+            }},
+        }), encoding="utf-8")
+        done = self._run_cli(
+            "--task", "FIX-210", "--files", "product/existing_a.py",
+            "--ttl-reason", "FIX-709 takeover e2e")
+        self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        self.assertIn("reclaimed_expired_lock", done.stderr)
+        self.assertIn("FIX-001", done.stderr)
+        payload = json.loads(done.stdout)
+        self.assertTrue(payload["written"])
+        data = json.loads(
+            (self.gov / "agent-locks.json").read_text(encoding="utf-8"))
+        self.assertEqual(
+            data["file_locks"]["product/existing_a.py"]["locked_by"],
+            "FIX-210")
 
 
 # ─── FEAT-077 / ADR-021 §2.2.1 — demand_source 三值 fail-closed 门禁 ──────────

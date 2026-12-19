@@ -1507,21 +1507,37 @@ def cross_check_triage_files(task_id, lock_files, records, today):
 def _lock_entry_expired(entry, moment):
     """Whether a ``file_locks`` entry's ``locked_at + ttl_seconds`` has passed.
 
-    Legacy entries without a TTL (or with an unparseable ``locked_at``) are
-    treated as NOT expired — the reading Check 26 and the isolation judge
-    already use.  FIX-709 (design 7.2): an expired entry is takeover-able, so
-    this is the one conflict predicate that distinguishes a live holder from
-    stale residue.
+    The reading matches the execution-isolation lease judgment
+    (``execution_isolation._lease_expiry``, consumed by ``judge_write``): an
+    entry whose ``locked_at`` or TTL cannot establish a positive expiry is
+    NOT expired — ignorance never grants takeover — and a non-positive TTL is
+    not an expiry either (the lock family only writes TTL >= 1; Check 26's
+    detector skips the same shapes via ``if locked_at_str and ttl``).
+    ``test_execution_isolation.py:724`` proves the neighbouring fact (a
+    legacy-shaped UNEXPIRED lock is judged active), not the no-TTL rule; the
+    no-TTL rule is pinned by this function's parameterized tests.  Never
+    raises: Windows raises ``OSError`` for some pre-1970 naive timestamps.
     """
     locked_at = entry.get("locked_at")
     ttl = entry.get("ttl_seconds")
     if not locked_at or ttl is None:
         return False
     try:
-        locked = datetime.fromisoformat(str(locked_at).replace("Z", "+00:00"))
-        return moment.timestamp() > locked.timestamp() + float(ttl)
-    except (ValueError, TypeError, OverflowError):
+        ttl_value = float(ttl)
+    except (TypeError, ValueError, OverflowError):
         return False
+    if ttl_value <= 0:
+        return False
+    try:
+        locked = datetime.fromisoformat(str(locked_at).replace("Z", "+00:00"))
+        return moment.timestamp() > locked.timestamp() + ttl_value
+    except (ValueError, TypeError, OverflowError, OSError):
+        return False
+
+
+#: Max wait for the lock-family target lock.  Contention is surfaced as the
+#: family's ``lock_contention`` refusal, never an unbounded retry.
+_ACQUIRE_LOCK_TIMEOUT_SECONDS = 10.0
 
 
 def acquire_dispatch_locks(*, task_id, files, expected_new=None,
@@ -1530,6 +1546,61 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
                            ttl_seconds=DEFAULT_LOCK_TTL_SECONDS,
                            ttl_reason="", governance_dir, repo_root=None,
                            now=None, locks_path=None) -> dict:
+    """FEAT-013 dispatch-lock acquisition, serialized under the family lock.
+
+    FIX-709 (review G5 N-6): the read/judge/write sequence runs under the
+    SAME cross-process target lock the ``locks-extend`` / ``locks-amend`` /
+    ``locks-release`` family uses (``governance_store._TargetLock`` on the
+    agent-locks target), and the write is the family's atomic
+    ``_atomic_write_bytes``.  Two tasks taking over the same expired target
+    therefore cannot both win: the second re-reads the world after the first
+    releases the lock and is refused as an active conflict.  Lock contention
+    is returned in the family's refusal envelope (``lock_contention``), not
+    retried forever.  Only the target lock is taken here (no ledger), so the
+    family's "record target first, ledger second" order is not nested.
+    Validation order and every other behaviour are those of
+    :func:`_acquire_dispatch_locks_under_lock`.
+    """
+    target = (Path(locks_path) if locks_path is not None
+              else Path(governance_dir) / LOCK_FILE_NAME)
+    if not target.parent.is_dir():
+        # Preserve the fail-closed refusal the old direct write produced:
+        # never let the lock scaffolding create a mistyped parent directory.
+        # The root hint is the same best-effort annotation as the write path.
+        exc = FileNotFoundError(2, "No such file or directory", str(target))
+        payload = refused("cannot write agent-locks.json: {0}".format(exc))
+        from governance_store import root_hint_for_refusal
+
+        hint = root_hint_for_refusal(target)
+        if hint is not None:
+            payload["details"].update(hint["details"])
+            payload["remedy"] = hint["remedy"]
+        return payload
+    from governance_store import StoreError, _TargetLock
+
+    try:
+        with _TargetLock(target, _ACQUIRE_LOCK_TIMEOUT_SECONDS):
+            return _acquire_dispatch_locks_under_lock(
+                task_id=task_id, files=files, expected_new=expected_new,
+                agent_role=agent_role,
+                coordinator_session=coordinator_session,
+                description=description, ttl_seconds=ttl_seconds,
+                ttl_reason=ttl_reason, governance_dir=governance_dir,
+                repo_root=repo_root, now=now, locks_path=target)
+    except StoreError as exc:
+        payload = exc.payload
+        return refused(payload.get("detail", str(exc)),
+                       code=payload.get("code", "command_refused"))
+
+
+def _acquire_dispatch_locks_under_lock(*, task_id, files, expected_new=None,
+                                       agent_role="Developer",
+                                       coordinator_session="",
+                                       description="",
+                                       ttl_seconds=DEFAULT_LOCK_TTL_SECONDS,
+                                       ttl_reason="", governance_dir,
+                                       repo_root=None, now=None,
+                                       locks_path=None) -> dict:
     """FEAT-013 — machine dispatch-lock acquisition with write-time checks.
 
     RISK-046 root cause: the Coordinator hand-assembled
@@ -1692,7 +1763,9 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
         task_id, lock_files, load_triage_records(governance_dir), today)
     warnings = [
         "reclaimed_expired_lock: file_locks[{0!r}] held by {1!r} expired "
-        "(locked_at {2}, ttl {3}s) — taken over by {4}".format(
+        "(locked_at {2}, ttl {3}s) — taken over by {4}; the previous "
+        "holder's active_tasks entry is KEPT — it must run `locks-release` "
+        "before acquiring again (M7.6)".format(
             f, entry.get("locked_by"), entry.get("locked_at"),
             entry.get("ttl_seconds"), task_id)
         for f, entry in reclaimed
@@ -1729,9 +1802,14 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
         data["file_locks"][f] = entry
 
     try:
-        locks_path.write_text(
-            json.dumps(data, ensure_ascii=False, indent=4) + "\n",
-            encoding="utf-8")
+        # FIX-709 (review G5 N-6): the lock-family atomic write, under the
+        # same target lock the read/judge above ran in.
+        from governance_store import _atomic_write_bytes
+
+        _atomic_write_bytes(
+            locks_path,
+            (json.dumps(data, ensure_ascii=False, indent=4) + "\n")
+            .encode("utf-8"))
     except OSError as exc:
         from governance_store import root_hint_for_refusal
 

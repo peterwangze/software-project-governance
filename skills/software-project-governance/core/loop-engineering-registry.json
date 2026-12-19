@@ -163,11 +163,11 @@
       "active": true
     },
     "PP-Fuse-Escalate": {
-      "location": "when loop fuse trips (MAX_ROUNDS exceeded)",
+      "location": "when a loop fuse trips (MAX_ROUNDS exceeded)",
       "trigger": "fuse-tripped in any loop tier",
       "velocity_cost_ms": null,
-      "velocity_cost_justification": "Fuse escalation requires human decision on whether to continue iterating or change direction. Mandatory because fuse-trip indicates the loop is not converging — continuing automatically would waste resources.",
-      "active": true
+      "velocity_cost_justification": "The fuse no longer asks the user (FIX-690): the coordinator registers a path switch (goal-bridge --action path-switch for a goal line, evidence-append --type 换路径 for a task line) and runs loop resume in the same automated sequence. Retired as a human pause point; active=false.",
+      "active": false
     },
     "PP-Release-Gate": {
       "location": "at release-exit gate (G9)",
@@ -235,7 +235,7 @@
           },
           {
             "pause_point": "PP-Fuse-Escalate",
-            "human_approval": "explicit human authorization to restart the Middle loop from design"
+            "human_approval": "a registered path switch (goal-bridge --action path-switch or evidence-append --type 换路径) and loop resume; the fuse never asks the user (FIX-690)"
           }
         ]
       }

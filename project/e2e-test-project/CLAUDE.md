@@ -20,7 +20,7 @@
 
 ### Step 2: 交叉验证
 
-会话摘要采用 `check-governance --summary-only --scope quick`；`health.state="deferred"` 表示待检查。发布、版本变动、治理写回、恢复后的修改前运行 full 全检。核实完成声明所引原件、单元 Gate 对应的同轮回执、逾期风险；归档证据同样有效。收到 NEEDS_CHANGE 后带原样本返工并独立复审；熔断或风险接受交用户裁决。
+会话摘要采用 `check-governance --summary-only --scope quick`；`health.state="deferred"` 表示待检查。发布、版本变动、治理写回、恢复后的修改前运行 full 全检。核实完成声明所引原件、单元 Gate 对应的同轮回执、逾期风险；归档证据同样有效。收到 NEEDS_CHANGE 后带原样本返工并独立复审；到限或熔断由协调者登记换路径并继续，只有范围或风险接受交用户裁决。
 
 ### Step 3: 交接与退出条件
 

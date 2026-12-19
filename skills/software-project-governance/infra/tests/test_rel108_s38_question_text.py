@@ -33,7 +33,11 @@ class QuestionProtocolTests(unittest.TestCase):
         # machine check; necessity is decided by B3, not by this paragraph.
         questions = section(self.protocol, "M5.3 ")
         paragraph, = [line for line in questions.splitlines() if line.startswith("**提问单**")]
-        actual = re.search(r"八种（([^）]+)）", paragraph)
+        # FIX-690 K6 (DEC-592(1)/DEC-638/DEC-640, P11): the shape table went
+        # from eight to seven — F-02 ("复审未通过的升级出口") is deleted with
+        # the escalation chain, so the old "八种" expectation contradicts the
+        # project goal (review limit = path switch, no user question).
+        actual = re.search(r"七种（([^）]+)）", paragraph)
         self.assertIsNotNone(actual)
         self.assertEqual(actual[1].split("、"), [shape["name"] for shape in FIXED_SHAPES.values()])
         for rule in ("每问属于四类之一", "要什么、哪些结果不可反悔、愿不愿担风险、给不给授权",
@@ -78,10 +82,17 @@ class QuestionProtocolTests(unittest.TestCase):
         start = loop.index("4.6 **Review 闭环状态机")
         stop = loop.index('不得自行"拍板通过"。', start)
         outlet = loop[start:stop]
-        for rule in ("固定形状表里的「复审未通过的升级出口」", "共两问",
-                     "两问的答复相抵时不执行任何一项", "再相抵升级 Architect",
-                     "两问不答时都等到用户的答复"):
+        # FIX-690 K6 (DEC-592(1)/DEC-638, P11): the escalation outlet (two
+        # questions + conflict re-ask) no longer exists — its old expectations
+        # were tied to the deleted F-02 shape. The outlet now registers a path
+        # switch and continues without waiting for the user.
+        for rule in ("换路径出口（T2/T4 触发；没有升级提问单）",
+                     "goal-bridge --action path-switch", "--line-key <task>:<gate>",
+                     "evidence-append --type 换路径", "--path-unresolved-findings",
+                     "登记换路径，登记后继续送审，不等待用户"):
             self.assertIn(rule, outlet)
+        self.assertNotIn("复审未通过的升级出口", outlet)
+        self.assertNotIn("登记阻断升级", outlet)
         locks = section(self.protocol, "M7.6a ")
         self.assertIn("只有用户明确指示强制重新 dispatch 时才覆盖锁", locks)
         # FIX-708 R6 (DEC-638/P11): the decision-maker column follows M9; a
@@ -102,9 +113,15 @@ class QuestionProtocolTests(unittest.TestCase):
         self.assertNotIn("提问单复核", row)
         self.assertNotIn("或送审提问单时", role)
         communication = (ROOT / "skills/software-project-governance/references/agent-communication-protocol.md").read_text(encoding="utf-8")
-        for rule in ("escalation 上下文区分（两种触发源）", "题面以行为协议 M7.4 第 4.6 步的两问为准",
+        # FIX-690 K6 (RM-N2; DEC-592(1), P11): the review-fuse escalation bullet
+        # is gone, so the section title and lead-in no longer describe two
+        # trigger sources or an AskUserQuestion-handled escalation.
+        for rule in ("阻断上下文区分（不再走 AskUserQuestion）",
+                     "Agent 丢失不走 AskUserQuestion",
                      "只有要取消任务时才按 M5.3「提问单」问用户"):
             self.assertIn(rule, communication)
+        self.assertNotIn("两种触发源", communication)
+        self.assertNotIn("复审熔断 escalation", communication)
         self.assertNotIn("(1) 用户介入裁决 (2) 拆分任务降低复杂度", communication)
         self.assertNotIn("(1) 继续等待 (2) 强制重新 dispatch (3) 取消任务", communication)
 

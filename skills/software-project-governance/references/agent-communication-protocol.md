@@ -322,8 +322,8 @@ Related Code / Rules: {相关文件、规则、测试}
 |--------------|----------------------|
 | APPROVED | 写 REVIEW-{task_id}-R{n} 证据（含 round 号）；任务可标记已完成 |
 | APPROVED_WITH_NOTES | 仅在审查输出与 REVIEW-{task_id}-R{n} 证据均含 `unresolved_blockers=0` 且无矛盾时（该字段为 0，或带注解但可证明为零——判定见 step 4.6 的 (C4)），写证据及非阻塞备注并标记完成；否则 fail-closed |
-| NEEDS_CHANGE | 写 REVIEW-{task_id}-R{n} 证据；退回 Developer 修复；修复后 MUST 重 spawn 同一 Reviewer 复审（round+1）；段内退改计数到 4 份或更多时按 M7.4 step 4.6 熔断转阻断升级（审查段内最多复审 3 次） |
-| BLOCKED | 写证据；走 escalation（既有规则）；不得标记已完成 |
+| NEEDS_CHANGE | 写 REVIEW-{task_id}-R{n} 证据；退回 Developer 修复；修复后 MUST 重 spawn 同一 Reviewer 复审（round+1）；段内退改计数到 4 份或更多时按 M7.4 step 4.6 的 T2 登记换路径（审查段内最多复审 3 次），不再升级提问 |
+| BLOCKED | 写证据；没有写明待用户裁决时按 T4 登记换路径后继续，写明待用户裁决的按 M5.6 停放；不得标记已完成 |
 
 ### 复审协议（re-review）
 
@@ -332,22 +332,21 @@ Reviewer 是无状态的——每次 spawn 都是新会话。Coordinator 在 NEE
 Reviewer 复审 MUST：
 1. 逐条比对前轮 findings，标注"已修复/未修复/新引入"
 2. 在审查报告头部声明 round 号（R1/R2/R3）和前轮引用
-3. 仍有 BLOCKING → 返回 NEEDS_CHANGE，由 Coordinator 按 M7.4 step 4.6 的段内退改计数决定复审还是转阻断升级
+3. 仍有 BLOCKING → 返回 NEEDS_CHANGE，由 Coordinator 按 M7.4 step 4.6 的段内退改计数决定复审还是登记换路径（不问用户）
 4. 不得不看前轮直接 APPROVED——复审的本质是验证修复
 
-### Escalation 行统一补充
+### 阻断行统一补充
 
-每个 Reviewer 的 Escalation 行（上文各角色定义中的 `**Escalation**`）均隐含以下两条，本节统一声明：
+每个 Reviewer 的阻断行（上文各角色定义中的 `**Escalation**`）均隐含以下两条，本节统一声明：
 
-- 原（既有）：BLOCKED → 升级给 Coordinator
-- 新增：NEEDS_CHANGE 审查段内第 3 次复审仍未收敛 → 视同 BLOCKED，升级给 Coordinator（对应 M7.4 step 4.6 C3 熔断）
+- 原（既有）：BLOCKED → 没有写明待用户裁决时，Coordinator 按 T4 登记换路径后继续；写明待用户裁决的按 M5.6 停放并等答复
+- 新增：NEEDS_CHANGE 审查段内第 3 次复审仍未收敛（第 4 次 NEEDS_CHANGE）→ 按 T2 登记换路径（对应 M7.4 step 4.6 C3），不问用户
 
-### escalation 上下文区分（两种触发源）
+### 阻断上下文区分（不再走 AskUserQuestion）
 
-Coordinator 通过 AskUserQuestion 处理 escalation 时，MUST 根据触发源区分选项集；Agent 丢失不走 AskUserQuestion：
+Coordinator 收到审查侧的阻断或到限信号时不通过 AskUserQuestion 处理：复审到限与无待用户事项的 BLOCKED 由工作流登记换路径并继续。Agent 丢失不走 AskUserQuestion：
 
-- **复审熔断 escalation**（审查段退改 4 份或更多仍 NEEDS_CHANGE，或到限转 BLOCKED）：题面以行为协议 M7.4 第 4.6 步的两问为准，不再另列选项
-- **Agent 丢失 escalation**（degraded 超限/spawn 失败）：工作流换通道或换做法继续并披露——重试一次、换 general-purpose、按 C8 记降级证据；不让用户选自己做不到的办法。
+- **Agent 丢失**（degraded 超限/spawn 失败）：工作流换通道或换做法继续并披露——重试一次、换 general-purpose、按 C8 记降级证据；不让用户选自己做不到的办法。
 
 ### 证据字段约定
 

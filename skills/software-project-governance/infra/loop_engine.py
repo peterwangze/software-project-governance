@@ -233,7 +233,7 @@ def get_fuse(fuse_id, plugin_home=None):
 # FX-189 — 0.65.0 slice 2: stateless round derivation + fuse generalization
 # + loop_state activation.
 #
-# The four functions below build on the FX-188 loader. They are PURE with
+# The three functions below build on the FX-188 loader. They are PURE with
 # respect to module state: no module-level mutable counter, no accumulating
 # cache. derive_round in particular is the SACRED pure function (ADR §8.2
 # "parallel-safe by construction"); its purity is load-bearing and proven by
@@ -508,8 +508,9 @@ def activate_loop_state(
 # LOAD-BEARING SEMANTIC ALIGNMENT (FEAT-063, version-plan-0.88.0 E2): a
 # heartbeat — and any budget breach — is a REPORT, never a stop proof. Nothing
 # here terminates, kills, or withdraws an execution body; the
-# interrupt/escalate decision stays with the Coordinator/scheduler (and with
-# the tier fuse's human-arbitration path, PP-Fuse-Escalate). FEAT-044 is the
+# interrupt/escalate decision stays with the Coordinator/scheduler; the tier
+# fuse no longer pauses for a human — FIX-690 registers a path switch and
+# resumes the unit (no user question). FEAT-044 is the
 # reporting half; FEAT-063's takeover/fencing consumes the same reports.
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -845,8 +846,9 @@ def interrupt_recovery_payload(unit_id, tier, *, reason, idle_rounds=None,
           - ``expected_response_shape``: the three-part return the Coordinator
             verifies.
           - ``escalation_note``: interrupt loops are BOUNDED — a recovery turn
-            that is itself idle for the threshold escalates via the tier fuse
-            path (PP-Fuse-Escalate), it is not interrupted again forever.
+            that is itself idle for the threshold goes through the tier fuse's
+            path-switch exit (PP-Fuse-Escalate, retired as a human pause point)
+            and loop resume; it is not interrupted again forever.
           - ``stop_proof``: always False (FEAT-063 alignment).
           - ``productized_from``: the empirical provenance (FIX-357/359).
     """
@@ -882,8 +884,9 @@ def interrupt_recovery_payload(unit_id, tier, *, reason, idle_rounds=None,
         },
         "escalation_note": (
             "Interrupt loops are bounded: if the recovery turn is itself idle "
-            "for the tier's heartbeat threshold again, escalate via the tier "
-            "fuse path (PP-Fuse-Escalate) instead of interrupting forever."
+            "for the tier's heartbeat threshold again, go through the tier "
+            "fuse's path switch (PP-Fuse-Escalate; no user question) and "
+            "loop resume instead of interrupting forever."
         ),
         "stop_proof": False,
         "productized_from": (

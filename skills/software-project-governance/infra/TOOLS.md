@@ -59,6 +59,7 @@
 | TOOL-056 | 行为灰度开关 / legacy 回退通道 | 模块 + CLI 面（只读） | `infra/behavior_profile.py` + `infra/verify_workflow.py governance-bootstrap` 的 `behavior` 面 | 0.84.0 切片 A 行为变更回退通道（FEAT-040/AUDIT-154 切片 A-9）：`GOVERNANCE_LEGACY_BEHAVIOR=1` 或 plan-tracker `behavior_profile: legacy` → 只回退性能/编排行为（快路径/首次交互前置/≤8 字段视图/Scenario 按需）；**安全语义不回退**（升级确认门/异常不隐藏/fail-closed/真实环境防护/复审必达）——边界为机检契约（`revert_contract_issues`）非注释 | 全部阶段 | 是 |
 | TOOL-057 | Governance Write Guard（直写路径守卫 + 行族对账 + 违规持久状态机 + 分族 BLOCK 姿态） | CLI check（5 面） | `infra/verify_workflow.py governance-write-guard`（`check_governance_write_shapes`；状态机实体 `infra/write_guard_state.py`） | Coordinator 直写 `.governance/` 后一次性复跑：面 1 plan-tracker 任务行形状（M1 签名）/面 2 evidence-log 机器行族列数+ID（DEC-168）/面 3 agent-locks schema（Check 26）/面 4 execution-packets 结构（Check 18c）/面 5 **受管行族对账**（FEAT-057：EVD/DEC/REVIEW 行 + 任务状态列 + `*.ops.jsonl` receipt 台账的行级变更凭 `机器写入：governance-store` 标记、task_row_update `〔op-…〕` 锚、receipt `operation_id` 对账——无机器凭证 → 响亮披露 `unattributed row change — use governance_store/task_row_update`；分族 BLOCK 机制已交付未激活——FEAT-064，出厂默认全 WARN 字节恒等）。首跑建立 `.governance/.write-guard-state.json` 状态基线（amnesty——存量行不追溯，零 WARN）；状态文件为守卫自身工件非修复（治理记录零写入零改写语义不变）；对账基线仅在 CLI 路径落盘，probe 调用（contract-matrix/测试）零写入。**FEAT-060（0.88.0 B1）**：CLI 路径检测的违规额外持久化进 `.governance/.write-guard-violations.json` 违规状态机（12 规范字段 + 六规则 + 消费权台账 + ops 可恢复消费事务；消费权闭集 = guard CLI，hook 经 CLI 消费；健康宿主零足迹）。**FEAT-064（0.88.0 D1）**：分族 BLOCK 激活机制 + break-glass 恢复通道（详见工具详情 TOOL-057 节；真实翻转时点由 Coordinator 裁定） | 全部阶段（每次直写后） | 是 |
 | TOOL-057a | 证据更正入口（`evidence-append --corrects`，FIX-665 / DEC-558） | CLI 选项（非新子命令） | `infra/verify_workflow.py evidence-append --corrects EVD-<编号>` + `infra/plan_impact.py` 读侧认定 | 补正主账里已有的缺字段失败行：目标须为同任务 10 列热账行、被检查 17 选中且当前 FAIL；更正行自身须 PASS/WARN；读侧显示 `[CORRECTED]` 或 `target-not-FAIL`/`target-not-judged`/`target-not-selected`/`target-ambiguous` WARN | 全部阶段（账本补正） | 是 |
+| TOOL-058 | 审查到限换路径接口（goal-bridge 路径线 / evidence-append 任务线，FIX-690） | CLI 选项 + 状态读数 | `infra/verify_workflow.py goal-bridge --action record --gate <Gx>`、`goal-bridge --action path-switch --line-key <task>:<gate>`、`evidence-append --type 换路径 --path-*`、`goal-bridge --action status` 的 `line_review.reconcile` | 审查到限（T2/T4）、循环层熔断、线停放后带新信息再登记时 | 全部阶段（审查闭环） | 是 |
 
 ## 工具详情
 
@@ -611,6 +612,16 @@
 - **归档**：更正行与目标同批迁移；目标被保留热账而更正行本可迁移时，分类结果钉住为 `correction_target_stays_hot`（允许悬空更正，不允许单独迁走更正行）。钉住取格与读侧共用 code-span 感知的行读取器（反引号内的 `|` 不会截断事实依据格）。
 - **本仓验收记录（0.103.1，FIX-665）**：临时副本演练使用 `--task REL-111 --corrects EVD-2753`，回执 `row_id=EVD-2901`，检查 17 entries 6→7、EVD-2753 由 FAIL 变 CORRECTED、EVD-2875 仍 PASS、目标行逐字节不变。
 
+
+
+### TOOL-058：审查到限换路径接口（goal-bridge 路径线 / evidence-append 任务线，FIX-690）
+
+- **目标线登记**：`goal-bridge --action path-switch --goal <目标> --path-id <新路径编号> --switch-type <换法类型> --idea "<新思路一句话>" --unresolved-findings "<未解决发现>" --line-key <task>:<gate> --stagnation-evidence "trigger_id=<触发号> trigger_review=<REVIEW-{task}-R{n}>"`。`--unresolved-findings` 必填；换法类型取 `goal-bridge --action thresholds --text` 的 `switch_menu`；线级记录写 `line_paths[<line_key>][]`、`line_pending`/`line_parked`。
+- **任务级登记**：`evidence-append --type 换路径 --path-trigger-id <触发号> --path-trigger-review <REVIEW-{task}-R{n}> --path-switch-type <换法类型> --path-unresolved-findings "<未解决发现>" --path-line record_only`。五个 `--path-*` 参数在 `--type 换路径` 时全部必填，走与目标线同一个校验函数；机器标记写在事实依据格的机器尾。任务级线没有机器签发的触发号，`--path-trigger-id` 填形状合法的记号即可（循环层熔断填该线最近一轮的审查编号）。
+- **停放行**：`--type 换路径-停放` 不能直接登记——停放行由写入器在计数用尽（连续 3 次换法无被接受成果或菜单用尽）时随同一笔写入产生；解停用 `--type 换路径` 带新的 `DEC-<n>` 或 `EVD-<n>`。
+- **记录用量**：`goal-bridge --action record` 新增 `--gate <Gx>`，与 `--task` 一起算线号（`<task>:<gate>`）；带 `--gate` 而不带 `--task` 时拒绝（`schema_violation`）。
+- **状态读数**：`goal-bridge --action status` 的文本面逐条输出 `line_pending=`/`line_parked=`、`unattributed_reason=<原因>`、`line_stale=<line_key> expected=<应有的触发审查编号> marker=<标记里的触发审查编号>` 与 `disclosure=<披露>`；数据面 `line_review.reconcile` 给出逐线的过期核对、应有的触发审查编号、触发号与标记里的触发审查编号。
+- **被以下子工作流使用**：全部阶段（审查闭环、循环层熔断恢复）
 
 
 ### TOOL-044：ArchGuard Duplicate Code check

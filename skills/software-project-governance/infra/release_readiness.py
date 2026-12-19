@@ -143,9 +143,18 @@ def release_docs(details, issues, version, release_docs_issues):
 def release_delivery(details, issues, current_host_root, release_unit, version, lineage_mode, require_delivery_evidence):
     # Release certification belongs to the candidate/version being shipped.
     if lineage_mode == "candidate":
-        from loop_workflow import release_issues
-        scoped_issues = release_issues(current_host_root(), release_unit, version)
-        details["release_loop"] = {"pass": not scoped_issues, "unit": release_unit, "issues": scoped_issues}
+        from loop_workflow import (release_archive_stop_disclosure,
+                                   release_issues)
+        root = current_host_root()
+        scoped_issues = release_issues(root, release_unit, version)
+        details["release_loop"] = {
+            "pass": not scoped_issues, "unit": release_unit,
+            "issues": scoped_issues,
+            # Review R14 must-fix 1: an inapplicable archive stop is disclosed
+            # here (and by the text renderer), never silently skipped.
+            "archive_stop_disclosures": release_archive_stop_disclosure(
+                root, release_unit, version),
+        }
         issues.extend(scoped_issues)
 
     # Delivery acceptance also applies when broader execution gates are disabled.

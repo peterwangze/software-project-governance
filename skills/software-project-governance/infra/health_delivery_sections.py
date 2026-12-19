@@ -365,6 +365,11 @@ def section_37_release_gates(release_unit_issues, HOST_PROJECT_ROOT):
     # already-published release checks carry released mode via
     # check_release_readiness (BR-4 / DEC-153 ②).
     print("\n┌─ Check 37: Release work-unit evidence ─────┐")
+    from checks.gate_domain import release_unit_disclosures
+    for note in release_unit_disclosures(HOST_PROJECT_ROOT):
+        # Review R14 must-fix 1: an inapplicable archive stop is disclosed —
+        # an [INFO] line, never counted as a violation.
+        print(f"│  [INFO] {note}")
     violations = release_unit_issues(HOST_PROJECT_ROOT)
     for issue in violations:
         emit_health_issue("37", "FAIL", f"{issue}")

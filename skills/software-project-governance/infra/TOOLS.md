@@ -149,9 +149,9 @@
 ### TOOL-010：治理归档工具
 
 - **文件**：`infra/archive.py`
-- **子命令**：`migrate --auto [--dry-run]`
+- **子命令**：`migrate --auto [--dry-run]`；`verify [--record-evidence --task <发布任务> --gate G9]`
 - **输入**：`.governance/plan-tracker.md`、`.governance/evidence-log.md`、`.governance/archive/index.md`
-- **输出**：归档迁移摘要、归档后的 task/evidence 文件、索引更新
+- **输出**：归档迁移摘要、归档后的 task/evidence 文件、索引更新；`verify --record-evidence` 在完整性 PASS 后用 `evidence-append` 的同一写入器落一条 `治理数据归档` 证据行（默认 G9），供正式发布门的归档替代停点读取；PASS 前失败不写、退出码不变
 - **触发条件**：插件升级归档迁移、版本发布后持续归档、plan-tracker 膨胀到阈值时
 - **依赖**：`verify_workflow.py check-archive-integrity`
 - **被以下子工作流使用**：版本发布（release）、维护（maintenance）

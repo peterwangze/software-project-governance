@@ -28,3 +28,36 @@ def release_unit_issues(root=None, active_version=None):
         if unit["runtime_status"] == "completed" and unit.get("release_version"):
             issues.extend(release_issues(root, unit["flow_unit_id"], unit["release_version"]))
     return issues
+
+
+def release_unit_disclosures(root=None, active_version=None):
+    """INFO disclosures for release units whose archive stop does not apply.
+
+    Review R14 must-fix 1: governance check 37 runs the same ``release_issues``
+    stop; when the stop is not applicable, that must be visible here too — a
+    silently skipped release step is an invisible pass, in the daily check as
+    much as in the release gate.  Read-only; the check's issue list is not
+    changed (the section prints these lines as ``[INFO]``, never FAIL).
+    """
+    from governance_readers import loop_state
+    from loop_workflow import release_archive_stop_disclosure
+    from resolve_entry import read_active_version
+
+    root = Path(root) if root is not None else Path.cwd()
+    view = loop_state(root)
+    if view["state"] == "invalid":
+        return []
+    if active_version is None:
+        try:
+            active_version = read_active_version()
+        except (OSError, ValueError):
+            active_version = ""
+    active = str(active_version or "").strip()
+    notes = []
+    for unit in view["units"]:
+        if active and unit.get("release_version") != active:
+            continue
+        if unit["runtime_status"] == "completed" and unit.get("release_version"):
+            notes.extend(release_archive_stop_disclosure(
+                root, unit["flow_unit_id"], unit["release_version"]))
+    return notes

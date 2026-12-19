@@ -815,6 +815,12 @@ class PureValidatorLegalTransitionsTests(unittest.TestCase):
         self.assertIn("loop_exit", reason)
 
     def test_reflect_to_escalate_fuse_trip(self):
+        """FIX-690 keeps the fuse-terminal validation; no F-02 sheet is built.
+
+        The pure validator returns the transition only. The escalation payload
+        builder was deleted with the fuse question sheet; recovery is a
+        registered path switch plus ``loop resume``.
+        """
         # loop_count (6) > max_rounds (5) → escalate.
         legal, reason = paro.validate_transition(
             "reflect", "escalate",
@@ -990,6 +996,11 @@ class ApplyTransitionSideEffectsTests(unittest.TestCase):
         self.assertEqual(u["gate_state"]["status"], "passed")
 
     def test_escalate_terminal_trips_fuse_and_blocks(self):
+        """FIX-690 keeps the ESCALATE terminal: fuse tripped and unit blocked.
+
+        The terminal no longer carries an escalation question sheet; recovery
+        is a registered path switch plus ``loop resume``.
+        """
         # Set up a unit already at loop_count == max_rounds so escalate is legal.
         unit = _valid_unit(
             unit_id=self.unit_id, runtime_status="active",

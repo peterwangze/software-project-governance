@@ -1,7 +1,7 @@
 """Tests for the gate/review terminal processor (FEAT-006, ADR-014 §4).
 
 These tests are the load-bearing verification for FEAT-006 — the production
-gate back-edge/round/fuse/escalation chain (the AUDIT-133 "call sites = 0" fix).
+gate back-edge/round/fuse chain (the AUDIT-133 "call sites = 0" fix).
 
 Coverage (ADR-014 §8.3 + the task's required cases):
 
@@ -11,7 +11,8 @@ Coverage (ADR-014 §8.3 + the task's required cases):
     → ``decision="iterate"``, ``agent_phase="plan"``, ``loop_count++``.
   - **Gate failed → fuse trip**: failed with ``loop_count >= max_rounds`` →
     ``decision="escalate"``, ``fuse.tripped=true``, ``runtime_status=blocked``,
-    escalation payload present.
+    and NO escalation question sheet (FIX-690: the fuse blocks and the recovery
+    is a path switch plus ``loop resume``, never an AskUserQuestion).
   - **Back-edge atomicity**: ``reflect→plan`` + ``loop_count++`` + last-result
     update + round-evidence row in ONE CAS write (cas_version increments by
     exactly 1, all mutations present together).
@@ -31,7 +32,7 @@ Coverage (ADR-014 §8.3 + the task's required cases):
   - **v1 payload is a no-op**: a v1 (schema_version != "2.0") payload returns
     without mutating.
   - **End-to-end REL-060 chain**: gate fail → back-edge → round → fuse →
-    escalation → system block (the single integration proof).
+    system block (the single integration proof).
 
 Run:
     python -m pytest skills/software-project-governance/infra/tests/test_loop_gate_processor.py -v
@@ -139,7 +140,9 @@ class GatePassedExitTests(unittest.TestCase):
         self.assertTrue(o.success, o.reason)
         self.assertEqual(o.decision, gp.DECISION_EXIT)
         self.assertFalse(o.fuse_tripped)
-        self.assertIsNone(o.escalation_payload)
+        # The field is gone with the F-02 sheet (DEC-592(1)/DEC-638/DEC-640, P11).
+        self.assertFalse(hasattr(o, "escalation_payload"),
+                         "FIX-690: a passed gate must not carry an escalation sheet")
         u = _unit_on_disk(self.unit_id, runtime_path)
         self.assertEqual(u["gate_state"]["status"], "passed")
 
@@ -268,6 +271,13 @@ class GateFailedFuseTripTests(unittest.TestCase):
         self.unit_id = "shitu.story.Skeleton"
 
     def test_fuse_trips_at_loop_count_gt_max(self):
+        """FIX-690: the fuse still blocks, but it no longer builds an F-02 sheet.
+
+        Rewritten under DEC-592(1)/DEC-638/DEC-640 and P11: the old assertions
+        required the two-question escalation sheet; the design deletes that
+        sheet and keeps the blocked state plus the fuse_trip event, leaving the
+        path switch + ``loop resume`` as the only local recovery.
+        """
         # loop_count=4 > max_rounds=3 → fuse trip on this failure.
         unit = _valid_unit(
             unit_id=self.unit_id, runtime_status="active",
@@ -285,16 +295,18 @@ class GateFailedFuseTripTests(unittest.TestCase):
         self.assertTrue(o.success, o.reason)
         self.assertEqual(o.decision, gp.DECISION_ESCALATE)
         self.assertTrue(o.fuse_tripped)
-        self.assertIsNotNone(o.escalation_payload)
-        # F-02 two-question sheet (the sacred M7.4 §4.6 C3/C4 choices).
-        self.assertEqual(len(o.escalation_payload["questions"]), 2)
-        self.assertEqual(o.escalation_payload["refs"]["flow_unit_id"], self.unit_id)
+        self.assertFalse(hasattr(o, "escalation_payload"),
+                         "FIX-690: the fuse must not build an escalation question sheet")
+        types = [e["event_type"] for e in o.events]
+        self.assertIn("fuse_trip", types,
+                      "the fuse_trip event is the machine record of the trip")
         u = _unit_on_disk(self.unit_id, runtime_path)
         self.assertTrue(u["loop_state"]["fuse"]["tripped"])
         self.assertEqual(u["runtime_status"], "blocked")
         self.assertEqual(u["gate_state"]["status"], "blocked")
 
     def test_fuse_trip_emits_gate_result_and_fuse_trip_events(self):
+        """FIX-690: the trip still emits gate_result + fuse_trip, with no sheet."""
         unit = _valid_unit(
             unit_id=self.unit_id, runtime_status="active",
             loop_state=_active_loop_state(
@@ -312,6 +324,10 @@ class GateFailedFuseTripTests(unittest.TestCase):
         self.assertIn("fuse_trip", types)
         ft = next(e for e in o.events if e["event_type"] == "fuse_trip")
         self.assertEqual(ft["payload"]["max_rounds"], 3)
+        # The trip carries the registry exit (now a path switch), never a
+        # generated question sheet.
+        self.assertEqual(ft["payload"]["escalation_exit"], "path-switch")
+        self.assertFalse(hasattr(o, "escalation_payload"))
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -396,6 +412,12 @@ class RoundCountingConsistencyTests(unittest.TestCase):
                 _drive_to_reflect(self.unit_id, runtime_path)
 
     def test_consistency_holds_at_fuse_trip(self):
+        """Round consistency survives the fuse trip; the trip builds no sheet.
+
+        Rewritten under DEC-592(1)/DEC-638/DEC-640 and P11: the old chain kept
+        the escalation payload alongside the trip; FIX-690 removes the sheet and
+        keeps the blocked state + fuse_trip event.
+        """
         # Drive iterates until the fuse trips, then assert consistency still holds
         # (the iterate that pushed loop_count past max wrote its row; the trip
         # does not write a new row, so derive_round and loop_count agree).
@@ -414,6 +436,7 @@ class RoundCountingConsistencyTests(unittest.TestCase):
             _drive_to_reflect(self.unit_id, runtime_path)
         self.assertEqual(o.decision, gp.DECISION_ESCALATE)
         self.assertTrue(o.fuse_tripped)
+        self.assertFalse(hasattr(o, "escalation_payload"))
         self._assert_derive_round_matches(runtime_path)
 
 
@@ -446,6 +469,7 @@ class LoopFuseCheckTests(unittest.TestCase):
         self.assertEqual(gp.loop_fuse_check(runtime_file=missing), [])
 
     def test_returns_tripped_and_blocked_unit(self):
+        """FIX-690 keeps the fuse as a system-level block: blocked stays blocking."""
         unit = _valid_unit(
             unit_id=self.unit_id, runtime_status="blocked",
             loop_state=_active_loop_state(
@@ -464,7 +488,11 @@ class LoopFuseCheckTests(unittest.TestCase):
         self.assertEqual(tripped[0]["runtime_status"], "blocked")
 
     def test_returns_tripped_and_escalated_unit(self):
-        # runtime_status="escalated" (post-human-action) is also unresolved.
+        """A legacy ``escalated`` runtime status is still an unresolved fuse.
+
+        FIX-690 no longer creates an escalation sheet; the runtime status value
+        itself is kept readable for older payloads.
+        """
         unit = _valid_unit(
             unit_id=self.unit_id, runtime_status="escalated",
             loop_state=_active_loop_state(
@@ -575,6 +603,7 @@ class SystemLevelFuseBlockTests(unittest.TestCase):
         self.unit_id = "shitu.story.Skeleton"
 
     def test_tripped_fuse_produces_gate_issue(self):
+        """FIX-690 keeps the release-gate block for a tripped fuse."""
         unit = _valid_unit(
             unit_id=self.unit_id, runtime_status="blocked",
             loop_state=_active_loop_state(
@@ -638,9 +667,11 @@ class G1EscalateDirectlyTests(unittest.TestCase):
         )
         self.assertTrue(o.success, o.reason)
         self.assertEqual(o.decision, gp.DECISION_ESCALATE)
-        # G1 escalate-directly is NOT a fuse trip (no round exhaustion).
+        # G1 escalate-directly is NOT a fuse trip (no round exhaustion) and,
+        # under FIX-690, never builds an escalation question sheet
+        # (DEC-592(1)/DEC-638/DEC-640, P11).
         self.assertFalse(o.fuse_tripped)
-        self.assertIsNone(o.escalation_payload)
+        self.assertFalse(hasattr(o, "escalation_payload"))
         u = _unit_on_disk(self.unit_id, runtime_path)
         self.assertEqual(u["runtime_status"], "blocked")
         # The fuse is NOT tripped (this is an operator/direct escalate, not round exhaustion).
@@ -907,14 +938,15 @@ class RegistrySemanticsConsumedTests(unittest.TestCase):
 
 
 class EndToEndRel060ChainTests(unittest.TestCase):
-    """THE REL-060 integration test: gate fail → back-edge → round → fuse → escalation → system block.
+    """THE REL-060 integration test: gate fail → back-edge → round → fuse → system block.
 
     Fixture: an active unit at Inner tier with max_rounds=2. Drive consecutive
     failed gate results via process_gate_result. Assert: the first iterates
     produce back-edges (loop_count increments; agent_phase cycles reflect→plan);
     the final failure trips the fuse (fuse.tripped=true, runtime_status=blocked,
-    fuse_trip event, escalation payload); the release-gate fuse check fails
-    closed on the unresolved fuse; and derive_round == loop_count throughout.
+    fuse_trip event, NO escalation question sheet — FIX-690); the release-gate
+    fuse check fails closed on the unresolved fuse; and derive_round ==
+    loop_count throughout.
     """
 
     def setUp(self):
@@ -943,9 +975,10 @@ class EndToEndRel060ChainTests(unittest.TestCase):
                              "round {0}: derive_round({1}) != loop_count({2})".format(
                                  i, derived, u["loop_state"]["loop_count"]))
             if o.decision == gp.DECISION_ESCALATE:
-                # The fuse tripped — assert the full escalation state.
+                # The fuse tripped — assert the full blocked state, no sheet.
                 self.assertTrue(o.fuse_tripped)
-                self.assertIsNotNone(o.escalation_payload)
+                self.assertFalse(hasattr(o, "escalation_payload"),
+                                 "FIX-690: the fuse must not build an escalation sheet")
                 self.assertEqual(u["runtime_status"], "blocked")
                 self.assertTrue(u["loop_state"]["fuse"]["tripped"])
                 break

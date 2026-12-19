@@ -571,7 +571,7 @@ class RoundBudgetParametrizationTests(unittest.TestCase):
                 "loop_fuses": {
                     "FUSE-INNER-DEFAULT": {
                         "loop_tier": "inner", "max_rounds": 5,
-                        "escalation_exit": "askuser-escalation",
+                        "escalation_exit": "path-switch",
                         "round_budget": {"max_idle_rounds": 2},
                     },
                 },

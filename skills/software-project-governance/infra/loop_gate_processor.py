@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Gate/review terminal processor — production gate back-edge/round/fuse/escalation.
+"""Gate/review terminal processor — production gate back-edge/round/fuse.
 
 FEAT-006 (ADR-014 §4, 0.68.0). Product code, authorized by Design Review
 APPROVED_WITH_NOTES/0 (EVD-841/842).
@@ -10,7 +10,9 @@ This module is the **bridge from a real gate event to the PARO state machine**
 registry's ``loop_gate_semantics`` + ``loop_fuses``, and atomically records the
 back-edge (``reflect → plan``) + increments ``loop_state.loop_count`` + appends a
 ``gate_result``/``back_edge``/``fuse_trip``/``loop_exit``/``unit_blocked`` event.
-When ``loop_count`` would exceed ``fuse.max_rounds`` it trips the fuse. It also
+When ``loop_count`` would exceed ``fuse.max_rounds`` it trips the fuse and blocks
+the unit; FIX-690 removed the generated F-02 escalation sheet — the local
+recovery is a registered path switch plus ``loop resume``. It also
 exposes :func:`loop_fuse_check`, a PURE READ that the release/governance gate
 calls as a **system-level block** (not a Coordinator advisory).
 
@@ -33,10 +35,8 @@ calls as a **system-level block** (not a Coordinator advisory).
 
 **Constraints honored:**
 
-  - ``loop_engine.py``'s pure functions (:func:`derive_round`,
-    :func:`escalation_payload`) are NOT modified. :func:`escalation_payload` is
-    INVOKED read-only on fuse trip; :func:`derive_round` is INVOKED read-only
-    for the round-counting consistency cross-check.
+  - ``loop_engine.py``'s pure functions are NOT modified. :func:`derive_round`
+    is INVOKED read-only for the round-counting consistency cross-check.
   - FEAT-005's ``loop_paro_engine.py`` is NOT modified. :func:`apply_transition`
     is the CAS writer this processor drives; it is INVOKED, not changed.
   - The 0.67.0 v2 validator is NOT modified. This module's writer produces
@@ -54,7 +54,7 @@ calls as a **system-level block** (not a Coordinator advisory).
 **CAS protocol (ADR-014 §3.3) — delegated to FEAT-005's writer:**
 
     process_gate_result does the LOAD/LOOKUP/MAP/UNIFY/DECIDE compute
-    (registry reads, fuse evaluation, escalation generation) and then calls
+    (registry reads, fuse evaluation, outcome shaping) and then calls
     ``apply_transition(unit_id, target_phase, event, runtime_file=...,
     side_effects=...)``. ``apply_transition`` does the atomic re-read-check-
     replace CAS write (§3.3 step 4) and bumps ``cas_version`` by exactly 1.
@@ -73,7 +73,7 @@ Usage:
         runtime_file=path_to_flow_unit_runtime_json,
     )
     if outcome.decision == "escalate":
-        ...  # outcome.escalation_payload is the F-02 two-question sheet (question-batch input)
+        ...  # the unit is blocked; register a path switch and run loop resume
 
     # System-level block in the release/governance gate (§4.4):
     tripped = loop_fuse_check(root=host_project_root)
@@ -94,7 +94,7 @@ if _INFRA_DIR not in sys.path:
     sys.path.insert(0, _INFRA_DIR)
 
 # loop_engine is a peer module (no import cycle). It holds the SACRED pure
-# functions derive_round / escalation_payload — both invoked read-only here.
+# function derive_round, invoked read-only here.
 import loop_engine  # noqa: E402
 # loop_paro_engine is a peer module (FEAT-005 CAS writer). apply_transition /
 # activate_unit / TransitionResult are INVOKED here, not modified.
@@ -180,7 +180,8 @@ class GateOutcome:
     Frozen so callers cannot mutate the recorded outcome. The decision is the
     load-bearing field: ``iterate`` (back-edge; loop continues), ``exit`` (gate
     passed; loop exits this tier), or ``escalate`` (fuse tripped or operator
-    block; unit is blocked pending human resolution).
+    block; the unit is blocked pending a registered path switch and
+    ``loop resume`` — FIX-690 removed the generated question sheet).
 
     Attributes:
         unit_id: the flow_unit_id whose gate ran.
@@ -194,9 +195,6 @@ class GateOutcome:
             it to the would-be round).
         fuse_tripped: True iff the fuse tripped on this gate result (escalate
             via fuse exhaustion).
-        escalation_payload: the F-02 two-question sheet (fixed shape; built
-            by :func:`loop_engine.escalation_payload`, handed to
-            ``question-batch``) when the fuse tripped; None otherwise.
         cas_version: the committed ``cas_version`` after the transition (None
             when no transition was committed).
         events: the list of event dicts this transition *would* append to the
@@ -218,7 +216,6 @@ class GateOutcome:
     new_agent_phase: object = None
     new_loop_count: object = None
     fuse_tripped: bool = False
-    escalation_payload: dict = None
     cas_version: object = None
     events: list = field(default_factory=list)
     status: str = ""
@@ -621,7 +618,6 @@ def process_gate_result(
         target_phase = EXIT
         terminal_override = None
         fuse_tripped = False
-        escalation = None
         events.append(_event(
             unit_id, "gate_result", gate_id, tier, actor, evidence_ref,
             cas_version=None, payload={"result": result, "mapped_status": mapped},
@@ -644,7 +640,6 @@ def process_gate_result(
         target_phase = WITHDRAWN
         terminal_override = "blocked"  # override withdrawn→blocked
         fuse_tripped = False
-        escalation = None
         events.append(_event(
             unit_id, "gate_result", gate_id, tier, actor, evidence_ref,
             cas_version=None, payload={"result": result, "mapped_status": mapped},
@@ -667,7 +662,6 @@ def process_gate_result(
             target_phase = WITHDRAWN
             terminal_override = "blocked"
             fuse_tripped = False
-            escalation = None
             events.append(_event(
                 unit_id, "gate_result", gate_id, tier, actor, evidence_ref,
                 cas_version=None, payload={"result": result, "mapped_status": mapped},
@@ -678,24 +672,20 @@ def process_gate_result(
                 payload={"reason": "gate on_fail=escalate-directly (G1)"},
             ))
         elif loop_count > max_rounds:
-            # Fuse trip (loop_count > max_rounds at the reflect node; C5
-            # preserved — round == max is still iterate, so the iterate that
-            # brought loop_count from max to max+1 was legal, and THIS failure
-            # at loop_count > max trips the fuse). The FEAT-005 ESCALATE
-            # terminal requires exactly loop_count > max_rounds (strict), so the
-            # CAS writer accepts this transition. loop_count is NOT incremented
-            # on a fuse trip (FEAT-005 ESCALATE side effects leave it); the
-            # round-evidence row is appended ONLY on back-edge (iterate), not
-            # on this terminal.
+            # Fuse trip (loop_count > max_rounds at the reflect node; the
+            # boundary is preserved — round == max is still iterate, so the
+            # iterate that brought loop_count from max to max+1 was legal, and
+            # THIS failure at loop_count > max trips the fuse). The FEAT-005
+            # ESCALATE terminal requires exactly loop_count > max_rounds
+            # (strict), so the CAS writer accepts this transition. loop_count is
+            # NOT incremented on a fuse trip (FEAT-005 ESCALATE side effects
+            # leave it); the round-evidence row is appended ONLY on back-edge
+            # (iterate), not on this terminal. FIX-690: the trip blocks the unit
+            # and emits fuse_trip; it does NOT build an F-02 question sheet.
             decision = DECISION_ESCALATE
             target_phase = ESCALATE
             terminal_override = None
             fuse_tripped = True
-            title = unit.get("title")
-            escalation = loop_engine.escalation_payload(
-                unit_id, tier, new_loop_count, recorded_result, max_rounds,
-                display_name=title.strip() if isinstance(title, str) else "",
-            )
             events.append(_event(
                 unit_id, "gate_result", gate_id, tier, actor, evidence_ref,
                 cas_version=None, payload={"result": result, "mapped_status": mapped},
@@ -717,7 +707,6 @@ def process_gate_result(
             target_phase = PLAN
             terminal_override = None
             fuse_tripped = False
-            escalation = None
             events.append(_event(
                 unit_id, "gate_result", gate_id, tier, actor, evidence_ref,
                 cas_version=None, payload={"result": result, "mapped_status": mapped},
@@ -791,7 +780,7 @@ def process_gate_result(
     elif decision == DECISION_ITERATE:
         reason += f"; rework at {tier} {gate_id} (round {new_loop_count})"
     else:
-        reason += "; work unit requires an escalation decision"
+        reason += "; work unit is blocked — register the path switch and run loop resume"
 
     # ── FIX-656 v6 (C1/V4.5): the enforced protected-write rule. ─────────────
     # Judged on THIS call's loaded snapshot: a versioned release recheck's
@@ -937,7 +926,7 @@ def process_gate_result(
         return GateOutcome(
             unit_id=unit_id, decision=action, new_agent_phase=final_phase,
             new_loop_count=final_count, fuse_tripped=fuse_tripped,
-            escalation_payload=escalation, cas_version=committed_cas,
+            cas_version=committed_cas,
             events=events, status=loop_paro_engine.STATUS_SUCCESS,
             reason=reason,
             mapped_status=mapped, diagnostics=diagnostics,
@@ -947,7 +936,7 @@ def process_gate_result(
     return GateOutcome(
         unit_id=unit_id, decision=decision, new_agent_phase=None,
         new_loop_count=None, fuse_tripped=fuse_tripped,
-        escalation_payload=escalation, cas_version=None,
+        cas_version=None,
         events=events, status=transition.status, reason=transition.reason,
         mapped_status=mapped, diagnostics=transition.diagnostics if collect_diagnostics else None,
     )
@@ -1172,8 +1161,8 @@ def collect_loop_fuse_issues(root=None, *, plugin_home=None, runtime_file=None):
             continue
         issues.append(
             "loop fuse: unit {0} tripped at round {1} (max {2}, tier {3}); "
-            "unresolved ({4}) — release blocked. Resolve via escalation "
-            "(human arbitration / split / degraded / withdraw).".format(
+            "unresolved ({4}) — release blocked. Register the path switch, "
+            "then run loop resume (no user question; FIX-690).".format(
                 u.get("unit_id"), u.get("loop_count"), u.get("max_rounds"),
                 u.get("tier"), u.get("runtime_status"),
             )

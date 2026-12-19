@@ -2017,6 +2017,60 @@ class NativeWorkflowTest(unittest.TestCase):
             loop_workflow.start(self.root, unit_id="other", tier="setup", gate="G1",
                                 goal="Second request", acceptance="Scope authorization")
 
+    def test_fuse_trip_then_resume_returns_the_unit_to_plan(self):
+        """FIX-690 K3 (redo-k2.r5 §2.3, §5.3 item 2, first half).
+
+        A loop fuse still blocks the unit and records ``fuse_trip``; the next
+        local step is ``loop resume`` (after the path-switch record), which
+        returns the unit to active/plan. The <=10-minute blocked bound is
+        guaranteed by that execution order — no timer check is added — so this
+        test pins the order: the resume's ``phase_enter(plan)`` event comes
+        after the ``fuse_trip`` event.
+        """
+        unit = "fused"
+        loop_workflow.start(self.root, unit_id=unit, tier="setup", gate="G2",
+                            goal="Deliver " + unit,
+                            acceptance="The specified behavior is observed")
+        # setup max_rounds=2: failures at counts 0,1,2 iterate; the fourth
+        # failure sees loop_count=3 > 2 and trips the fuse.
+        for _ in range(4):
+            self.assertNotIn("error", self.review(unit, "NEEDS_CHANGE"))
+        blocked = self.state(unit)
+        self.assertEqual("blocked", blocked["runtime_status"])
+        self.assertTrue(blocked["loop_state"]["fuse"]["tripped"])
+        self.assertEqual("blocked", blocked["gate_state"]["status"])
+        action = self.cli("loop", "status", "--unit", unit, "--json")["next_action"]
+        self.assertIn("do not ask the user", action)
+        self.assertIn("path-switch", action)
+        self.assertIn("loop resume", action)
+        self.assertNotIn("Resolve the escalation", action)
+        # The resident bootstrap projection clips next_action at 100 chars;
+        # the two required actions must survive that bound.
+        self.assertIn("do not ask the user", action[:100])
+        self.assertIn("path switch", action[:100])
+        self.assertIn("loop resume", action[:100])
+
+        (self.root / "resolution.md").write_text(
+            "Registered the path switch for this review line; resuming the same gate.",
+            encoding="utf-8")
+        resumed = self.cli("loop", "resume", "--unit", unit, "--evidence", "resolution.md",
+                           "--actor", "coordinator")
+        self.assertEqual(("active", "pending"),
+                         (resumed["runtime_status"], resumed["gate_state"]["status"]))
+        self.assertFalse(resumed["loop_state"]["fuse"]["tripped"])
+        self.assertEqual("plan", resumed["loop_state"]["agent_phase"])
+        self.assertEqual(0, resumed["loop_state"]["loop_count"])
+
+        log = self.root / ".governance" / "loop-event-log.jsonl"
+        events = [json.loads(row) for row in log.read_text(encoding="utf-8").splitlines()]
+        fuse_at = next(index for index, event in enumerate(events)
+                       if event.get("unit_id") == unit and event["event_type"] == "fuse_trip")
+        resume_at = next(index for index, event in enumerate(events)
+                         if index > fuse_at and event.get("unit_id") == unit
+                         and event["event_type"] == "phase_enter" and event.get("to_phase") == "plan")
+        self.assertLess(fuse_at, resume_at,
+                        "the fuse_trip event must precede the resume's phase_enter(plan)")
+
     def test_inner_test_gate_reworks_then_returns_to_its_original_scope(self):
         unit = loop_workflow.start(self.root, unit_id="tested", tier="inner", gate="G7",
                                    goal="Validate the repair", acceptance="Replaying the witnessed defect succeeds")

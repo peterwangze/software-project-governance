@@ -328,6 +328,10 @@ class GateFailedFuseTripTests(unittest.TestCase):
         # generated question sheet.
         self.assertEqual(ft["payload"]["escalation_exit"], "path-switch")
         self.assertFalse(hasattr(o, "escalation_payload"))
+        # KI1 item 2: only the fuse trip names the path switch + resume; the
+        # operator-BLOCKED and G1 branches say what their next step is.
+        self.assertIn("blocked by the tier fuse", o.reason)
+        self.assertIn("register the path switch", o.reason)
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -695,6 +699,10 @@ class G1EscalateDirectlyTests(unittest.TestCase):
         )
         types = [e["event_type"] for e in o.events]
         self.assertIn("unit_blocked", types)
+        # KI1 item 2: a G1 direct escalation does not trip the fuse, so the
+        # reason must not send the executor to the path switch.
+        self.assertIn("resolve the blocker and record the evidence", o.reason)
+        self.assertNotIn("register the path switch", o.reason)
 
 
 # ═══════════════════════════════════════════════════════════════════════════

@@ -184,15 +184,16 @@ def shape_is_retired(sheet):
     return isinstance(shape, str) and bool(shape.strip()) and shape not in FIXED_SHAPES
 
 
-def build_sheet(shape, display_name="", refs=None, why_user=None):
+def build_sheet(shape, refs=None, why_user=None):
     """Make an independent editable draft; identifying information stays in refs.
 
     FIX-708 R3: fixed shapes no longer carry a preset ``why_user``. The caller
     must supply the per-question reason (or fill it in the draft) so the same
     machine rules apply to fixed and ad-hoc sheets (design §4.3).
 
-    FIX-690 K4: the deleted F-02 escalation shape was the only user of
-    ``display_name``; the argument stays for existing callers and is ignored.
+    KI1 item 6: the deleted F-02 escalation shape was the only user of the
+    ``display_name`` argument; it had no behavior left and was removed
+    together with its callers.
     """
     questions = copy.deepcopy(FIXED_SHAPES[shape]["questions"])
     sheet = {

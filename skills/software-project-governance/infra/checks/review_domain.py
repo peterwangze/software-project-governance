@@ -3005,10 +3005,6 @@ def _run_review_fuse(entries_by_task):
 # (design §3.9).  No failure condition is time-based.
 
 _PATH_SWITCH_MARKER = "path-switch evidence:"
-# K2R2 R-1: K5 appends its machine tail after the marker.  The field
-# segment ends there (same cut as K5's ``_PATH_SWITCH_MARKER_RE``: whitespace
-# then 「（机器写入：」 or the cell end).
-_MACHINE_TAIL = "（机器写入："
 _PATH_EVD_TYPES = ("换路径", "换路径-停放")
 _DEC_EVD_TOKEN_RE = re.compile(r"\b(?:DEC|EVD)-\d+\b")
 _V7_ADVICE = ("不问用户，出路由工作流自己补记录（登记路径记录或按线停放并"
@@ -3150,25 +3146,27 @@ def _parse_switch_marker(*texts):
     """Parse one task-level row's ``path-switch evidence:`` marker tail.
 
     ``texts`` are searched in order (basis first, description second) —
-    one marker per row is expected; the first occurrence wins.  K5 writes
-    its 「（机器写入：…）」 tail after the marker: the field segment stops
-    at that tail (R-1), so the tail never becomes part of any field.
+    one marker per row is expected; the first occurrence wins.  KI1 item 4
+    (K5 review M-1): the field segment is parsed by the ONE parser the
+    writer also uses, ``goal_bridge.parse_path_switch_marker``; its regex
+    stops at K5's 「（机器写入：」 tail and keeps a semicolon inside
+    ``unresolved_findings`` intact.  The local semicolon splitter and its
+    machine-tail constant are gone.  When the bridge is not importable the
+    row cannot prove a valid marker (fail-closed: same "missing marker"
+    problem as a row without one).
     """
     for text in texts:
-        index = str(text or "").find(_PATH_SWITCH_MARKER)
-        if index >= 0:
+        if _PATH_SWITCH_MARKER in str(text or ""):
             break
     else:
         return None, ["missing machine marker (path-switch evidence: ...)"]
-    segment = str(text)[index + len(_PATH_SWITCH_MARKER):]
-    tail = segment.find(_MACHINE_TAIL)
-    if tail >= 0:
-        segment = segment[:tail]
-    fields = {}
-    for part in segment.split(";"):
-        key, sep, value = part.strip().partition("=")
-        if sep:
-            fields[key.strip()] = value.strip()
+    try:
+        from goal_bridge import parse_path_switch_marker as shared
+    except ImportError:  # pre-K5 bridge: no second parser to fall back to
+        shared = None
+    fields = shared(text) if shared is not None else None
+    if fields is None:
+        return None, ["missing machine marker (path-switch evidence: ...)"]
     problems = []
     for key in ("trigger_id", "trigger_review", "switch_type", "line",
                 "unresolved_findings"):

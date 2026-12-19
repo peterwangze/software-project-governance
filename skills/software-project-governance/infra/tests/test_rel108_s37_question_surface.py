@@ -58,7 +58,6 @@ class QuestionSurfaceTests(unittest.TestCase):
     def _new(self, ref, *, shape="F-01", blocking=False, ad_hoc=False):
         draft = build_sheet(
             shape,
-            display_name="验收排程",
             refs={"case": ref},
             why_user=why_user(len(build_sheet(shape)["questions"])),
         )

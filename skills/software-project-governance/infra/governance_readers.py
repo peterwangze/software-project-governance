@@ -158,6 +158,12 @@ def _project_wip(view, runtime, config, *, coherent):
             status, reason = "unknown", slots["reason"]
         elif owns_slot:
             status, reason = "occupying", "This unit already holds a slot for continued work."
+        elif item["fuse_tripped"] or item["gate_status"] == "escalated":
+            # KI1 item 9 (RB-N1): a fused (or legacy escalated) unit is not
+            # waiting for capacity — its own next-step sentence is the
+            # reason; the default-line "can still request a slot" wording
+            # next to it read like advice to request a slot first.
+            status, reason = "blocked", item["next_action"]
         elif slots["available"] == 0:
             # FIX-708 R7S (DEC-639, DEC-640): budget_full is the occupancy
             # fact in both cases; only the line's effect on admission differs.
@@ -436,17 +442,48 @@ def _project_loop_state(root, latest_learning_only, include_wip):
 
 def _pending_unit_action(unit, waiting, open_children):
     loop, gate = unit["loop_state"], unit["gate_state"]
-    if loop["fuse"]["tripped"] or gate["status"] == "escalated":
+    fuse = loop["fuse"]["tripped"]
+    legacy_escalated = gate["status"] == "escalated" and not fuse
+    if fuse or gate["status"] == "escalated":
         # FIX-690: the fuse no longer asks the user. The first 100 characters
         # carry both actions because the resident bootstrap projection clips
         # next_action at that bound; the command shapes follow afterwards.
-        return (
+        if legacy_escalated and unit["runtime_status"] != "blocked":
+            # KI1 item 3: ``escalated`` is legacy data — the current contract
+            # writes ``blocked`` for every escalate decision.  ``loop resume``
+            # only accepts a blocked unit, so a command it would refuse is
+            # not printed for this record.
+            return (
+                "Legacy escalated status: treat it as blocked. This unit is "
+                "{0}, not blocked, so loop resume would be refused; repair "
+                "the legacy runtime record to runtime_status=blocked, then "
+                "resume with loop resume --unit {1} --evidence <resolution "
+                "file> --actor <actor>.".format(
+                    unit["runtime_status"], unit["flow_unit_id"]))
+        prefix = ""
+        if legacy_escalated:
+            prefix = "Legacy escalated status: treat it as blocked. "
+        return prefix + (
             "Fuse tripped: do not ask the user. Register the path switch, then "
-            "run loop resume. Goal line: goal-bridge --action path-switch "
-            "--goal <goal-id> --path-id <path-id> --switch-type <menu-id> "
-            "--idea <idea> --stagnation-evidence \"trigger_id=<id>\". "
-            "Task-only line: evidence-append. Resume: loop resume --unit {0} "
-            "--evidence <resolution file> --actor <actor>.".format(
+            "run loop resume. Goal line (目标线), when this review line is at "
+            "its limit and carries a marker: goal-bridge --action path-switch "
+            "--goal <goal-id> --line-key <task>:<gate> --path-id <path-id> "
+            "--switch-type <menu-id> --idea <idea> "
+            "--unresolved-findings \"<unresolved finding>\" "
+            "--stagnation-evidence \"trigger_id=<marker trigger id> "
+            "trigger_review=<marker round>\". Task-level line (任务级线), "
+            "when the fuse tripped but the review line is not at its limit: "
+            "evidence-append --type 换路径 --path-trigger-id "
+            "<valid token, e.g. loop-fuse-{0}> --path-trigger-review "
+            "<latest review round of this task> --path-switch-type <menu-id> "
+            "--path-unresolved-findings \"<unresolved finding>\" --path-line "
+            "record_only. Use the line that matches the data: a limit marker "
+            "for this line means the goal line; otherwise the task-level "
+            "line. If the registration is refused, do not resume: a parked "
+            "line needs a new decision number or evidence number before it "
+            "registers again, and loop resume itself does not check that "
+            "registration. Resume: loop resume --unit {0} --evidence "
+            "<resolution file> --actor <actor>.".format(
                 unit["flow_unit_id"])
         )
     if unit["blockers"] or unit["runtime_status"] == "blocked" or gate["status"] == "blocked":

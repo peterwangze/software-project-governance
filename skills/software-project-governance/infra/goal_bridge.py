@@ -77,6 +77,7 @@ __all__ = [
     "bind_intent",
     "build_parser",
     "cmd_goal_bridge",
+    "decider_is_user",
     "goal_status",
     "judge_budget",
     "line_key_for",

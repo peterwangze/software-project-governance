@@ -225,15 +225,15 @@ class FuseUnitTests(unittest.TestCase):
     def test_path_record_effective_date_is_pending_or_a_day(self):
         # N-13: the release day is known only at candidate freeze.  The
         # constant must stay ``None`` OR a YYYY-MM-DD date — filling it in
-        # at the freeze must not turn this guard red.  The explicit TODO in
-        # the source tells the freeze patch where the value goes.
+        # at the freeze must not turn this guard red.
+        # KI1 item 8 (K2R R-5): the old assertions also pinned the TODO text
+        # in the source, so the freeze patch that filled the date and
+        # rewrote the comment turned the guard red.  Only the value shape is
+        # pinned now; the comment is free to change with the freeze.
         from checks import review_fuse
         value = review_fuse.PATH_RECORD_EFFECTIVE_DATE
         self.assertTrue(value is None or isinstance(value, date),
                         value)
-        source = Path(review_fuse.__file__).read_text(encoding="utf-8")
-        self.assertIn("TODO(FIX-690 candidate freeze)", source)
-        self.assertIn("YYYY-MM-DD", source)
 
     def test_decider_is_user_requires_a_leading_user_cell(self):
         # R5 note 3: a coordination-persona row that merely CONTAINS 用户 is
@@ -1174,12 +1174,19 @@ class K2R3ReviewFixesTests(unittest.TestCase):
         # (d): a re-registration after the parking row ends the parked
         # state; its own path still owes the first review, so V7c names the
         # new row (and only it).
+        # KI1 item 8 (K2R3 T-1): the row's description cites EVD-9, so the
+        # fixture carries that evidence row; without it the same fixture
+        # also produced a V7d "没有新的 DEC/EVD" failure that read like a
+        # fixture mistake.
         root, gov = _project()
         _write_reviews(gov, _seeded_limit_line(16))
         text = self._parked_rows() + _task_row(
             "EVD-5", "T1", trigger_review="REVIEW-T1-R15",
             switch_type="narrow-step", unresolved="finding D",
-            description="re-entry with EVD-9", machine_tail=self._tail("op-5"))
+            description="re-entry with EVD-9", machine_tail=self._tail("op-5")) + (
+            "| EVD-9 | T1 | 证据 | new fact for the re-entry | 事实依据 "
+            "| - | coordinator | 2026-06-15 | G6 | 已登记 |\n"
+        )
         (gov / "evidence-log.md").write_text(text, encoding="utf-8")
         with _patch_path_effective(date(2026, 1, 1)):
             violations, _disclosures, _suppressed = self._face(gov)

@@ -1082,7 +1082,7 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             "重复行的处理：由协调者按 M9 补一条新的决定（新编号，正文含同一上限，"
             f"阿拉伯数字）并把 facts 指向新编号（{REVIEW_DEBT_SOURCE_FIELD}）；"
             "新决定的决策人格（决策人栏的取值）必须以「用户」开头，否则上限留在默认线；"
-            "不改写日志",
+            "不改写日志" + _LIMIT_USER_QUOTE_NOTE,
             disclosures=disclosures)
     match = matches[0]
     shape = match.get("shape")
@@ -1095,14 +1095,26 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             "由协调者按 M9 另记一条新的决定（新编号，规范形状 live5 或 "
             "legacy11，正文含同一上限的完整阿拉伯数字），并把 facts 的来源"
             f"指向新编号（{REVIEW_DEBT_SOURCE_FIELD}）；不改写原记录；"
-            "新决定的决策人格必须以「用户」开头，否则上限留在默认线",
+            "新决定的决策人格必须以「用户」开头，否则上限留在默认线"
+            + _LIMIT_USER_QUOTE_NOTE,
             disclosures=disclosures)
     decider = str(match.get("decider") or "").strip()
     # Only a record whose decider cell STARTS with 用户 is a user decision
     # row (FIX-708 R9 follow-up). The three M9 spellings and the ledger's
     # historical forms all start with 用户; a coordinator cell that merely
     # mentions the user (e.g. 协调者（用户经对话裁决委托）) is not one.
-    if not decider.startswith("用户"):
+    # KI1 item 5 (K5R R-1, 补充 6): the judgment has ONE source —
+    # ``goal_bridge.decider_is_user``; the local rule stays only as the
+    # pre-K5 fallback (import failure falls back, nothing else does).
+    try:
+        from goal_bridge import decider_is_user as shared_decider_is_user
+    except ImportError:  # pre-K5 bridge: keep the local rule
+        shared_decider_is_user = None
+    if shared_decider_is_user is not None:
+        decider_is_user = bool(shared_decider_is_user(decider))
+    else:
+        decider_is_user = decider.startswith("用户")
+    if not decider_is_user:
         return _limit_failure(
             REVIEW_DEBT_LIMIT_UNVERIFIED,
             f"decision {source} decider {decider!r} does not start with 用户 "
@@ -1111,7 +1123,8 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             "另记一条新的决定（新编号，决策人格以「用户」开头，正文含同一上限"
             f"的完整阿拉伯数字），并把 facts 的来源指向新编号"
             f"（{REVIEW_DEBT_SOURCE_FIELD}）；不改写原记录；"
-            "新决定不满足条件时上限留在默认线",
+            "新决定不满足条件时上限留在默认线"
+            + _LIMIT_USER_QUOTE_NOTE,
             disclosures=disclosures)
     text = str(match.get("content") or "")
     token = re.compile(rf"(?<!\d){limit}(?!\d)")
@@ -1125,7 +1138,8 @@ def _verify_user_limit(facts, governance_dir=None, repo_root=None, *,
             f"（{REVIEW_DEBT_LIMIT_FIELD} 与正文都须用阿拉伯数字，正文单元含"
             "同一完整 token）；决定正文确有笔误时由协调者按 M9 另记一条"
             "新决定（新编号，决策人格以「用户」开头，正文含同一上限的完整"
-            "阿拉伯数字），不改写原记录；新决定不满足条件时上限留在默认线",
+            "阿拉伯数字），不改写原记录；新决定不满足条件时上限留在默认线"
+            + _LIMIT_USER_QUOTE_NOTE,
             disclosures=disclosures)
     return _limit_ok(limit, source, disclosures)
 
@@ -1147,6 +1161,14 @@ def _limit_ok(limit, source, disclosures):
 # the workflow does next, not a user action (FIX-708 R9N N-6).
 _LIMIT_RETRY_NOTE = ("；本次上限按默认线判定，不因上限阻断；"
                      "下一次准入动作会自动重新核验。")
+
+# KI1 item 10 (RB-N2): the four verification-failure exits name the same
+# road — a user's own words, when the record carries them, are copied into
+# the new row (decider 「用户（原话）」); without them the workflow does NOT
+# open a question for this; the limit stays on the default line.
+_LIMIT_USER_QUOTE_NOTE = (
+    "；记录里有用户原话时按原话另记（决策人格写「用户（原话）」）；"
+    "没有用户原话时不为此发起提问，上限留在默认线，下一次准入自动重新核验")
 
 
 def _limit_failure(reason_code, reason, remedy, disclosures=None):

@@ -254,6 +254,28 @@ class TaskLineCountingTests(TaskLineTestCase):
         self.assertEqual(reviewed,
                          state["rows"][-1]["marker"]["trigger_review"])
 
+    def test_semicolon_in_unresolved_findings_survives_the_k2_read(self):
+        """KI1 item 4 (K2 review M-1): K2 used to split the marker on ';' and
+        truncate the finding text.  The read now delegates to the bridge
+        parser, whose regex stops at the machine tail, so a finding that
+        contains a semicolon reads back whole — all five fields equal the
+        values the real writer stored."""
+        from checks import review_domain
+
+        written = "finding A; finding B"
+        result = self.append_path(path_unresolved_findings=written)
+        self.assertFalse(result.get("error"), result)
+        cells = self.row_of_type("换路径")[-1]
+        fields, problems = review_domain._parse_switch_marker(cells[4], cells[3])
+        self.assertEqual([], problems)
+        self.assertEqual(
+            {"trigger_id": "t-1",
+             "trigger_review": "REVIEW-{0}-R3".format(TASK),
+             "switch_type": "narrow-step",
+             "line": "record_only",
+             "unresolved_findings": written},
+            fields)
+
     def test_third_consecutive_path_row_appends_the_parking_row(self):
         types = [item["id"] for item in gb.SWITCH_MENU]
         for index in range(1, 3):

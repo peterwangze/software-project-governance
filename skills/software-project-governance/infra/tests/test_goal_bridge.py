@@ -1121,6 +1121,29 @@ class LineReviewMechanismTests(GoalBridgeTestCase):
         # The pass reset the count; the refreshed window starts at 1.
         self.assertEqual(1, self.line_state()["line_switch_index"][self.LINE])
 
+    def test_bare_trigger_round_matches_the_marker_in_stagnation_evidence(self):
+        # KI1 item 5 (K5R R-3): the line-level trigger extraction must match
+        # the marker's own round — the bare form first.
+        self.trigger(3, trigger_review="REVIEW-FIX-690-R3")
+        registered = self.register_line("line-path-1")
+        self.assertFalse(registered.get("error"), registered)
+        self.assertEqual("REVIEW-FIX-690-R3",
+                         self.line_state()["line_paths"][self.LINE][0]
+                         ["trigger_review"])
+
+    def test_suffixed_trigger_round_matches_the_marker_in_stagnation_evidence(self):
+        # KI1 item 5 (K5R R-3): a reviewer-suffixed review id
+        # (``REVIEW-...-R3-code-review``) is the ledger's real spelling for
+        # some lines; the extraction keeps the suffix so it still equals the
+        # marker (the old regex cut it to ``-R3`` and refused every such
+        # registration as a different round).
+        self.trigger(3, trigger_review="REVIEW-FIX-690-R3-code-review")
+        registered = self.register_line("line-path-1")
+        self.assertFalse(registered.get("error"), registered)
+        self.assertEqual("REVIEW-FIX-690-R3-code-review",
+                         self.line_state()["line_paths"][self.LINE][0]
+                         ["trigger_review"])
+
     def test_no_marker_registration_verifies_the_limit_round_from_ledger(self):
         self.seed_reviews((0, "NEEDS_CHANGE"), (1, "NEEDS_CHANGE"),
                           (2, "NEEDS_CHANGE"), (3, "NEEDS_CHANGE"))

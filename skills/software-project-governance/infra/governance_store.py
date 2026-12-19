@@ -2211,9 +2211,9 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
     path_mode = evd_type.strip() == PATH_SWITCH_EVD_TYPE
     if evd_type.strip() == PATH_SWITCH_PARKED_EVD_TYPE:
         # N-4: the parking row is a writer-produced record of the SAME write
-        # that reaches the limit; a direct write of that type would satisfy
-        # every later parked-line guard and lift a parking without new
-        # information.
+        # that reaches the limit; a direct write of that type would FORGE a
+        # parking (a parked row with no real limit) and then refuse every
+        # later review registration — not lift one.
         _refuse({
             "code": "schema_violation",
             "detail": ("--type 换路径-停放 由写入器在换路径行达到阈值时同一笔"

@@ -1104,7 +1104,10 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertIs(observation["timed_out"], False)
         self.assertEqual(observation["timeout_seconds"], 1800)
         self.assertEqual(observation["timeout_source"], "fallback")
-        self.assertEqual(observation["disclosure"], "仍在运行、已用时 130 秒")
+        # KI1 item 7: the disclosure threshold is "more than 120 seconds", so
+        # the printed number rounds DOWN and reads 「N 秒以上」 (the old
+        # half-to-even round printed 120 for 120.0 < elapsed < 120.5).
+        self.assertEqual(observation["disclosure"], "仍在运行、已用时 130 秒以上")
         self.assertEqual(result["disclosure"], observation["disclosure"])
         self.assertIs(result["timed_out"], False)
         self.assertEqual(result["elapsed_seconds"], 130.0)
@@ -1137,7 +1140,7 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(observation["timeout_seconds"], 1800)
         self.assertEqual(observation["timeout_source"], "fallback")
         self.assertEqual(observation["disclosure"],
-                         "到时未见结果，已用时 1800 秒；超时判定使用兜底值 1800 秒")
+                         "到时未见结果，已用时 1800 秒以上；超时判定使用兜底值 1800 秒")
         self.assertIs(result["timed_out"], True)
         self.assertEqual(result["elapsed_seconds"], 1800.0)
         self.assertEqual(result["timeout_seconds"], 1800)
@@ -1168,11 +1171,58 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(observation["timeout_seconds"], 5)
         self.assertEqual(observation["timeout_source"], "cli")
         self.assertEqual(observation["disclosure"],
-                         "到时未见结果，已用时 5 秒；超时判定使用命令行 --timeout 5 秒")
+                         "到时未见结果，已用时 5 秒以上；超时判定使用命令行 --timeout 5 秒")
         self.assertIs(result["timed_out"], True)
         self.assertEqual(result["elapsed_seconds"], 5.0)
         self.assertEqual(result["timeout_seconds"], 5)
         self.assertEqual(result["timeout_source"], "cli")
+
+    def test_verify_disclosure_in_the_120_to_120_5_band_rounds_down(self):
+        # KI1 item 7 (FIX-690): 120.0 < elapsed < 120.5 used to print
+        # 「已用时 120 秒」 through round() (half-to-even) while the disclosure
+        # condition is "more than 120 seconds".  The receipt now floors the
+        # number and reads 「N 秒以上」, so this boundary case is red on the
+        # old wording.
+        from unittest.mock import patch
+        self._acceptance_probe()
+        completed = subprocess.CompletedProcess(["actual-check.py"], 0, b"certified\n", b"")
+        clock = _MonotonicClock()
+
+        def finish(*args, **kwargs):
+            clock.advance(120.4)
+            return completed
+
+        with patch.object(loop_workflow.subprocess, "run", side_effect=finish), \
+             patch.object(loop_workflow, "time", clock):
+            result = loop_workflow.verify_command(self.root, "probe")
+        ref = self.state("probe")["gate_history"][-1]["evidence_ref"]
+        observation = json.loads((self.root / ".governance" / ref).read_text(encoding="utf-8"))
+        self.assertEqual(observation["elapsed_seconds"], 120.4)
+        self.assertEqual(observation["disclosure"], "仍在运行、已用时 120 秒以上")
+        self.assertEqual(result["disclosure"], "仍在运行、已用时 120 秒以上")
+
+    def test_verify_timeout_disclosure_in_the_120_to_120_5_band_rounds_down(self):
+        # KI1 item 7: the same boundary on the timed-out branch.  An explicit
+        # 120-second timeout makes 120.4 seconds the exact over-limit case
+        # that used to print 「已用时 120 秒」.
+        from unittest.mock import patch
+        self._acceptance_probe()
+        expired = subprocess.TimeoutExpired(["actual-check.py"], 120)
+        clock = _MonotonicClock()
+
+        def expire(*args, **kwargs):
+            clock.advance(120.4)
+            raise expired
+
+        with patch.object(loop_workflow.subprocess, "run", side_effect=expire), \
+             patch.object(loop_workflow, "time", clock):
+            result = loop_workflow.verify_command(self.root, "probe", timeout_seconds=120)
+        ref = self.state("probe")["gate_history"][-1]["evidence_ref"]
+        observation = json.loads((self.root / ".governance" / ref).read_text(encoding="utf-8"))
+        self.assertEqual(observation["elapsed_seconds"], 120.4)
+        self.assertEqual(
+            observation["disclosure"],
+            "到时未见结果，已用时 120 秒以上；超时判定使用命令行 --timeout 120 秒")
 
     def test_verify_success_within_120_seconds_has_no_disclosure(self):
         # FIX-708 R8N N-5 (DEC-639, DEC-640/P11): a fast success carries the
@@ -2170,6 +2220,169 @@ class NativeWorkflowTest(unittest.TestCase):
                          and event["event_type"] == "phase_enter" and event.get("to_phase") == "plan")
         self.assertLess(fuse_at, resume_at,
                         "the fuse_trip event must precede the resume's phase_enter(plan)")
+
+    def test_fuse_hint_names_the_complete_command_shapes(self):
+        # KI1 item 1 (K5R/K2 merge N-1, N-2, N-3): the old hint printed a
+        # goal-line command without --line-key/--unresolved-findings/
+        # trigger_review= and a bare "Task-only line: evidence-append" — all
+        # refused when executed. Both channels now carry their full shapes,
+        # the route rule, and the do-not-resume-after-a-refusal sentence.
+        unit = "fuse-hint"
+        loop_workflow.start(self.root, unit_id=unit, tier="setup", gate="G2",
+                            goal="Deliver " + unit,
+                            acceptance="The specified behavior is observed")
+        for _ in range(4):
+            self.assertNotIn("error", self.review(unit, "NEEDS_CHANGE"))
+        action = self.cli("loop", "status", "--unit", unit, "--json")["next_action"]
+        for fragment in (
+                "--line-key <task>:<gate>", "--unresolved-findings",
+                "trigger_id=<marker trigger id>",
+                "trigger_review=<marker round>",
+                "--path-trigger-id", "--path-trigger-review",
+                "--path-switch-type", "--path-unresolved-findings",
+                "--path-line record_only", "任务级线", "do not resume"):
+            self.assertIn(fragment, action)
+        self.assertNotIn("Task-only line", action)
+
+    def test_legacy_escalated_status_hint_treats_the_record_as_blocked(self):
+        # KI1 item 3: no current writer produces gate_status "escalated"
+        # (checked: the gate processor maps every escalate decision to
+        # "blocked"); only old data carries it.  For a blocked old record the
+        # hint says so and the resume command works; for an old runtime
+        # status that resume would refuse, it says that instead of printing
+        # the refused command.
+        from governance_readers import _pending_unit_action
+
+        unit = {
+            "flow_unit_id": "legacy", "runtime_status": "blocked",
+            "loop_state": {"fuse": {"tripped": False}, "active_loop": True},
+            "gate_state": {"status": "escalated"}, "blockers": [],
+            "dependencies": [], "open_children": [],
+        }
+        action = _pending_unit_action(unit, [], [])
+        self.assertIn("Legacy escalated status: treat it as blocked", action)
+        self.assertIn("loop resume --unit legacy", action)
+        legacy = {**unit, "runtime_status": "escalated"}
+        action = _pending_unit_action(legacy, [], [])
+        self.assertIn("would be refused", action)
+        self.assertNotIn("Resume: loop resume --unit legacy", action)
+
+    def test_fuse_hint_goal_line_flow_runs_without_a_refusal(self):
+        # KI1 item 1: the review line is at its limit WITH a marker, so the
+        # hint's goal line is the channel that works: register the line-level
+        # path switch, resume, then send the next review/gate result — no
+        # step is refused.
+        import goal_bridge as gb
+
+        gov = self.root / ".governance"
+        task = "FIX-690"
+        gb.record_execution("goal-x", rounds=1, task_ref=task,
+                            governance_dir=gov)
+        gb.write_checkpoint("goal-x", task_ref=task, governance_dir=gov)
+        loop_workflow.start(self.root, unit_id=task, tier="setup", gate="G2",
+                            goal="Deliver the fused line",
+                            acceptance="The specified behavior is observed")
+        for _ in range(4):
+            self.assertNotIn("error", self.review(task, "NEEDS_CHANGE"))
+        artifact = json.loads(
+            (gov / "goal-bridge" / "goal-x.json").read_text(encoding="utf-8"))
+        marker = artifact["path_state"]["line_pending"][task + ":G2"]
+        action = self.cli("loop", "status", "--unit", task, "--json")["next_action"]
+        self.assertIn("Goal line (目标线)", action)
+        registered = gb.record_path_switch(
+            "goal-x", path_id="line-path-1", switch_type="narrow-step",
+            idea="Narrow the failing step",
+            stagnation_evidence=(
+                "observed the same failure trigger_id={0} "
+                "trigger_review={1}".format(marker["trigger_id"],
+                                            marker["trigger_review"])),
+            unresolved_findings="The reviewed step still fails",
+            line_key=task + ":G2", governance_dir=gov)
+        self.assertFalse(registered.get("error"), registered)
+        (self.root / "resolution.md").write_text(
+            "Registered the path switch for this review line.",
+            encoding="utf-8")
+        resumed = loop_workflow.resume(
+            self.root, task, "resolution.md", "coordinator")
+        self.assertEqual(("active", "pending"),
+                         (resumed["runtime_status"],
+                          resumed["gate_state"]["status"]))
+        next_round = self.review(task, "NEEDS_CHANGE")
+        self.assertNotIn("error", next_round)
+        unit = self.state(task)
+        self.assertEqual("active", unit["runtime_status"])
+        self.assertFalse(unit["loop_state"]["fuse"]["tripped"])
+
+    def test_fuse_hint_task_line_flow_runs_without_a_refusal(self):
+        # KI1 item 1: the fuse trips while the review line is NOT at its
+        # limit (the R3 limit marker was consumed by a goal-line switch;
+        # R4..R6 add no new marker), so the task-level line is the working
+        # channel: evidence-append --type 换路径 with the five --path-*
+        # options, then resume and the next review.  No step is refused.
+        import goal_bridge as gb
+        import governance_store as gs
+
+        gov = self.root / ".governance"
+        task = "FIX-690"
+        goal_text = ("目标对齐：任务级审查线的换路径登记与停放由同一套机器"
+                     "校验把住，与项目目标（过程自动、到限不停下问用户）一致。")
+        gb.record_execution("goal-x", rounds=1, task_ref=task,
+                            governance_dir=gov)
+        gb.write_checkpoint("goal-x", task_ref=task, governance_dir=gov)
+        loop_workflow.start(self.root, unit_id=task, tier="inner", gate="G6",
+                            goal="Deliver the fused line",
+                            acceptance="The specified behavior is observed")
+        for _ in range(4):
+            self.assertNotIn("error", self.review(task, "NEEDS_CHANGE"))
+        artifact = json.loads(
+            (gov / "goal-bridge" / "goal-x.json").read_text(encoding="utf-8"))
+        marker = artifact["path_state"]["line_pending"][task + ":G6"]
+        consumed = gb.record_path_switch(
+            "goal-x", path_id="line-path-1", switch_type="narrow-step",
+            idea="Narrow the failing step",
+            stagnation_evidence=(
+                "observed the same failure trigger_id={0} "
+                "trigger_review={1}".format(marker["trigger_id"],
+                                            marker["trigger_review"])),
+            unresolved_findings="The reviewed step still fails",
+            line_key=task + ":G6", governance_dir=gov)
+        self.assertFalse(consumed.get("error"), consumed)
+        for _ in range(3):
+            self.assertNotIn("error", self.review(task, "NEEDS_CHANGE"))
+        unit = self.state(task)
+        self.assertEqual("blocked", unit["runtime_status"])
+        self.assertTrue(unit["loop_state"]["fuse"]["tripped"])
+        artifact = json.loads(
+            (gov / "goal-bridge" / "goal-x.json").read_text(encoding="utf-8"))
+        self.assertNotIn(task + ":G6", artifact["path_state"]["line_pending"])
+        self.assertNotIn(task + ":G6", artifact["path_state"]["line_parked"])
+        action = self.cli("loop", "status", "--unit", task, "--json")["next_action"]
+        self.assertIn("Task-level line (任务级线)", action)
+        row = gs.evidence_append(
+            task_id=task, evd_type="换路径",
+            description=goal_text, basis="事实依据：按提示登记任务级线的换路径",
+            artifacts="evidence-log.md", actor="coordinator",
+            date="2026-12-19", gate="G6", conclusion="✅ 完成",
+            governance_dir=gov, repo_root=self.root,
+            path_trigger_id="loop-fuse-FIX-690",
+            path_trigger_review="REVIEW-FIX-690-R6",
+            path_switch_type="probe-prototype",
+            path_unresolved_findings="The reviewed step still fails",
+            path_line="record_only")
+        self.assertFalse(row.get("error"), row)
+        (self.root / "resolution.md").write_text(
+            "Registered the task-level path switch for this review line.",
+            encoding="utf-8")
+        resumed = loop_workflow.resume(
+            self.root, task, "resolution.md", "coordinator")
+        self.assertEqual(("active", "pending"),
+                         (resumed["runtime_status"],
+                          resumed["gate_state"]["status"]))
+        next_round = self.review(task, "NEEDS_CHANGE")
+        self.assertNotIn("error", next_round)
+        unit = self.state(task)
+        self.assertEqual("active", unit["runtime_status"])
+        self.assertFalse(unit["loop_state"]["fuse"]["tripped"])
 
     def test_inner_test_gate_reworks_then_returns_to_its_original_scope(self):
         unit = loop_workflow.start(self.root, unit_id="tested", tier="inner", gate="G7",

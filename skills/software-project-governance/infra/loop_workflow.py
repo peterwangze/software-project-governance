@@ -1712,13 +1712,17 @@ def verify_command(root, unit_id, timeout_seconds=None):
         observation["timed_out"] = timed_out
         observation["timeout_seconds"] = effective_timeout
         observation["timeout_source"] = timeout_source
+        # KI1 item 7: the disclosure threshold is "more than N seconds", so
+        # the number rounds DOWN and reads 「N 秒以上」 — round() is
+        # half-to-even and printed 120 for 120.0<elapsed<120.5.
         if elapsed > _VERIFY_LONG_RUNNING_DISCLOSURE_SECONDS:
-            observation["disclosure"] = f"仍在运行、已用时 {int(round(elapsed))} 秒"
+            observation["disclosure"] = (
+                f"仍在运行、已用时 {int(elapsed)} 秒以上")
         if timed_out:
             limit = (f"兜底值 {effective_timeout} 秒" if timeout_source == "fallback"
                      else f"命令行 --timeout {effective_timeout} 秒")
             observation["disclosure"] = (
-                f"到时未见结果，已用时 {int(round(elapsed))} 秒；超时判定使用{limit}")
+                f"到时未见结果，已用时 {int(elapsed)} 秒以上；超时判定使用{limit}")
         observation["expected_output"] = inputs["expected_output"]
         with loop_event_log._cross_process_lock(path):
             with loop_paro_engine._commit_lock(path):

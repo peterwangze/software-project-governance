@@ -101,6 +101,24 @@ class ProjectWipBudgetTests(unittest.TestCase):
         self.assertIn("default line only discloses", wip["reason"])
         self.assertIn("still request a slot", wip["reason"])
 
+    def test_status_fused_unit_uses_its_next_step_as_the_reason(self):
+        # KI1 item 9 (RB-N1): a fuse-tripped unit at the default full line
+        # showed "this unit can still request a slot" beside its own
+        # next-step hint — reading like advice to request a slot first.  The
+        # unit's next_action is the reason now; the occupancy fact stays in
+        # `available`/`state`.
+        self._fill_inner_and_keep_a_candidate()
+        state = json.loads(self.runtime.read_text(encoding="utf-8"))
+        unit = next(item for item in state["flow_units"]
+                    if item["flow_unit_id"] == "candidate")
+        unit["loop_state"]["fuse"]["tripped"] = True
+        self.runtime.write_text(json.dumps(state), encoding="utf-8")
+        wip = self.cli("loop", "status", "--unit", "candidate")["wip"]
+        self.assertEqual(wip["available"], 0)
+        self.assertEqual(wip["state"], "blocked")
+        self.assertIn("do not ask the user", wip["reason"])
+        self.assertNotIn("still request a slot", wip["reason"])
+
     def test_status_project_full_line_keeps_the_admission_limit_wording(self):
         # FIX-708 R7S: a project override still limits admission; the original
         # reason is unchanged and the effect field names the limit.

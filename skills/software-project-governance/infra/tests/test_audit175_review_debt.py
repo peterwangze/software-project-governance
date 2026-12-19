@@ -631,6 +631,12 @@ class UserLimitHotTests(_CliTestCase):
         self.assertIn("新编号", payload["review_debt_limit_remedy"])
         self.assertIn("同一上限", payload["review_debt_limit_remedy"])
         self.assertIn("facts", payload["review_debt_limit_remedy"])
+        # KI1 item 10 (RB-N2): the exit is not a trip to the user — copy the
+        # user's own words when the record carries them; otherwise never
+        # open a question for this and keep the default line.
+        self.assertIn("用户原话", payload["review_debt_limit_remedy"])
+        self.assertIn("用户（原话）", payload["review_debt_limit_remedy"])
+        self.assertIn("不为此发起提问", payload["review_debt_limit_remedy"])
 
     def test_decider_not_starting_with_user_is_unverified(self):
         # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
@@ -649,6 +655,10 @@ class UserLimitHotTests(_CliTestCase):
                 # coordinator to ask the user again.
                 self.assertNotIn("让用户", payload["review_debt_limit_remedy"])
                 self.assertIn("下一次准入", payload["review_debt_limit_remedy"])
+                # KI1 item 10: the decider exit says the same thing.
+                self.assertIn("用户原话", payload["review_debt_limit_remedy"])
+                self.assertIn("不为此发起提问",
+                              payload["review_debt_limit_remedy"])
 
     def test_content_must_carry_the_full_arabic_token(self):
         # FIX-708 R9（设计 §7「用户上限核验失败」行）：核验失败按默认线放行并披露；依据 DEC-638、DEC-639、DEC-640、P11。
@@ -664,6 +674,10 @@ class UserLimitHotTests(_CliTestCase):
                     self._facts_with_limit(_SIXTY, limit=limit), gov=gov)
                 self._assert_unverified(rc, payload)
                 self.assertIn("阿拉伯数字",
+                              payload["review_debt_limit_remedy"])
+                # KI1 item 10: the content exit carries the same sentence.
+                self.assertIn("用户原话", payload["review_debt_limit_remedy"])
+                self.assertIn("不为此发起提问",
                               payload["review_debt_limit_remedy"])
 
     def test_limit_matches_content_only_not_the_id_or_date_cell(self):
@@ -816,6 +830,9 @@ class UserLimitArchiveTests(_CliTestCase):
         rc, payload, _ = self._run_cli(facts, gov=gov)
         self._assert_unverified(rc, payload)
         self.assertIn("variant", payload["review_debt_limit_reason"])
+        # KI1 item 10: the shape exit carries the same no-question sentence.
+        self.assertIn("用户原话", payload["review_debt_limit_remedy"])
+        self.assertIn("不为此发起提问", payload["review_debt_limit_remedy"])
 
     def test_missing_archive_directory_means_no_volumes(self):
         gov = self._gov()

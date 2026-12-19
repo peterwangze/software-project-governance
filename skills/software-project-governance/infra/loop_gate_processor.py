@@ -780,7 +780,16 @@ def process_gate_result(
     elif decision == DECISION_ITERATE:
         reason += f"; rework at {tier} {gate_id} (round {new_loop_count})"
     else:
-        reason += "; work unit is blocked — register the path switch and run loop resume"
+        # KI1 item 2: only the fuse trip leads to the path switch + resume
+        # sequence. The operator-BLOCKED and G1 direct-escalate branches do
+        # not trip the fuse; their next step is the same one the status hint
+        # prints ("Resolve the blocker and record the evidence.").
+        if fuse_tripped:
+            reason += ("; blocked by the tier fuse — register the path switch, "
+                       "then run loop resume")
+        else:
+            reason += ("; work unit is blocked — resolve the blocker and record "
+                       "the evidence (then loop resume)")
 
     # ── FIX-656 v6 (C1/V4.5): the enforced protected-write rule. ─────────────
     # Judged on THIS call's loaded snapshot: a versioned release recheck's

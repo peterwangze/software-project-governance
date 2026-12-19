@@ -895,9 +895,11 @@ class QuestionAuthorityTests(unittest.TestCase):
 
     # FIX-690 K4 (DEC-592 (1); P11): the deleted
     # test_fixed_display_name_terms_not_scanned_and_editable_fields_scanned
-    # guarded only the F-02 template mask (the display_name interpolation in
-    # build_sheet). With F-02 gone there is no masked template; the surviving
-    # editable-field scanning rules are pinned by the two vocabulary tests above.
+    # guarded only the F-02 template mask (the interpolation of the sheet's
+    # display name into the template). With F-02 gone there is no masked
+    # template; the surviving editable-field scanning rules are pinned by the
+    # two vocabulary tests above. KI1 item 6 removed the unused
+    # ``build_sheet`` argument itself.
 
     # ── old items stay readable without a review intercept ──────────────
 

@@ -25,7 +25,11 @@ ambient environment variable is consulted, no directory outside the package is
 walked, and nothing is written. That is what lets the whole check run under
 ``dsh-doctor --offline`` (design §5.1 / R1 N-3) and what keeps it usable in the
 one situation it exists for — a broken renderer or a broken guard, which it
-never imports.
+never imports. The one process-local input is the active release scope
+(``release_scope.active``): three time conditions (K-7's TTL, K-13's baseline
+TTL and :func:`rehearsal_findings`) read it, and one of them —
+``rehearsal_findings`` — prints a single disclosure line when a scope is
+active. No file content depends on it.
 
 **Import discipline.** ``registry`` is imported *inside* the functions that need
 it (K-8's guard resolution, K-10's cleanup-scope equality). ``dsh_contract``
@@ -795,6 +799,12 @@ def _parse_date(value: Any) -> Optional[date]:
         return None
 
 
+#: The one literal of the report-only TTL disclosure (review G3N N-5).  All
+#: five disclosure sites and their tests reference this constant, so the
+#: wording cannot drift between the daily, scoped and rehearsal layers.
+TTL_REPORT_ONLY_PREFIX = "TTL 已过期，只报告："
+
+
 def ttl_findings(verified_on: Optional[date], ttl_days: Optional[int],
                  today: date) -> List[str]:
     """TTL judgment as a value: expired declarations, nothing else."""
@@ -943,14 +953,15 @@ def version_literal_findings(facts: ContractFacts,
 
 
 def _release_scope_active() -> bool:
-    """Whether this run is the scoped release gate (design section 5, item 4).
+    """Whether this run is the scoped release gate.
 
+    Reference: ``redo-gates design (FIX-709) section 5, the 28w K-7 bullet``.
     ``workflow_cli.main`` activates the release scope for ``check-governance
-    --release-scope`` (the accessor is ``release_scope.active``,
-    ``release_scope.py:406-408``); the standalone ``check-dsh-boundary`` CLI
-    and the doctor that consumes the same report never activate one, so their
-    behaviour is unchanged.  The import is lazy: the check module stays
-    import-free and the daily path does not add a startup dependency.
+    --release-scope`` (the accessor is ``release_scope.active``); the
+    standalone ``check-dsh-boundary`` CLI and the doctor that consumes the
+    same report never activate one, so their behaviour is unchanged.  The
+    import is lazy: the check module stays import-free and the daily path
+    does not add a startup dependency.
     """
     import release_scope  # noqa: PLC0415 — deliberate, lazy, one-way
 
@@ -971,17 +982,24 @@ def k7_version_evidence(facts: ContractFacts, subject: Subject,
 
     A *recorded* value that has aged out is a FAIL on the daily path: a stale
     "runtime-verified" claim is exactly what C-20 forbids.  In the scoped
-    release-gate run (design section 5, item 4) the time condition is REPORT-ONLY: the aged
-    claim is disclosed in the reason/details and the verdict is decided by the
-    other two clauses, so an otherwise-consistent contract does not fail the
-    release gate merely because its evidence aged past the TTL.
+    release-gate run (``redo-gates design (FIX-709) section 5, the 28w K-7
+    bullet``) the time condition is REPORT-ONLY: the aged claim is disclosed in
+    the reason/details and the verdict is decided by the other two clauses, so
+    an otherwise-consistent contract does not fail the release gate merely
+    because its evidence aged past the TTL.
+
+    Addendum G-7: a *recorded* ``verified_on`` that does not parse as an ISO
+    date is a content problem (FAIL on both paths) — otherwise a corrupted
+    date would silently disable the whole TTL clause (a false pass).  An empty
+    (or null) value remains "not recorded" and NOT_RUN.
     """
     if not facts.ok:
         return criterion_result("K-7", "FAIL",
                                 "evidence judgment needs a readable contract")
     today = today or datetime.now(timezone.utc).date()
     ttl = facts.get("evidence.verified_on_ttl_days")
-    verified_on = _parse_date(facts.get("evidence.verified_on"))
+    raw_verified_on = facts.get("evidence.verified_on")
+    verified_on = _parse_date(raw_verified_on)
     manifest_text = _read(subject.manifest)
     if not manifest_text:
         return criterion_result("K-7", "FAIL",
@@ -993,11 +1011,21 @@ def k7_version_evidence(facts: ContractFacts, subject: Subject,
                                 f"manifest is not valid JSON: {error}",
                                 findings=[str(error)])
     findings = _manifest_evidence_findings(manifest, facts)
+    recorded_but_unparsable = (
+        raw_verified_on is not None
+        and (not isinstance(raw_verified_on, str) or raw_verified_on.strip())
+        and verified_on is None)
+    if recorded_but_unparsable:
+        # Addendum G-7: a recorded value that is not a date is a content
+        # problem on BOTH paths — never the NOT_RUN "unrecorded" state.
+        findings.append(
+            "evidence.verified_on is recorded but is not an ISO date: "
+            f"{raw_verified_on!r}")
     stale = ttl_findings(verified_on, ttl, today)
-    # FIX-709 (design section 5, item 4): in the scoped release gate the time condition is
-    # report-only — the stale finding is disclosed, never folded into the
-    # failing findings.  The daily path and the standalone CLI/doctor keep
-    # the old FAIL.
+    # FIX-709 (redo-gates design (FIX-709) section 5, the 28w K-7 bullet): in
+    # the scoped release gate the time condition is report-only — the stale
+    # finding is disclosed, never folded into the failing findings.  The daily
+    # path and the standalone CLI/doctor keep the old FAIL.
     scoped = bool(stale) and _release_scope_active()
     if stale and not scoped:
         findings.extend(stale)
@@ -1013,7 +1041,7 @@ def k7_version_evidence(facts: ContractFacts, subject: Subject,
         # reason + findings, not details).
         reason = f"{len(findings)} evidence disagreement(s)"
         if scoped:
-            reason += f"; TTL 已过期，只报告：{'; '.join(stale)}"
+            reason += f"; {TTL_REPORT_ONLY_PREFIX}{'; '.join(stale)}"
         return criterion_result("K-7", "FAIL",
                                 reason,
                                 findings=findings,
@@ -1031,8 +1059,9 @@ def k7_version_evidence(facts: ContractFacts, subject: Subject,
             "K-7", "PASS",
             f"manifest evidence == contract evidence (dsh_cli_version "
             f"{facts.get('evidence.dsh_cli_version')}, verified_on "
-            f"{verified_on.isoformat()}, ttl {ttl} day(s)); TTL 已过期，"
-            f"只报告：{'; '.join(stale)}; no restated dsh version literal in "
+            f"{verified_on.isoformat()}, ttl {ttl} day(s)); "
+            f"{TTL_REPORT_ONLY_PREFIX}{'; '.join(stale)}; no restated dsh "
+            "version literal in "
             f"the scanned files",
             details=stale)
     return criterion_result(
@@ -1581,7 +1610,7 @@ def rehearsal_findings(baseline: Dict[str, Any], candidate: Dict[str, Any],
                 f"[EVIDENCE-STALE] {label} fixture is {age} day(s) old "
                 f"(ttl {ttl_days}) — re-record it before reading the rehearsal")
     if stale and _release_scope_active():
-        print("TTL 已过期，只报告：" + "; ".join(stale))
+        print(TTL_REPORT_ONLY_PREFIX + "; ".join(stale))
     else:
         findings.extend(stale)
     return findings
@@ -1623,6 +1652,10 @@ def k13_rehearsal_baseline(subject: Subject, facts: ContractFacts,
     details: List[str] = []
     findings: List[str] = []
     stale: List[str] = []
+    # Review G3N N-4 (P2): the scope is consulted only when an expired entry
+    # exists (the lazy import stays lazy).  On the daily path the expiry
+    # finding is appended per baseline, keeping the pre-G-5 order.
+    scope_checked: Optional[bool] = None
     for path in paths:
         record = load_factsheet(path)
         findings.extend(record.findings)
@@ -1634,19 +1667,22 @@ def k13_rehearsal_baseline(subject: Subject, facts: ContractFacts,
                        f"captured {record.captured_at.date().isoformat()} "
                        f"({age} day(s) old)")
         if age > ttl_days:
-            stale.append(f"[EVIDENCE-STALE] {path.name} is {age} day(s) old "
-                         f"(ttl {ttl_days})")
+            finding = (f"[EVIDENCE-STALE] {path.name} is {age} day(s) old "
+                       f"(ttl {ttl_days})")
+            stale.append(finding)
+            if scope_checked is None:
+                scope_checked = _release_scope_active()
+            if not scope_checked:
+                findings.append(finding)
     # Review R6 N-2 / addendum G-5: the baseline TTL is the same kind of time
     # condition as K-7's — report-only in the scoped release gate, still FAIL
     # on the daily path and the standalone command.  Shape and time-order
     # problems are content findings and keep failing.
-    scoped = bool(stale) and _release_scope_active()
-    if stale and not scoped:
-        findings.extend(stale)
+    scoped = bool(stale) and bool(scope_checked)
     if findings:
         reason = f"{len(findings)} baseline problem(s)"
         if scoped:
-            reason += f"; TTL 已过期，只报告：{'; '.join(stale)}"
+            reason += f"; {TTL_REPORT_ONLY_PREFIX}{'; '.join(stale)}"
         return criterion_result("K-13", "FAIL", reason,
                                 findings=findings,
                                 details=details + (stale if scoped else []))
@@ -1654,7 +1690,7 @@ def k13_rehearsal_baseline(subject: Subject, facts: ContractFacts,
         return criterion_result(
             "K-13", "PASS",
             f"{len(paths)} host-facts baseline(s) present and shaped; "
-            f"TTL 已过期，只报告：{'; '.join(stale)}",
+            f"{TTL_REPORT_ONLY_PREFIX}{'; '.join(stale)}",
             details=details + stale)
     return criterion_result(
         "K-13", "PASS",

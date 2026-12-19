@@ -138,6 +138,14 @@ class ReleaseDecisionRowTests(unittest.TestCase):
         from release_check_bindings import _release_decision_row
         return _release_decision_row(self.gov, version)
 
+    def _rewrite_gate_projection(self, text):
+        self.md.write_text(text, encoding="utf-8")
+        store = decision_repository.build_store_from_document(
+            decision_repository.classify_md_document(text))
+        self.store.write_text(json.dumps(store), encoding="utf-8")
+        decision_repository.project_store_to_markdown(
+            self.gov, reason="contradictory twin fixture")
+
     def test_fresh_row_passes(self):
         self._activate(authorized=True)
         row = self._row("0.80.0")
@@ -189,6 +197,34 @@ class ReleaseDecisionRowTests(unittest.TestCase):
         self.assertEqual(row["status"], "inconsistent")
         self.assertFalse(row["pass"])
         self.assertTrue(any("ambiguous" in issue for issue in row["issues"]))
+
+    def test_contradictory_twin_under_the_same_identity_fails(self):
+        # G-12 (addendum supplement 9): a twin with the same decision id,
+        # version and commit but a different action/tag/status makes the
+        # release decision ambiguous — never a pass (DEC-639/DEC-640/P11).
+        self._activate(authorized=True)
+        twin = {**self.authorization, "action": "rejected"}
+        self._rewrite_gate_projection(
+            self.line + "\n" + "HISTORICAL_TAG_AUTHORIZATION_JSON: "
+            + json.dumps(twin) + "\n")
+        row = self._row("0.80.0")
+        self.assertEqual(row["status"], "inconsistent")
+        self.assertFalse(row["pass"])
+        self.assertTrue(any("contradictory twin" in issue
+                            for issue in row["issues"]))
+
+    def test_a_rejected_row_with_a_different_decision_id_is_not_a_twin(self):
+        # G-12: rows with a different decision id are separate decisions; the
+        # approved row's own identity has no contradictory twin.
+        self._activate(authorized=True)
+        other = {**self.authorization, "decision_id": "DEC-124",
+                 "action": "rejected"}
+        self._rewrite_gate_projection(
+            self.line + "\n" + "HISTORICAL_TAG_AUTHORIZATION_JSON: "
+            + json.dumps(other) + "\n")
+        row = self._row("0.80.0")
+        self.assertEqual(row["status"], "fresh")
+        self.assertTrue(row["pass"])
 
     def test_transition_window_is_disclosed_not_judged(self):
         # Review R11 N-2: between Markdown authority and JSON authority
@@ -332,6 +368,9 @@ class HookLocalStateTests(unittest.TestCase):
         self.assertEqual(issues, [])
         self.assertEqual(details["sd_integrity"]["local_hook_state"],
                          [str(Path("hooks/pre-commit"))])
+        # Review R12 N-1: the error key is always present and empty on the
+        # success path — consumers judge it by truth, not by presence.
+        self.assertIsNone(details["sd_integrity"]["local_hook_state_error"])
 
     def test_unresolvable_local_hook_state_has_its_own_key(self):
         # Review R11 N-13: consumers distinguish "no hooks" from "could not
@@ -563,8 +602,69 @@ class BootstrapReleaseScopeTests(unittest.TestCase):
         self.assertIn("scope: " + message, text)
 
     def test_daily_text_face_has_no_scope_line(self):
-        self.assertNotIn("scope:",
-                         bootstrap_aggregate.format_text(self._text_payload()))
+        # Review R12 N-5: assert a line-START `scope: ` — the unit detail
+        # lines carry `local scope: …`, which a bare substring would match.
+        text = bootstrap_aggregate.format_text(self._text_payload())
+        self.assertNotIn("\nscope: ", "\n" + text)
+
+    def test_scoped_text_face_stays_within_the_forty_line_budget(self):
+        # Review R12 N-6: format_text promises a ≤40-line summary; the
+        # scoped face adds exactly one `scope:` line.  Pin both the cap and
+        # the delta so a future detail line cannot grow the internal path
+        # past the documented budget unnoticed.
+        unit = {"flow_unit_id": "REL-1", "title": "release unit",
+                "goal": "ship it", "acceptance": "accepted",
+                "next_action": "run the gate", "active_loop_tier": "middle",
+                "runtime_status": "active", "loop_count": 1,
+                "gate_id": "G9", "gate_status": "passed",
+                "blockers": [], "waiting_on": [], "open_children": [],
+                "dependencies": [], "evidence_refs": []}
+        daily = self._text_payload(units=[unit], omitted_units=0)
+        scoped = self._text_payload(units=[unit], omitted_units=0,
+                                    scope_message="scoped to release 0.103.4")
+        daily_lines = bootstrap_aggregate.format_text(daily).splitlines()
+        scoped_lines = bootstrap_aggregate.format_text(scoped).splitlines()
+        self.assertEqual(len(scoped_lines), len(daily_lines) + 1)
+        self.assertLessEqual(len(scoped_lines), 40)
+
+    def test_scoped_text_face_worst_case_stays_within_the_budget(self):
+        # Review R16 N-4: the worst realistic scoped face — six visible units
+        # each carrying a material lookup line, the maximum three issue lines
+        # plus their summary line, an omitted line, notes, next actions, a
+        # deferred entry and the `scope:` line — must still fit the
+        # documented ≤40-line text face.
+        def unit(index):
+            return {"flow_unit_id": f"REL-{index}", "title": "release unit",
+                    "goal": "ship it", "acceptance": "accepted",
+                    "next_action": "run the gate",
+                    "active_loop_tier": "middle", "runtime_status": "active",
+                    "loop_count": 1, "gate_id": "G9", "gate_status": "passed",
+                    "blockers": [], "waiting_on": [], "open_children": [],
+                    "dependencies": [], "evidence_refs": [],
+                    "learning_count": 2, "learning": []}
+
+        payload = self._text_payload(
+            units=[unit(index) for index in range(1, 7)],
+            omitted_units=2,
+            issues=["issue one", "issue two", "issue three"],
+            message="loop message",
+            scope_message="scoped to release 0.103.4")
+        payload.update({
+            "tasks": {"total": 6, "completed": 3, "unblocked": 2,
+                      "blocked": 1, "p0_pending": 0},
+            "risks": {"open": 1, "escalation_overdue": 0,
+                      "escalation_soon": 0},
+            "candidates": {"items": [{"task_id": "T-1", "priority": "P1",
+                                      "status": "open"}]},
+            "materials_if_needed": "materials",
+            "notes": ["note one", "note two"],
+            "next_actions": ["a", "b", "c"],
+            "deferred": [{"section": "s1", "reason": "r1"}],
+            "duration_ms": 1, "budget_ms": 2,
+            "health": {"state": "ok"},
+        })
+        lines = bootstrap_aggregate.format_text(payload).splitlines()
+        self.assertLessEqual(len(lines), 40)
 
 
 if __name__ == "__main__":

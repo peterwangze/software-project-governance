@@ -1186,6 +1186,35 @@ class ReleaseDecisionProjectionTests(unittest.TestCase):
         cold.write_text(self.line, encoding="utf-8")
         return cold
 
+    def _rewrite_projection(self, text):
+        self.md.write_text(text, encoding="utf-8")
+        store = self.repository.build_store_from_document(
+            self.repository.classify_md_document(text))
+        self.store.write_text(json.dumps(store), encoding="utf-8")
+        self.repository.project_store_to_markdown(
+            self.gov, reason="duplicate identity fixture")
+
+    def test_resolver_rejects_a_contradictory_duplicate_identity(self):
+        # G-12 (addendum supplement 9): identity = decision id + version +
+        # commit; one approving row plus a contradictory row under the same
+        # identity must refuse (DEC-639/DEC-640/P11).  Counting only the
+        # approving rows would let it through.
+        self._activate(authorized=True)
+        self.assertTrue(self._authorized())
+        twin = {**self.authorization, "action": "rejected"}
+        twin_line = "HISTORICAL_TAG_AUTHORIZATION_JSON: " + json.dumps(twin)
+        self._rewrite_projection(self.line + twin_line + "\n")
+        self.assertFalse(self._authorized())
+
+    def test_resolver_rejects_two_identical_rows_under_one_identity(self):
+        # G-12: the identity row count must be exactly one — two identical
+        # approving rows are ambiguous as well.  (The hot/cold collision in
+        # test_markdown_authority_accepts_existing_cold_mapping pins the same
+        # count under Markdown authority.)
+        self._activate(authorized=True)
+        self._rewrite_projection(self.line + self.line)
+        self.assertFalse(self._authorized())
+
     def test_resolver_rejects_authority_epoch_change_during_cold_read(self):
         cold = self._cold_authorization()
         original = Path.read_text

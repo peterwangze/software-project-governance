@@ -383,6 +383,12 @@ def _release_decision_row(governance_dir, version):
     unreadable Markdown projection is different: design 6.4 requires the row
     to exist in that projection, so a projection that cannot be read means
     the row is not in it (inconsistent/FAIL).
+
+    Addendum G-9: this repository's decision authority is Markdown (there is
+    no ``.decision-store-state.json``), so this criterion is NOT APPLICABLE
+    to the current release; the first version that cuts over to JSON
+    authority must give its release procedure a step that writes this row
+    (the native flow writes none), or adopt a different definition.
     """
     result = {"version": version, "pass": True, "issues": []}
     if not version:
@@ -396,9 +402,11 @@ def _release_decision_row(governance_dir, version):
     from governance_store import StoreError
     # Review R11 N-4: the row criterion is defined once in release.ledger;
     # this gate consumes the same predicate the ledger resolver uses.
+    # G-12 (addendum supplement 9): the gate groups this version's rows by
+    # the same identity and refuses a contradictory twin.
     from release.ledger import (
-        parse_release_decision_row, release_decision_row_matches,
-        release_decision_tag,
+        parse_release_decision_row, release_decision_row_identity,
+        release_decision_row_matches, release_decision_tag,
     )
 
     governance_dir = Path(governance_dir)
@@ -429,7 +437,8 @@ def _release_decision_row(governance_dir, version):
         return result
 
     tag = release_decision_tag(version)
-    rows = []
+    version_rows = []
+    approved_rows = []
     for item in store.get("items", []):
         if item.get("kind") != CLASS_CONTENT:
             continue
@@ -437,18 +446,38 @@ def _release_decision_row(governance_dir, version):
         record = parse_release_decision_row(text)
         if record is None:
             continue
+        identity = release_decision_row_identity(record)
+        if identity[1] != version:
+            continue
+        version_rows.append((identity, record, text.strip()))
         if release_decision_row_matches(record, version=version):
-            rows.append(text.strip())
-    if not rows:
+            approved_rows.append((identity, record, text.strip()))
+    if not approved_rows:
         result.update({"status": "missing", "pass": False})
         result["issues"].append(
             f"no approved tag-authorization row for {tag} in the decision store")
         return result
-    if len(rows) > 1:
+    if len(approved_rows) > 1:
         result.update({"status": "inconsistent", "pass": False})
         result["issues"].append(
-            f"{len(rows)} tag-authorization rows claim {tag} — the release "
-            "decision row is ambiguous")
+            f"{len(approved_rows)} tag-authorization rows claim {tag} — the "
+            "release decision row is ambiguous")
+        return result
+
+    identity, _approved, row_text = approved_rows[0]
+    # G-12 (addendum supplement 9): a twin under the same identity (same
+    # decision id, version and commit) that does not satisfy the approval
+    # criterion is a contradictory duplicate — ambiguous, never a pass.
+    twins = [text for row_identity, record, text in version_rows
+             if row_identity == identity
+             and not release_decision_row_matches(record, version=version)]
+    if twins:
+        result.update({"status": "inconsistent", "pass": False})
+        result["issues"].append(
+            f"the {tag} release decision row shares its identity "
+            f"({identity[0]} / {identity[2]}) with a contradictory twin row "
+            "(same decision id, version and commit, but a different action, "
+            "tag or status)")
         return result
 
     try:
@@ -465,7 +494,7 @@ def _release_decision_row(governance_dir, version):
             f"Markdown decision projection (unreadable: {exc})")
         return result
     projected = {line.strip() for line in markdown.splitlines()}
-    if rows[0] not in projected:
+    if row_text not in projected:
         result.update({"status": "inconsistent", "pass": False})
         result["issues"].append(
             f"the {tag} release decision row is missing from (or rendered "

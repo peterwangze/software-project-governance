@@ -87,7 +87,10 @@ Behavior contract (ADR-017 §4.4 / FIX-237.4 / DEC-139):
     :func:`load_triage_records` / :func:`acquire_dispatch_locks` /
     :func:`agent_locks_acquire_cli` (FEAT-013 dispatch-lock writer — the
     same machine-write discipline as the triage record). The module
-    imports only the standard library + :mod:`task_priority` (peer, pure).
+    imports only the standard library, :mod:`task_priority` (peer, pure)
+    and the CLI-only envelope helper :mod:`cli_diagnostics`;
+    :mod:`governance_store` (the lock family's target lock and atomic
+    writer) is imported inside the functions that touch the store.
 
 Usage::
 
@@ -1555,11 +1558,18 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
     ``_atomic_write_bytes``.  Two tasks taking over the same expired target
     therefore cannot both win: the second re-reads the world after the first
     releases the lock and is refused as an active conflict.  Lock contention
-    is returned in the family's refusal envelope (``lock_contention``), not
-    retried forever.  Only the target lock is taken here (no ledger), so the
-    family's "record target first, ledger second" order is not nested.
+    is returned in this acquisition's own envelope carrying the family's
+    ``lock_contention`` code, not retried forever.  Only the target lock is
+    taken here (no ledger), so the family's "record target first, ledger
+    second" order is not nested.
+
     Validation order and every other behaviour are those of
-    :func:`_acquire_dispatch_locks_under_lock`.
+    :func:`_acquire_dispatch_locks_under_lock`; the wrapper adds ONE earlier
+    step before that order starts — the lock file's parent directory must
+    already exist (a missing parent is refused, never created).  An
+    ``OSError`` while creating the target-lock scaffold leaves through the
+    same refusal envelope as a write failure (review G5 N-1), never as a
+    traceback.
     """
     target = (Path(locks_path) if locks_path is not None
               else Path(governance_dir) / LOCK_FILE_NAME)
@@ -1578,19 +1588,40 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
         return payload
     from governance_store import StoreError, _TargetLock
 
+    # Review GXN N-1: only the scaffold's own creation (mkdir in
+    # ``_TargetLock.__init__``, os.open/os.write in ``__enter__``) is
+    # reported as "cannot write the lock file".  The in-lock body runs
+    # outside this branch, so an unrelated OSError there is not mislabelled.
     try:
-        with _TargetLock(target, _ACQUIRE_LOCK_TIMEOUT_SECONDS):
-            return _acquire_dispatch_locks_under_lock(
-                task_id=task_id, files=files, expected_new=expected_new,
-                agent_role=agent_role,
-                coordinator_session=coordinator_session,
-                description=description, ttl_seconds=ttl_seconds,
-                ttl_reason=ttl_reason, governance_dir=governance_dir,
-                repo_root=repo_root, now=now, locks_path=target)
+        lock = _TargetLock(target, _ACQUIRE_LOCK_TIMEOUT_SECONDS)
+        lock.__enter__()
     except StoreError as exc:
         payload = exc.payload
         return refused(payload.get("detail", str(exc)),
                        code=payload.get("code", "command_refused"))
+    except OSError as exc:
+        from governance_store import root_hint_for_refusal
+
+        payload = refused("cannot write agent-locks.json: {0}".format(exc))
+        hint = root_hint_for_refusal(target)
+        if hint is not None:
+            payload["details"].update(hint["details"])
+            payload["remedy"] = hint["remedy"]
+        return payload
+    try:
+        return _acquire_dispatch_locks_under_lock(
+            task_id=task_id, files=files, expected_new=expected_new,
+            agent_role=agent_role,
+            coordinator_session=coordinator_session,
+            description=description, ttl_seconds=ttl_seconds,
+            ttl_reason=ttl_reason, governance_dir=governance_dir,
+            repo_root=repo_root, now=now, locks_path=target)
+    except StoreError as exc:
+        payload = exc.payload
+        return refused(payload.get("detail", str(exc)),
+                       code=payload.get("code", "command_refused"))
+    finally:
+        lock.__exit__(*sys.exc_info())
 
 
 def _acquire_dispatch_locks_under_lock(*, task_id, files, expected_new=None,
@@ -1763,11 +1794,16 @@ def _acquire_dispatch_locks_under_lock(*, task_id, files, expected_new=None,
         task_id, lock_files, load_triage_records(governance_dir), today)
     warnings = [
         "reclaimed_expired_lock: file_locks[{0!r}] held by {1!r} expired "
-        "(locked_at {2}, ttl {3}s) — taken over by {4}; the previous "
-        "holder's active_tasks entry is KEPT — it must run `locks-release` "
-        "before acquiring again (M7.6)".format(
+        "(locked_at {2}, ttl {3}s) — taken over by {4}; {5}".format(
             f, entry.get("locked_by"), entry.get("locked_at"),
-            entry.get("ttl_seconds"), task_id)
+            entry.get("ttl_seconds"), task_id,
+            # Review G5 N-6: describe the actual state — the release-before-
+            # re-acquire rule is M7.6a (M7.6 is the lock protocol itself).
+            "the previous holder's active_tasks entry is KEPT — it must run "
+            "`locks-release` before acquiring again (M7.6a)"
+            if entry.get("locked_by") in data["active_tasks"] else
+            "the previous holder has no active_tasks entry — nothing to "
+            "release before it acquires again (M7.6a)")
         for f, entry in reclaimed
     ]
     if cross is not None and not cross["matches"]:

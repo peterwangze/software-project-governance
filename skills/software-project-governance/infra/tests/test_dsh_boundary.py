@@ -733,8 +733,9 @@ class K7VersionEvidenceTests(RepoCase):
 
 
 # ══════════════════════════════════════════════════════════════════════════
-# K-7 (continued) — FIX-709 / design 5.4: the TTL clause is report-only in
-# the scoped release gate and keeps its FAIL on the daily path.
+# K-7 (continued) — redo-gates design (FIX-709) section 5, the 28w K-7
+# bullet: the TTL clause is report-only in the scoped release gate and keeps
+# its FAIL on the daily path.
 # ══════════════════════════════════════════════════════════════════════════
 
 
@@ -782,7 +783,7 @@ class K7ScopedTtlReportOnlyTests(RepoCase):
             self.contract_facts(subject), subject, today=self._TODAY)
         self.assertEqual(criterion.verdict, "PASS", criterion.reason)
         self.assertEqual(list(criterion.findings), [])
-        self.assertIn("TTL 已过期，只报告", criterion.reason)
+        self.assertIn(boundary.TTL_REPORT_ONLY_PREFIX, criterion.reason)
         self.assertTrue(criterion.details)
 
     def test_negative_daily_ttl_expiry_still_fails(self):
@@ -810,7 +811,7 @@ class K7ScopedTtlReportOnlyTests(RepoCase):
         self.assertNotIn("evidence stale", joined)
         # … but review R6 N-1: the text output must still carry it, and the
         # section renders reason + findings (not details).
-        self.assertIn("TTL 已过期，只报告", criterion.reason)
+        self.assertIn(boundary.TTL_REPORT_ONLY_PREFIX, criterion.reason)
 
     def test_positive_scoped_unrecorded_evidence_stays_not_run(self):
         subject = self.real_subject()
@@ -819,6 +820,60 @@ class K7ScopedTtlReportOnlyTests(RepoCase):
             self.contract_facts(subject), subject)
         self.assertEqual(criterion.verdict, "NOT_RUN", criterion.reason)
         self.assertIn("unrecorded", criterion.reason)
+
+
+class K7UnparsableVerifiedOnTests(RepoCase):
+    """Addendum G-7: ``verified_on`` recorded-but-unparseable is a content
+    problem (FAIL), not the "unrecorded" state (NOT_RUN); empty stays NOT_RUN.
+    The real contract records the field empty, so its verdict is unchanged."""
+
+    def _subject(self, value):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        contract = _copy_artifact(root, dsh_contract.CONTRACT_REL)
+        document = json.loads(contract.read_text(encoding="utf-8"))
+        document["evidence"]["verified_on"] = value
+        contract.write_text(json.dumps(document, ensure_ascii=False, indent=2),
+                            encoding="utf-8")
+        return boundary.Subject(_PACKAGE_ROOT, contract=contract)
+
+    def _activate_scope(self):
+        import release_scope
+
+        release_scope.activate(release_scope.ReleaseScope(version="0.103.4"))
+        self.addCleanup(release_scope.activate, None)
+
+    def test_negative_unparsable_verified_on_fails_on_the_daily_path(self):
+        subject = self._subject("not-a-date")
+        criterion = boundary.k7_version_evidence(
+            self.contract_facts(subject), subject)
+        self.assertFails(criterion, "not an ISO date", "not-a-date")
+
+    def test_negative_unparsable_verified_on_fails_under_the_scope(self):
+        subject = self._subject("not-a-date")
+        self._activate_scope()
+        criterion = boundary.k7_version_evidence(
+            self.contract_facts(subject), subject)
+        self.assertFails(criterion, "not an ISO date", "not-a-date")
+
+    def test_negative_non_string_verified_on_is_a_content_problem(self):
+        # Review R16 N-3: a recorded number or object is "recorded but not a
+        # date" just like a bad string — a content problem, never NOT_RUN.
+        for value in (12345, {"date": "2026-01-01"}):
+            with self.subTest(value=value):
+                subject = self._subject(value)
+                criterion = boundary.k7_version_evidence(
+                    self.contract_facts(subject), subject)
+                self.assertFails(criterion, "not an ISO date", repr(value))
+
+    def test_positive_an_empty_verified_on_stays_not_run(self):
+        for value in ("", "   ", None):
+            with self.subTest(value=value):
+                subject = self._subject(value)
+                criterion = boundary.k7_version_evidence(
+                    self.contract_facts(subject), subject)
+                self.assertEqual(criterion.verdict, "NOT_RUN", criterion.reason)
 
 
 # ══════════════════════════════════════════════════════════════════════════
@@ -1449,7 +1504,7 @@ class K13ScopedTtlReportOnlyTests(RepoCase):
             criterion = boundary.k13_rehearsal_baseline(
                 subject, self.contract_facts(subject), today=self._TODAY)
         self.assertEqual(criterion.verdict, "PASS", criterion.reason)
-        self.assertIn("TTL 已过期，只报告", criterion.reason)
+        self.assertIn(boundary.TTL_REPORT_ONLY_PREFIX, criterion.reason)
         self.assertTrue(any("EVIDENCE-STALE" in detail
                             for detail in criterion.details))
 
@@ -1465,7 +1520,7 @@ class K13ScopedTtlReportOnlyTests(RepoCase):
         joined = "\n".join(criterion.findings)
         self.assertIn("missing `dsh_version`", joined)
         self.assertNotIn("EVIDENCE-STALE", joined)
-        self.assertIn("TTL 已过期，只报告", criterion.reason)
+        self.assertIn(boundary.TTL_REPORT_ONLY_PREFIX, criterion.reason)
 
     def test_negative_daily_stale_baseline_still_fails(self):
         import release_scope
@@ -1489,7 +1544,7 @@ class K13ScopedTtlReportOnlyTests(RepoCase):
                 {"captured_at": self._FRESH, "dsh_version": "0.9.9"},
                 ttl_days=180, today=self._TODAY)
         self.assertEqual(findings, [])
-        self.assertIn("TTL 已过期，只报告", out.getvalue())
+        self.assertIn(boundary.TTL_REPORT_ONLY_PREFIX, out.getvalue())
 
     def test_negative_scoped_rehearsal_structure_still_fails(self):
         self._activate_scope()
@@ -1510,6 +1565,52 @@ class K13ScopedTtlReportOnlyTests(RepoCase):
             {"captured_at": self._FRESH, "dsh_version": "0.9.9"},
             ttl_days=180, today=self._TODAY)
         self.assertIn("EVIDENCE-STALE", "\n".join(findings))
+
+
+class K13DailyFindingsOrderTests(RepoCase):
+    """Review G3N N-4 (P2): on the daily path an expired baseline's finding
+    stays next to that baseline's shape findings (the pre-G-5 order); only
+    the scoped path moves expiry disclosures to the end/details."""
+
+    _TODAY = date(2026, 12, 19)
+
+    def _write(self, root, name, document):
+        (root / name).write_text(json.dumps(document), encoding="utf-8")
+
+    @staticmethod
+    def _document(captured_at, *, dsh_version="0.9.8"):
+        document = {"schema_version": 1, "captured_at": captured_at,
+                    "synthetic": False, "provenance": "test",
+                    "plane": {"source": "test"}}
+        if dsh_version is not None:
+            document["dsh_version"] = dsh_version
+        return document
+
+    def test_daily_stale_finding_precedes_a_later_baselines_shape_finding(self):
+        import release_scope
+
+        release_scope.activate(None)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Sorted paths: the stale baseline is judged first; the later one
+            # carries a shape problem.  The daily order must be
+            # [stale 0.9.8, shape 0.9.9], not [shape 0.9.9, stale 0.9.8].
+            self._write(root, "host-facts-0.9.8.json",
+                        self._document("2020-01-01T00:00:00+00:00"))
+            self._write(root, "host-facts-0.9.9.json",
+                        self._document("2026-12-01T00:00:00+00:00",
+                                       dsh_version=None))
+            subject = boundary.Subject(
+                _PACKAGE_ROOT, factsheet_glob=root / "host-facts-*.json")
+            criterion = boundary.k13_rehearsal_baseline(
+                subject, self.contract_facts(subject), today=self._TODAY)
+        self.assertEqual(criterion.verdict, "FAIL", criterion.reason)
+        findings = list(criterion.findings)
+        stale_index = next(index for index, finding in enumerate(findings)
+                           if "EVIDENCE-STALE" in finding)
+        shape_index = next(index for index, finding in enumerate(findings)
+                           if "missing `dsh_version`" in finding)
+        self.assertLess(stale_index, shape_index, findings)
 
 
 # ══════════════════════════════════════════════════════════════════════════

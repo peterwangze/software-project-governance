@@ -25,6 +25,11 @@ DecisionResolver = Callable[[str, str, str], bool]
 # ONE definition of the tag-authorization row both the ledger resolver and
 # the release gate judge.  A criterion change here reaches both callers;
 # a second hand-written copy would drift silently (review R11 N-4).
+# Addendum G-9: this repository's decision authority is Markdown (there is no
+# `.decision-store-state.json`), so this criterion is NOT APPLICABLE to the
+# current release; the first version that cuts over to JSON authority must
+# give its release procedure a step that writes this row (the native flow
+# writes none), or adopt a different definition (addendum supplement 6).
 RELEASE_DECISION_ROW_PREFIX = "HISTORICAL_TAG_AUTHORIZATION_JSON: "
 RELEASE_DECISION_ROW_KEYS = frozenset({
     "decision_id", "action", "version", "commit", "tag", "status",
@@ -56,20 +61,47 @@ def parse_release_decision_row(text: str) -> Optional[Dict[str, Any]]:
     return record
 
 
+def release_decision_row_identity(record):
+    """The row's identity triple: ``(decision id, version, commit)``.
+
+    G-12 (addendum supplement 9): rows are grouped by this identity —
+    a contradictory twin under one identity must fail, while rows with a
+    different decision id are separate decisions.
+    """
+    return (record.get("decision_id"), record.get("version"),
+            record.get("commit"))
+
+
+def release_decision_row_identifies(record, *, version, decision_id=None,
+                                    commit=None):
+    """Whether a row carries the requested identity (design 6.4 / G-12).
+
+    Identity is decision id + version + commit.  ``None`` for decision_id or
+    commit means "do not constrain that field".  Both the resolver's identity
+    count and the release gate's twin grouping call this one definition.
+    """
+    identity = release_decision_row_identity(record)
+    if identity[1] != version:
+        return False
+    if decision_id is not None and identity[0] != decision_id:
+        return False
+    if commit is not None and identity[2] != commit:
+        return False
+    return True
+
+
 def release_decision_row_matches(record, *, version, decision_id=None, commit=None):
     """The approved, active tag-authorization criterion (design 6.4).
 
-    ``decision_id``/``commit`` narrow the same predicate to the resolver's
-    stronger identity when supplied; the release gate judges version,
-    action, tag and status.
+    The identity half is judged by :func:`release_decision_row_identifies`
+    (the single shared definition); the approval half is action, tag and
+    status.
     """
-    if decision_id is not None and record.get("decision_id") != decision_id:
-        return False
-    if commit is not None and record.get("commit") != commit:
+    if not release_decision_row_identifies(
+            record, version=version, decision_id=decision_id, commit=commit):
         return False
     return (
-        record.get("version") == version
-        and record.get("action") in RELEASE_DECISION_ACTIONS
+        record.get("action") in RELEASE_DECISION_ACTIONS
         and record.get("tag") == release_decision_tag(version)
         and record.get("status") in RELEASE_DECISION_STATUSES
     )
@@ -167,6 +199,7 @@ def default_decision_resolver(context: RepositoryContext) -> DecisionResolver:
         projection, markdown = read_release_decision_projection(governance_dir, include_markdown=True)
         if not projection["pass"]:
             return False
+        identity_rows = []
         matching_records = []
         sources = [markdown]
         try:
@@ -180,17 +213,17 @@ def default_decision_resolver(context: RepositoryContext) -> DecisionResolver:
                 record = parse_release_decision_row(line)
                 if record is None:
                     continue
-                if (
-                    record.get("decision_id") == decision_id
-                    and record.get("version") == version
-                    and record.get("commit") == commit
-                ):
-                    matching_records.append(record)
-        if len(matching_records) != 1:
-            return False
-        if not release_decision_row_matches(
-            matching_records[0], version=version,
-            decision_id=decision_id, commit=commit):
+                if release_decision_row_identifies(
+                        record, version=version,
+                        decision_id=decision_id, commit=commit):
+                    identity_rows.append(record)
+                    if release_decision_row_matches(record, version=version):
+                        matching_records.append(record)
+        # G-12 (addendum supplement 9): exactly one row may carry the
+        # identity, and that row must satisfy the approval criterion.  A
+        # contradictory twin (same identity, different action/tag/status)
+        # refuses — narrowing the count to approving rows would let it pass.
+        if len(identity_rows) != 1 or len(matching_records) != 1:
             return False
 
         # Cold archives are separate artifacts read after the hot decision

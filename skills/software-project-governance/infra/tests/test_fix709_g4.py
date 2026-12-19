@@ -646,7 +646,7 @@ class BootstrapReleaseScopeTests(unittest.TestCase):
         payload = self._text_payload(
             units=[unit(index) for index in range(1, 7)],
             omitted_units=2,
-            issues=["issue one", "issue two", "issue three"],
+            issues=["issue one", "issue two", "issue three", "issue four"],
             message="loop message",
             scope_message="scoped to release 0.103.4")
         payload.update({
@@ -664,6 +664,9 @@ class BootstrapReleaseScopeTests(unittest.TestCase):
             "health": {"state": "ok"},
         })
         lines = bootstrap_aggregate.format_text(payload).splitlines()
+        # Review R18 N-4: four problem rows are what makes the "three shown
+        # issue lines plus their summary line" comment true — pin the summary.
+        self.assertIn("Further evidence issues", "\n".join(lines))
         self.assertLessEqual(len(lines), 40)
 
 

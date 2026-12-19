@@ -17,7 +17,7 @@ import sys
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -162,6 +162,9 @@ class ArchiveStopPointTests(unittest.TestCase):
         self.assertEqual(len(issues), 1, issues)
         self.assertIn("missing archive evidence row for task REL-1", issues[0])
         self.assertIn("archive verify --record-evidence", issues[0])
+        # Review R17 N-5: the row must come from one of the two commands; a
+        # hand-written row carries no writer marker and does not qualify.
+        self.assertIn("该行必须由这两个命令之一写入", issues[0])
 
     def test_real_evidence_append_row_unblocks_the_release(self):
         self._append()
@@ -284,6 +287,110 @@ class ArchiveStopApplicabilityTests(unittest.TestCase):
             loop_workflow.archive_stop_applicability(
                 self.root, {"flow_unit_id": "REL-1"}))
         self.assertEqual([], self._disclosure())
+
+    def test_mixed_offsets_are_compared_as_utc_without_aborting(self):
+        # Review R17 N-1: one unit's events may mix an offset-bearing
+        # timestamp with a naive one.  The naive one is read as UTC (the
+        # product writer always emits "…Z"), so the earliest date drives the
+        # stop and neither the release gate nor the disclosure aborts.
+        self._fixture(started="2026-06-01T00:00:00Z")
+        log = self.root / ".governance" / "loop-event-log.jsonl"
+        with log.open("a", encoding="utf-8") as stream:
+            stream.write(json.dumps({
+                "unit_id": "REL-1", "event_type": "phase_enter",
+                "timestamp": "2025-12-31T12:00:00", "actor": "fixture",
+            }) + "\n")
+        self._patch_effective(date(2026, 1, 1))
+        self.assertEqual(
+            date(2025, 12, 31),
+            loop_workflow._release_unit_started_on(self.root, "REL-1"))
+        self.assertEqual([], self._release_issues())
+        notes = self._disclosure()
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("before the archive stop's effective date", notes[0])
+
+    def test_no_readable_start_time_is_disclosed_in_every_shape(self):
+        # Review R17 N-3: the fourth not-applicable case — the start time
+        # cannot be read.  Four shapes: log missing, log unreadable, no event
+        # for this unit, unparseable timestamp.
+        log = self.root / ".governance" / "loop-event-log.jsonl"
+        for label in ("missing", "unreadable", "no-event", "unparseable"):
+            with self.subTest(shape=label):
+                if log.is_dir():
+                    log.rmdir()
+                elif log.exists():
+                    log.unlink()
+                self._fixture(started=None)
+                if label == "unreadable":
+                    log.write_bytes(b"\xff\xfe\x00")
+                elif label == "no-event":
+                    _write_event_log(self.root, "OTHER-1",
+                                     "2026-06-01T00:00:00Z")
+                elif label == "unparseable":
+                    _write_event_log(self.root, "REL-1", "not-a-timestamp")
+                self._patch_effective(date(2026, 1, 1))
+                self.assertIsNone(loop_workflow._release_unit_started_on(
+                    self.root, "REL-1"))
+                self.assertEqual([], self._release_issues())
+                notes = self._disclosure()
+                self.assertEqual(len(notes), 1, notes)
+                self.assertIn("has no readable start time", notes[0])
+
+    def test_effective_date_constant_is_empty_or_a_date(self):
+        # Review R17 N-2: at candidate freeze the constant is filled with a
+        # plain ``datetime.date`` (the K-chain value) or left None; a string
+        # or a datetime is not a valid value.
+        value = loop_workflow.ARCHIVE_EVIDENCE_EFFECTIVE_DATE
+        self.assertTrue(
+            value is None or type(value) is date,
+            "ARCHIVE_EVIDENCE_EFFECTIVE_DATE must be None or a date, got "
+            f"{type(value).__name__}")
+
+    def test_mis_typed_effective_date_degrades_to_a_disclosure(self):
+        # Review R17 N-1/N-2: a string or datetime in the effective-date slot
+        # is a configuration error; the disclosure faces must report it, not
+        # abort the release check or check 37.
+        for label, value in (("string", "2026-01-01"),
+                             ("datetime", datetime(2026, 1, 1, 0, 0))):
+            with self.subTest(value=label):
+                self._fixture()
+                self._patch_effective(value)
+                notes = self._disclosure()
+                self.assertEqual(len(notes), 1, notes)
+                self.assertIn("applicability could not be read", notes[0])
+
+    def test_check_37_discloses_an_unreadable_applicability(self):
+        from checks import gate_domain
+
+        self._fixture()
+        self._patch_effective("2026-01-01")
+        view = {"state": "ready", "units": [{
+            "flow_unit_id": "REL-1", "release_version": "1.2.0",
+            "runtime_status": "completed", "gate_state": {"gate_id": "G9"},
+        }]}
+        with patch.object(governance_readers, "loop_state", return_value=view):
+            notes = gate_domain.release_unit_disclosures(
+                self.root, active_version="1.2.0")
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("applicability could not be read", notes[0])
+
+    def test_check_37_discloses_a_failing_disclosure_call(self):
+        # The check-37 face keeps its own capture around the producer so an
+        # unreadable applicability can never abort the daily check.
+        from checks import gate_domain
+
+        self._fixture()
+        view = {"state": "ready", "units": [{
+            "flow_unit_id": "REL-1", "release_version": "1.2.0",
+            "runtime_status": "completed", "gate_state": {"gate_id": "G9"},
+        }]}
+        with patch.object(governance_readers, "loop_state", return_value=view), \
+                patch.object(loop_workflow, "release_archive_stop_disclosure",
+                             side_effect=TypeError("bad effective date")):
+            notes = gate_domain.release_unit_disclosures(
+                self.root, active_version="1.2.0")
+        self.assertEqual(len(notes), 1, notes)
+        self.assertIn("applicability could not be read", notes[0])
 
     def test_release_readiness_details_carry_the_disclosure(self):
         import release_readiness

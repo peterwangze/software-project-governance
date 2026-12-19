@@ -402,10 +402,11 @@ def _release_decision_row(governance_dir, version):
     from governance_store import StoreError
     # Review R11 N-4: the row criterion is defined once in release.ledger;
     # this gate consumes the same predicate the ledger resolver uses.
-    # G-12 (addendum supplement 9): the gate groups this version's rows by
-    # the same identity and refuses a contradictory twin.
+    # G-12 (addendum supplement 9): the gate narrows to this version and
+    # refuses a contradictory twin through the same identity predicate —
+    # never an inline field-order comparison (review R18 N-1).
     from release.ledger import (
-        parse_release_decision_row, release_decision_row_identity,
+        parse_release_decision_row, release_decision_row_identifies,
         release_decision_row_matches, release_decision_tag,
     )
 
@@ -446,12 +447,11 @@ def _release_decision_row(governance_dir, version):
         record = parse_release_decision_row(text)
         if record is None:
             continue
-        identity = release_decision_row_identity(record)
-        if identity[1] != version:
+        if not release_decision_row_identifies(record, version=version):
             continue
-        version_rows.append((identity, record, text.strip()))
+        version_rows.append((record, text.strip()))
         if release_decision_row_matches(record, version=version):
-            approved_rows.append((identity, record, text.strip()))
+            approved_rows.append((record, text.strip()))
     if not approved_rows:
         result.update({"status": "missing", "pass": False})
         result["issues"].append(
@@ -464,18 +464,21 @@ def _release_decision_row(governance_dir, version):
             "release decision row is ambiguous")
         return result
 
-    identity, _approved, row_text = approved_rows[0]
+    approved, row_text = approved_rows[0]
+    decision_id, commit = approved.get("decision_id"), approved.get("commit")
     # G-12 (addendum supplement 9): a twin under the same identity (same
     # decision id, version and commit) that does not satisfy the approval
     # criterion is a contradictory duplicate — ambiguous, never a pass.
-    twins = [text for row_identity, record, text in version_rows
-             if row_identity == identity
+    twins = [text for record, text in version_rows
+             if release_decision_row_identifies(
+                 record, version=version, decision_id=decision_id,
+                 commit=commit)
              and not release_decision_row_matches(record, version=version)]
     if twins:
         result.update({"status": "inconsistent", "pass": False})
         result["issues"].append(
             f"the {tag} release decision row shares its identity "
-            f"({identity[0]} / {identity[2]}) with a contradictory twin row "
+            f"({decision_id} / {commit}) with a contradictory twin row "
             "(same decision id, version and commit, but a different action, "
             "tag or status)")
         return result

@@ -7,7 +7,7 @@ import subprocess
 import re
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 
 import loop_admission
@@ -747,11 +747,14 @@ _ARCHIVE_CONCLUSION_FAILURES = (
 
 #: The archive evidence stop point applies only to release units STARTED on or
 #: after this date (addendum G-11).  Filled in at candidate freeze with the
-#: release date — the same date as the K2 path-record constant
-#: ``PATH_RECORD_EFFECTIVE_DATE`` (not in this tree yet).  While it is None
-#: every unit is NOT APPLICABLE and the callers disclose that; a historical
-#: unit that completed under an older procedure must not be blocked by an
-#: evidence row it could not have written.
+#: release date as a ``datetime.date`` — never a string or a ``datetime`` — the
+#: same date the K-chain constant ``PATH_RECORD_EFFECTIVE_DATE`` records (that
+#: name and its consumer land with the K-chain change; not in this tree yet).
+#: While it is None every unit is NOT APPLICABLE and the callers disclose that;
+#: a historical unit that completed under an older procedure must not be
+#: blocked by an evidence row it could not have written.  The disclosures
+#: degrade a mis-typed value to an INFO line instead of aborting (review R17
+#: N-2); ``test_effective_date_constant_is_empty_or_a_date`` pins the type.
 ARCHIVE_EVIDENCE_EFFECTIVE_DATE = None  # TODO(candidate freeze): fill the release date
 
 
@@ -759,23 +762,23 @@ def _release_unit_started_on(root, unit_id):
     """The unit's start date from the loop event log (earliest event), or None.
 
     The runtime ledger itself carries no per-unit timestamp, so the structured
-    loop event log is the reliable source; a missing/unreadable log or no
-    event for the unit returns None and the stop becomes not applicable
-    (disclosed by the callers, never a silent pass).
+    loop event log is the reliable source; the existing tolerant reader
+    (``loop_event_log.read_events``, which never raises) supplies the unit's
+    events.  A missing/unreadable log or no event for the unit returns None
+    and the stop becomes not applicable (disclosed by the callers, never a
+    silent pass).
+
+    A timestamp without an offset is read as UTC: the product writer emits
+    ``…Z``, so a naive stamp comes from another writer and comparing it with
+    an aware one would raise TypeError (review R17 N-1).  A comparison that
+    still raises TypeError skips that row instead of aborting the release
+    gate or the daily check.
     """
-    path = Path(root) / ".governance" / "loop-event-log.jsonl"
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
+    if not isinstance(unit_id, str) or not unit_id:
         return None
+    log_path = Path(root) / ".governance" / "loop-event-log.jsonl"
     earliest = None
-    for line in text.splitlines():
-        try:
-            event = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict) or event.get("unit_id") != unit_id:
-            continue
+    for event in loop_event_log.read_events(log_path=log_path, unit_id=unit_id):
         stamp = event.get("timestamp")
         if not isinstance(stamp, str) or not stamp:
             continue
@@ -783,8 +786,13 @@ def _release_unit_started_on(root, unit_id):
             moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
         except ValueError:
             continue
-        if earliest is None or moment < earliest:
-            earliest = moment
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        try:
+            if earliest is None or moment < earliest:
+                earliest = moment
+        except TypeError:
+            continue
     return earliest.date() if earliest is not None else None
 
 
@@ -794,14 +802,15 @@ def archive_stop_applicability(root, unit):
     Returns ``(True, "")`` when :func:`_archive_evidence_issue` must judge the
     unit, or ``(False, reason)`` when it must not — with the reason callers
     disclose (review R14 must-fix 1: a skipped release step is never silent).
-    The three not-applicable cases are:
+    The four not-applicable cases are:
 
       * the project keeps no ``.governance/archive`` directory (DEC-639: a
         step the project never uses is not an unconditional blocker);
       * the effective date is not filled in yet (pre-freeze — addendum G-11);
-      * the unit started before the effective date, or its start time cannot
-        be read from the loop event log (a historical unit cannot have the
-        row).
+      * the unit's start time cannot be read from the loop event log (missing
+        or unreadable log, no event for the unit, unparseable timestamp);
+      * the unit started before the effective date (a historical unit cannot
+        have the row).
     """
     governance_dir = Path(root) / ".governance"
     if not (governance_dir / "archive").is_dir():
@@ -878,9 +887,12 @@ def _archive_evidence_issue(root, unit, version):
     archive step wrote.  The row reader is the existing family reader
     (``archive_indexing.iter_evidence_family_rows``: hot ledger, then the
     archive volumes), never a private file walk or text split (review R14
-    N-5).  Applicability (no archive directory / pre-freeze / historical
-    unit) is decided once by :func:`archive_stop_applicability` and disclosed
-    by the callers, never silently skipped (review R14 must-fix 1).
+    N-5).  A row must be written by one of the two commands named in the
+    remedy: a hand-written row carries no writer marker, declares no layout,
+    and does not satisfy the stop (review R17 N-5).  Applicability (no
+    archive directory / pre-freeze / no readable start / historical unit) is
+    decided once by :func:`archive_stop_applicability` and disclosed by the
+    callers, never silently skipped (review R14 must-fix 1).
     """
     applicable, _reason = archive_stop_applicability(root, unit)
     if not applicable:
@@ -895,7 +907,8 @@ def _archive_evidence_issue(root, unit, version):
         'archive verify --record-evidence --task {task} --gate G9（或 '
         'evidence-append --task {task} --type 治理数据归档 --gate G9 '
         '--conclusion <通过> --artifacts archive/index.md '
-        '--refs "repo_file:.governance/archive/index.md"）').format(task=task_id)
+        '--refs "repo_file:.governance/archive/index.md"）；该行必须由这两个命令'
+        '之一写入（带写入器标记），手写行不满足停点').format(task=task_id)
     governance_dir = Path(root) / ".governance"
     try:
         archives = list(evidence_archive_files(
@@ -963,7 +976,16 @@ def release_archive_stop_disclosure(root, unit_id, version):
              and (not unit_id or unit["flow_unit_id"] == unit_id)]
     notes = []
     for unit in units:
-        applicable, reason = archive_stop_applicability(root, unit)
+        try:
+            applicable, reason = archive_stop_applicability(root, unit)
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            # The same capture ``release_issues`` uses (review R17 N-1/N-2):
+            # a mis-typed effective date or a corrupt start-time row degrades
+            # to a disclosure, never aborts the release check or check 37.
+            notes.append(
+                f"archive stop not applicable: {unit['flow_unit_id']} "
+                f"({version}) — applicability could not be read ({exc})")
+            continue
         if not applicable:
             notes.append(
                 f"archive stop not applicable: {unit['flow_unit_id']} "

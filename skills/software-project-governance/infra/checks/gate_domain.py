@@ -58,6 +58,16 @@ def release_unit_disclosures(root=None, active_version=None):
         if active and unit.get("release_version") != active:
             continue
         if unit["runtime_status"] == "completed" and unit.get("release_version"):
-            notes.extend(release_archive_stop_disclosure(
-                root, unit["flow_unit_id"], unit["release_version"]))
+            unit_id = unit["flow_unit_id"]
+            version = unit["release_version"]
+            try:
+                notes.extend(release_archive_stop_disclosure(
+                    root, unit_id, version))
+            except (ValueError, OSError, TypeError, KeyError) as exc:
+                # Same capture as ``release_issues`` (review R17 N-1/N-2): the
+                # daily check discloses an unreadable applicability instead of
+                # aborting with a traceback.
+                notes.append(
+                    f"archive stop not applicable: {unit_id} ({version}) — "
+                    f"applicability could not be read ({exc})")
     return notes

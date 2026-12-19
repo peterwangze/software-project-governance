@@ -18,7 +18,7 @@ from checks.commit import check_release_lineage
 from release.context import RepositoryContext
 from release.ledger import (
     default_decision_resolver, derive_effective_state, event_integrity,
-    validate_release_ledger,
+    read_release_decision_projection, validate_release_ledger,
 )
 from release.projection import build_projection_plan, check_projections, write_projections
 from release.schema_validation import validate_schema
@@ -1193,6 +1193,11 @@ class ReleaseDecisionProjectionTests(unittest.TestCase):
         self.store.write_text(json.dumps(store), encoding="utf-8")
         self.repository.project_store_to_markdown(
             self.gov, reason="duplicate identity fixture")
+        # Review R18 N-3: the negative resolver assertions below must be
+        # self-proving — pin that the rewritten projection itself verifies as
+        # fresh, so they cannot pass merely because the projection is broken.
+        projection, _markdown = read_release_decision_projection(self.gov)
+        self.assertEqual("fresh", projection["status"], projection)
 
     def test_resolver_rejects_a_contradictory_duplicate_identity(self):
         # G-12 (addendum supplement 9): identity = decision id + version +

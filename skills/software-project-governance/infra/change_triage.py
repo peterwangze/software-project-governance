@@ -1543,6 +1543,17 @@ def _lock_entry_expired(entry, moment):
 _ACQUIRE_LOCK_TIMEOUT_SECONDS = 10.0
 
 
+def _lock_store_refusal(exc):
+    """One refusal envelope for a target-lock ``StoreError``.
+
+    Both acquisition phases (scaffold creation and the in-lock body) surface
+    the family's refusal through this single handler (review R18 N-2).
+    """
+    payload = exc.payload
+    return refused(payload.get("detail", str(exc)),
+                   code=payload.get("code", "command_refused"))
+
+
 def acquire_dispatch_locks(*, task_id, files, expected_new=None,
                            agent_role="Developer", coordinator_session="",
                            description="",
@@ -1596,9 +1607,7 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
         lock = _TargetLock(target, _ACQUIRE_LOCK_TIMEOUT_SECONDS)
         lock.__enter__()
     except StoreError as exc:
-        payload = exc.payload
-        return refused(payload.get("detail", str(exc)),
-                       code=payload.get("code", "command_refused"))
+        return _lock_store_refusal(exc)
     except OSError as exc:
         from governance_store import root_hint_for_refusal
 
@@ -1617,11 +1626,9 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
             ttl_reason=ttl_reason, governance_dir=governance_dir,
             repo_root=repo_root, now=now, locks_path=target)
     except StoreError as exc:
-        payload = exc.payload
-        return refused(payload.get("detail", str(exc)),
-                       code=payload.get("code", "command_refused"))
+        return _lock_store_refusal(exc)
     finally:
-        lock.__exit__(*sys.exc_info())
+        lock.__exit__(None, None, None)
 
 
 def _acquire_dispatch_locks_under_lock(*, task_id, files, expected_new=None,

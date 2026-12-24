@@ -4003,6 +4003,9 @@ def _record_line_path_switch_locked(goal, path, *, path_id, switch_type,
     line_parked = path_state.setdefault("line_parked", {})
     line_index = path_state.setdefault("line_switch_index", {})
     had_pending = line_key in line_pending
+    pending_before = line_pending.get(line_key)
+    pending_before_review = (pending_before.get("trigger_review")
+                             if isinstance(pending_before, dict) else None)
     had_parked = line_key in line_parked
     reconciled = reconcile_line_markers(artifact, line_key,
                                         governance_dir=governance_dir,
@@ -4014,6 +4017,11 @@ def _record_line_path_switch_locked(goal, path, *, path_id, switch_type,
             "到限轮；修复后重试（{0}）".format(reconciled.get("detail", "")),
             line_key=line_key)
     pending = line_pending.get(line_key) or {}
+    # DEC-651 / addendum-2 §3.1: a marker this reconcile created or
+    # refreshed is not a gate — the caller only supplies the (recomputed)
+    # limit round; the trigger id is written by this command.
+    marker_refreshed = (not had_pending) or (
+        pending.get("trigger_review") != pending_before_review)
     parked = line_parked.get(line_key) or {}
     reentry_with_new_info = had_parked or line_key in line_parked
     evidence = str(stagnation_evidence or "").strip()
@@ -4032,9 +4040,11 @@ def _record_line_path_switch_locked(goal, path, *, path_id, switch_type,
         expected_token = handoff.get("trigger_id")
     elif had_pending:
         expected_review = pending.get("trigger_review")
-        expected_token = pending.get("trigger_id")
+        expected_token = None if marker_refreshed else pending.get("trigger_id")
     else:
-        expected_review = None
+        # No marker before the reconcile: if this reconcile created one,
+        # its round is the requirement; the id is written by this command.
+        expected_review = pending.get("trigger_review")
         expected_token = None
     managed_marker = bool(expected_token)
     match = re.search(r"trigger_review=(REVIEW-[A-Za-z0-9._-]+-R\d+"

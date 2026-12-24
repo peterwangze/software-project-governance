@@ -1077,6 +1077,71 @@ class LineReviewMechanismTests(GoalBridgeTestCase):
         self.assertIn("unresolved_findings",
                       status["line_review"]["line_pending"][self.LINE])
 
+    def _stale_marker(self):
+        """A real pending marker at R2, then the ledger moves to R3 without
+        the hook refreshing it (the hook-failure shape, DEC-651)."""
+        self.seed_reviews(*[(index, "NEEDS_CHANGE") for index in range(3)])
+        first = self.trigger(2)
+        self.assertEqual("pending", first["result"], first)
+        old = dict(self.marker(self.LINE))
+        self.assertEqual("REVIEW-FIX-690-R2", old["trigger_review"])
+        self.seed_reviews((3, "NEEDS_CHANGE"))
+        return old
+
+    def _register_with_evidence(self, path_id, evidence):
+        return gb.record_path_switch(
+            "goal-x", path_id=path_id, switch_type="narrow-step",
+            idea="Narrow the refreshed marker " + path_id,
+            stagnation_evidence=evidence,
+            unresolved_findings=("Repeated failing assertion in the "
+                                 "reviewed step"),
+            line_key=self.LINE, governance_dir=self.gov)
+
+    def test_refreshed_marker_needs_only_the_limit_round(self):
+        """DEC-651 / addendum-2 §3.1: when THIS reconcile refreshes the
+        marker, the evidence needs the new limit round only — the trigger id
+        is written by the command, not supplied in advance."""
+        self._stale_marker()
+        result = self._register_with_evidence(
+            "stale-path-1",
+            "observed the same failing step trigger_review=REVIEW-FIX-690-R3")
+        self.assertFalse(result.get("error"), result)
+        state = self.line_state()
+        self.assertEqual(1, len(state["line_paths"][self.LINE]))
+        self.assertNotIn(self.LINE, state["line_pending"])
+        record = state["line_paths"][self.LINE][0]
+        self.assertEqual("REVIEW-FIX-690-R3", record["trigger_review"])
+        self.assertTrue(record["trigger_id"])
+        self.assertIn("trigger_id=" + record["trigger_id"],
+                      record["stagnation_evidence"])
+
+    def test_refreshed_marker_accepts_an_old_marker_token(self):
+        old = self._stale_marker()
+        result = self._register_with_evidence(
+            "stale-path-2",
+            "observed the same failing step trigger_review=REVIEW-FIX-690-R3 "
+            "trigger_id=" + old["trigger_id"])
+        self.assertFalse(result.get("error"), result)
+
+    def test_unchanged_marker_still_requires_its_own_token(self):
+        self.seed_reviews(*[(index, "NEEDS_CHANGE") for index in range(3)])
+        self.trigger(2)
+        marker = self.marker(self.LINE)
+        result = self._register_with_evidence(
+            "wrong-token",
+            "observed it trigger_review=REVIEW-FIX-690-R2 "
+            "trigger_id=deadbeef0000")
+        self.assertEqual(gb.CODE_SCHEMA_VIOLATION, result.get("code"), result)
+        self.assertIn("must contain trigger_id=" + marker["trigger_id"],
+                      str(result))
+
+    def test_refreshed_marker_rejects_a_wrong_round(self):
+        self._stale_marker()
+        result = self._register_with_evidence(
+            "wrong-round", "observed it trigger_review=REVIEW-FIX-690-R2")
+        self.assertEqual(gb.CODE_SCHEMA_VIOLATION, result.get("code"), result)
+        self.assertIn("current marker is REVIEW-FIX-690-R3", str(result))
+
     def test_repeated_trigger_no_ops_and_refreshes_from_ledger(self):
         self.seed_reviews((0, "NEEDS_CHANGE"), (1, "NEEDS_CHANGE"),
                           (2, "NEEDS_CHANGE"), (3, "NEEDS_CHANGE"))
@@ -1154,7 +1219,10 @@ class LineReviewMechanismTests(GoalBridgeTestCase):
             unresolved_findings="Still failing", line_key=self.LINE,
             governance_dir=self.gov)
         self.assertEqual(gb.CODE_SCHEMA_VIOLATION, wrong["code"], wrong)
-        self.assertIn("不是本线的到限轮", wrong["detail"])
+        # DEC-651 / addendum-2 §3.1 (P11): a marker this entry reconciles/
+        # creates is compared by round first; the refusal names the marker's
+        # own (recomputed) limit round, which is still ledger-derived.
+        self.assertIn("current marker is REVIEW-FIX-690-R3", wrong["detail"])
         accepted = gb.record_path_switch(
             "goal-x", path_id="line-path-1", switch_type="narrow-step",
             idea="Narrow attempt", stagnation_evidence=(

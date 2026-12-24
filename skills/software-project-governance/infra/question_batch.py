@@ -116,9 +116,10 @@ def _load(path):
                 or entry["review_round"] not in (1, 2)
                 or type(entry["unanswered_count"]) is not int
                 or entry["unanswered_count"] < 0
-                # Legacy items may still carry ``conflict_count`` from the
-                # deleted F-02 conflict path (FIX-690 K4); it is read back
-                # verbatim and has no meaning anymore.
+                # K-09 (FIX-690 K4): every item carries ``conflict_count`` —
+                # legacy items read back verbatim, new items are written with
+                # 0 (see the registration payload below). No behaviour reads
+                # it; it exists only for the 0.103.3 reader's shape check.
                 or not isinstance(entry["allowed_terms"], list)
                 or not isinstance(entry["history"], list)
                 or not isinstance(entry["answers"], dict)

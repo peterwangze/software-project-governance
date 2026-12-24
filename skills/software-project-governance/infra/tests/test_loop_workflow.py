@@ -2176,6 +2176,12 @@ class NativeWorkflowTest(unittest.TestCase):
         guaranteed by that execution order — no timer check is added — so this
         test pins the order: the resume's ``phase_enter(plan)`` event comes
         after the ``fuse_trip`` event.
+
+        FIX-690 KI2 (K3 review N-6, design §2.3): the resume preserves the
+        accumulated record (gate_history, both last_result fields,
+        round_evidence, return_to, fuse.max_rounds) and the loop continues —
+        one more gate result after the recovery enters the next round instead
+        of being refused or re-tripping.
         """
         unit = "fused"
         loop_workflow.start(self.root, unit_id=unit, tier="setup", gate="G2",
@@ -2211,6 +2217,23 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual("plan", resumed["loop_state"]["agent_phase"])
         self.assertEqual(0, resumed["loop_state"]["loop_count"])
 
+        # K3 review N-6 (FIX-690 KI2): design §2.3 says the resume RESETS the
+        # counters but PRESERVES the accumulated record — gate history, both
+        # last-result fields, round evidence, return_to and the fuse's
+        # max_rounds. The old test pinned only the reset values.
+        self.assertEqual(resumed["gate_history"], blocked["gate_history"])
+        self.assertEqual(resumed["gate_state"]["last_result"],
+                         blocked["gate_state"]["last_result"])
+        self.assertEqual(resumed["loop_state"]["last_gate_result"],
+                         blocked["loop_state"]["last_gate_result"])
+        self.assertEqual(resumed["loop_state"]["round_evidence"],
+                         blocked["loop_state"]["round_evidence"])
+        self.assertEqual(resumed.get("return_to"), blocked.get("return_to"))
+        self.assertEqual(resumed["loop_state"]["fuse"]["max_rounds"],
+                         blocked["loop_state"]["fuse"]["max_rounds"])
+        self.assertTrue(resumed["gate_history"])
+        self.assertTrue(resumed["loop_state"]["round_evidence"])
+
         log = self.root / ".governance" / "loop-event-log.jsonl"
         events = [json.loads(row) for row in log.read_text(encoding="utf-8").splitlines()]
         fuse_at = next(index for index, event in enumerate(events)
@@ -2220,6 +2243,19 @@ class NativeWorkflowTest(unittest.TestCase):
                          and event["event_type"] == "phase_enter" and event.get("to_phase") == "plan")
         self.assertLess(fuse_at, resume_at,
                         "the fuse_trip event must precede the resume's phase_enter(plan)")
+
+        # K3 review N-6 (FIX-690 KI2): the loop continues after the recovery
+        # — one more gate result is accepted and enters round 1 of the same
+        # gate (no refusal, no immediate re-trip).
+        after = self.review(unit, "NEEDS_CHANGE")
+        self.assertNotIn("error", after)
+        continuing = self.state(unit)
+        self.assertEqual("active", continuing["runtime_status"])
+        self.assertEqual("plan", continuing["loop_state"]["agent_phase"])
+        self.assertEqual(1, continuing["loop_state"]["loop_count"])
+        self.assertFalse(continuing["loop_state"]["fuse"]["tripped"])
+        self.assertEqual(len(resumed["gate_history"]) + 1,
+                         len(continuing["gate_history"]))
 
     def test_fuse_hint_names_the_complete_command_shapes(self):
         # KI1 item 1 (K5R/K2 merge N-1, N-2, N-3): the old hint printed a
@@ -2242,15 +2278,27 @@ class NativeWorkflowTest(unittest.TestCase):
                 "--path-switch-type", "--path-unresolved-findings",
                 "--path-line record_only", "任务级线", "do not resume"):
             self.assertIn(fragment, action)
+        # KI1 item 5 / KI2 item 8: the task-level command now names the
+        # evidence-append base required fields too (the five --path-* alone
+        # would be refused), and the goal-line guidance is relaxed to "at its
+        # limit" — a marker only discloses/accelerates; the entry verifies
+        # the limit round against the ledger without one (design §2.2).
+        for fragment in ("--task <task id>", "--description", "--basis",
+                         "base required fields"):
+            self.assertIn(fragment, action)
+        self.assertNotIn("at its limit and carries a marker", action)
         self.assertNotIn("Task-only line", action)
 
-    def test_legacy_escalated_status_hint_treats_the_record_as_blocked(self):
-        # KI1 item 3: no current writer produces gate_status "escalated"
-        # (checked: the gate processor maps every escalate decision to
+    def test_legacy_escalated_status_hint_covers_both_sides(self):
+        # KI1 item 3 / KI2 item 8: no current writer produces gate_status
+        # "escalated" (the gate processor maps every escalate decision to
         # "blocked"); only old data carries it.  For a blocked old record the
-        # hint says so and the resume command works; for an old runtime
-        # status that resume would refuse, it says that instead of printing
-        # the refused command.
+        # hint says so (at the END, so the first 100 characters keep both
+        # actions) and the resume command works.  For a non-blocked old
+        # record the branch is DEFENSIVE: the runtime validator judges the
+        # combination invalid (an escalated gate requires a blocked unit), so
+        # the text is one truthful repair pointer — no command resume would
+        # refuse.
         from governance_readers import _pending_unit_action
 
         unit = {
@@ -2261,10 +2309,14 @@ class NativeWorkflowTest(unittest.TestCase):
         }
         action = _pending_unit_action(unit, [], [])
         self.assertIn("Legacy escalated status: treat it as blocked", action)
+        self.assertTrue(action.endswith(
+            "Legacy escalated status: treat it as blocked."), action)
         self.assertIn("loop resume --unit legacy", action)
+        self.assertIn("run loop resume", action[:100])
         legacy = {**unit, "runtime_status": "escalated"}
         action = _pending_unit_action(legacy, [], [])
-        self.assertIn("would be refused", action)
+        self.assertIn("the loop runtime validator judges this record invalid",
+                      action)
         self.assertNotIn("Resume: loop resume --unit legacy", action)
 
     def test_fuse_hint_goal_line_flow_runs_without_a_refusal(self):

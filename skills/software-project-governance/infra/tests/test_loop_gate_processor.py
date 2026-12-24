@@ -306,7 +306,15 @@ class GateFailedFuseTripTests(unittest.TestCase):
         self.assertEqual(u["gate_state"]["status"], "blocked")
 
     def test_fuse_trip_emits_gate_result_and_fuse_trip_events(self):
-        """FIX-690: the trip still emits gate_result + fuse_trip, with no sheet."""
+        """FIX-690: the trip still emits gate_result + fuse_trip, with no sheet.
+
+        Kept as-is under DEC-592 item (1)「不问了，自动换做法并告诉我」,
+        DEC-638, DEC-640 and P11: this test never asserted the deleted
+        escalation sheet — gate_result/fuse_trip event order, the registry
+        exit and the trip's own next-step sentence all survive the
+        retirement, so the assertions still pin the current contract (no
+        rewrite was needed; only this rationale was missing).
+        """
         unit = _valid_unit(
             unit_id=self.unit_id, runtime_status="active",
             loop_state=_active_loop_state(
@@ -473,7 +481,14 @@ class LoopFuseCheckTests(unittest.TestCase):
         self.assertEqual(gp.loop_fuse_check(runtime_file=missing), [])
 
     def test_returns_tripped_and_blocked_unit(self):
-        """FIX-690 keeps the fuse as a system-level block: blocked stays blocking."""
+        """FIX-690 keeps the fuse as a system-level block: blocked stays blocking.
+
+        Kept as-is under DEC-592 item (1)「不问了，自动换做法并告诉我」,
+        DEC-638, DEC-640 and P11: the assertions (loop_count, max_rounds,
+        tier, blocked status) are the surviving system-level block, not the
+        deleted escalation sheet — the test still pins current behaviour
+        without change.
+        """
         unit = _valid_unit(
             unit_id=self.unit_id, runtime_status="blocked",
             loop_state=_active_loop_state(
@@ -607,7 +622,13 @@ class SystemLevelFuseBlockTests(unittest.TestCase):
         self.unit_id = "shitu.story.Skeleton"
 
     def test_tripped_fuse_produces_gate_issue(self):
-        """FIX-690 keeps the release-gate block for a tripped fuse."""
+        """FIX-690 keeps the release-gate block for a tripped fuse.
+
+        Kept as-is under DEC-592 item (1)「不问了，自动换做法并告诉我」,
+        DEC-638, DEC-640 and P11: the release-gate issue is the surviving
+        system-level block (the fuse trips, the unit stays blocked); no
+        assertion ever pinned the deleted escalation sheet.
+        """
         unit = _valid_unit(
             unit_id=self.unit_id, runtime_status="blocked",
             loop_state=_active_loop_state(

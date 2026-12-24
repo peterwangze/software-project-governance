@@ -1227,6 +1227,66 @@ class LimitFaceIntegrationTests(unittest.TestCase):
                             for v in res["violations"]), res["violations"])
 
 
+class LineReviewRoundsImportTests(unittest.TestCase):
+    """K2R review R-7 (FIX-690 KI2): the V7d reader's cross-module imports.
+
+    ``review_fuse.line_review_rounds`` delegates the line attribution to the
+    goal bridge (K-05: one rule, never copied). No direct test pinned these
+    imports; a renamed parameter would only fail at runtime inside a V7d
+    path that a fixture reaches late. This checks the import set and every
+    call signature the reader uses.
+    """
+
+    def test_imports_and_signatures_match_the_reader_calls(self):
+        import inspect
+
+        import goal_bridge as gb
+        from checks import review_fuse
+
+        params = inspect.signature(review_fuse.line_review_rounds).parameters
+        self.assertEqual(list(params), ["task_id", "gate", "governance_dir"])
+        self.assertEqual(params["governance_dir"].kind,
+                         inspect.Parameter.KEYWORD_ONLY)
+
+        expected = {
+            "_review_event_bound_gate": ["payload"],
+            "_review_event_observed_unit": ["payload"],
+            "_review_event_line_key": ["payload", "unit_views"],
+            "_review_round_number": ["value"],
+            "_runtime_unit_gate_views": ["governance_dir"],
+            "line_key_for": ["task_id", "gate"],
+        }
+        for name, names in expected.items():
+            with self.subTest(name=name):
+                self.assertEqual(
+                    list(inspect.signature(getattr(gb, name)).parameters),
+                    names)
+
+        path_window = inspect.signature(gb.review_path_window)
+        self.assertEqual(list(path_window.parameters)[:2],
+                         ["task_id", "gate"])
+        for name in ("governance_dir", "line_paths", "before_round",
+                     "max_rounds"):
+            with self.subTest(keyword=name):
+                self.assertIn(name, path_window.parameters)
+                self.assertEqual(path_window.parameters[name].kind,
+                                 inspect.Parameter.KEYWORD_ONLY)
+
+        # The reader's call shapes bind against these signatures.
+        self.assertEqual(gb.line_key_for("T1", "G6"), "T1:G6")
+        self.assertEqual(gb._review_round_number("REVIEW-T1-R3"), 3)
+        self.assertEqual(
+            gb._review_event_bound_gate({"loop_binding": {"gate": "G6"}}),
+            "G6")
+        self.assertEqual(
+            gb._review_event_observed_unit({"observed_loop": {"unit": "T1"}}),
+            "T1")
+        self.assertEqual(
+            gb._review_event_line_key(
+                {"task_id": "T1", "loop_binding": {"gate": "G6"}}, {}),
+            "T1:G6")
+
+
 class LazyImportTests(unittest.TestCase):
     def test_lazy_import_guard_subprocess(self):
         # import verify_workflow 之后 sys.modules 没有 checks.review_fuse；

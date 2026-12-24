@@ -1796,11 +1796,15 @@ class QuestionAuthorityTests(unittest.TestCase):
     def test_derived_marks_are_recomputed_on_every_read(self):
         # K4R review N-6: the marker is strictly derived; stray keys in the
         # register are dropped on read and never mark a current shape retired.
+        # K4R2 review R-N4 (FIX-690 KI2): ask a CURRENT-shape item first — the
+        # retired marker must not stop the q/a path for current shapes (the
+        # old coverage only inferred this from the missing list marker).
         items = self.retired_ledger()
         current = next(item for item in items if item["id"] == "Q-0003")
         current["shape_retired"] = True
         current["shape_notice"] = "stale"
         self.write_items(items)
+        self.ok("ask", ids=["Q-0003"])
         code, listed = question_batch(self.root, "list", now=self.date)
         self.assertEqual(code, 0, listed)
         rows = {row["id"]: row for row in listed["items"]}
@@ -1815,12 +1819,16 @@ class QuestionAuthorityTests(unittest.TestCase):
     def test_retired_read_compatibility_keeps_structural_refusals(self):
         # K4R review N-10: read-side shape compatibility must not swallow
         # structural errors; each one still rejects the whole register.
+        # K4R2 review R-N3 (FIX-690 KI2): the missing-key case drops a key
+        # from a RETIRED-shape item (Q-0001, F-02) — the compatibility path
+        # itself must still enforce the structural contract, not only the
+        # current shapes (the old case used current-shape Q-0003).
         self.write_items(self.retired_ledger())
         code, listed = question_batch(self.root, "list", now=self.date)
         self.assertEqual(code, 0, listed)
         cases = {
             "non_object": lambda items: items.insert(1, "not-an-item"),
-            "missing_key": lambda items: items[2].pop("state"),
+            "missing_key": lambda items: items[0].pop("state"),
             "duplicate_id": lambda items: items[1].update(id=items[0]["id"]),
             "fingerprint": lambda items: items[0].update(question_sha256="0" * 64),
         }

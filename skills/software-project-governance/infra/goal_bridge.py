@@ -4759,7 +4759,9 @@ def add_goal_bridge_arguments(parser: argparse.ArgumentParser) -> None:
                         help="one-sentence new idea for --action path-switch")
     parser.add_argument("--stagnation-evidence", dest="stagnation_evidence",
                         default="",
-                        help="stagnation evidence containing trigger_id=<id>")
+                        help="stagnation evidence containing trigger_id=<id>; "
+                             "a line-level path-switch (--line-key) also "
+                             "requires trigger_review=<marker review round>")
     parser.add_argument("--unresolved-findings", dest="unresolved_findings",
                         default="",
                         help="unresolved findings carried into the new "

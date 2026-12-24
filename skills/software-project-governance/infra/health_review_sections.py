@@ -255,11 +255,14 @@ def section_29_runtime_triggers(check_m5_runtime_triggers):
 def section_30_review_closure(check_review_closure):
     issue_count = 0
     # Validates M7.4 step 4.6 closure: V1 terminal legality, V2 round
-    # continuity, V3/V3E review-segment fuse with escalation-record checks
-    # (FIX-657: C3/C5, N-1..N-12), V4 APPROVED traceability. FIX-657 makes
-    # the three output classes INDEPENDENT: violations (FAIL), warnings
-    # (WARN, incl. V3H stock disclosures) and disclosures (ADVISORY) no
-    # longer swallow each other; a stats line reports the fuse face.
+    # continuity, V4 APPROVED traceability, V5 the machine blocker token,
+    # V6 revisit timeliness, and V7a-V7d the review-limit path face
+    # (FIX-690 DEC-592 item 1: the V3/V3E escalation fuse and its V3H stock
+    # disclosures are retired — an over-limit pass is a pass, a reached limit
+    # is recorded as a path switch or a park, never an ask-user escalation).
+    # The three output classes stay INDEPENDENT: violations (FAIL), warnings
+    # (WARN) and disclosures (ADVISORY) do not swallow each other; a stats
+    # line reports the segment counts.
     print("\n┌─ Check 30: Review Closure State Machine (FIX-174) ──┐")
     rc30 = check_review_closure()
     # Ruling R1 item 3 / addendum-4 §3: the stats line is the FIRST content
@@ -280,9 +283,9 @@ def section_30_review_closure(check_review_closure):
         emit_health_issue("30", "WARN", f"{len(rc30['warnings'])} closure WARN(s):")
         for w in rc30["warnings"]:
             print(f"│    - [{w['rule']}] {w.get('task_id','')}: {w['reason']}")
-    # Ruling R1 item 3: WARN-level disclosures already appear in the WARN
-    # block above (rule V3H); the [ADVISORY] lines carry ADVISORY-level
-    # disclosures only.
+    # Ruling R1 item 3: FIX-690 KI2 — every disclosure is ADVISORY-level now
+    # (the retired V3H WARN class is gone); the [ADVISORY] lines list the
+    # historical path-record disclosures reported by the V7b face.
     _advisory_disclosures = [d for d in _disclosures
                              if d.get("level") == "ADVISORY"]
     for d in _advisory_disclosures:
@@ -291,10 +294,11 @@ def section_30_review_closure(check_review_closure):
               f"{d.get('note','')}")
     if _advisory_disclosures:
         # Addendum-4 §3: the ADVISORY summary text is date-neutral now —
-        # undated stock segments are disclosed too (row 13).
+        # undated historical segments are disclosed too (row 13). FIX-690
+        # KI2: the disclosures are the V7b path-record historical segments.
         emit_health_issue(
             "30", "ADVISORY",
-            f"{len(_advisory_disclosures)} stock-segment disclosure(s) (not judged)")
+            f"{len(_advisory_disclosures)} historical path-record disclosure(s) (not judged)")
     if not rc30["violations"] and not rc30["warnings"] and not _disclosures:
         print(f"│  [{rc30['verdict']}] {rc30['reason']}")
     print("└──────────────────────────────────────────────────────┘")

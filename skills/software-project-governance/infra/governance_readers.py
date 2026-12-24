@@ -159,10 +159,13 @@ def _project_wip(view, runtime, config, *, coherent):
         elif owns_slot:
             status, reason = "occupying", "This unit already holds a slot for continued work."
         elif item["fuse_tripped"] or item["gate_status"] == "escalated":
-            # KI1 item 9 (RB-N1): a fused (or legacy escalated) unit is not
-            # waiting for capacity — its own next-step sentence is the
-            # reason; the default-line "can still request a slot" wording
-            # next to it read like advice to request a slot first.
+            # KI1 item 9 (RB-N1) / KI2 item 8: DEFENSIVE branch. A real fuse
+            # write sets runtime_status="blocked" together with the flag, so
+            # the earlier blocked branch above already returns the unit's own
+            # next-step sentence; this branch only catches hand-made or
+            # inconsistent records (fuse flag true, status not blocked) and
+            # still avoids the default-line "can still request a slot"
+            # wording next to it.
             status, reason = "blocked", item["next_action"]
         elif slots["available"] == 0:
             # FIX-708 R7S (DEC-639, DEC-640): budget_full is the occupancy
@@ -448,43 +451,49 @@ def _pending_unit_action(unit, waiting, open_children):
         # FIX-690: the fuse no longer asks the user. The first 100 characters
         # carry both actions because the resident bootstrap projection clips
         # next_action at that bound; the command shapes follow afterwards.
+        # KI2 item 8: the legacy-escalated note is appended at the very END
+        # (not as a 47-character prefix) so it cannot push "run loop resume"
+        # out of the first 100 characters.
         if legacy_escalated and unit["runtime_status"] != "blocked":
-            # KI1 item 3: ``escalated`` is legacy data — the current contract
-            # writes ``blocked`` for every escalate decision.  ``loop resume``
-            # only accepts a blocked unit, so a command it would refuse is
-            # not printed for this record.
+            # KI1 item 3 / KI2 item 8: an escalated gate is only legal when
+            # the unit is blocked (core/loop-runtime-contract.json
+            # gate_status_by_unit_status), so the runtime validator judges
+            # this combination INVALID and the status view never reaches this
+            # branch with a healthy record. Kept as a defensive, truthful
+            # statement only — no command that resume would refuse.
             return (
-                "Legacy escalated status: treat it as blocked. This unit is "
-                "{0}, not blocked, so loop resume would be refused; repair "
-                "the legacy runtime record to runtime_status=blocked, then "
-                "resume with loop resume --unit {1} --evidence <resolution "
-                "file> --actor <actor>.".format(
-                    unit["runtime_status"], unit["flow_unit_id"]))
-        prefix = ""
-        if legacy_escalated:
-            prefix = "Legacy escalated status: treat it as blocked. "
-        return prefix + (
+                "Legacy escalated status on a non-blocked unit: the loop "
+                "runtime validator judges this record invalid (an escalated "
+                "gate requires a blocked unit) — repair it as the validator's "
+                "diagnostic says.")
+        return (
             "Fuse tripped: do not ask the user. Register the path switch, then "
             "run loop resume. Goal line (目标线), when this review line is at "
-            "its limit and carries a marker: goal-bridge --action path-switch "
+            "its limit: goal-bridge --action path-switch "
             "--goal <goal-id> --line-key <task>:<gate> --path-id <path-id> "
             "--switch-type <menu-id> --idea <idea> "
             "--unresolved-findings \"<unresolved finding>\" "
             "--stagnation-evidence \"trigger_id=<marker trigger id> "
             "trigger_review=<marker round>\". Task-level line (任务级线), "
             "when the fuse tripped but the review line is not at its limit: "
-            "evidence-append --type 换路径 --path-trigger-id "
-            "<valid token, e.g. loop-fuse-{0}> --path-trigger-review "
-            "<latest review round of this task> --path-switch-type <menu-id> "
+            "evidence-append --type 换路径 --task <task id> "
+            "--description \"<what changed>\" --basis \"<fact basis>\" "
+            "--path-trigger-id <valid token, e.g. loop-fuse-{0}> "
+            "--path-trigger-review <latest review round of this task> "
+            "--path-switch-type <menu-id> "
             "--path-unresolved-findings \"<unresolved finding>\" --path-line "
-            "record_only. Use the line that matches the data: a limit marker "
-            "for this line means the goal line; otherwise the task-level "
-            "line. If the registration is refused, do not resume: a parked "
-            "line needs a new decision number or evidence number before it "
-            "registers again, and loop resume itself does not check that "
-            "registration. Resume: loop resume --unit {0} --evidence "
-            "<resolution file> --actor <actor>.".format(
-                unit["flow_unit_id"])
+            "record_only. The task id, description and basis are the base "
+            "required fields of evidence-append (see its usage entry). Use "
+            "the line that matches the data: a limit marker for this line "
+            "means the goal line; otherwise the task-level line. If the "
+            "registration is refused, do not resume: a parked line needs a "
+            "new decision number or evidence number before it registers "
+            "again, and loop resume itself does not check that registration. "
+            "Resume: loop resume --unit {0} --evidence "
+            "<resolution file> --actor <actor>."
+            .format(unit["flow_unit_id"])
+            + (" Legacy escalated status: treat it as blocked."
+               if legacy_escalated else "")
         )
     if unit["blockers"] or unit["runtime_status"] == "blocked" or gate["status"] == "blocked":
         return "Resolve the blocker and record the evidence."

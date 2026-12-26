@@ -3062,5 +3062,116 @@ class WriteGuardBindingTests(unittest.TestCase):
                 self.assertFalse((gov / ".write-guard-state.json").exists())
 
 
+class LockExpirySingleReadingTests(unittest.TestCase):
+    """FIX-709 G7 — Check 26 consumes the lock family's ONE expiry judgment.
+
+    P11 basis (DEC-639/DEC-640): the check's own copy of the reading is
+    exactly what diverged (it did not swallow ``OSError`` on Windows).  The
+    contract pinned here is behaviour through the real check entry, not the
+    helper: an expired entry is still reported, a future-dated one is not,
+    and an out-of-range timestamp neither crashes the check nor reports an
+    expiry (ignorance never grants stale-lock status).
+    """
+
+    _FILE = "skills/software-project-governance/infra/verify_workflow.py"
+
+    def _check(self, entry, *, plan=False):
+        locks = _legal_locks()
+        locks["file_locks"] = {self._FILE: dict(
+            {"locked_by": "FEAT-011"}, **entry)}
+        with tempfile.TemporaryDirectory() as td:
+            gov = Path(td)
+            (gov / "agent-locks.json").write_text(
+                json.dumps(locks), encoding="utf-8")
+            if plan:
+                (gov / "plan-tracker.md").write_text(
+                    "| 优先级 | ID | 状态 |\n| --- | --- | --- |\n"
+                    "| **P1** | FEAT-011 | 进行中 |\n", encoding="utf-8")
+            with mock.patch.object(vw, "GOVERNANCE_DIR", gov):
+                return vw.check_agent_lock_consistency()
+
+    def _expired_issues(self, result):
+        return [i for i in result["issues"] if i["type"] == "expired_lock"]
+
+    def test_expired_entry_still_reported(self):
+        result = self._check({"locked_at": "2020-01-01T00:00:00",
+                              "ttl_seconds": 60, "ttl_reason": "stale"})
+        expired = self._expired_issues(result)
+        self.assertEqual(len(expired), 1, result["issues"])
+        self.assertIn("TTL 60s", expired[0]["detail"])
+
+    def test_future_dated_entry_not_reported(self):
+        result = self._check({"locked_at": "2099-01-01T00:00:00Z",
+                              "ttl_seconds": 600, "ttl_reason": "live"})
+        self.assertEqual(self._expired_issues(result), [], result["issues"])
+
+    def test_out_of_range_timestamp_does_not_crash_or_report(self):
+        from datetime import datetime as _datetime
+
+        class _OutOfRangeDatetime(_datetime):
+            def timestamp(self):
+                raise OSError("timestamp out of range")
+
+        with mock.patch.object(gstore, "datetime", _OutOfRangeDatetime):
+            result = self._check({"locked_at": "1960-01-01T00:00:00",
+                                  "ttl_seconds": 3600, "ttl_reason": "old"})
+        self.assertEqual(self._expired_issues(result), [], result["issues"])
+
+    def test_malformed_entries_never_reported_expired(self):
+        """G7R / review G7-F1 (Check 26 entry): the shared judgment refuses
+        a compact numeric date, a non-string date, a boolean TTL and a
+        negative TTL — Check 26 must not report them as expired (and must
+        not crash on the unhashable/hashable shapes)."""
+        cases = {
+            "compact_numeric_date": {"locked_at": 20200101, "ttl_seconds": 60},
+            "date_list": {"locked_at": [2020, 1, 1], "ttl_seconds": 60},
+            "date_dict": {"locked_at": {"year": 2020}, "ttl_seconds": 60},
+            "boolean_ttl": {"locked_at": "2020-01-01T00:00:00",
+                            "ttl_seconds": True},
+            "negative_ttl": {"locked_at": "2020-01-01T00:00:00",
+                             "ttl_seconds": -60},
+        }
+        for name, shape in cases.items():
+            with self.subTest(case=name):
+                result = self._check(dict(shape, ttl_reason="malformed"))
+                self.assertEqual(self._expired_issues(result), [],
+                                 result["issues"])
+
+    def test_malformed_holder_is_schema_issue_not_a_crash(self):
+        """G7R / review G7-N1 (Check 26 entry): a non-string ``locked_by``
+        is reported as a format schema issue; the consistency checks neither
+        raise ``TypeError`` nor describe the entry as having no active task."""
+        result = self._check({"locked_by": ["FEAT-011"],
+                              "locked_at": "2020-01-01T00:00:00",
+                              "ttl_seconds": 60, "ttl_reason": "malformed"})
+        types = [i["type"] for i in result["issues"]]
+        self.assertTrue(
+            any(t == "format_schema_violation" for t in types), result["issues"])
+        self.assertTrue(any("locked_by" in i["detail"]
+                            for i in result["issues"]), result["issues"])
+        self.assertNotIn("orphan_lock", types, result["issues"])
+
+    def test_blank_holder_is_schema_issue_without_orphan_or_plan_report(self):
+        """G7R2 / review G7R-F2: a whitespace-only holder is a format schema
+        issue; the three member tests (task-exists, orphan, multi-lock) must
+        use the same non-blank condition as the format check — no orphan lock
+        and no task-not-in-plan report caused by it.  A genuine unknown
+        holder still reports as an orphan lock."""
+        result = self._check({"locked_by": "   ",
+                              "locked_at": "2099-01-01T00:00:00Z",
+                              "ttl_seconds": 600, "ttl_reason": "live"},
+                             plan=True)
+        types = [i["type"] for i in result["issues"]]
+        self.assertIn("format_schema_violation", types, result["issues"])
+        self.assertNotIn("orphan_lock", types, result["issues"])
+        self.assertNotIn("task_not_in_plan", types, result["issues"])
+        real = self._check({"locked_by": "FIX-999",
+                            "locked_at": "2099-01-01T00:00:00Z",
+                            "ttl_seconds": 600, "ttl_reason": "live"},
+                           plan=True)
+        real_types = [i["type"] for i in real["issues"]]
+        self.assertIn("orphan_lock", real_types, real["issues"])
+
+
 if __name__ == "__main__":
     unittest.main()

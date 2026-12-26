@@ -1374,13 +1374,26 @@ class LocksAmendTests(StoreTestCase):
         self.assertEqual(prior, (self.gov / gs.LOCKS_FILE_NAME).read_bytes())
         self.assertEqual(json.loads(prior)["active_tasks"]["FIX-100"]["files"].count("docs/b.md"), 1)
 
-    def _refuse_conflicted_pair(self, first, second):
+    def _refuse_conflicted_pair(self, conflict_name, good_name):
+        """Zero-write refusal for a batch whose ``conflict_name`` is held by
+        another task.  G7R (review G7-N2, P11 basis): the two callers now pick
+        names that sort BEFORE and AFTER the good file, so the sorted
+        processing order (the implementation de-dups then sorts; CLI argument
+        order is irrelevant) hits the conflict first in one case and last in
+        the other.  The fixture lock is unexpired relative to the real CLI
+        clock, otherwise it tests the takeover rule instead of the refusal."""
         p = self.gov / gs.LOCKS_FILE_NAME
         locks = json.loads(p.read_bytes())
-        locks["file_locks"]["docs/conflict.md"] = dict(locks["file_locks"]["docs/a.md"], locked_by="FIX-200")
+        locks["file_locks"][conflict_name] = dict(
+            locks["file_locks"]["docs/a.md"], locked_by="FIX-200",
+            locked_at=datetime.now().replace(microsecond=0).isoformat(),
+            ttl_seconds=3600)
         p.write_text(json.dumps(locks), encoding="utf-8")
         before = p.read_bytes()
-        code, result = self._amend_cli("--add-file", first, "--add-file", second, "--expected-new")
+        # CLI order deliberately differs from the sorted order.
+        code, result = self._amend_cli(
+            "--add-file", good_name, "--add-file", conflict_name,
+            "--expected-new")
         self.assertEqual(code, 2, result)
         self.assertRefused(result, "cross_record_violation")
         self.assertIn("FIX-200", result["detail"])
@@ -1388,10 +1401,13 @@ class LocksAmendTests(StoreTestCase):
         self.assertFalse((self.gov / gs.LEDGER_FILE_NAME).exists())
 
     def test_second_file_invalid_writes_neither(self):
-        self._refuse_conflicted_pair("docs/b.md", "docs/conflict.md")
+        # Sorted order: docs/aa.md (good) then docs/zz.md (conflict) — the
+        # in-memory addition happens first, then the conflict rejects all.
+        self._refuse_conflicted_pair("docs/zz.md", "docs/aa.md")
 
     def test_first_file_invalid_writes_neither(self):
-        self._refuse_conflicted_pair("docs/conflict.md", "docs/b.md")
+        # Sorted order: docs/aa.md (conflict) first, docs/zz.md (good) after.
+        self._refuse_conflicted_pair("docs/aa.md", "docs/zz.md")
 
     def test_missing_second_file_refused_before_lock(self):
         self._make_paths("docs/b.md")
@@ -1515,7 +1531,17 @@ class LocksAmendTests(StoreTestCase):
         self.assertRefused(payload, "cross_record_violation")
 
     def test_add_file_conflict_with_other_owner_refused(self):
+        """An UNEXPIRED foreign lock still refuses (FIX-709 G7, P11 basis:
+        DEC-639/DEC-640 — the takeover rule only covers stale residue; the
+        live conflict keeps its zero-write refusal).  The clock is injected
+        because the fixture's 60s TTL must be live relative to the judgment
+        now: under the real clock this fixture is expired and encodes the
+        OLD unconditional-refusal behaviour, which the takeover rule
+        deliberately replaces."""
         gov2 = _make_governance_dir(self.tmp / "conflict")
+        root = self.tmp / "conflict"
+        (root / "docs").mkdir(parents=True, exist_ok=True)
+        (root / "docs" / "b.md").touch()
         data = json.loads(
             (gov2 / "agent-locks.json").read_text(encoding="utf-8"))
         data["file_locks"]["docs/b.md"] = {
@@ -1523,11 +1549,433 @@ class LocksAmendTests(StoreTestCase):
             "ttl_seconds": 60, "ttl_reason": "other"}
         (gov2 / "agent-locks.json").write_text(json.dumps(data),
                                                encoding="utf-8")
+        before = (gov2 / "agent-locks.json").read_bytes()
         payload = gs.locks_amend(
             task_id="FIX-100", add_file="docs/b.md", expected_new=False,
             ttl_seconds=None, extend_by=None, reason="r", governance_dir=gov2,
-            operation_id=gs.new_operation_id())
+            repo_root=root, operation_id=gs.new_operation_id(),
+            now=datetime(2026, 9, 19, 10, 0, 30))
         self.assertRefused(payload, "cross_record_violation")
+        self.assertIn("FIX-200", payload["detail"])
+        self.assertEqual(before, (gov2 / "agent-locks.json").read_bytes())
+        self.assertFalse((gov2 / gs.LEDGER_FILE_NAME).exists())
+
+    def test_add_file_takes_over_expired_foreign_lock(self):
+        """FIX-709 G7 / design 7.2: ``locks-amend --add-file`` follows the
+        acquisition rule — an EXPIRED foreign entry is stale residue, taken
+        over under the same target lock and disclosed on the receipt.  Driven
+        through the real CLI (``gs.main``), not the library helper."""
+        self._make_paths("docs/b.md")
+        p = self.gov / gs.LOCKS_FILE_NAME
+        locks = json.loads(p.read_bytes())
+        locks["active_tasks"]["FIX-200"] = {
+            "spawned_at": "2020-01-01T00:00:00",
+            "coordinator_session": "s", "target_files": ["docs/b.md"],
+        }
+        locks["file_locks"]["docs/b.md"] = {
+            "locked_by": "FIX-200", "locked_at": "2020-01-01T00:00:00",
+            "ttl_seconds": 60, "ttl_reason": "stale"}
+        p.write_text(json.dumps(locks, indent=4), encoding="utf-8")
+        code, result = self._amend_cli("--add-file", "docs/b.md")
+        self.assertEqual(code, 0, result)
+        data = json.loads(p.read_text(encoding="utf-8"))
+        entry = data["file_locks"]["docs/b.md"]
+        self.assertEqual(entry["locked_by"], "FIX-100")
+        self.assertNotEqual(entry["locked_at"], "2020-01-01T00:00:00")
+        # G7R (review G7-N2): the rewritten entry carries THIS task's lease
+        # fields, not the stale holder's — checked directly, not only via
+        # the schema validator and the changed owner.
+        self.assertEqual(entry["ttl_seconds"], 3600)  # _task_reference_entry
+        self.assertEqual(entry["ttl_reason"], "r")  # _amend_cli's --reason
+        self.assertIn("docs/b.md", data["active_tasks"]["FIX-100"]["files"])
+        self.assertIn("docs/b.md", data["active_tasks"]["FIX-100"]["target_files"])
+        # The stale holder's active_tasks entry is KEPT (same rule as
+        # acquisition, review G5 N-8) and the receipt says how to clear it.
+        self.assertIn("FIX-200", data["active_tasks"])
+        warnings = result.get("warnings") or []
+        self.assertEqual(len(warnings), 1, result)
+        self.assertTrue(warnings[0].startswith("reclaimed_expired_lock:"))
+        self.assertIn("FIX-200", warnings[0])
+        self.assertIn("active_tasks entry is KEPT", warnings[0])
+        self.assertIn("locks-release", warnings[0])
+
+    def test_add_file_takes_over_expired_lock_without_holder_entry(self):
+        """FIX-709 G7: the disclosure must state the holder's actual state —
+        no ``active_tasks`` entry means nothing to release (G5N wording)."""
+        self._make_paths("docs/b.md")
+        p = self.gov / gs.LOCKS_FILE_NAME
+        locks = json.loads(p.read_bytes())
+        locks["file_locks"]["docs/b.md"] = {
+            "locked_by": "FIX-200", "locked_at": "2020-01-01T00:00:00",
+            "ttl_seconds": 60, "ttl_reason": "stale"}
+        p.write_text(json.dumps(locks, indent=4), encoding="utf-8")
+        result = self.call_amend(
+            add_file="docs/b.md", operation_id=gs.new_operation_id())
+        self.assertFalse(result.get("error"), result)
+        warnings = result.get("warnings") or []
+        self.assertEqual(len(warnings), 1, result)
+        self.assertIn("no active_tasks entry", warnings[0])
+        self.assertNotIn("is KEPT", warnings[0])
+        self.assertEqual(
+            json.loads(p.read_text(encoding="utf-8"))["file_locks"]
+            ["docs/b.md"]["locked_by"], "FIX-100")
+
+    # G7R (review G7-F1): shapes where the expiry judgment has no valid
+    # date/TTL contract — every one must read as NOT expired (strict side).
+    _MALFORMED_FOREIGN_ENTRIES = {
+        "compact_numeric_date": {"locked_at": 20200101, "ttl_seconds": 60},
+        "date_bool": {"locked_at": True, "ttl_seconds": 60},
+        "date_list": {"locked_at": [2020, 1, 1], "ttl_seconds": 60},
+        "date_dict": {"locked_at": {"year": 2020}, "ttl_seconds": 60},
+        "boolean_ttl": {"locked_at": "2020-01-01T00:00:00", "ttl_seconds": True},
+        "negative_ttl": {"locked_at": "2020-01-01T00:00:00", "ttl_seconds": -60},
+    }
+
+    def test_malformed_foreign_entries_never_take_over(self):
+        """G7R / review G7-F1: a foreign entry whose date is not a plain
+        string or whose TTL is not a non-bool number is NOT stale residue —
+        amend refuses it as a live conflict, writes nothing and registers no
+        operation.  G7R2 (review G7R-N1): every subtest gets its OWN
+        governance directory and ledger, so a failure in one shape can never
+        be caused by an earlier subtest's ledger — the assertion is per-shape."""
+        for name, shape in self._MALFORMED_FOREIGN_ENTRIES.items():
+            with self.subTest(case=name):
+                root = self.tmp / ("malformed-" + name)
+                gov = _make_governance_dir(root)
+                (root / "docs").mkdir(parents=True, exist_ok=True)
+                (root / "docs" / "b.md").touch()
+                p = gov / gs.LOCKS_FILE_NAME
+                locks = json.loads(p.read_bytes())
+                locks["active_tasks"]["FIX-200"] = {
+                    "spawned_at": "2020-01-01T00:00:00",
+                    "coordinator_session": "s", "target_files": ["docs/b.md"]}
+                entry = dict(shape, locked_by="FIX-200", ttl_reason="malformed")
+                locks["file_locks"]["docs/b.md"] = entry
+                p.write_text(json.dumps(locks, indent=4), encoding="utf-8")
+                before = p.read_bytes()
+                payload = gs.locks_amend(
+                    task_id="FIX-100", add_file="docs/b.md", reason="外扩",
+                    governance_dir=gov, repo_root=root,
+                    operation_id=gs.new_operation_id())
+                self.assertRefused(payload, "cross_record_violation")
+                self.assertEqual(before, p.read_bytes())
+                self.assertFalse((gov / gs.LEDGER_FILE_NAME).exists())
+
+    def test_malformed_holder_field_refused_fail_closed(self):
+        """G7R / review G7-N1: ``locked_by`` must be a non-empty string — a
+        list shape is refused on the existing schema boundary (never treated
+        as "no active_tasks entry", never a TypeError)."""
+        self._make_paths("docs/b.md")
+        p = self.gov / gs.LOCKS_FILE_NAME
+        locks = json.loads(p.read_bytes())
+        locks["file_locks"]["docs/b.md"] = {
+            "locked_by": ["FIX-200"], "locked_at": "2020-01-01T00:00:00",
+            "ttl_seconds": 60, "ttl_reason": "malformed holder"}
+        p.write_text(json.dumps(locks), encoding="utf-8")
+        before = p.read_bytes()
+        code, result = self._amend_cli("--add-file", "docs/b.md")
+        self.assertEqual(code, 2, result)
+        self.assertEqual(result.get("code"), "manual_intervention")
+        self.assertIn("locked_by", result.get("detail", ""))
+        self.assertEqual(before, p.read_bytes())
+        self.assertFalse((self.gov / gs.LEDGER_FILE_NAME).exists())
+
+    def _seed_stale_b(self):
+        self._make_paths("docs/b.md")
+        p = self.gov / gs.LOCKS_FILE_NAME
+        locks = json.loads(p.read_bytes())
+        locks["file_locks"]["docs/b.md"] = {
+            "locked_by": "FIX-200", "locked_at": "2020-01-01T00:00:00",
+            "ttl_seconds": 60, "ttl_reason": "stale"}
+        p.write_text(json.dumps(locks, indent=4), encoding="utf-8")
+        return p
+
+    def test_takeover_disclosure_after_crash_before_write(self):
+        """G7R / review G7-F2 branch 1: crash before the lock file is written
+        — the retry re-runs the mutator and the first success receipt carries
+        the full takeover disclosure."""
+        p = self._seed_stale_b()
+        args = dict(task_id="FIX-100", add_file="docs/b.md", reason="r",
+                    governance_dir=self.gov, repo_root=self.tmp,
+                    operation_id=gs.new_operation_id())
+        with mock.patch.object(gs, "_apply_locks",
+                               side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                gs.locks_amend(**args)
+        self.assertEqual(json.loads(p.read_bytes())["file_locks"]["docs/b.md"]
+                         ["locked_by"], "FIX-200")
+        result = gs.locks_amend(**args)
+        self.assertFalse(result.get("error"), result)
+        self.assertEqual(result["replay_source"], "apply")
+        warnings = result.get("warnings") or []
+        self.assertEqual(len(warnings), 1, result)
+        self.assertIn("FIX-200", warnings[0])
+        self.assertIn("no active_tasks entry", warnings[0])
+        self.assertEqual(json.loads(p.read_bytes())["file_locks"]["docs/b.md"]
+                         ["locked_by"], "FIX-100")
+
+    def test_takeover_disclosure_after_crash_between_write_and_ledger(self):
+        """G7R / review G7-F2 branch 2: the lock file was written and the
+        ledger entry is still pending — the retry completes the pending
+        operation WITHOUT re-running the mutator, yet its first success
+        receipt must carry the full disclosure recorded with the operation.
+        The lock file is not rewritten."""
+        p = self._seed_stale_b()
+        args = dict(task_id="FIX-100", add_file="docs/b.md", reason="r",
+                    governance_dir=self.gov, repo_root=self.tmp,
+                    operation_id=gs.new_operation_id())
+        with mock.patch.object(gs, "_complete_pending",
+                               side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                gs.locks_amend(**args)
+        written = p.read_bytes()
+        self.assertEqual(json.loads(written)["file_locks"]["docs/b.md"]
+                         ["locked_by"], "FIX-100")
+        result = gs.locks_amend(**args)
+        self.assertFalse(result.get("error"), result)
+        self.assertEqual(result["replay_source"], "resume")
+        self.assertTrue(result["replayed"])
+        self.assertEqual(p.read_bytes(), written)
+        warnings = result.get("warnings") or []
+        self.assertEqual(len(warnings), 1, result)
+        self.assertIn("reclaimed_expired_lock:", warnings[0])
+        self.assertIn("FIX-200", warnings[0])
+        self.assertIn("taken over by FIX-100", warnings[0])
+
+    def test_takeover_disclosure_normal_success_and_history_replay(self):
+        """G7R / review G7-F2 branch 3: a normal success discloses once; a
+        later replay of the completed operation is a historical no-op and
+        does NOT repeat the takeover warning."""
+        p = self._seed_stale_b()
+        args = dict(task_id="FIX-100", add_file="docs/b.md", reason="r",
+                    governance_dir=self.gov, repo_root=self.tmp,
+                    operation_id=gs.new_operation_id())
+        first = gs.locks_amend(**args)
+        self.assertFalse(first.get("error"), first)
+        self.assertEqual(first["replay_source"], "apply")
+        self.assertEqual(len(first.get("warnings") or []), 1, first)
+        written = p.read_bytes()
+        replay = gs.locks_amend(**args)
+        self.assertEqual(replay["replay_source"], "ledger")
+        self.assertTrue(replay["replayed"])
+        self.assertNotIn("warnings", replay)
+        self.assertEqual(p.read_bytes(), written)
+
+    def test_plain_amend_success_has_no_warnings(self):
+        """G7R / review G7-F2: an operation without a takeover produces no
+        warning at all."""
+        self._make_paths("docs/b.md")
+        result = self.call_amend(add_file="docs/b.md")
+        self.assertFalse(result.get("error"), result)
+        self.assertNotIn("warnings", result)
+
+    def _old_gov(self, name, *, with_holder):
+        root = self.tmp / name
+        gov = _make_governance_dir(root)
+        (root / "docs").mkdir(parents=True, exist_ok=True)
+        (root / "docs" / "b.md").touch()
+        p = gov / gs.LOCKS_FILE_NAME
+        locks = json.loads(p.read_bytes())
+        if with_holder:
+            locks["active_tasks"]["FIX-200"] = {
+                "spawned_at": "2020-01-01T00:00:00",
+                "coordinator_session": "s", "target_files": ["docs/b.md"]}
+        locks["file_locks"]["docs/b.md"] = {
+            "locked_by": "FIX-200", "locked_at": "2020-01-01T00:00:00",
+            "ttl_seconds": 60, "ttl_reason": "stale"}
+        p.write_text(json.dumps(locks, indent=4), encoding="utf-8")
+        return root, gov, p
+
+    def _old_amend_args(self, root, gov, op):
+        return dict(task_id="FIX-100", add_file="docs/b.md", reason="r",
+                    governance_dir=gov, repo_root=root, operation_id=op)
+
+    def _strip_takeover_field(self, gov, op):
+        """Simulate a pre-G7R registration: the pending entry carries no
+        ``reclaimed_expired`` field (the old code never wrote one)."""
+        ledger_path = gov / gs.LEDGER_FILE_NAME
+        ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+        ledger["operations"][op].pop("reclaimed_expired", None)
+        ledger_path.write_text(
+            json.dumps(ledger, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8")
+
+    def test_old_pending_target_resume_discloses_holder_states(self):
+        """G7R2 / review G7R-F1: a pre-G7R pending operation that already
+        matches its target snapshot (lock file written, ledger still pending,
+        no takeover record on the entry) must still disclose once on its
+        first success receipt — recovered from the registered baseline/target
+        snapshots; the historical facts and the holder's CURRENT state are
+        stated separately.  Both holder states are covered."""
+        for with_holder in (True, False):
+            with self.subTest(holder_entry=with_holder):
+                name = "old-pending-holder" if with_holder else "old-pending-noholder"
+                root, gov, p = self._old_gov(name, with_holder=with_holder)
+                op = gs.new_operation_id()
+                args = self._old_amend_args(root, gov, op)
+                with mock.patch.object(gs, "_complete_pending",
+                                       side_effect=RuntimeError("interrupted")):
+                    with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                        gs.locks_amend(**args)
+                written = p.read_bytes()
+                self.assertEqual(json.loads(written)["file_locks"]["docs/b.md"]
+                                 ["locked_by"], "FIX-100")
+                self._strip_takeover_field(gov, op)
+                result = gs.locks_amend(**args)
+                self.assertFalse(result.get("error"), result)
+                self.assertEqual(result["replay_source"], "resume")
+                self.assertEqual(p.read_bytes(), written)  # not rewritten
+                warnings = result.get("warnings") or []
+                self.assertEqual(len(warnings), 1, result)
+                self.assertTrue(warnings[0].startswith("reclaimed_expired_lock:"))
+                self.assertIn("FIX-200", warnings[0])
+                self.assertIn("is now held by FIX-100", warnings[0])
+                self.assertIn("recovered from the operation snapshots",
+                              warnings[0])
+                if with_holder:
+                    self.assertIn("currently has an active_tasks entry",
+                                  warnings[0])
+                else:
+                    self.assertIn("currently has no active_tasks entry",
+                                  warnings[0])
+
+    def test_old_baseline_resume_then_second_crash_still_discloses(self):
+        """G7R2 / review G7R-F1: a pre-G7R pending operation recovers from
+        its baseline snapshot (mutator re-runs, in-memory records only) and
+        crashes AGAIN after the lock file is written — the second retry must
+        still disclose (the ledger entry is still the old field-less one)."""
+        root, gov, p = self._old_gov("old-two-crashes", with_holder=True)
+        op = gs.new_operation_id()
+        args = self._old_amend_args(root, gov, op)
+        with mock.patch.object(gs, "_apply_locks",
+                               side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                gs.locks_amend(**args)
+        self._strip_takeover_field(gov, op)
+        with mock.patch.object(gs, "_complete_pending",
+                               side_effect=RuntimeError("interrupted")):
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                gs.locks_amend(**args)
+        written = p.read_bytes()
+        self.assertEqual(json.loads(written)["file_locks"]["docs/b.md"]
+                         ["locked_by"], "FIX-100")
+        result = gs.locks_amend(**args)
+        self.assertFalse(result.get("error"), result)
+        self.assertEqual(result["replay_source"], "resume")
+        self.assertEqual(p.read_bytes(), written)
+        warnings = result.get("warnings") or []
+        self.assertEqual(len(warnings), 1, result)
+        self.assertIn("FIX-200", warnings[0])
+        self.assertIn("is now held by FIX-100", warnings[0])
+
+    def test_malformed_reclaimed_ledger_field_refuses_fail_closed(self):
+        """G7R2 / review G7R-N2: the optional ``reclaimed_expired`` ledger
+        field gets a LOCAL shape check — a damaged non-empty value is refused
+        on the existing fail-closed envelope (manual_intervention), never a
+        TypeError and never silently read as "no takeover"."""
+        cases = {
+            "int_records": 5,
+            "list_file": [{"file": ["docs/b.md"], "locked_by": "FIX-200",
+                           "locked_at": "2020-01-01T00:00:00",
+                           "ttl_seconds": 60,
+                           "holder_has_active_entry": False}],
+            "non_dict_record": ["docs/b.md"],
+        }
+        for name, bad in cases.items():
+            with self.subTest(case=name):
+                root, gov, p = self._old_gov("bad-" + name, with_holder=False)
+                op = gs.new_operation_id()
+                args = self._old_amend_args(root, gov, op)
+                with mock.patch.object(gs, "_complete_pending",
+                                       side_effect=RuntimeError("interrupted")):
+                    with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                        gs.locks_amend(**args)
+                written = p.read_bytes()
+                ledger_path = gov / gs.LEDGER_FILE_NAME
+                ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+                ledger["operations"][op]["reclaimed_expired"] = bad
+                ledger_path.write_text(
+                    json.dumps(ledger, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8")
+                ledger_bytes = ledger_path.read_bytes()
+                result = gs.locks_amend(**args)
+                self.assertTrue(result.get("error"), result)
+                self.assertEqual(result.get("code"), "manual_intervention")
+                self.assertIn("reclaimed_expired", result.get("detail", ""))
+                self.assertEqual(ledger_path.read_bytes(), ledger_bytes)
+                self.assertEqual(p.read_bytes(), written)
+                self.assertNotIn("warnings", result)
+
+    def test_malformed_reclaimed_ledger_field_refuses_before_baseline_rewrite(self):
+        """G7R3 / review G7R2-F1: the shape check of the optional
+        ``reclaimed_expired`` field runs BEFORE the baseline-restore branch
+        re-runs the mutator and ``_apply_locks`` writes the locks file — a
+        damaged record refuses with the same ``manual_intervention`` envelope,
+        the ledger stays pending and byte-identical, the locks file is
+        untouched (FIX-200 keeps the lock) and no warning is produced."""
+        cases = {
+            "int_records": 5,
+            "list_file": [{"file": ["docs/b.md"], "locked_by": "FIX-200",
+                           "locked_at": "2020-01-01T00:00:00",
+                           "ttl_seconds": 60,
+                           "holder_has_active_entry": False}],
+            "non_dict_record": ["docs/b.md"],
+        }
+        for name, bad in cases.items():
+            with self.subTest(case=name):
+                root, gov, p = self._old_gov("baseline-bad-" + name,
+                                             with_holder=False)
+                op = gs.new_operation_id()
+                args = self._old_amend_args(root, gov, op)
+                # First call crashes at the entry of the write step: the
+                # operation is registered pending and the locks file is
+                # still held by FIX-200.
+                with mock.patch.object(gs, "_apply_locks",
+                                       side_effect=RuntimeError("interrupted")):
+                    with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                        gs.locks_amend(**args)
+                lock_before = p.read_bytes()
+                self.assertEqual(json.loads(lock_before)["file_locks"]
+                                 ["docs/b.md"]["locked_by"], "FIX-200")
+                ledger_path = gov / gs.LEDGER_FILE_NAME
+                ledger = json.loads(ledger_path.read_text(encoding="utf-8"))
+                ledger["operations"][op]["reclaimed_expired"] = bad
+                ledger_path.write_text(
+                    json.dumps(ledger, ensure_ascii=False, indent=2) + "\n",
+                    encoding="utf-8")
+                ledger_before = ledger_path.read_bytes()
+                with mock.patch.object(
+                        gs, "_apply_locks",
+                        side_effect=AssertionError(
+                            "atomic write step reached")) as write:
+                    result = gs.locks_amend(**args)
+                self.assertFalse(write.called, "lock write step was reached")
+                self.assertTrue(result.get("error"), result)
+                self.assertEqual(result.get("code"), "manual_intervention")
+                self.assertIn("reclaimed_expired", result.get("detail", ""))
+                self.assertEqual(ledger_path.read_bytes(), ledger_before)
+                self.assertEqual(
+                    json.loads(ledger_path.read_text(encoding="utf-8"))
+                    ["operations"][op]["status"], "pending")
+                self.assertEqual(p.read_bytes(), lock_before)
+                self.assertNotIn("warnings", result)
+
+    def test_lock_family_public_names_and_legacy_aliases(self):
+        """FIX-709 G7: the lock scaffold and the atomic writer are exported
+        under public names; the underscore names stay aliases so no existing
+        importer breaks."""
+        self.assertIs(gs.TargetLock, gs._TargetLock)
+        self.assertIs(gs.atomic_write_bytes, gs._atomic_write_bytes)
+        self.assertTrue(callable(gs.lock_entry_expired))
+        for name in ("TargetLock", "atomic_write_bytes", "lock_entry_expired"):
+            self.assertIn(name, gs.__all__)
+        # Both spellings take the same lock path (usable, not just present).
+        target = self.gov / "agent-locks.json"
+        self.assertEqual(gs.TargetLock.path_for(target),
+                         gs._TargetLock.path_for(target))
+        with gs.TargetLock(target, 1.0):
+            self.assertTrue(gs.TargetLock.path_for(target).exists())
+        self.assertFalse(gs.TargetLock.path_for(target).exists())
 
     def test_nothing_to_amend_refused(self):
         payload = self.call_amend(operation_id=gs.new_operation_id())

@@ -2956,6 +2956,147 @@ class EngineDispatchExitCodeTests(unittest.TestCase):
         self.assertEqual(payload["code"], "ok")
 
 
+class AcquireRefusalZeroWriteTests(StoreTestCase):
+    """REL-115 WDR2 (P3 被拒零写): the pure-input refusals of dispatch-lock
+    acquisition are decided BEFORE the ledger target lock is taken — a
+    refused call leaves the governance directory byte-identical (no
+    ``.governance-store-locks`` scaffold), while a valid acquisition still
+    succeeds under that lock."""
+
+    def _seed_target(self):
+        (self.tmp / "docs").mkdir(exist_ok=True)
+        (self.tmp / "docs" / "a.md").write_text("x\n", encoding="utf-8")
+        self.assertFalse((self.gov / gs.LOCK_DIR_NAME).exists())
+        return self.tmp
+
+    def _snapshot(self):
+        return {
+            path.relative_to(self.tmp).as_posix():
+                (path.read_bytes() if path.is_file() else None)
+            for path in self.tmp.rglob("*")}
+
+    def test_control_character_refusal_leaves_no_lock_directory(self):
+        import change_triage as ct
+
+        root = self._seed_target()
+        locks_before = (self.gov / gs.LOCKS_FILE_NAME).read_bytes()
+        before = self._snapshot()
+        cases = {
+            "role": dict(agent_role="text\u202e"),
+            "session": dict(coordinator_session="text\u202e"),
+            "description": dict(description="text\u202e"),
+            "ttl_reason": dict(ttl_reason="text\u202e"),
+            "file_spelling": dict(files=["docs/a.md\u0085"]),
+        }
+        for name, overrides in cases.items():
+            with self.subTest(field=name):
+                kwargs = dict(task_id="FIX-210", files=["docs/a.md"],
+                              governance_dir=self.gov, repo_root=root)
+                kwargs.update(overrides)
+                payload = ct.acquire_dispatch_locks(**kwargs)
+                self.assertTrue(payload.get("error"), payload)
+                self.assertEqual(payload.get("code"), "control_character")
+                self.assertEqual(payload.get("disposition"), "validation")
+                self.assertEqual(self._snapshot(), before)
+                self.assertFalse((self.gov / gs.LOCK_DIR_NAME).exists())
+                self.assertEqual(
+                    (self.gov / gs.LOCKS_FILE_NAME).read_bytes(),
+                    locks_before)
+
+    def test_valid_acquire_still_succeeds_and_uses_the_lock_directory(self):
+        import change_triage as ct
+
+        root = self._seed_target()
+        payload = ct.acquire_dispatch_locks(
+            task_id="FIX-210", files=["docs/new.md"],
+            expected_new=["docs/new.md"], governance_dir=self.gov,
+            repo_root=root)
+        self.assertFalse(payload.get("error"), payload)
+        self.assertTrue(payload["written"])
+        self.assertTrue((self.gov / gs.LOCK_DIR_NAME).is_dir())
+        data = json.loads(
+            (self.gov / gs.LOCKS_FILE_NAME).read_text(encoding="utf-8"))
+        self.assertEqual(data["file_locks"]["docs/new.md"]["locked_by"],
+                         "FIX-210")
+
+    def _fresh_acquire_case(self, name):
+        root = self.tmp / name
+        gov = _make_governance_dir(root)
+        (root / "docs").mkdir(parents=True, exist_ok=True)
+        (root / "docs" / "a.md").write_text("x\n", encoding="utf-8")
+        self.assertFalse((gov / gs.LOCK_DIR_NAME).exists())
+        return root, gov
+
+    def test_one_shot_files_iterator_acquires_like_a_list(self):
+        """WDR2R / review WDR2-F1 (reproduction 1): a one-shot iterator for
+        ``files`` is consumed ONCE by the pre-lock snapshot and the in-lock
+        validation reads that same snapshot — iterator and list inputs both
+        succeed and leave the same lock ownership."""
+        import change_triage as ct
+
+        owners = {}
+        for label, make_files in (("list", lambda: ["docs/a.md"]),
+                                  ("iterator", lambda: iter(["docs/a.md"]))):
+            with self.subTest(input=label):
+                root, gov = self._fresh_acquire_case("iter-files-" + label)
+                payload = ct.acquire_dispatch_locks(
+                    task_id="FIX-210", files=make_files(),
+                    governance_dir=gov, repo_root=root)
+                self.assertFalse(payload.get("error"), payload)
+                self.assertTrue(payload["written"], payload)
+                data = json.loads(
+                    (gov / gs.LOCKS_FILE_NAME).read_text(encoding="utf-8"))
+                owners[label] = data["file_locks"]["docs/a.md"]["locked_by"]
+                self.assertEqual(owners[label], "FIX-210")
+        self.assertEqual(owners["list"], owners["iterator"])
+
+    def test_one_shot_expected_new_iterator_keeps_the_declaration(self):
+        """WDR2R / review WDR2-F1 (reproduction 2): a one-shot iterator for
+        ``expected_new`` is not lost after the pre-lock validation — a not yet
+        existing new file is still accepted and the written lock entry carries
+        ``expected_new: true``."""
+        import change_triage as ct
+
+        root = self._seed_target()
+        self.assertFalse((root / "docs" / "new.md").exists())
+        payload = ct.acquire_dispatch_locks(
+            task_id="FIX-210", files=["docs/new.md"],
+            expected_new=iter(["docs/new.md"]), governance_dir=self.gov,
+            repo_root=root)
+        self.assertFalse(payload.get("error"), payload)
+        self.assertEqual(payload.get("expected_new"), ["docs/new.md"])
+        data = json.loads(
+            (self.gov / gs.LOCKS_FILE_NAME).read_text(encoding="utf-8"))
+        entry = data["file_locks"]["docs/new.md"]
+        self.assertEqual(entry["locked_by"], "FIX-210")
+        self.assertIs(entry.get("expected_new"), True)
+
+    def test_one_shot_iterators_with_control_characters_refuse_zero_write(self):
+        """WDR2R / review WDR2-F1 (reproduction 3): both file parameters as
+        one-shot iterators carrying a forbidden control character are still
+        refused BEFORE the target lock — governance dir snapshot unchanged,
+        no lock directory."""
+        import change_triage as ct
+
+        root = self._seed_target()
+        locks_before = (self.gov / gs.LOCKS_FILE_NAME).read_bytes()
+        before = self._snapshot()
+        payload = ct.acquire_dispatch_locks(
+            task_id="FIX-210", files=iter(["docs/a.md\u0085"]),
+            expected_new=iter(["docs/a.md\u0085"]),
+            governance_dir=self.gov, repo_root=root)
+        self.assertTrue(payload.get("error"), payload)
+        self.assertEqual(payload.get("code"), "control_character")
+        self.assertEqual(payload.get("disposition"), "validation")
+        hits = payload.get("details", {}).get("occurrences") or []
+        self.assertTrue(hits, payload)
+        self.assertTrue(hits[0]["where"].startswith("--files"), hits)
+        self.assertEqual(self._snapshot(), before)
+        self.assertFalse((self.gov / gs.LOCK_DIR_NAME).exists())
+        self.assertEqual((self.gov / gs.LOCKS_FILE_NAME).read_bytes(),
+                         locks_before)
+
+
 class StaleLockTakeoverTests(unittest.TestCase):
     """P3-2 negative controls (batch-2.0 FEAT-055): the stale-takeover face
     of ``_TargetLock._stale`` now has both red faces — a stale lockfile IS

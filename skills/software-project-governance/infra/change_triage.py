@@ -1537,6 +1537,81 @@ def _lock_store_refusal(exc):
                    code=payload.get("code", "command_refused"))
 
 
+def _acquire_dispatch_input_refusal(*, task_id, files, expected_new,
+                                    agent_role, coordinator_session,
+                                    description, ttl_seconds, ttl_reason):
+    """The pure-input validation of dispatch-lock acquisition.
+
+    REL-115 WDR2 (P3 被拒零写): everything here is decidable from the inputs
+    alone — task id shape, control characters in any scalar / file argument,
+    non-empty file list, ``expected_new`` ⊆ ``files``, positive integer TTL.
+    It runs BEFORE the ledger target lock is taken (inside
+    :func:`acquire_dispatch_locks`, so a refused call creates nothing, not
+    even ``.governance-store-locks``) and again inside the lock as
+    defense-in-depth.  Returns ``(refusal_payload, None)`` or
+    ``(None, normalized)``; the refusal envelopes are the same ones the
+    in-lock body returned before.
+
+    REL-115 WDR2R (review WDR2-F1): the file arguments are read ONCE into the
+    raw-spelling snapshots ``raw_files`` / ``raw_new`` (after the task-id
+    check, so an invalid task id never consumes them).  The wrapper hands
+    those snapshots to the in-lock call — the same validation then reads the
+    same data, so a one-shot iterator (generator / ``iter(...)``) is not
+    exhausted by the pre-lock pass.
+    """
+    task_id = str(task_id or "").strip()
+    if not _TASK_ID_RE.match(task_id):
+        return refused("task_id must match PREFIX-NNN (e.g. FIX-210)"), None
+
+    from ledger_identifiers import control_character_refusal
+
+    raw_files = [str(path or "") for path in (files or [])]
+    raw_new = [str(path or "") for path in (expected_new or [])]
+    agent_role = str(agent_role or "")
+    coordinator_session = str(coordinator_session or "")
+    description = str(description or "")
+    ttl_reason = str(ttl_reason or "")
+    refusal = control_character_refusal(
+        ("--role", agent_role), ("--session", coordinator_session),
+        ("--description", description), ("--ttl-reason", ttl_reason),
+        ("--files", raw_files), ("--expected-new", raw_new))
+    if refusal:
+        return refusal.envelope(), None
+    lock_files = [_normalize_lock_path(f) for f in raw_files]
+    lock_files = [f for f in lock_files if f]
+    if not lock_files:
+        return (refused("files is required and must be non-empty — a "
+                        "dispatch lock without targets is RISK-046 drift"),
+                None)
+    new_files = {_normalize_lock_path(f) for f in raw_new}
+    new_files.discard("")
+    unknown = sorted(new_files - set(lock_files))
+    if unknown:
+        return (refused("expected_new must be a subset of files — "
+                        "undeclared target(s): {0}".format(
+                            ", ".join(unknown))), None)
+
+    try:
+        ttl_seconds = int(ttl_seconds)
+    except (TypeError, ValueError):
+        return refused("ttl_seconds must be an integer"), None
+    if ttl_seconds <= 0:
+        return (refused("ttl_seconds must be positive (got {0})".format(
+            ttl_seconds)), None)
+    return None, {
+        "task_id": task_id,
+        "raw_files": raw_files,
+        "raw_new": raw_new,
+        "agent_role": agent_role,
+        "coordinator_session": coordinator_session,
+        "description": description,
+        "ttl_reason": ttl_reason,
+        "lock_files": lock_files,
+        "new_files": new_files,
+        "ttl_seconds": ttl_seconds,
+    }
+
+
 def acquire_dispatch_locks(*, task_id, files, expected_new=None,
                            agent_role="Developer", coordinator_session="",
                            description="",
@@ -1564,6 +1639,16 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
     ``OSError`` while creating the target-lock scaffold leaves through the
     same refusal envelope as a write failure (review G5 N-1), never as a
     traceback.
+
+    REL-115 WDR2 (P3 被拒零写): every refusal that is decidable from the
+    inputs alone (task id shape, control characters, file list /
+    ``expected_new`` shape, TTL) is returned BEFORE the ledger target lock is
+    taken — a refused call must not create the ``.governance-store-locks``
+    scaffold either.  The same validation runs again inside the lock as
+    defense-in-depth.  REL-115 WDR2R (review WDR2-F1): the pre-lock pass
+    snapshots the raw-spelling file arguments ONCE; the in-lock pass receives
+    those snapshots instead of the original objects, so a one-shot iterator
+    (generator / ``iter(...)``) is not emptied by the first traversal.
     """
     target = (Path(locks_path) if locks_path is not None
               else Path(governance_dir) / LOCK_FILE_NAME)
@@ -1580,6 +1665,13 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
             payload["details"].update(hint["details"])
             payload["remedy"] = hint["remedy"]
         return payload
+    refusal, normalized = _acquire_dispatch_input_refusal(
+        task_id=task_id, files=files, expected_new=expected_new,
+        agent_role=agent_role, coordinator_session=coordinator_session,
+        description=description, ttl_seconds=ttl_seconds,
+        ttl_reason=ttl_reason)
+    if refusal is not None:
+        return refusal
     from governance_store import StoreError, TargetLock
 
     # Review GXN N-1: only the scaffold's own creation (mkdir in
@@ -1601,12 +1693,21 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
             payload["remedy"] = hint["remedy"]
         return payload
     try:
+        # REL-115 WDR2R (review WDR2-F1): the in-lock validation reads the
+        # SAME snapshot the pre-lock pass consumed — a one-shot iterator
+        # (generator / iter(...)) is therefore not exhausted by the first
+        # pass, and the raw spelling reaches the control-character check both
+        # times unchanged (no second normalization).
         return _acquire_dispatch_locks_under_lock(
-            task_id=task_id, files=files, expected_new=expected_new,
-            agent_role=agent_role,
-            coordinator_session=coordinator_session,
-            description=description, ttl_seconds=ttl_seconds,
-            ttl_reason=ttl_reason, governance_dir=governance_dir,
+            task_id=normalized["task_id"],
+            files=normalized["raw_files"],
+            expected_new=normalized["raw_new"],
+            agent_role=normalized["agent_role"],
+            coordinator_session=normalized["coordinator_session"],
+            description=normalized["description"],
+            ttl_seconds=normalized["ttl_seconds"],
+            ttl_reason=normalized["ttl_reason"],
+            governance_dir=governance_dir,
             repo_root=repo_root, now=now, locks_path=target)
     except StoreError as exc:
         return _lock_store_refusal(exc)
@@ -1677,44 +1778,24 @@ def _acquire_dispatch_locks_under_lock(*, task_id, files, expected_new=None,
         / ``cross_check`` / ``warnings`` / ``written``); ``error`` key
         present on fail-closed input. Never raises.
     """
-    task_id = str(task_id or "").strip()
-    if not _TASK_ID_RE.match(task_id):
-        return refused("task_id must match PREFIX-NNN (e.g. FIX-210)")
-
-    from ledger_identifiers import control_character_refusal
-
-    raw_files = [str(path or "") for path in (files or [])]
-    raw_new = [str(path or "") for path in (expected_new or [])]
-    agent_role = str(agent_role or "")
-    coordinator_session = str(coordinator_session or "")
-    description = str(description or "")
-    ttl_reason = str(ttl_reason or "")
-    refusal = control_character_refusal(
-        ("--role", agent_role), ("--session", coordinator_session),
-        ("--description", description), ("--ttl-reason", ttl_reason),
-        ("--files", raw_files), ("--expected-new", raw_new))
-    if refusal:
-        return refusal.envelope()
-    lock_files = [_normalize_lock_path(f) for f in raw_files]
-    lock_files = [f for f in lock_files if f]
-    if not lock_files:
-        return refused("files is required and must be non-empty — a "
-                         "dispatch lock without targets is RISK-046 drift")
-    new_files = {_normalize_lock_path(f) for f in raw_new}
-    new_files.discard("")
-    unknown = sorted(new_files - set(lock_files))
-    if unknown:
-        return refused("expected_new must be a subset of files — "
-                         "undeclared target(s): {0}".format(
-                             ", ".join(unknown)))
-
-    try:
-        ttl_seconds = int(ttl_seconds)
-    except (TypeError, ValueError):
-        return refused("ttl_seconds must be an integer")
-    if ttl_seconds <= 0:
-        return refused("ttl_seconds must be positive (got {0})".format(
-            ttl_seconds))
+    # The pure-input validation is shared with the wrapper (REL-115 WDR2):
+    # the wrapper runs it BEFORE the ledger target lock is taken so a refused
+    # call creates nothing; here it runs again as defense-in-depth.
+    refusal, normalized = _acquire_dispatch_input_refusal(
+        task_id=task_id, files=files, expected_new=expected_new,
+        agent_role=agent_role, coordinator_session=coordinator_session,
+        description=description, ttl_seconds=ttl_seconds,
+        ttl_reason=ttl_reason)
+    if refusal is not None:
+        return refusal
+    task_id = normalized["task_id"]
+    agent_role = normalized["agent_role"]
+    coordinator_session = normalized["coordinator_session"]
+    description = normalized["description"]
+    ttl_reason = normalized["ttl_reason"]
+    lock_files = normalized["lock_files"]
+    new_files = normalized["new_files"]
+    ttl_seconds = normalized["ttl_seconds"]
 
     if locks_path is None:
         locks_path = Path(governance_dir) / LOCK_FILE_NAME

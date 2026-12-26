@@ -5452,6 +5452,30 @@ class ReleaseReadinessCommandTests(unittest.TestCase):
         self.assertFalse(result["pass"])
         self.assertTrue(any("dangling reference" in issue for issue in result["issues"]))
 
+    def test_FIX709_lineage_no_conclusion_is_labelled_and_still_blocks(self):
+        """Environment-caused lineage findings carry the rerun label; content
+        findings (tag missing/mismatch) keep the plain label.  Both block."""
+        cases = (
+            ({"state": "UNKNOWN", "pass": False,
+              "issues": ["remote tag lookup failed for `origin`"],
+              "issue_outcomes": ["no_conclusion"]},
+             "release lineage: no conclusion — environment; rerun after "
+             "excluding it: remote tag lookup failed"),
+            ({"state": "FAIL", "pass": False,
+              "issues": ["local tag `v0.65.3` points to deadbeef"]},
+             "release lineage: local tag `v0.65.3` points to deadbeef"),
+        )
+        for lineage, expected in cases:
+            with self.subTest(lineage=lineage["state"]):
+                patches = self._clean_release_patches() + [
+                    patch.object(vw, "check_release_lineage", return_value=lineage)]
+                stack, _mocks = self._apply_release_patches(patches)
+                with stack:
+                    result = vw.check_release_readiness()
+                self.assertFalse(result["pass"])
+                self.assertTrue(any(expected in issue for issue in result["issues"]),
+                                result["issues"])
+
     def test_check_release_readiness_runs_execution_gates_when_requested(self):
         patches = self._clean_release_patches()
         calls = []
@@ -5944,17 +5968,31 @@ class Fix442Check28uConcurrentWriteToleranceTests(unittest.TestCase):
         (adapter / "launch.py").write_text(
             "\n".join(script) + "\n", encoding="utf-8")
 
-    def test_absent_host_is_disclosed_and_release_still_requires_a_run(self):
-        for code, diagnostic, verdict in [
-                (2, "[SMOKE] Result: NOT_RUN (exit 2) HOST_PLANE_ABSENT: no host", "NOT_RUN"),
-                (2, "[SMOKE] Result: NOT_RUN (exit 2) PLANE_UNUSABLE: bad desktop", "FAIL"),
-                (1, "[SMOKE] Result: NOT_RUN (exit 2) HOST_PLANE_ABSENT: no host", "FAIL")]:
+    def test_absent_host_is_disclosed_and_other_failures_still_block(self):
+        """FIX-709 (DEC-639, DEC-640, P11, design 6.3 / acceptance reading 5):
+        a genuinely absent host plane is NOT_RUN and must be a disclosed skip
+        like Check 28u — the old assertion that it produces a release issue
+        encoded the superseded "upgrade regression always requires a run"
+        rule.  A plane that exists but is unusable, and a launcher that exits
+        1, remain content failures and still block."""
+        for code, diagnostic, verdict, blocks in [
+                (2, "[SMOKE] Result: NOT_RUN (exit 2) HOST_PLANE_ABSENT: no host", "NOT_RUN", False),
+                (2, "[SMOKE] Result: NOT_RUN (exit 2) PLANE_UNUSABLE: bad desktop", "FAIL", True),
+                (1, "[SMOKE] Result: NOT_RUN (exit 2) HOST_PLANE_ABSENT: no host", "FAIL", True)]:
             with self.subTest(diagnostic=diagnostic, code=code), _governance_temp_dir("delta-smoke-") as td:
                 self._fake_launcher(td, [diagnostic], exit_code=code)
                 result = vw.check_dsh_preset_smoke(root=td)
                 self.assertEqual(result["verdict"], verdict)
                 regression = vw.run_dsh_upgrade_regression_gates(smoke_runner=lambda **_: result)
-                self.assertTrue(regression["issues"])
+                if blocks:
+                    self.assertTrue(regression["issues"])
+                    self.assertFalse(regression["results"][0]["pass"])
+                else:
+                    self.assertEqual(regression["issues"], [])
+                    self.assertIsNone(regression["results"][0]["pass"])
+                    self.assertEqual(regression["results"][0]["skipped"],
+                                     "host plane absent")
+                    self.assertIn("host plane absent", regression["skip_reason"])
 
     def test_pass_with_attributed_concurrent_writes_is_accepted_and_disclosed(self):
         # A launcher that attributed N concurrent-session writes reports
@@ -20880,13 +20918,18 @@ class Fix294Check36ArchiveResolutionTests(unittest.TestCase):
 
 class EvidencePanelTests(unittest.TestCase):
     def test_completeness_counts_hot_findings_and_limits_historical_detail(self):
+        """FIX-709 (P11): the unreadable task-table shape is reported as
+        ERROR, not WARN — design 3 row 1 / 4.2: a shape the parser cannot
+        read is a no-conclusion condition and must survive the B-class
+        failure-level filter.  The count is unchanged (ERROR is a failure
+        level); only the label is corrected."""
         result = {"completed_count": 14, "evidenced_count": 1,
                   "missing_evidence": ["HOT-1", "HOT-2"], "parse_warnings": ["bad table"],
                   "historical_missing_evidence": [f"OLD-{i}" for i in range(11)]}
         with redirect_stdout(io.StringIO()) as stdout:
             self.assertEqual(vw.emit_evidence_completeness(result), 3)
         panel = stdout.getvalue()
-        self.assertIn("[WARN] bad table", panel)
+        self.assertIn("[ERROR] bad table", panel)
         self.assertIn("[WARN] 2 completed task(s) without evidence:", panel)
         self.assertIn("[INFO] 11 archived completed", panel)
         self.assertIn("OLD-9", panel)
@@ -27693,6 +27736,114 @@ class Fix668SharedUserImpactParserTests(unittest.TestCase):
         self.assertEqual(verdict["status"], "FAIL", verdict)
         self.assertIn("体验变化=", verdict["issues"][0])
         self.assertIn("迁移指南=", verdict["issues"][0])
+
+
+class FIX709EnvironmentTierTests(unittest.TestCase):
+    """FIX-709 G3 (design 5 / 6.3 / 9.2 reading 5): environment three tiers."""
+
+    @staticmethod
+    def _smoke(verdict):
+        return {
+            "verdict": verdict,
+            "reason": ("no installed DSH host plane for the isolated upgrade smoke"
+                       if verdict == "NOT_RUN"
+                       else "smoke exit 1: [FAIL] preset catalog missing"),
+            "exit_code": 2 if verdict == "NOT_RUN" else 1,
+            "details": [],
+            "isolation": {
+                "temp_home": "Z:/does-not-exist/spg-dsh-smoke-fixture",
+                "real_home_writes": 0,
+            },
+        }
+
+    def test_dsh_not_run_is_a_disclosed_skip_not_an_issue(self):
+        regression = vw.run_dsh_upgrade_regression_gates(
+            smoke_runner=lambda timeout=None, root=None: self._smoke("NOT_RUN"))
+        self.assertEqual(regression["issues"], [])
+        gate = regression["results"][0]
+        self.assertIsNone(gate["pass"])
+        self.assertEqual(gate["skipped"], "host plane absent")
+        self.assertIn("host plane absent", regression["skip_reason"])
+
+        import release_readiness
+        details, issues = {}, []
+        release_readiness.dsh_upgrade(
+            details, issues, True, True, "candidate", lambda: regression)
+        self.assertEqual(issues, [])
+        self.assertTrue(details["dsh_upgrade_regression"]["skipped"])
+        self.assertIn("host plane absent",
+                      details["dsh_upgrade_regression"]["skip_reason"])
+
+    def test_dsh_real_failure_still_blocks(self):
+        regression = vw.run_dsh_upgrade_regression_gates(
+            smoke_runner=lambda timeout=None, root=None: self._smoke("FAIL"))
+        self.assertTrue(regression["issues"])
+        gate = regression["results"][0]
+        self.assertFalse(gate["pass"])
+        self.assertIsNone(gate["skipped"])
+        self.assertIsNone(regression["skip_reason"])
+
+    def test_execution_command_environment_failure_marks_no_conclusion(self):
+        with patch.object(
+                vw.subprocess, "run",
+                side_effect=subprocess.TimeoutExpired(["unit-tests"], 1)):
+            result = vw._run_release_validation_command("unit tests", ["unit-tests"])
+        self.assertFalse(result["pass"])
+        self.assertEqual(result["outcome"], "no_conclusion")
+
+    def test_execution_gate_no_conclusion_still_fails_with_rerun_hint(self):
+        import release_readiness
+
+        details, issues = {}, []
+        release_readiness.execution_gates(details, issues, True, [{
+            "label": "unit tests", "pass": False, "exit_code": None,
+            "issue": "unit tests: command did not complete: timed out",
+            "command": "unit-tests", "outcome": "no_conclusion",
+        }])
+        self.assertFalse(details["execution_gates"]["pass"])
+        self.assertEqual(len(issues), 1)
+        self.assertTrue(issues[0].startswith(
+            "execution gate: no conclusion — environment; rerun after "
+            "excluding it:"))
+
+    def test_release_text_renders_non_dict_details_instead_of_crashing(self):
+        """Coordinator extra (pre-existing defect): `release_warnings` is a
+        list; the text renderer called `.get()` on it and raised.  Review R6
+        N-9: every other non-dict value (None, a number, a bare string) must
+        also render or be skipped — never be iterated blindly."""
+        from types import SimpleNamespace
+
+        import release_validation_cli
+
+        result = {
+            "pass": True, "issues": [],
+            "details": {
+                "release_warnings": ["admission warning"],
+                "some_none": None,
+                "some_count": 3,
+                "some_text": "a single note",
+                "agent_adapters": {"pass": True, "issues": [], "boundary": "b"},
+            },
+        }
+        args = SimpleNamespace(
+            version="0.65.3", json=False, skip_execution_gates=False,
+            lineage_mode=None, require_changelog=False, runtime_adapters=False,
+            release_commit=None, lineage_remote="origin", unit=None,
+            require_delivery_evidence=False,
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = release_validation_cli.cmd_check_release(
+                args, check_release_readiness=lambda **kwargs: result,
+                write_cli_json=lambda *a, **k: None)
+        self.assertIsNone(code)
+        text = out.getvalue()
+        self.assertIn("[WARN] release warnings — admission warning", text)
+        self.assertIn("[WARN] some count — 3", text)
+        self.assertIn("[WARN] some text — a single note", text)
+        self.assertNotIn("some none", text)
+        # A bare string is one item, not one character per line.
+        self.assertEqual(text.count("[WARN] some text —"), 1)
 
 
 if __name__ == "__main__":

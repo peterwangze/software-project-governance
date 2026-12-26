@@ -12,28 +12,34 @@ import tempfile
 
 def _e2e_command_matrix(
         *, package_root, validate_e2e_cleanup, validate_e2e_gate_g99, validate_e2e_gates, validate_e2e_governance_proxy,
-        validate_e2e_status, validate_e2e_verify_known_failure,
+        validate_e2e_status, validate_e2e_verify_known_failure, release_scope=None,
 ):
     """Return the source-root CLI proxy matrix used by cmd_e2e_check().
 
     These commands intentionally run from ROOT because verify_workflow.py
     derives its data paths from the source tree. They are CLI execution
     proxies, not full external-project cwd execution.
+
+    FIX-709 (design 6.6): a release-gate run passes ``--release-scope``; the
+    status and gates proxies then scope their ``loops.units`` view to this
+    release's closure.  ``loop status`` needs ``loop_workflow.py`` (owned by
+    another task this round) and stays unscoped until G4b.
     """
     verify_py = package_root / "skills/software-project-governance/infra/verify_workflow.py"
     cleanup_py = verify_py.with_name("cleanup.py")
     python = sys.executable
+    scope_args = ["--release-scope", str(release_scope)] if release_scope else []
     return [
         {
             "label": "/governance-status",
             "kind": "source_cli_proxy",
-            "command": [python, str(verify_py), "status", "--json"],
+            "command": [python, str(verify_py), "status", "--json", *scope_args],
             "validator": validate_e2e_status,
         },
         {
             "label": "/governance-gates",
             "kind": "source_cli_proxy",
-            "command": [python, str(verify_py), "gates"],
+            "command": [python, str(verify_py), "gates", *scope_args],
             "validator": validate_e2e_gates,
         },
         {

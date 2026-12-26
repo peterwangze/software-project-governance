@@ -150,9 +150,9 @@
 ### TOOL-010：治理归档工具
 
 - **文件**：`infra/archive.py`
-- **子命令**：`migrate --auto [--dry-run]`
+- **子命令**：`migrate --auto [--dry-run]`；`verify [--record-evidence --task <发布任务> --gate G9]`
 - **输入**：`.governance/plan-tracker.md`、`.governance/evidence-log.md`、`.governance/archive/index.md`
-- **输出**：归档迁移摘要、归档后的 task/evidence 文件、索引更新
+- **输出**：归档迁移摘要、归档后的 task/evidence 文件、索引更新；`verify --record-evidence` 在完整性 PASS 后用 `evidence-append` 的同一写入器落一条 `治理数据归档` 证据行（默认 G9），供正式发布门的归档替代停点读取；PASS 前失败不写、退出码不变
 - **触发条件**：插件升级归档迁移、版本发布后持续归档、plan-tracker 膨胀到阈值时
 - **依赖**：`verify_workflow.py check-archive-integrity`
 - **被以下子工作流使用**：版本发布（release）、维护（maintenance）
@@ -537,6 +537,7 @@
 - `loop learn --unit <id> --id <记录ID> --kind decision --observation "<实测结果>" --action "<选定的做法>" --validation "<如何复验>" --evidence <项目相对路径>` 保留本轮取舍，再按原验收操作检验成品。交付反馈可用同一命令加 `--kind opportunity` 记录建议和成功条件。选定后用 `loop start --unit <新单元> --tier <层级> --after <已完成单元> --from-learning <机会ID>` 开始后继工作。
 - 可重放的局部修复可在 `loop start` 同时提供 `--check-command`（参数数组）和 `--expect-output`。`loop verify --unit <id> [--timeout <秒>]` 从项目根执行操作，要求退出码为零、完整 UTF-8 标准输出与预期相符。LF 与 CRLF 等价，末尾可有一个换行；其余空格和额外内容参与比较。复杂检查可用项目断言命令验证结果，将日志发往标准错误，仅将预期结果写到标准输出。显式 `--timeout` 值没有上限；未传时兜底 1800 秒（只在不传时生效）；超过 120 秒只在观察记录与进度摘要披露「仍在运行、已用时 X」，不判失败；到兜底值或给定值才判超时。
 - 操作者用 `loop step --unit <id> --phase act|observe|reflect` 记录当前尝试。独立审查者用 `review-record` 登记工件和裁决。待用户决定时，`review-record --result BLOCKED --awaiting-user` 保留本次匹配的未清复审义务。使用 `loop gate --unit <id> --gate <Gx> --review <review-id>` 消费对应回执，得到允许的动作或返工原因。参见 [运行协议](../core/lifecycle.md)。
+- `loop budget` 读取或调整项目各层级的在制品（WIP）预算，输出 JSON。不带参数时只读，返回 `path`、各层级 `budgets`（`effective_budget` 与 `budget_source`，后者取 `default` 或 `project`）、`diagnostics` 和变更 `history`。用重复的 `--set <tier>=<count>`（层级为 setup|inner|middle|outer，数量为非负整数）设置项目覆盖，用重复的 `--reset <tier>` 恢复默认；这两类改动必须同时给出非空的 `--actor` 与 `--reason`，成功时另返回 `changed: true` 与 `receipt`（`change_id`、`at`、`actor`、`reason`、`changes`），没有实际变化时返回 `changed: false`。准入语义：预算来源为默认线时，到达或超出预算只披露并放行；项目覆盖或调用方显式传入的预算仍按限额拒绝（FIX-708 R7；DEC-638、DEC-639、DEC-640、P11）。
 - 超过 bootstrap 的时间预算会保留 `deferred` 项。`resolve.resolved_root_ok` 为假时先处理根路径诊断。
 
 #### question-batch 提问单

@@ -39,7 +39,22 @@ def cmd_gates(args, *, host_root):
     report = loop_state(host_root)
     units = [unit for unit in report["units"] if (not unit_id or unit.get("flow_unit_id") == unit_id)
              and (not gate or unit.get("gate_id") == gate.upper())]
-    _print_read_json({"state": report["state"], "units": units, "message": report.get("message")})
+    output = {"state": report["state"], "units": units, "message": report.get("message")}
+    # FIX-709 (design 6.6): the internal --release-scope option limits the
+    # gates view to this release's work-unit closure and discloses it.
+    release_scope_version = getattr(args, "release_scope", None)
+    if release_scope_version:
+        import release_scope
+        scoped = release_scope.scope_units_view(
+            {"state": report["state"], "units": units},
+            release_scope_version,
+            governance_dir=Path(host_root) / ".governance")
+        output["units"] = scoped["units"]
+        output["scope_message"] = scoped["scope_message"]
+        output["release_scope"] = release_scope_version
+        if scoped.get("omitted_units"):
+            output["omitted_units"] = scoped["omitted_units"]
+    _print_read_json(output)
     if report["state"] == "invalid" or ((unit_id or gate) and not units):
         sys.exit(2)
 

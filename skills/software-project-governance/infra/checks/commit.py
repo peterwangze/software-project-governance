@@ -53,7 +53,14 @@ def check_release_lineage(
 
     expected = resolve_commit(context, release_commit)
     if expected.state != "PASS":
-        return CheckResult(expected.state, [f"release commit `{release_commit}` cannot be resolved"], base).as_dict()
+        facts = dict(base)
+        if expected.state == "UNKNOWN":
+            # FIX-709 (design 5): git being unavailable is "no conclusion",
+            # not a content failure; the issue still blocks.
+            facts["issue_outcomes"] = ["no_conclusion"]
+        return CheckResult(
+            expected.state,
+            [f"release commit `{release_commit}` cannot be resolved"], facts).as_dict()
     base["expected_commit"] = expected.facts["commit"]
     tagged = tag_facts(context, f"v{version}", expected.facts["commit"], safe_remote)
     base.update(tagged.facts)

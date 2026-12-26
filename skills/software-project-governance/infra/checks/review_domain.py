@@ -3056,7 +3056,13 @@ def _validate_line_path_state(path_state):
 
 
 def _goal_line_artifacts(state_dir):
-    """Read every ``goal-bridge/*.json`` artifact; unreadable ones too."""
+    """Read every ``goal-bridge/*.json`` artifact; unreadable ones too.
+
+    Each unreadable entry is ``(path, exc, task_ref)``: ``task_ref`` is the
+    artifact's task when the JSON object parsed and named one, otherwise
+    ``""``.  A path-state validation failure keeps the attribution already
+    read from the object (MG1-F2) so scope can filter out-of-scope damage.
+    """
     base = Path(state_dir)
     artifacts, unreadable = [], []
     if not base.is_dir():
@@ -3065,18 +3071,20 @@ def _goal_line_artifacts(state_dir):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError) as exc:
-            unreadable.append((path, exc))
+            unreadable.append((path, exc, ""))
             continue
         if not isinstance(data, dict):
-            unreadable.append((path, "not a JSON object"))
+            unreadable.append((path, "not a JSON object", ""))
             continue
+        raw_ref = data.get("task_ref")
+        task_ref = raw_ref.strip() if isinstance(raw_ref, str) else ""
         path_state = data.get("path_state")
         if path_state is None:
             path_state = {}
         try:
             _validate_line_path_state(path_state)
         except ValueError as exc:
-            unreadable.append((path, exc))
+            unreadable.append((path, exc, task_ref))
             continue
         data["path_state"] = path_state
         artifacts.append((path, data))
@@ -3802,7 +3810,9 @@ def _review_limit_path_face(governance_dir, *, task_ids=None):
     judged).  A task with a goal artifact is judged on its goal lines; a
     task without one is judged on its task-level evidence line (design
     §3.8: the two stores stay separate).  An unreadable artifact reports
-    ERROR「没有结论」 — never "no violation" (N-26).
+    ERROR「没有结论」 — never "no violation" (N-26); an unreadable entry
+    with a reliable out-of-scope attribution is excluded by ``task_ids``
+    (MG1-F2), while unattributed/unparseable entries always report ERROR.
 
     K2R must fix 2: the judged line set is the artifact's line keys UNION
     the ledger-attributed lines (``goal_bridge.line_review_coverage``) —
@@ -3814,7 +3824,9 @@ def _review_limit_path_face(governance_dir, *, task_ids=None):
     violations, disclosures, suppressed = [], [], set()
     artifacts, unreadable = _goal_line_artifacts(
         governance_dir / "goal-bridge")
-    for path, exc in unreadable:
+    for path, exc, task_ref in unreadable:
+        if task_ids is not None and task_ref and task_ref not in task_ids:
+            continue  # MG1-F2: attributable out-of-scope damage is excluded
         violations.append({
             "rule": "V7", "task_id": "",
             "reason": "[ERROR] goal-bridge artifact {0} unreadable ({1}) — "
@@ -3982,7 +3994,8 @@ def _verified_gate_sequence(governance_dir, task, entries, missing):
 @_task_type_scope()
 def check_review_closure(review_sequence=None, plan_tracker_completed=None,
                          routing_table=None, legacy_files=None,
-                         escalation_records=None, limit_face_dir=None):
+                         escalation_records=None, scope_task_ids=None,
+                         limit_face_dir=None):
     """FIX-174 (DEC-094): Check 30 — review closure state-machine validation.
 
     Implements behavior-protocol.md M7.4 step 4.6 (C1-C7) + DEC-090 degraded
@@ -4017,6 +4030,9 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
         decision/ledger originals).  ``None`` skips V7 entirely on the
         fixture path (test isolation); the live path always uses the host
         governance directory.
+      scope_task_ids: optional set of task ids the release gate retained for
+        this version — narrows the scan only, never a rule (FIX-709);
+        ``None`` judges every task (daily health check).
 
     Returns dict: {verdict, reason, violations, warnings, disclosures,
     stats, tasks_checked}
@@ -4035,6 +4051,11 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
     if review_sequence is not None:
         sequences = _build_review_sequence(review_sequence,
                                            legacy_files=legacy_files)
+        if scope_task_ids is not None:
+            # FIX-709: release gate narrows the SCAN, never a rule.
+            sequences = {task_id: sequence
+                         for task_id, sequence in sequences.items()
+                         if task_id in scope_task_ids}
         completed = set((plan_tracker_completed or {}).keys())
         # Fixture path: the completed set is the caller's explicit parameter —
         # never widened with live archive data (test isolation).
@@ -4045,6 +4066,15 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
         # Live scan: gather REVIEW-{id}[-R{n}] evidence rows + review-*.md files.
         sequences, completed, raw_entries, roots_differ = \
             _collect_live_review_sequences_full()
+        if scope_task_ids is not None:
+            # FIX-709: narrow both the V1/V4 sequences and the raw entries
+            # BEFORE the fuse face groups them; completed/closed stay full
+            # (they only explain the retained tasks' historical shape).
+            sequences = {task_id: sequence
+                         for task_id, sequence in sequences.items()
+                         if task_id in scope_task_ids}
+            raw_entries = [entry for entry in raw_entries
+                           if str(entry.get("task_ref") or "") in scope_task_ids]
         _governance_dir = _sources.governance_dir()
         live_reviews = _group_fuse_entries(raw_entries)
         _fuse = _run_review_fuse(live_reviews)
@@ -4103,29 +4133,48 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
             # direction as _live_completed_task_ids).
             closed = completed
 
+    _scoped_limit_result = None
     if not sequences:
-        result["verdict"] = "no-verdict"
-        result["reason"] = (
-            "no review evidence found — Check 30 has nothing to validate"
-        )
-        return result
+        if scope_task_ids is not None and _limit_face_dir is not None:
+            # MG1-F1: "ordinary sequences empty" does not imply "the
+            # independent V7 face has no judgeable evidence".  Run the face
+            # once for the scoped task set and keep its violations,
+            # disclosures and suppression set if it has content; otherwise
+            # the no-verdict convention below stays unchanged.
+            _scoped_limit_result = _review_limit_path_face(
+                _limit_face_dir, task_ids=scope_task_ids)
+        if _scoped_limit_result is None or not (
+                _scoped_limit_result[0] or _scoped_limit_result[1]):
+            result["verdict"] = "no-verdict"
+            result["reason"] = (
+                "no review evidence found — Check 30 has nothing to validate"
+            )
+            return result
 
     if routing_table is None:
         routing_table = _parse_routing_post_review_table()
 
     # FIX-690: attach the segment-count face (stats + V6 view) and the V7
     # review-limit path face.  The retired V3/V3E escalation outputs stay
-    # empty lists; V7 is computed once, AFTER the release-gate's task filter
-    # (this revision has no ``scope_task_ids`` parameter — the face judges
-    # every task it finds; the release-gate branch adds that filter in its
-    # caller and passes ``task_ids`` to ``_review_limit_path_face``).
+    # empty lists; V7 is computed once, AFTER the release-gate's task filter.
+    # With ``scope_task_ids`` set, the face judges only the tasks retained in
+    # this version (``task_ids`` narrows its scan, never its rules); with
+    # ``scope_task_ids`` None (the daily health check) it judges every task
+    # it finds.  When the filtered ordinary sequences were empty but the
+    # scoped face had judgeable content, its single result is carried here
+    # (MG1-F1) instead of the earlier no-verdict return.
     result["warnings"].extend(_fuse.warnings)
     result["disclosures"] = list(_fuse.disclosures)
     result["stats"] = _fuse.stats
     _path_or_park_tasks = set()
-    if _limit_face_dir is not None:
+    _limit_violations, _limit_disclosures = [], []
+    if _scoped_limit_result is not None:
         _limit_violations, _limit_disclosures, _path_or_park_tasks = \
-            _review_limit_path_face(_limit_face_dir)
+            _scoped_limit_result
+    elif _limit_face_dir is not None:
+        _limit_violations, _limit_disclosures, _path_or_park_tasks = \
+            _review_limit_path_face(_limit_face_dir, task_ids=scope_task_ids)
+    if _scoped_limit_result is not None or _limit_face_dir is not None:
         result["violations"].extend(_limit_violations)
         result["disclosures"].extend(_limit_disclosures)
 

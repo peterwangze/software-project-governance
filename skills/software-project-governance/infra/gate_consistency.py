@@ -324,11 +324,14 @@ def check_protocol_compliance(
     issues = {
         "dri_violations": [],       # Tasks without unique DRI
         "evidence_format": [],      # Evidence entries with missing required fields
+        "evidence_format_tasks": [],  # Parallel task attribution (FIX-709)
         "conditional_pass": [],     # passed-with-conditions without corrective tasks
         "dri_applicable": True,
         "dri_reason": "",
         "task_rows_read": 0,
     }
+
+    import release_scope
 
     plan_content = plan_path.read_text(encoding="utf-8")
 
@@ -423,12 +426,20 @@ def check_protocol_compliance(
                 scan, disagreement = scan_ledger_row(line)
                 if disagreement:
                     issues["evidence_format"].append(_evidence_split_warning(scan.code_span_cells[0], disagreement))
+                    issues["evidence_format_tasks"].append(
+                        release_scope.task_id_of_cell(
+                            scan.readback_cells[1]
+                            if len(scan.readback_cells) > 1 else "")
+                        or "")
                     continue
                 cells = scan.readback_cells
             if len(cells) < 9:
                 issues["evidence_format"].append(
                     f"{cells[0] if cells else '???'}: only {len(cells)} data fields (expected ≥9)"
                 )
+                issues["evidence_format_tasks"].append(
+                    release_scope.task_id_of_cell(
+                        cells[1] if len(cells) > 1 else "") or "")
                 continue
 
             evd_id = cells[0]
@@ -508,6 +519,17 @@ def check_protocol_compliance(
                 issues["evidence_format"].append(
                     f"{evd_id}: missing fields — {', '.join(missing)}"
                 )
+                # FIX-709: the row's own TaskID cell (live layout index 1);
+                # only a single bare task id attributes (review R5 N-5).
+                issues["evidence_format_tasks"].append(
+                    release_scope.task_id_of_cell(
+                        cells[1] if len(cells) > 1 else "") or "")
+
+    # FIX-709 (N-7): every evidence_format finding carries exactly one task
+    # cell; the two parallel lists must stay aligned so scoped attribution
+    # cannot silently drift from the reported findings.
+    assert len(issues["evidence_format"]) == len(issues["evidence_format_tasks"]), (
+        "evidence_format and evidence_format_tasks diverged")
 
     return issues
 

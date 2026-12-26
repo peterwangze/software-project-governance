@@ -97,10 +97,26 @@ def _report_tree(report):
     return function
 
 
+def _returned_counter(node):
+    """The counter expression a report returns, behind the class-C boundary.
+
+    FIX-709 (P11 — the invariant moved, the guard did not): every section
+    total now passes through ``release_scope.finalise("<id>", <counter>)``, so
+    the watched counter is that call's last argument; the old shape simply
+    returned it.  Following the argument keeps the "does this report
+    contribute issues?" measurement intact.
+    """
+    returned = node.body[-1].value
+    if (isinstance(returned, ast.Call) and isinstance(returned.func, ast.Attribute)
+            and returned.func.attr == "finalise" and returned.args):
+        return returned.args[-1]
+    return returned
+
+
 def _contributes_issues(report):
     """Follow the report's returned counter, including the shared packet renderer."""
     node = _report_tree(report)
-    returned = node.body[-1].value
+    returned = _returned_counter(node)
     if isinstance(returned, ast.Constant):
         return returned.value != 0
     for operation in ast.walk(node):

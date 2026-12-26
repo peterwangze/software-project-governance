@@ -5,6 +5,48 @@ import json
 import sys
 
 
+def _is_report_only_face(label, detail):
+    """FIX-709 (design 6.1/6.2/6.7): C-class faces are disclosed, never FAILed.
+
+    The ``report_only`` detail flag is checked first — a face object built
+    without a registry entry still discloses; the machine class registry is
+    the single source for the faces that carry no flag.
+    """
+    if detail.get("report_only"):
+        return True
+    from release_gate_classes import class_of_face
+    try:
+        return class_of_face(label) == "C"
+    except KeyError:
+        return False
+
+
+def _print_local_hook_state(details):
+    """Design 6.2: one [INFO] section for the worktree-local hook state.
+
+    Review R11 N-13: an unresolvable hook state arrives in its own
+    ``local_hook_state_error`` key (structured, not a prefixed string in
+    the path list) and is disclosed here as such.
+    """
+    face = details.get("sd_integrity")
+    if not isinstance(face, dict):
+        return
+    hook_state = face.get("local_hook_state")
+    if not isinstance(hook_state, (list, tuple)):
+        hook_state = []
+    hook_error = face.get("local_hook_state_error")
+    paths = [path for path in hook_state if path]
+    if not hook_error and not paths:
+        return
+    print("  [INFO] local hook state (worktree-local, not release content):")
+    if hook_error:
+        print(f"    - unresolvable: {hook_error}")
+    for path in paths[:10]:
+        print(f"    - {path}")
+    if len(paths) > 10:
+        print(f"    ... and {len(paths) - 10} more")
+
+
 def cmd_check_release(args, *, check_release_readiness, write_cli_json):
     """Run release readiness checks used by the stage-release workflow."""
     try:
@@ -41,7 +83,22 @@ def cmd_check_release(args, *, check_release_readiness, write_cli_json):
     print(f"  Runtime adapters: {'enabled' if getattr(args, 'runtime_adapters', False) else 'static'}")
     print(f"  Execution gates: {'skipped' if skip_execution_gates else 'enabled'}")
     print(f"  Lineage mode: {lineage_mode}")
+    report_only_lines = list(result.get("report_only") or [])
+    shown_report_only = set()
     for label, detail in result["details"].items():
+        if not isinstance(detail, dict):
+            # FIX-709: `release_warnings` is a list of admission warnings
+            # (release_readiness.admission); treating it as a gate detail
+            # raised AttributeError on .get().  Render it as warnings and
+            # move on.  Review R6 N-9: only a list/tuple is a warning
+            # sequence — any other non-dict value (None, a number, a bare
+            # string) is rendered once or skipped, never iterated blindly.
+            if detail is None:
+                continue
+            warnings = detail if isinstance(detail, (list, tuple)) else [detail]
+            for warning in warnings:
+                print(f"  [WARN] {label.replace('_', ' ')} — {warning}")
+            continue
         if detail.get("skipped"):
             # FEAT-016 / RISK-049 ③: an intentionally not-run gate must be
             # disclosed with its reason (WARN semantics) — never a silent
@@ -49,6 +106,29 @@ def cmd_check_release(args, *, check_release_readiness, write_cli_json):
             # (--skip-execution-gates / BR-4 released-history).
             print(f"  [SKIP] {label.replace('_', ' ')} — "
                   f"{detail.get('skip_reason')}")
+            continue
+        if _is_report_only_face(label, detail):
+            # FIX-709 (design 6.1/6.7): a report-only face discloses its
+            # findings and never prints [FAIL]; the aggregate pass/exit code
+            # is unchanged (they never enter ``issues``).
+            issues = detail.get("issues", [])
+            shown_report_only.update(issues)
+            suffix = "" if issues else " — no findings"
+            print(f"  [REPORT-ONLY] {label.replace('_', ' ')}{suffix}")
+            for issue in issues[:10]:
+                print(f"    - {issue}")
+            if len(issues) > 10:
+                print(f"    ... and {len(issues) - 10} more")
+            row = detail.get("release_decision_row")
+            if isinstance(row, dict) and row.get("pass") is False:
+                # Review R14 N-1: the release decision row's failure rides the
+                # aggregate ``issues`` while this face prints as report-only;
+                # give the blocking line its own [FAIL] so the label cannot
+                # mislead about what stopped the release.
+                row_issues = row.get("issues") or ["release decision row failed"]
+                for issue in row_issues[:10]:
+                    print("  [FAIL] decision projection: release decision "
+                          f"row — {issue}")
             continue
         status = "PASS" if detail["pass"] else "FAIL"
         print(f"  [{status}] {label.replace('_', ' ')}")
@@ -62,6 +142,22 @@ def cmd_check_release(args, *, check_release_readiness, write_cli_json):
             print(f"    - {issue}")
         if len(detail.get("issues", [])) > 10:
             print(f"    ... and {len(detail['issues']) - 10} more")
+        if label == "release_loop":
+            # Review R14 must-fix 1: an inapplicable archive stop is disclosed
+            # as one [INFO] line (the verdict/exit code are unchanged).
+            for note in detail.get("archive_stop_disclosures") or []:
+                print(f"    [INFO] {note}")
+    # The top-level report_only list is authoritative: a line whose face
+    # did not carry it in ``details`` is still disclosed, never dropped.
+    extras = [line for line in report_only_lines
+              if (line.partition(": ")[2] or line) not in shown_report_only]
+    if extras:
+        print("  [INFO] report-only disclosures:")
+        for line in extras[:10]:
+            print(f"    - {line}")
+        if len(extras) > 10:
+            print(f"    ... and {len(extras) - 10} more")
+    _print_local_hook_state(result["details"])
     if result["pass"]:
         print("\n  Result: PASSED - release readiness checks are green.")
     else:

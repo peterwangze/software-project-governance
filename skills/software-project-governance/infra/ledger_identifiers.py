@@ -455,6 +455,8 @@ def _sequential_report(result, *, standalone):
 
     indent = "  " if standalone else "│  "
     issues = 0
+    gap_issues = 0
+    evidence_issues = 0
     failed = False
     for message in result["baseline_diagnostics"]:
         level = "INFO" if result["baseline"] else "WARN"
@@ -465,6 +467,7 @@ def _sequential_report(result, *, standalone):
             failed = True
             if family != "EVD":
                 issues += 1
+                gap_issues += 1
             level = "FAIL" if standalone else ("INFO" if family == "EVD" else "WARN")
             emit_health_issue("13", level, f"{family}-ID gaps: missing {new}", prefix=indent)
         if change["stock"]:
@@ -484,6 +487,7 @@ def _sequential_report(result, *, standalone):
         missing = result["completed_missing_evidence"]
         if missing:
             issues += len(missing)
+            evidence_issues += len(missing)
             level = "FAIL" if standalone else "WARN"
             emit_health_issue("13", level, f"{len(missing)} completed task(s) without evidence: {missing if standalone else missing[:10]}", prefix=indent)
         else:
@@ -494,13 +498,34 @@ def _sequential_report(result, *, standalone):
     if historical and not standalone:
         print(f"{indent}[INFO] {len(historical)} archived completed task(s) without evidence "
               f"(historical residue): {historical[:10]}")
-    return issues, failed
+    # FIX-709 (design 3 row 13 / addendum G-3, R5 N-5): the two WARN arms are
+    # RETURNED with the totals — the report never mutates its input, so a
+    # caller that re-reads the result sees exactly what the producer wrote.
+    return issues, failed, gap_issues, evidence_issues
+
+
+class _SequentialIssueCount(int):
+    """The printed issue count plus its WARN-arm split (FIX-709).
+
+    Int-compatible on purpose: every existing caller treats the printer's
+    return value as a number (tests and the standalone exit path).  The two
+    arm attributes are what the aggregate section passes through
+    ``fail_only`` — the counts travel with the return value instead of being
+    written into the input result (review R5 N-5).
+    """
+
+    gap_issues = 0
+    evidence_issues = 0
 
 
 def _print_sequential_id_check(si_result):
     """Print Check 13 details and return its existing blocking issue count."""
-    issues, _ = _sequential_report(si_result, standalone=False)
-    return issues
+    issues, _, gap_issues, evidence_issues = _sequential_report(
+        si_result, standalone=False)
+    count = _SequentialIssueCount(issues)
+    count.gap_issues = gap_issues
+    count.evidence_issues = evidence_issues
+    return count
 
 
 
@@ -704,6 +729,23 @@ def _decision_table_issues(content, split_row):
     return issues
 
 
+_TASK_ID_HEADER_LABELS = frozenset({"id", "任务 id", "任务id", "任务号", "编号"})
+
+
+def _task_id_header_index(cells):
+    """The plan-table column that carries the task id, or ``None``.
+
+    FIX-709 (review G2N N-8): attribution follows the HEADER, not whichever
+    cell happens to look like an id; an unknown header layout yields no
+    attribution (the finding is kept and disclosed).
+    """
+    for index, cell in enumerate(cells):
+        text = str(cell).strip().strip("*`").lower()
+        if text in _TASK_ID_HEADER_LABELS:
+            return index
+    return None
+
+
 def check_structural_validity(*, governance_dir, skill_file, manifest_file, extract_skill_version,
                               split_markdown_table_row):
     """Validate structural integrity of governance files:
@@ -718,6 +760,7 @@ def check_structural_validity(*, governance_dir, skill_file, manifest_file, extr
        files — WARN-level disclosure via _scan_unicode_line_separators()
     """
     import json as _json
+    import release_scope
     issues = []
 
     # ── 1. plan-tracker.md table column consistency ──
@@ -728,10 +771,12 @@ def check_structural_validity(*, governance_dir, skill_file, manifest_file, extr
         lines = pt_content.split("\n")
         current_header_cols = None
         current_header_line = 0
+        current_header_cells = None
         for i, line in enumerate(lines, 1):
             line = line.strip()
             if not line.startswith("|"):
                 current_header_cols = None
+                current_header_cells = None
                 continue
             if "---" in line or ":--" in line:
                 continue  # separator row
@@ -753,14 +798,27 @@ def check_structural_validity(*, governance_dir, skill_file, manifest_file, extr
             if is_header:
                 current_header_cols = cols
                 current_header_line = i
+                current_header_cells = split_markdown_table_row(line)
                 continue
 
             if current_header_cols is not None and cols != current_header_cols:
+                # FIX-709 (review G2N N-8): attribute a row-level finding
+                # through the header's ID column with the shared cell reader.
+                # A cell that is not ONE bare task id (placeholder, range,
+                # multi-id) stays unattributable: the row is kept and
+                # disclosed instead of being pinned to whichever id is first.
+                row_cells = split_markdown_table_row(line)
+                id_index = _task_id_header_index(current_header_cells or ())
+                task_id = (
+                    release_scope.task_id_of_cell(row_cells[id_index])
+                    if id_index is not None and id_index < len(row_cells)
+                    else None)
                 issues.append({
                     "type": "table_column_mismatch",
                     "file": ".governance/plan-tracker.md",
                     "line": i,
                     "detail": f"Row has {cols} columns, header (line {current_header_line}) has {current_header_cols}",
+                    "task_id": task_id,
                 })
     else:
         issues.append({
@@ -791,6 +849,10 @@ def check_structural_validity(*, governance_dir, skill_file, manifest_file, extr
                     "file": ".governance/evidence-log.md",
                     "line": i,
                     "detail": f"{evd_id}: {cols} columns (expected {standard_cols})",
+                    # FIX-709: the row's TaskID cell (live layout index 1);
+                    # only a single bare task id attributes (review R5 N-5).
+                    "task_id": release_scope.task_id_of_cell(
+                        parts[1] if len(parts) > 1 else ""),
                 })
     else:
         issues.append({

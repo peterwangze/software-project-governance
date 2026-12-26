@@ -707,23 +707,66 @@ def check_risk_mitigation_closure_with_archive(
 def emit_risk_mitigation_closure(result):
     """Print Check 36 findings and count violations and warnings."""
     from governance_check_cli import emit_health_issue
+    import release_scope
 
     stats = result["stats"]
-    print(f"│  Risks scanned: {stats['risks_scanned']} "
+    # FIX-709 (G2 review N-8 / G4a I-3): statistics read the full table; a
+    # scoped run marks them 全量 instead of implying the release's own set.
+    scoped = release_scope.active() is not None
+    marker = release_scope.full_scope_marker()
+    print(f"│  Risks scanned{marker}: {stats['risks_scanned']} "
           f"(closed: {stats['closed_skipped']}, exempted: {stats['exempted_skipped']}, "
           f"ragged: {stats['ragged_skipped']}, judged: {stats['judged']}, "
           f"pass: {stats['pass']})")
-    print(f"│  Verdict: {result['verdict']}")
+    # Review R5 N-8: when the scope leaves only disclosed (no-conclusion /
+    # unattributable) items, the full-run verdict line would restate counts
+    # that do not belong to this scope — the per-item disclosure below is the
+    # conclusion for what remains.  G4a I-3: the same holds when the scoped
+    # set still has warnings but no violation — the full-run verdict (and
+    # its counts) may belong to another release, so only the per-item WARN
+    # lines are shown.
+    disclosed_only = (
+        not result["violations"] and not result["warnings"]
+        and bool(result.get("no_conclusion") or result.get("unattributed")))
+    if not disclosed_only and not (scoped and not result["violations"]):
+        print(f"│  Verdict{marker}: {result['verdict']}")
+    issue_count = 0
     if result["violations"]:
+        issue_count += len(result["violations"])
         emit_health_issue("36", "FAIL", f"{len(result['violations'])} violation(s):")
         for v in result["violations"][:8]:
             print(f"│    - [{v['rule']}] {v['risk_id']}: {v['reason']}")
     if result["warnings"]:
+        # FIX-709 (design 4.2): WARN never counts in a scoped release gate
+        # (identity on the daily path).
+        issue_count += release_scope.fail_only(
+            "36", "WARN", len(result["warnings"]))
         emit_health_issue("36", "WARN", f"{len(result['warnings'])} warning(s):")
         for w in result["warnings"][:8]:
             print(f"│    - [{w['rule']}] {w['risk_id']}: {w['reason']}")
+    for item in result.get("no_conclusion") or ():
+        # FIX-709 (design 3/36): an unreadable task-status map is a
+        # no-conclusion ERROR, never a silent WARN.  Review R5 N-4: the
+        # machine marker ``no_conclusion`` is uniform with the other two
+        # no-conclusion renderings; the reason names the unreadable source.
+        issue_count += 1
+        emit_health_issue(
+            "36", "ERROR",
+            f"no_conclusion — {item['risk_id']}: {item['reason']}")
+    for item in result.get("unattributed") or ():
+        print(f"│  [INFO] unattributed risk finding (not counted): "
+              f"[{item['rule']}] {item['risk_id']}: {item['reason']}")
     if not result["violations"] and not result["warnings"]:
-        print(f"│  [{result['verdict']}] {result['reason']}")
+        if disclosed_only:
+            print("│  [INFO] no in-scope risk violation/warning remains — "
+                  "see the disclosed item(s) above.")
+        elif scoped:
+            # G4a I-3: the full-run verdict/reason may be driven by another
+            # release's findings; print the scoped conclusion instead.
+            print("│  [INFO] no in-scope risk violation/warning remains — "
+                  "full-run statistics are marked 全量 above.")
+        else:
+            print(f"│  [{result['verdict']}] {result['reason']}")
     if result.get("archived_exemptions"):
         print(f"│  [EXEMPT] {len(result['archived_exemptions'])} archived-ref "
               f"exemption(s) — DEC-151 disclosure, not counted:")
@@ -731,4 +774,4 @@ def emit_risk_mitigation_closure(result):
             via = (f" (family range {e['token']})"
                    if e.get("via") == "range" else "")
             print(f"│    - {e['risk_id']}: {e['task_id']} resolved via archive: {e['source']}{via}")
-    return len(result["violations"]) + len(result["warnings"])
+    return issue_count

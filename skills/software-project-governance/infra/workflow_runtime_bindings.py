@@ -8,10 +8,10 @@ import os
 import webbrowser
 
 
-def _e2e_command_matrix():
+def _e2e_command_matrix(release_scope=None):
     from product_fixture_validation import _e2e_command_matrix as run
     return run(
-        package_root=paths.ROOT,
+        package_root=paths.ROOT, release_scope=release_scope,
         validate_e2e_cleanup=_validate_e2e_cleanup, validate_e2e_gate_g99=_validate_e2e_gate_g99,
         validate_e2e_gates=_validate_e2e_gates, validate_e2e_governance_proxy=_validate_e2e_governance_proxy,
         validate_e2e_status=_validate_e2e_status,
@@ -250,10 +250,12 @@ def cmd_opencode_provider_preflight(_args):
     )
 
 
-def cmd_e2e_check(_args):
+def cmd_e2e_check(args):
     from product_fixture_validation import cmd_e2e_check as run
+    release_scope = getattr(args, "release_scope", None)
     return run(
-        _args, plugin_root=paths.PLUGIN_ROOT, package_root=paths.ROOT, e2e_command_matrix=_e2e_command_matrix,
+        args, plugin_root=paths.PLUGIN_ROOT, package_root=paths.ROOT,
+        e2e_command_matrix=lambda: _e2e_command_matrix(release_scope),
         e2e_contract_checks=_e2e_contract_checks,
         e2e_target_cwd_command_matrix=_e2e_target_cwd_command_matrix,
         e2e_target_fixture_checks=_e2e_target_fixture_checks, evaluate_e2e_command=_evaluate_e2e_command,

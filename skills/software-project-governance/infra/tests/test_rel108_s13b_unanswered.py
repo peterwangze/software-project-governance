@@ -24,8 +24,12 @@ class UnansweredProtocolTests(unittest.TestCase):
         self.assertEqual([line.partition(".")[0] for line in actions], list("1234567"))
         for index, phrases in enumerate((
             ("不得冒充",), ("暂行处理",), ("保持待决",),
+            # 措辞随 K6 条文同步改动（e1c1e874）：审查到限后的线由目标桥
+            # 换路径处理、不再产生升级单，所以「熔断」一词删去；依据
+            # DEC-638、DEC-640、原则 P11。规则本身含义（停放只用于等待
+            # 用户裁决、不得用来规避复审必达）没有变。
             ("超过约定时长（plan-tracker `## 项目配置` 的「无人值守等待时限」，缺省 30 分钟）",
-             "停放只用于等待用户裁决，MUST NOT 用来规避熔断或复审必达"),
+             "停放只用于等待用户裁决，MUST NOT 用来规避复审必达"),
             ("同一问题累计两次无应答后不再主动重复",
              "loop resume --unit <ID> --evidence <resolution 文件的项目相对路径> --actor <具名操作者>"),
             ("**已答复不重复问**", "用户可用一句话变更", "操作权限模式"),

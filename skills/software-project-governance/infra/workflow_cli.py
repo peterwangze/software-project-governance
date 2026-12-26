@@ -83,6 +83,10 @@ def register_navigation(subparsers):
     status_p = subparsers.add_parser("status", help="Show project status overview")
     status_p.add_argument("--json", action="store_true",
                           help="Emit machine-readable JSON (FIX-270 status fast path)")
+    status_p.add_argument("--release-scope", default=None, metavar="X.Y.Z",
+                          help="Internal (FIX-709): limit loops.units to this "
+                               "release's work-unit closure and disclose "
+                               "'scoped to release <version>'")
 
     # governance-context (FIX-112)
     gctx_p = subparsers.add_parser(
@@ -124,7 +128,12 @@ def register_navigation(subparsers):
                       help="Exit with non-zero code if gate is blocked")
 
     # gates (list all)
-    subparsers.add_parser("gates", help="Show the current gate per work unit").add_argument("--unit")
+    gates_p = subparsers.add_parser("gates", help="Show the current gate per work unit")
+    gates_p.add_argument("--unit")
+    gates_p.add_argument("--release-scope", default=None, metavar="X.Y.Z",
+                         help="Internal (FIX-709): limit units to this "
+                              "release's work-unit closure and disclose "
+                              "'scoped to release <version>'")
 
     # stage <name>
     stage_p = subparsers.add_parser("stage", help="Show workflow SKILL.md for a stage")
@@ -165,6 +174,10 @@ def register_governance(subparsers, quality_dimensions):
                               "runs the registry quick face with the four-state "
                               "summary; 'full' (default) keeps full-engine output "
                               "byte-identical — gates/census stay full")
+    check_p.add_argument("--release-scope", default=None, metavar="X.Y.Z",
+                         help="Internal (FIX-709): judge B-class checks for this "
+                              "release's tasks only and zero C-class counts; injected "
+                              "by check-release, not written by users")
 
     # execution-packet
     xp_p = subparsers.add_parser(
@@ -253,7 +266,11 @@ def register_release(subparsers):
     subparsers.add_parser("quality-tools", help="Probe optional ruff/mypy tools as PASS/NOT_RUN/FAIL")
 
     # e2e-check
-    subparsers.add_parser("e2e-check", help="Run E2E governance verification against e2e-test-project")
+    e2e_p = subparsers.add_parser("e2e-check", help="Run E2E governance verification against e2e-test-project")
+    e2e_p.add_argument("--release-scope", default=None, metavar="X.Y.Z",
+                       help="Internal (FIX-709): scope the source-root "
+                            "status/gates proxies to this release's work-unit "
+                            "closure (the release gate passes it)")
 
 
 def register_host_tools(subparsers, root, runtime_platforms):
@@ -442,6 +459,19 @@ def main(argv=None):
         _apply_project_root_override(explicit_project_root)
         if args.command == "governance-bootstrap":
             args._validated_host_root = paths.HOST_PROJECT_ROOT
+
+    # FIX-709: the release gate's check-governance run carries its scope.
+    # Activated here because the full-check selector/command shapes are a
+    # frozen contract (full_check_sources) with no other statement slot.
+    # Imported only when the option is present: the daily cold-start import
+    # face (R6) must not grow for a path that never needs the scope.  A
+    # second in-process dispatch reuses the already-imported module to clear
+    # a scope the previous dispatch left behind.
+    if getattr(args, "release_scope", None):
+        import release_scope
+        release_scope.activate(release_scope.from_args(args))
+    elif "release_scope" in sys.modules:
+        sys.modules["release_scope"].activate(None)
 
     import registry
     return registry.load_handler(args.command or "verify", parsed_args=True)(args)

@@ -91,9 +91,9 @@ def _run_release_validation_command(label, command, timeout=None):
     )
 
 
-def run_release_execution_gates(runner=_run_release_validation_command, timeout=None):
+def run_release_execution_gates(runner=_run_release_validation_command, timeout=None, *, release_version=None):
     from release_execution import run_release_execution_gates as run
-    return run(runner, timeout, package_root=paths.ROOT)
+    return run(runner, timeout, package_root=paths.ROOT, release_version=release_version)
 
 
 def _release_docs_line_has_guard_context(label, line):
@@ -288,6 +288,10 @@ def check_release_readiness(
 
     details = {}
     issues = []
+    # FIX-709 (design 6.1/6.7): C-class faces — disclosed, never judged.
+    # Their lines are collected here and returned beside ``issues``; the
+    # release verdict (`pass`) never looks at them.
+    report_only = []
     decision_dir = paths.HOST_PROJECT_ROOT / ".governance"
     projection, _ = read_release_decision_projection(decision_dir, include_markdown=True)
     if plugin_release:
@@ -301,35 +305,206 @@ def check_release_readiness(
                             run_runtime_adapters)
         gate.projection_sync(details, issues, check_projection_sync())
         gate.cross_references(details, issues, governance_checks.check_cross_references())
-    gate.archive_integrity(details, issues, guard_checks.check_archive_integrity())
+    gate.archive_integrity(details, report_only, guard_checks.check_archive_integrity())
     if plugin_release:
         gate.release_docs(details, issues, version, check_release_docs_coverage(version))
 
     lineage = check_release_lineage(version=version, mode=lineage_mode, release_commit=release_commit,
                                   remote=lineage_remote)
     details["release_lineage"] = lineage
-    issues.extend(f"release lineage: {issue}" for issue in lineage["issues"])
+    # FIX-709 (design 5): environment-caused lineage findings (git/remote
+    # unavailable, ls-remote timeout) are labelled "no conclusion" with a
+    # rerun hint; tag content findings are unchanged.  The status set and the
+    # blocking behaviour are unchanged.
+    _lineage_outcomes = lineage.get("issue_outcomes") or ()
+    for _index, issue in enumerate(lineage["issues"]):
+        if (_index < len(_lineage_outcomes)
+                and _lineage_outcomes[_index] == "no_conclusion"):
+            issues.append(
+                "release lineage: no conclusion — environment; rerun after "
+                "excluding it: " + issue)
+        else:
+            issues.append(f"release lineage: {issue}")
     gate.release_delivery(details, issues, lambda: paths.HOST_PROJECT_ROOT, release_unit, version,
                           lineage_mode, require_delivery_evidence)
     if plugin_release:
         gate.release_blockers(details, issues, version, check_one_dot_zero_release_blockers() if version == "1.0.0" else [])
         gate.execution_gates(details, issues, run_execution_gates,
-                             run_release_execution_gates(runner=execution_gate_runner) if run_execution_gates else [])
+                             run_release_execution_gates(runner=execution_gate_runner, release_version=version)
+                             if run_execution_gates else [])
     else:
-        gate.project_ci(details, issues, check_ci_evidence(repo_root=paths.HOST_PROJECT_ROOT))
+        gate.project_ci(details, report_only, check_ci_evidence(repo_root=paths.HOST_PROJECT_ROOT))
     gate.dsh_upgrade(details, issues, plugin_release, run_execution_gates, lineage_mode,
                      lambda: (dsh_upgrade_regression_runner or run_dsh_upgrade_regression_gates)())
     path = changelog_path or (paths.ROOT / "project/CHANGELOG.md" if plugin_release else paths.HOST_PROJECT_ROOT / "CHANGELOG.md")
     gate.changelog(details, issues, version, require_changelog, path, paths._display_path)
     exceptions = _release_exception_block()
     if exceptions is not None:
+        # FIX-709 (design 6.7): 披露块，不判 — a disclosure block only; it
+        # is written to details and never enters ``issues``.
         details["governance_exceptions"] = exceptions
 
     verified, _ = read_release_decision_projection(decision_dir, include_markdown=True)
     projection = _release_projection_verdict(projection, verified)
+    # FIX-709 (design 6.1): the whole-ledger projection (any session writing
+    # a decision without refreshing its projection) is this project's state,
+    # not this release's content — report-only.  The one release decision
+    # row for THIS version is judged below (design 6.4): missing or
+    # inconsistent is a release FAIL.
+    report_only.extend(
+        f"decision projection: {issue}" for issue in projection["issues"])
+    decision_row = _release_decision_row(decision_dir, version)
+    # The row verdict is part of the registered `decision_projection` face
+    # (FACE_CLASSES is the one class registry) — nesting it keeps that face
+    # the single details key while the row's own FAIL rides `issues`.
+    projection["release_decision_row"] = decision_row
     details["decision_projection"] = projection
-    issues.extend(f"decision projection: {issue}" for issue in projection["issues"])
-    return {"pass": not issues, "issues": issues, "details": details}
+    issues.extend(
+        f"release decision row: {issue}" for issue in decision_row["issues"])
+    return {"pass": not issues, "issues": issues,
+            "report_only": report_only, "details": details}
+
+
+def _release_decision_row(governance_dir, version):
+    """FIX-709 (design 6.1/6.4): the single decision row judged at release.
+
+    The whole-ledger projection is report-only.  The decision that
+    authorizes THIS version (the tag-authorization row the release
+    resolver also consumes) must exist in the Markdown projection of the
+    authoritative decision store and render identically; missing or
+    divergent is a FAIL — it is this version's own evidence.  Every other
+    projection problem stays report-only.
+
+    Applicability: only a JSON-authority store has a Markdown projection to
+    verify.  Under Markdown authority there is no projection (the Markdown
+    is the authority itself), and an unreadable/frozen store cannot locate
+    the row — both are disclosed as ``not_applicable``/``unverifiable`` and
+    left to the report-only face, never turned into a FAIL here.  An
+    unreadable Markdown projection is different: design 6.4 requires the row
+    to exist in that projection, so a projection that cannot be read means
+    the row is not in it (inconsistent/FAIL).
+
+    Addendum G-9: this repository's decision authority is Markdown (there is
+    no ``.decision-store-state.json``), so this criterion is NOT APPLICABLE
+    to the current release; the first version that cuts over to JSON
+    authority must give its release procedure a step that writes this row
+    (the native flow writes none), or adopt a different definition.
+    """
+    result = {"version": version, "pass": True, "issues": []}
+    if not version:
+        result.update(status="not_applicable",
+                      reason="no release version supplied — no release decision row to judge")
+        return result
+    from decision_repository import (
+        CLASS_CONTENT, JSON_STORE_FILE, MD_FILE_NAME, STATE_JSON_ACTIVE,
+        STATE_MD_ACTIVE, load_authority, load_json_store,
+    )
+    from governance_store import StoreError
+    # Review R11 N-4: the row criterion is defined once in release.ledger;
+    # this gate consumes the same predicate the ledger resolver uses.
+    # G-12 (addendum supplement 9): the gate narrows to this version and
+    # refuses a contradictory twin through the same identity predicate —
+    # never an inline field-order comparison (review R18 N-1).
+    from release.ledger import (
+        parse_release_decision_row, release_decision_row_identifies,
+        release_decision_row_matches, release_decision_tag,
+    )
+
+    governance_dir = Path(governance_dir)
+    try:
+        authority = load_authority(governance_dir)
+    except (StoreError, OSError, ValueError) as exc:
+        result.update(status="unverifiable",
+                      reason=f"decision authority unreadable: {exc}")
+        return result
+    if authority["state"] == STATE_MD_ACTIVE:
+        result.update(
+            status="not_applicable",
+            reason="Markdown is authoritative (MD_ACTIVE) — no Markdown "
+                   "projection to verify")
+        return result
+    if authority["state"] != STATE_JSON_ACTIVE:
+        result.update(
+            status="unverifiable",
+            reason=f"decision authority is in the {authority['state']} "
+                   "transition window — the release decision row cannot be "
+                   "verified")
+        return result
+    try:
+        store = load_json_store(governance_dir / JSON_STORE_FILE)
+    except (StoreError, OSError, ValueError) as exc:
+        result.update(status="unverifiable",
+                      reason=f"decision store unreadable: {exc}")
+        return result
+
+    tag = release_decision_tag(version)
+    version_rows = []
+    approved_rows = []
+    for item in store.get("items", []):
+        if item.get("kind") != CLASS_CONTENT:
+            continue
+        text = item.get("text", "")
+        record = parse_release_decision_row(text)
+        if record is None:
+            continue
+        if not release_decision_row_identifies(record, version=version):
+            continue
+        version_rows.append((record, text.strip()))
+        if release_decision_row_matches(record, version=version):
+            approved_rows.append((record, text.strip()))
+    if not approved_rows:
+        result.update({"status": "missing", "pass": False})
+        result["issues"].append(
+            f"no approved tag-authorization row for {tag} in the decision store")
+        return result
+    if len(approved_rows) > 1:
+        result.update({"status": "inconsistent", "pass": False})
+        result["issues"].append(
+            f"{len(approved_rows)} tag-authorization rows claim {tag} — the "
+            "release decision row is ambiguous")
+        return result
+
+    approved, row_text = approved_rows[0]
+    decision_id, commit = approved.get("decision_id"), approved.get("commit")
+    # G-12 (addendum supplement 9): a twin under the same identity (same
+    # decision id, version and commit) that does not satisfy the approval
+    # criterion is a contradictory duplicate — ambiguous, never a pass.
+    twins = [text for record, text in version_rows
+             if release_decision_row_identifies(
+                 record, version=version, decision_id=decision_id,
+                 commit=commit)
+             and not release_decision_row_matches(record, version=version)]
+    if twins:
+        result.update({"status": "inconsistent", "pass": False})
+        result["issues"].append(
+            f"the {tag} release decision row shares its identity "
+            f"({decision_id} / {commit}) with a contradictory twin row "
+            "(same decision id, version and commit, but a different action, "
+            "tag or status)")
+        return result
+
+    try:
+        markdown = (governance_dir / MD_FILE_NAME).read_text(
+            encoding="utf-8", errors="replace")
+    except OSError as exc:
+        # Review R11 必改 1 (design 6.4): the row must exist in its Markdown
+        # projection.  A projection that cannot be read is a projection the
+        # row is not in — unverifiable would let the release through on an
+        # unverified row, so this is inconsistent/FAIL.
+        result.update({"status": "inconsistent", "pass": False})
+        result["issues"].append(
+            f"the {tag} release decision row cannot be found in the "
+            f"Markdown decision projection (unreadable: {exc})")
+        return result
+    projected = {line.strip() for line in markdown.splitlines()}
+    if row_text not in projected:
+        result.update({"status": "inconsistent", "pass": False})
+        result["issues"].append(
+            f"the {tag} release decision row is missing from (or rendered "
+            "differently in) the Markdown decision projection")
+        return result
+    result["status"] = "fresh"
+    return result
 
 
 def _release_projection_verdict(initial, verified):

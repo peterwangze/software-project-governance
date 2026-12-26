@@ -192,7 +192,7 @@ def cmd_check_sequential_ids(args, *, check_sequential_ids):
 
     print()
     print("=== Sequential ID Check ===")
-    _, failed = _sequential_report(result, standalone=True)
+    _, failed, _, _ = _sequential_report(result, standalone=True)
     print()
     if failed:
         sys.exit(1)

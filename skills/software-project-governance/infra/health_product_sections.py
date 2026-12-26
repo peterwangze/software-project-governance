@@ -1,6 +1,7 @@
 """Full governance report sections for the installed product and its integration checks."""
 
 from governance_check_cli import emit_health_issue
+import release_scope
 
 
 def section_7_commit_traceability(
@@ -30,7 +31,7 @@ def section_7_commit_traceability(
     else:
         _print_product_gate_skipped("Check 7")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("7", issue_count)
 
 
 def section_11_manifest(product_gate_active, check_manifest_consistency, _print_product_gate_skipped):
@@ -47,14 +48,14 @@ def section_11_manifest(product_gate_active, check_manifest_consistency, _print_
             print(f"│  Actual files on disk:       {mc_result['actual_count']}")
             if mc_missing:
                 issue_count += len(mc_missing)
-                emit_health_issue("11", "WARN", f"{len(mc_missing)} file(s) in manifest but missing on disk:")
+                emit_health_issue("11", "FAIL", f"{len(mc_missing)} file(s) in manifest but missing on disk:")
                 for m in mc_missing:
                     print(f"│    - {m}")
             else:
                 print(f"│  [PASS] No missing files (all manifest entries exist on disk).")
             if mc_untracked:
                 issue_count += len(mc_untracked)
-                emit_health_issue("11", "WARN", f"{len(mc_untracked)} file(s) on disk but not in manifest:")
+                emit_health_issue("11", "FAIL", f"{len(mc_untracked)} file(s) on disk but not in manifest:")
                 for u in mc_untracked:
                     print(f"│    - {u}")
             else:
@@ -62,7 +63,7 @@ def section_11_manifest(product_gate_active, check_manifest_consistency, _print_
     else:
         _print_product_gate_skipped("Check 11")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("11", issue_count)
 
 
 def section_15_commit_scope(product_gate_active, check_commit_scope, _print_product_gate_skipped):
@@ -90,7 +91,7 @@ def section_15_commit_scope(product_gate_active, check_commit_scope, _print_prod
     else:
         _print_product_gate_skipped("Check 15")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("15", issue_count)
 
 
 def section_24_version(product_gate_active, check_version_consistency, _print_product_gate_skipped):
@@ -114,7 +115,7 @@ def section_24_version(product_gate_active, check_version_consistency, _print_pr
     else:
         _print_product_gate_skipped("Check 24")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("24", issue_count)
 
 
 def section_28b_projection_sync(
@@ -140,7 +141,7 @@ def section_28b_projection_sync(
     else:
         _print_product_gate_skipped("Check 28b")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28b", issue_count)
 
 
 def section_28d_runtime_matrix(
@@ -162,7 +163,7 @@ def section_28d_runtime_matrix(
     else:
         _print_product_gate_skipped("Check 28d")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28d", issue_count)
 
 
 def section_28e_first_session(
@@ -184,7 +185,7 @@ def section_28e_first_session(
     else:
         _print_product_gate_skipped("Check 28e")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28e", issue_count)
 
 
 def section_28f_governance_packs(
@@ -206,7 +207,7 @@ def section_28f_governance_packs(
     else:
         _print_product_gate_skipped("Check 28f")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28f", issue_count)
 
 
 def section_28h_readme_guidance(
@@ -228,7 +229,7 @@ def section_28h_readme_guidance(
     else:
         _print_product_gate_skipped("Check 28h")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28h", issue_count)
 
 
 def section_28i_pack_status(
@@ -250,7 +251,7 @@ def section_28i_pack_status(
     else:
         _print_product_gate_skipped("Check 28i")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28i", issue_count)
 
 
 def section_28j_capability_context(check_capability_context):
@@ -267,7 +268,7 @@ def section_28j_capability_context(check_capability_context):
     else:
         print("│  [PASS] Capability selection trace is fact-backed, degraded-safe, and no-overclaim safe.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28j", issue_count)
 
 
 def section_28k_capability_registry(
@@ -289,7 +290,7 @@ def section_28k_capability_registry(
     else:
         _print_product_gate_skipped("Check 28k")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28k", issue_count)
 
 
 def section_28l_host_capabilities(check_host_capability_context):
@@ -306,7 +307,7 @@ def section_28l_host_capabilities(check_host_capability_context):
     else:
         print("│  [PASS] Restricted-environment capability context degrades honestly without runtime PASS overclaim.")
     print("└──────────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28l", issue_count)
 
 
 def section_28n_agent_loading(
@@ -328,7 +329,7 @@ def section_28n_agent_loading(
     else:
         _print_product_gate_skipped("Check 28n")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28n", issue_count)
 
 
 def section_28o_architecture_health(
@@ -360,7 +361,7 @@ def section_28o_architecture_health(
     else:
         _print_product_gate_skipped("Check 28o")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28o", issue_count)
 
 
 def section_28p_duplicate_code(product_gate_active, check_duplicate_code, _print_product_gate_skipped):
@@ -383,7 +384,7 @@ def section_28p_duplicate_code(product_gate_active, check_duplicate_code, _print
     else:
         _print_product_gate_skipped("Check 28p")
     print("└──────────────────────────────────────────────────────┘")
-    return 0
+    return release_scope.finalise("28p", 0)
 
 
 def section_28q_technical_debt(product_gate_active, check_technical_debt, _print_product_gate_skipped):
@@ -404,7 +405,7 @@ def section_28q_technical_debt(product_gate_active, check_technical_debt, _print
     else:
         _print_product_gate_skipped("Check 28q")
     print("└──────────────────────────────────────────────────────┘")
-    return 0
+    return release_scope.finalise("28q", 0)
 
 
 def section_28r_complexity(product_gate_active, check_complexity, _print_product_gate_skipped):
@@ -423,7 +424,7 @@ def section_28r_complexity(product_gate_active, check_complexity, _print_product
     else:
         _print_product_gate_skipped("Check 28r")
     print("└──────────────────────────────────────────────────────┘")
-    return 0
+    return release_scope.finalise("28r", 0)
 
 
 def section_28t_readme_evidence(
@@ -461,7 +462,7 @@ def section_28t_readme_evidence(
     else:
         _print_product_gate_skipped("Check 28t")
     print("└──────────────────────────────────────────────────────┘")
-    return 0
+    return release_scope.finalise("28t", 0)
 
 
 def section_33_injection_contract(
@@ -510,7 +511,7 @@ def section_33_injection_contract(
     else:
         _print_product_gate_skipped("Check 33")
     print("└──────────────────────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("33", issue_count)
 
 
 def section_28u_dsh_smoke(product_gate_active, check_dsh_preset_smoke, _print_product_gate_skipped):
@@ -528,7 +529,7 @@ def section_28u_dsh_smoke(product_gate_active, check_dsh_preset_smoke, _print_pr
     else:
         _print_product_gate_skipped("Check 28u")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28u", issue_count)
 
 
 def section_28v_dsh_schema(product_gate_active, _print_product_gate_skipped):
@@ -551,7 +552,7 @@ def section_28v_dsh_schema(product_gate_active, _print_product_gate_skipped):
         issue_count += emit_check_section()
     else:
         _print_product_gate_skipped("Check 28v")
-    return issue_count
+    return release_scope.finalise("28v", issue_count)
 
 
 def section_28w_dsh_boundary(product_gate_active, _print_product_gate_skipped):
@@ -575,4 +576,4 @@ def section_28w_dsh_boundary(product_gate_active, _print_product_gate_skipped):
         issue_count += emit_check_section()
     else:
         _print_product_gate_skipped("Check 28w")
-    return issue_count
+    return release_scope.finalise("28w", issue_count)

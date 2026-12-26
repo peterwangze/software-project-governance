@@ -22,7 +22,6 @@ PLATFORM_ENTRY_FILES = {
 BLOCKING_LOCK_ISSUE_TYPES = {
     "schema_violation",
     "orphan_lock",
-    "expired_lock",
     "task_not_in_plan",
     "multi_lock_conflict",
     "format_invalid_json",

@@ -27,6 +27,7 @@ supplied by the caller (``check_review_closure``).  A ledger that cannot be
 read is reported as ``no_conclusion`` — never as "no limit round" (N-32).
 """
 
+from datetime import date
 from pathlib import Path
 
 __all__ = [
@@ -39,14 +40,20 @@ __all__ = [
     "segment_rework_state",
 ]
 
-# FIX-690 §2.1 / design §2.1: a path record registered before this day is a
-# historical segment — Check 30 V7b discloses its missing fields instead of
-# judging it.  The value is the 0.103.4 release day, known only at candidate
-# freeze: TODO(FIX-690 candidate freeze): fill in the release day as
-# YYYY-MM-DD.  ``None`` is deliberate and fully supported — every existing
-# record then counts as historical (disclose-only), so the tree stays green
-# until the freeze fills the day in.
-PATH_RECORD_EFFECTIVE_DATE = None
+# FIX-690 §2.1 / design §2.1 (line 64): a path record registered before this
+# day is a historical segment — Check 30 V7b discloses its missing fields
+# instead of judging it.  The value is this release's (0.103.4) release day
+# and MUST EQUAL the actual release day: a path record written by an older
+# version on or after the effective date carries no new fields, so a date set
+# too early would JUDGE it as a failure instead of disclosing it (the
+# consumer only compares dates, never which version wrote a record).  If the
+# release day moves, change this constant together with
+# ``infra/loop_workflow.py``'s ``ARCHIVE_EVIDENCE_EFFECTIVE_DATE`` to the
+# actual release day, and re-take the readings and the review binding on the
+# changed tree before the release (the release checklist names this step).
+# The current value, date(2026, 12, 27), was set at candidate freeze (the
+# night of 2026-12-26) as the earliest possible release day.
+PATH_RECORD_EFFECTIVE_DATE = date(2026, 12, 27)
 
 FUSE_FALLBACK_LIMIT = 3  # REVIEW_MAX_ROUNDS fallback (registry unreadable)
 

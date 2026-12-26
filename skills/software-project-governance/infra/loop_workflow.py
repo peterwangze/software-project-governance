@@ -8,7 +8,7 @@ import subprocess
 import time
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import loop_admission
@@ -749,16 +749,26 @@ _ARCHIVE_CONCLUSION_FAILURES = (
     "fail", "失败", "不通过", "未通过", "blocked", "rejected", "拒绝", "❌")
 
 #: The archive evidence stop point applies only to release units STARTED on or
-#: after this date (addendum G-11).  Filled in at candidate freeze with the
-#: release date as a ``datetime.date`` — never a string or a ``datetime`` — the
-#: same date the K-chain constant ``PATH_RECORD_EFFECTIVE_DATE`` records (that
-#: name and its consumer land with the K-chain change; not in this tree yet).
-#: While it is None every unit is NOT APPLICABLE and the callers disclose that;
-#: a historical unit that completed under an older procedure must not be
-#: blocked by an evidence row it could not have written.  The disclosures
+#: after this date (addendum G-11).  Filled at candidate freeze with the
+#: release date as a plain ``datetime.date`` — never a string or a
+#: ``datetime`` — the same day the K-chain constant
+#: ``PATH_RECORD_EFFECTIVE_DATE`` records (``infra/checks/review_fuse.py``,
+#: ``date(2026, 12, 27)``: this release's day, set at candidate freeze on the
+#: night of 2026-12-26 as the earliest possible release day).  The date MUST
+#: EQUAL the actual release day: a release unit started by the older
+#: procedure on or after the effective date cannot have the archive evidence
+#: row this stop demands, so a date set too early would JUDGE it as missing
+#: evidence instead of disclosing the stop as not applicable.  If the release
+#: day changes, the two constants move together — to the actual release day —
+#: and the readings and the review binding are re-taken on the changed tree
+#: before the release.  A release unit started BEFORE this date is NOT
+#: APPLICABLE to the stop and the callers disclose that (a historical unit
+#: that completed under an older procedure must not be blocked by an evidence
+#: row it could not have written); while the date was unset (pre-freeze)
+#: every unit was not applicable and disclosed the same way.  The disclosures
 #: degrade a mis-typed value to an INFO line instead of aborting (review R17
 #: N-2); ``test_effective_date_constant_is_empty_or_a_date`` pins the type.
-ARCHIVE_EVIDENCE_EFFECTIVE_DATE = None  # TODO(candidate freeze): fill the release date
+ARCHIVE_EVIDENCE_EFFECTIVE_DATE = date(2026, 12, 27)
 
 
 def _release_unit_started_on(root, unit_id):

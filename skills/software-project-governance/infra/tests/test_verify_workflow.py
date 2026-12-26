@@ -9095,6 +9095,19 @@ _FIX348_REQUIREMENTS_ROW = (
 )
 
 
+def _as_paragraph(row):
+    """Render a recorded table row as ordinary prose (FIX-709 G6).
+
+    FIX-709 makes the base scan recognise record shapes (tables under
+    docs/, blockquotes, fenced code, HTML comments) before the literal M5
+    arms. The path-whitelist tests below need the SAME vocabulary in a
+    non-record shape so that the whitelist itself — not the shape rule —
+    is what decides their outcome.
+    """
+    cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
+    return "；".join(cell for cell in cells if cell)
+
+
 class Fix295Check10RecordDocScopeTests(unittest.TestCase):
     """FIX-295 (AUDIT-149 N6) + FIX-348: docs/release/**, docs/reviews/**
     and docs/requirements/** are RECORD-class text — their "(a)/(b)"
@@ -9103,10 +9116,15 @@ class Fix295Check10RecordDocScopeTests(unittest.TestCase):
     via a PATH-CLASSIFICATION whitelist
     (check_m5_compliance_with_record_scope /
     M5_RECORD_DOC_DIRS = ("docs/release", "docs/reviews", "docs/requirements"))
-    — never content heuristics. The base scan
-    (checks.review_domain.check_m5_compliance) stays byte-identical and
-    every other M5 face (inline-question instructions on entry files,
-    structural checks) keeps full coverage.
+    — a directory-COMPONENT match over those prefixes (never a bare string
+    prefix; docs/release-notes.md does not match). Since FIX-709 the base
+    scan (checks.review_domain.check_m5_compliance) itself skips record
+    shapes in docs/ (table rows, blockquotes, closed fences, closed
+    line-start HTML comments) and exempts none of them in the three entry
+    files (G-10), so the whitelist tests below feed the same vocabulary as
+    plain prose to keep the path classification under test. Every other M5
+    face (inline-question instructions on entry files, structural checks)
+    keeps full coverage.
     """
 
     def _m5_gate_root(self, root, claude_text="safe\n"):
@@ -9127,13 +9145,15 @@ class Fix295Check10RecordDocScopeTests(unittest.TestCase):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
 
-    def test_base_scan_still_flags_record_doc_option_lists(self):
-        """Architecture lock (and the red-side capture of the pre-FIX-295
-        false positive): the base scan is byte-identical — FIX-295 narrows
-        at the GATE wrapper, not by editing the base — so the two
-        live-shaped record rows still come back BLOCKING from the raw
-        check_m5_compliance(). If this ever changes, the wrapper's premise
-        changed too."""
+    def test_base_scan_skips_record_shape_but_flags_plain_paragraphs(self):
+        """FIX-709 (DEC-639, DEC-640, P11): the base scan now recognises
+        record shapes itself. The pre-fix lock here ("record-doc option
+        rows must stay BLOCKING") encoded exactly the false-positive
+        mechanism that forced FIX-703 to move a design record out of
+        docs/architecture (about three hours lost): a docs/ table row that
+        records a past question is evidence, not an agent instruction. The
+        same words as plain prose are still an instruction and still
+        BLOCK."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self._m5_gate_root(root)
@@ -9141,29 +9161,30 @@ class Fix295Check10RecordDocScopeTests(unittest.TestCase):
                         "# queue\n\n" + _FIX295_RELEASE_ROW + "\n")
             self._write(root, "docs/reviews/review-REL-074-RELEASE-R2.md",
                         "# review\n\n" + _FIX295_REVIEW_ROW + "\n")
+            self._write(root, "docs/other/plain.md",
+                        "# plain\n\n" + _as_paragraph(_FIX295_RELEASE_ROW) + "\n")
             with patch.object(vw, "ROOT", root):
                 base = vw.check_m5_compliance()
 
         blocking = [i for i in base["issues"] if i["severity"] == "BLOCKING"]
-        self.assertEqual(
-            sorted(i["file"] for i in blocking),
-            ["docs/release/queue-triage-0.78x.md",
-             "docs/reviews/review-REL-074-RELEASE-R2.md"],
-        )
-        for i in blocking:
-            self.assertEqual(i["type"], "m5_option_list_no_auq")
+        self.assertEqual([i["file"] for i in blocking], ["docs/other/plain.md"])
+        self.assertEqual({i["type"] for i in blocking},
+                         {"m5_option_list_no_auq"})
 
     def test_gate_wrapper_exempts_record_doc_issues_with_disclosure(self):
         """Green side: the gate wrapper drops BOTH live-shaped record-dir
         issues into record_scope_exempted (disclosed, not counted) and
-        reports no anti-pattern from them."""
+        reports no anti-pattern from them. FIX-709: prose (not a record
+        shape) in the same directories exercises the path whitelist; the
+        original table rows are covered by
+        test_base_scan_skips_record_shape_but_flags_plain_paragraphs."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self._m5_gate_root(root)
             self._write(root, "docs/release/queue-triage-0.78x.md",
-                        "# queue\n\n" + _FIX295_RELEASE_ROW + "\n")
+                        "# queue\n\n" + _as_paragraph(_FIX295_RELEASE_ROW) + "\n")
             self._write(root, "docs/reviews/review-REL-074-RELEASE-R2.md",
-                        "# review\n\n" + _FIX295_REVIEW_ROW + "\n")
+                        "# review\n\n" + _as_paragraph(_FIX295_REVIEW_ROW) + "\n")
             with patch.object(vw, "ROOT", root):
                 result = vw.check_m5_compliance_with_record_scope()
 
@@ -9192,13 +9213,13 @@ class Fix295Check10RecordDocScopeTests(unittest.TestCase):
             root = Path(td)
             self._m5_gate_root(root)
             self._write(root, "docs/other/spec-a.md",
-                        "# spec\n\n" + _FIX295_RELEASE_ROW + "\n")
+                        "# spec\n\n" + _as_paragraph(_FIX295_RELEASE_ROW) + "\n")
             self._write(root, "docs/release-notes.md",
-                        "# notes\n\n" + _FIX295_REVIEW_ROW + "\n")
+                        "# notes\n\n" + _as_paragraph(_FIX295_REVIEW_ROW) + "\n")
             self._write(root, "docs/requirements-notes.md",
-                        "# notes\n\n" + _FIX348_REQUIREMENTS_ROW + "\n")
+                        "# notes\n\n" + _as_paragraph(_FIX348_REQUIREMENTS_ROW) + "\n")
             self._write(root, "docs/other/requirements/x.md",
-                        "# nested\n\n" + _FIX348_REQUIREMENTS_ROW + "\n")
+                        "# nested\n\n" + _as_paragraph(_FIX348_REQUIREMENTS_ROW) + "\n")
             with patch.object(vw, "ROOT", root):
                 result = vw.check_m5_compliance_with_record_scope()
 
@@ -9215,17 +9236,19 @@ class Fix295Check10RecordDocScopeTests(unittest.TestCase):
              "docs/requirements-notes.md"])
 
     def test_gate_wrapper_exempts_requirements_design_doc_issues(self):
-        """FIX-348 green side: a delivered design doc's recorded "(a)/(b)"
-        adjudication row under docs/requirements/** moves into
+        """FIX-348 green side: a delivered design doc's "(a)/(b)"
+        adjudication wording under docs/requirements/** moves into
         record_scope_exempted (disclosed, not counted) and reports no
-        anti-pattern from it. The base scan still flags the row first —
-        the wrapper (not a base-scan edit) is what exempts it."""
+        anti-pattern from it. FIX-709: the fixture is plain prose, not a
+        table row, so the shape rule does not pre-empt the test; the base
+        scan still flags it first and the wrapper (not a base-scan edit)
+        is what exempts it."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self._m5_gate_root(root)
             self._write(
                 root, "docs/requirements/dsh-compat-design-0.81.0.md",
-                "# design\n\n" + _FIX348_REQUIREMENTS_ROW + "\n")
+                "# design\n\n" + _as_paragraph(_FIX348_REQUIREMENTS_ROW) + "\n")
             with patch.object(vw, "ROOT", root):
                 base = vw.check_m5_compliance()
                 result = vw.check_m5_compliance_with_record_scope()

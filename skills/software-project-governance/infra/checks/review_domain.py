@@ -254,6 +254,135 @@ class ReviewSources:
 _sources = ReviewSources()
 
 
+# FIX-709 G6 (DEC-639, DEC-640, P11) + G-10: the three entry files are
+# normative sources, not record locations — every line in them is scanned,
+# for all four record shapes. Only docs/ and .governance/ are record-class
+# locations for the table shape.
+_RECORD_SHAPE_ENTRY_FILES = ("AGENTS.md", "CLAUDE.md", ".governance/CLAUDE.md")
+
+
+def _record_shape_flags(lines, rel_path):
+    """FIX-709 G6 one-pass classifier: ``flags[i]`` is True when line ``i``
+    (0-based) is RECORD text.
+
+    Design: redo-gates.r2.md section 8 plus addendum 1 supplement 7
+    (DEC-639, DEC-640, P11, G-10). Records quote past questions and option
+    menus inside tables, blockquotes, fenced code blocks and HTML comments;
+    those rows are evidence, not agent runtime instructions. The literal M5
+    arms consume this mask so a record can stay in docs/ and
+    ``M5_RECORD_DOC_DIRS`` stays unchanged (the FIX-703 workaround).
+
+    Shapes (recognized only outside the three entry files below):
+      - blockquote line (first non-space character ``>``, nesting included);
+      - HTML comment: a line-start ``<!--`` whose ``-->`` closes on the same
+        line with only whitespace after it, or a line-start ``<!--`` with a
+        later line containing ``-->`` (opener through closer). The closing
+        line is a record only when nothing but whitespace follows the first
+        ``-->``: Markdown ends the comment there and trailing prose is
+        rendered as visible text, so that whole line, comment part
+        included, stays ordinary and is scanned — the same rule as for the
+        opener (may over-report, never under-report). An unterminated
+        line-start comment is ordinary text; a mid-line ``<!--``, and a
+        same-line comment followed by prose, are literal text and never
+        span lines or change the context (fail-closed, same direction as an
+        unterminated fence);
+      - a fenced code block (``` / ~~~) — opener, body and closer — only
+        when its closer exists. An unterminated fence is ordinary text: a
+        missing close must not exempt the rest of the document
+        (fail-closed, same direction as the pre-fix scan);
+      - table row (first non-space character ``|``) under docs/ or
+        .governance/. Entry files are excluded above, so their tables are
+        scanned too (G-10: they are normative sources).
+
+    Contexts do not bleed: markers inside a fenced block are literal text
+    (a stray ``<!--`` there must not exempt later prose) and fence markers
+    inside an HTML comment are literal too.
+    """
+    flags = [False] * len(lines)
+    normalized = str(rel_path).replace("\\", "/")
+    if normalized in _RECORD_SHAPE_ENTRY_FILES:
+        # G-10: no shape is exempt in an entry file.
+        return flags
+    record_location = (normalized.startswith("docs/")
+                       or normalized.startswith(".governance/"))
+    in_comment = False
+    fence = None  # (char, run) while inside a CLOSED fence
+    for position, line in enumerate(lines):
+        stripped = line.strip()
+        if fence is not None:
+            flags[position] = True
+            char, run = fence
+            if len(stripped) >= max(3, run) and set(stripped) == {char}:
+                fence = None
+            continue
+        if in_comment:
+            if "-->" not in line:
+                flags[position] = True
+                continue
+            # Closing line (FIX-709 G6N): Markdown ends the comment at the
+            # first ``-->``, and whatever follows it on this line is
+            # rendered as visible text. The line is a record only when
+            # nothing but whitespace follows the close; trailing prose
+            # keeps the whole line ordinary — comment part included — so
+            # it is scanned, the same as for the opener (conservative: it
+            # may over-report, never under-report).
+            in_comment = False
+            if not line.split("-->", 1)[1].strip():
+                flags[position] = True
+            continue
+        if line.lstrip().startswith(">"):
+            flags[position] = True
+            continue
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            char = stripped[0]
+            run = len(stripped) - len(stripped.lstrip(char))
+            closer = None
+            for later in range(position + 1, len(lines)):
+                candidate = lines[later].strip()
+                if len(candidate) >= max(3, run) and set(candidate) == {char}:
+                    closer = later
+                    break
+            if closer is not None:
+                fence = (char, run)
+                flags[position] = True
+                continue
+            # Unterminated fence: ordinary text (fail-closed); keep scanning
+            # this line for shape markers below.
+        if line.lstrip().startswith("<!--"):
+            rest = line[line.find("<!--") + 4:]
+            if "-->" in rest:
+                # A line-start comment that closes on the same line is a
+                # record only when nothing but whitespace follows the close;
+                # trailing prose keeps the whole line ordinary (conservative).
+                if not rest.split("-->", 1)[1].strip():
+                    flags[position] = True
+                continue
+            # Multi-line comments open only from the line start, and only
+            # when a later ``-->`` exists (a missing close must not exempt
+            # the rest of the document).
+            if any("-->" in later for later in lines[position + 1:]):
+                flags[position] = True
+                in_comment = True
+            continue
+        # A mid-line ``<!--`` is literal text: it never spans lines and
+        # never changes the context; the line stays ordinary prose.
+        if record_location and line.lstrip().startswith("|"):
+            flags[position] = True
+    return flags
+
+
+def _is_record_shape_line(lines, index, rel_path):
+    """FIX-709 G6 single-line view of :func:`_record_shape_flags`.
+
+    This exists for single-line callers and tests only; the production scan
+    arms compute the mask once per file (the per-line form is quadratic)
+    and read it directly.
+    """
+    if index < 0 or index >= len(lines):
+        return False
+    return _record_shape_flags(lines, rel_path)[index]
+
+
 def check_m5_compliance():
     """Check M5 AskUserQuestion compliance -- static anti-pattern detection (enhanced).
 
@@ -271,6 +400,16 @@ def check_m5_compliance():
 
     This CANNOT detect runtime M5 violations (actual inline questions in conversation).
     It catches the ROOT CAUSE: source files that teach or allow agents to use inline text.
+
+    FIX-709 G6 (DEC-639, DEC-640, P11) + G-10: the two literal arms skip
+    record shapes (the ``_is_record_shape_line`` rule, computed once per
+    file via ``_record_shape_flags``) — a docs/ table row, blockquote,
+    closed fenced block or closed line-start HTML comment that RECORDS a
+    past question is evidence, not a teaching surface. The record detector
+    is a line-role judgment, not a content exemption: the three entry files
+    (AGENTS.md, CLAUDE.md, .governance/CLAUDE.md) exempt no shape and keep
+    every line scanned, the same words in prose still BLOCK, and so does
+    the content-based self-check arm below.
     """
     ROOT = _sources.product_root()
     _is_plugin_path = _sources.is_plugin_path
@@ -326,12 +465,19 @@ def check_m5_compliance():
         except Exception:
             continue
         rel_path = str(md_file.relative_to(ROOT)).replace("\\", "/")
+        lines = content.splitlines()
+        record_shape = _record_shape_flags(lines, rel_path)
 
-        for i, line in enumerate(content.splitlines(), 1):
+        for i, line in enumerate(lines, 1):
             line_stripped = line.strip()
             if not line_stripped:
                 continue
             if "AskUserQuestion" in line:
+                continue
+            # FIX-709 G6: recorded question text (table rows under docs/,
+            # blockquotes, fenced code, HTML comments) is evidence, not an
+            # inline-question instruction. Both CN and EN arms share it.
+            if record_shape[i - 1]:
                 continue
 
             for kw in inline_patterns_cn:
@@ -384,7 +530,13 @@ def check_m5_compliance():
         has_askuserquestion = "AskUserQuestion" in content
 
         if has_option_list and has_choice_context and not has_askuserquestion:
-            for i, line in enumerate(content.splitlines(), 1):
+            lines = content.splitlines()
+            record_shape = _record_shape_flags(lines, rel_path)
+            for i, line in enumerate(lines, 1):
+                # FIX-709 G6: the same record-shape rule as the inline
+                # arms — a recorded option menu is not a runtime menu.
+                if record_shape[i - 1]:
+                    continue
                 if option_list_re.search(line) and any(
                     kw in line for kw in ("选择", "choose", "select", "选项")
                 ):
@@ -444,7 +596,13 @@ def check_m5_compliance():
             "fix": "Create interaction-boundary.md with AskUserQuestion binding rules"
         })
 
-    # Each installed entry resolves the shared pre-output rule.
+    # Check 4: bootstrap template + SKILL.md resolve the shared pre-output
+    # guard. FIX-709 G6: this arm is NOT a literal-text judgment — it reads
+    # the canonical sources (commands/governance-init.md templates and the
+    # SKILL.md B0 heading) for the presence of the rule, and CanonicalSourceError
+    # is fail-closed. It is therefore not part of the "literal matching
+    # false-positive" list the record-shape rule addresses, and no record
+    # exemption applies here: a missing/unreadable content rule still BLOCKs.
     skill_path = skills_dir / "SKILL.md"
     if bootstrap_template.is_file() and skill_path.is_file():
         from sync_entry_projection import CanonicalSourceError, extract_canonical_templates
@@ -6026,11 +6184,13 @@ def _is_m5_record_doc_path(rel_path):
 def check_m5_compliance_with_record_scope():
     """FIX-295 / AUDIT-149 N6: Check 10 gate entry with record-doc scope.
 
-    Thin wrapper over the UNCHANGED base ``check_m5_compliance()`` (FIX-294
-    wrapper pattern): pass 1 runs the base scan byte-for-byte; issues whose
-    ``file`` is under an M5_RECORD_DOC_DIRS directory (record-class text —
-    release/review documents and delivered design docs; see the module
-    comment above) are moved to
+    Thin wrapper over the base ``check_m5_compliance()`` (FIX-294 wrapper
+    pattern): pass 1 runs that scan unchanged — since FIX-709 G6 the base
+    itself skips record shapes in docs/ (table rows, blockquotes, closed
+    fenced blocks, closed line-start HTML comments; never in the three
+    entry files) — and issues whose ``file`` is under an M5_RECORD_DOC_DIRS
+    directory (record-class text — release/review documents and delivered
+    design docs; see the module comment above) are moved to
     ``record_scope_exempted`` (disclosed, never counted); every other issue
     — entry files, non-whitelisted docs/ subtrees, and all M5 structural
     checks — passes through untouched.

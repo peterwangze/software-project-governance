@@ -73,14 +73,23 @@ class SmallCancellationTests(unittest.TestCase):
 
     def test_hold_does_not_wait_for_authorization(self):
         # FIX-708 R6R N-3: the HOLD boundary note keeps its closing period.
+        # FIX-690 K6 / RM-N4 (DEC-592(1), DEC-640, P11): the sentence is now
+        # checked against the code — a HOLD result carries no candidates for
+        # that goal, the default line discloses only, and only the resume path
+        # (path switch) produces candidates again.
         text = read(DETAILS)
-        self.assertIn(
-            "`HOLD` 只披露预算停止状态并保存 checkpoint，不等待授权；"
-            "默认线不禁止补选该目标的新工作；用户明示上限按其决定处理。",
-            text,
-        )
+        for rule in (
+            "`HOLD` 只披露预算停止状态并保存 checkpoint，不等待授权；",
+            "默认线只披露并排期补审、不拦无关新工作；",
+            "处于 `HOLD` 的结果不带该目标的候选",
+            "恢复运行之后才出候选",
+            "对阻断写的是仅用户经裁决授权后可恢复",
+        ):
+            with self.subTest(rule=rule):
+                self.assertIn(rule, text)
         self.assertIn("（HOLD 状态机本身由 K 链的目标桥核对）。", text)
         self.assertNotIn("提示收尾、保存 checkpoint 或等待授权", text)
+        self.assertNotIn("默认线不禁止补选该目标的新工作", text)
 
     def test_agent_loss_continues_without_a_user_menu(self):
         # FIX-708 R6R N-2: the escalation lead-in states that agent loss

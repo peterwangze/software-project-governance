@@ -751,7 +751,8 @@ class InterruptRecoveryTests(unittest.TestCase):
         self.assertEqual(p["kind"], "interrupt_recovery")
         self.assertIn("FIX-357/359", p["productized_from"])
         self.assertIn("EVD-1101", p["productized_from"])
-        # Interrupt loops are BOUNDED — recovery failure escalates, not repeats.
+        # Interrupt loops are BOUNDED — recovery failure goes through the fuse's
+        # path switch and loop resume (FIX-690), not an unbounded repeat.
         self.assertIn("PP-Fuse-Escalate", p["escalation_note"])
         self.assertIs(p["stop_proof"], False)
 

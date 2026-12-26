@@ -77,7 +77,10 @@ class UniqueRuleTests(unittest.TestCase):
         self.assertIn("是否需要问由 B3 三关判定", sheet)
         self.assertIn("机检只核对结构、说明、推荐项与术语", sheet)
         self.assertIn("不再设人工措辞复核", sheet)
-        self.assertIn("八种", sheet)
+        # FIX-690 K6 (DEC-592(1)/DEC-638, P11): F-02 was deleted with the
+        # escalation chain, so the fixed-shape table is seven, not eight; the
+        # old "八种" expectation encoded the retired shape.
+        self.assertIn("七种", sheet)
         self.assertNotIn("Design Reviewer 复核", sheet)
         self.assertNotIn("复核要求跟事项走", sheet)
         self.assertNotIn("等不到复核人", sheet)

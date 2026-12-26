@@ -328,6 +328,348 @@ def _task_line_parked_row(governance_dir, task_id):
                 "error": str(exc)}
 
 
+def _usable_goal_line(task_id, *, governance_dir):
+    """MK6R-M3: the bridge's own applicability condition for a goal line.
+
+    Returns ``(state, goal_id)`` with state one of ``ok`` / ``disabled`` /
+    ``none`` / ``multiple`` / ``unreadable``.  A goal line is usable when
+    the bridge is enabled and a RUNNING artifact is bound to this task; a
+    read error is reported as ``unreadable`` (never as "no artifact"), and
+    multiple RUNNING artifacts defer to the bridge hook's own selection.
+    """
+    try:
+        from goal_bridge import bridge_disabled
+        if bridge_disabled():
+            return "disabled", None
+    except Exception:  # noqa: BLE001 — an unavailable bridge cannot be proven usable
+        return "unreadable", None
+    try:
+        artifacts, unreadable = _read_goal_line_artifacts(
+            governance_dir, task_id)
+    except OSError:
+        return "unreadable", None
+    usable = [(path, data) for path, data in artifacts
+              if str(data.get("state") or "") == "RUNNING"]
+    if not usable:
+        return ("unreadable" if unreadable else "none"), None
+    if len(usable) > 1:
+        return "multiple", None
+    path, data = usable[0]
+    return "ok", str(data.get("goal_id") or path.stem)
+
+
+def _render_goal_path_command(*, goal_id, task_id, line_gate, review_id,
+                              trigger_id=None):
+    """One goal-line command; without a managed marker the trigger_id slot
+    is dropped so the bridge's no-marker verification path runs."""
+    from governance_readers import GOAL_PATH_SWITCH_COMMAND
+    command = (GOAL_PATH_SWITCH_COMMAND
+               .replace("<goal-id>", str(goal_id))
+               .replace("<task>:<gate>", "{0}:{1}".format(task_id, line_gate))
+               .replace("<REVIEW-{task}-R{n}>", review_id))
+    if trigger_id:
+        return command.replace("<trigger-id>", str(trigger_id))
+    return command.replace("trigger_id=<trigger-id> ", "")
+
+
+def _render_task_path_command(*, task_id, review_id):
+    """The task-level exit (MK6R M1); the trigger id example is the limit
+    round's own receipt, which satisfies the shape rule."""
+    from governance_readers import TASK_PATH_SWITCH_COMMAND
+    return (TASK_PATH_SWITCH_COMMAND
+            .replace("<task-id>", str(task_id))
+            .replace("<REVIEW-{task}-R{n}>", review_id))
+
+
+def _line_marker_state(goal_id, task_id, line_gate, *, governance_dir):
+    """The persisted marker on ONE line (MK6R2-M1 / N2).
+
+    Reuses the same task-bound artifact reader the parked-line guard uses;
+    returns ``(kind, trigger_id, trigger_review)`` with kind ``pending`` /
+    ``parked`` / ``none`` / ``unverified``.  This is a READ of what exists —
+    it never claims a recomputed id.
+    """
+    line_key = "{0}:{1}".format(task_id, line_gate) if line_gate else None
+    try:
+        artifacts, _unreadable = _read_goal_line_artifacts(
+            governance_dir, task_id)
+    except OSError:
+        return "unverified", None, None
+    for _path, data in artifacts:
+        if not isinstance(data, dict):
+            continue
+        if str(data.get("goal_id") or "") != str(goal_id):
+            continue
+        path_state = data.get("path_state")
+        if not isinstance(path_state, dict):
+            # Exists but has the wrong shape: cannot verify (MK6R3-M2).
+            return "unverified", None, None
+        parked = path_state.get("line_parked", {})
+        pending = path_state.get("line_pending", {})
+        if not isinstance(parked, dict) or not isinstance(pending, dict):
+            return "unverified", None, None
+        if line_key and line_key in parked:
+            entry = parked.get(line_key)
+            if not isinstance(entry, dict):
+                return "unverified", None, None
+            handoff = entry.get("handoff", {})
+            if not isinstance(handoff, dict):
+                return "unverified", None, None
+            return "parked", entry.get("trigger_id"), handoff.get("trigger_review")
+        if line_key and line_key in pending:
+            entry = pending.get(line_key)
+            if not isinstance(entry, dict):
+                return "unverified", None, None
+            return ("pending", entry.get("trigger_id"),
+                    entry.get("trigger_review"))
+        return "none", None, None
+    return "unverified", None, None
+
+
+def _validated_marker_fields(trigger_id, trigger_review):
+    """MK6-M2 (R42) + MK6R6-M1 (R43): both pending-marker fields must be
+    non-blank strings matching the bridge's own field contracts — the
+    trigger id shape and the review receipt shape (a reviewer suffix is
+    kept). Arrays, objects, numbers and whitespace are NOT machine markers
+    and are never stringified into a command. The contracts run on the RAW
+    strings: a trigger id is a machine identity, not free text the renderer
+    may trim — the stripped value is used for the emptiness check only and
+    never replaces the fields. Returns ``(trigger_id, trigger_review)``
+    (the original values) or ``None``. Shared by the hook-returned and
+    artifact-read pending paths.
+    """
+    if not isinstance(trigger_id, str) or not isinstance(trigger_review, str):
+        return None
+    if not trigger_id.strip() or not trigger_review.strip():
+        return None
+    try:
+        from goal_bridge import _PATH_TRIGGER_ID_RE, _REVIEW_ROUND_RE
+    except Exception:  # noqa: BLE001 — no bridge field rules: cannot verify
+        return None
+    if not _PATH_TRIGGER_ID_RE.fullmatch(trigger_id):
+        return None
+    if not _REVIEW_ROUND_RE.fullmatch(trigger_review):
+        return None
+    return trigger_id, trigger_review
+
+
+def _pending_marker_guidance(*, marker_id, marker_review, goal_id, task_id,
+                             line_gate, review_id):
+    """MK6R5 / MK6-M2 (DEC-651): the executable command and its fact for a
+    VERIFIED pending marker. Same round as this limit round → the marker's
+    own id and round; an older round → this limit round's receipt only (the
+    path-switch entry recomputes and refreshes the marker from the ledger).
+    """
+    if marker_review == str(review_id):
+        return (_render_goal_path_command(
+                    goal_id=goal_id, task_id=task_id, line_gate=line_gate,
+                    review_id=marker_review, trigger_id=marker_id),
+                "use the marker's own trigger id and round as printed")
+    return (_render_goal_path_command(
+                goal_id=goal_id, task_id=task_id, line_gate=line_gate,
+                review_id=review_id),
+            "the line's marker still points to an older round ({0}); this "
+            "command carries only THIS limit round's receipt and no trigger "
+            "id — the path-switch entry recomputes the marker from the "
+            "ledger, refreshes it and writes the trigger id itself; do not "
+            "fill the stale marker's id or round and do not query the "
+            "status first".format(marker_review))
+
+
+def _render_limit_guidance(*, branch, task_id, line_gate, review_id,
+                           governance_dir, bridge_face, nc_after=None,
+                           limit=None):
+    """MK6R-M1/M2/M3 + MK6R2-M1/M2/N2 + MK6R5 + MK6-M1/M2: render from the
+    ACTUAL result.
+
+    Three facts stay separate: whether the hook returned a marker, whether a
+    goal line is usable, and whether this line truly has no managed marker.
+    A hook failure is an UNKNOWN: it never proves "no marker" and never
+    justifies a task-level row while a goal line is usable. MK6R5 (DEC-651):
+    a persisted marker that points to an older round than this limit round
+    is actionable through the path-switch entry (it recomputes and refreshes
+    the marker), so the guidance carries this limit round's receipt only.
+    MK6-M1 (R42): a pending hook face whose ledger recompute had no
+    conclusion is NOT a verified current marker — disclose, no command.
+    MK6-M2 (R42): marker fields are validated against the bridge's field
+    contracts before any command is formed.
+    """
+    face = bridge_face or {}
+    result = str(face.get("result") or "")
+    state, goal_id = _usable_goal_line(task_id, governance_dir=governance_dir)
+    hook_goal = str(face.get("goal_id") or "")
+    if state in ("ok", "multiple") and hook_goal:
+        state, goal_id = "ok", hook_goal
+    if branch == "warning":
+        return ("this registration brings the review path window to "
+                "{0}/{1} NEEDS_CHANGE rounds (the last permitted rework "
+                "round). If the next review is NEEDS_CHANGE, use the "
+                "path-switch command printed by THAT round's registration "
+                "(its receipt is the trigger round); do not reuse this "
+                "round's receipt and do not stop to ask the user.".format(
+                    nc_after, limit))
+    status = "the review ledger holds this limit round"
+    if result in ("pending", "already_pending"):
+        # MK6-M1 (R42): pending/already_pending does not prove the hook's
+        # recompute had a conclusion — with no conclusion the hook returns
+        # the OLD entry unrefreshed (goal_bridge._review_limit_trigger).
+        reconcile = face.get("reconcile") if isinstance(
+            face.get("reconcile"), dict) else {}
+        status_cmd = ("`goal-bridge --action status --goal {0}`".format(
+            goal_id) if goal_id else
+            "`goal-bridge --action status --goal <goal>`")
+        if str(reconcile.get("result") or "") == "no_conclusion":
+            return ("the bridge hook returned a pending marker ({0}) but its "
+                    "ledger recompute had NO CONCLUSION ({1}) — the returned "
+                    "marker is NOT verified as the current limit round. Do "
+                    "not register with its trigger id or round and do not "
+                    "register on the task-level line. Fix the ledger/runtime "
+                    "read, then run {2} (READ-ONLY; it creates and refreshes "
+                    "no trigger id) and register only after the marker "
+                    "state is confirmed — the path-switch entry recomputes "
+                    "and refreshes the marker from the ledger itself. Do "
+                    "not stop to ask the user.".format(
+                        result, str(reconcile.get("detail") or
+                                    "no detail returned"), status_cmd))
+        fields = _validated_marker_fields(face.get("trigger_id"),
+                                          face.get("trigger_review"))
+        if fields is None:
+            return ("the bridge hook returned a pending marker ({0}) whose "
+                    "trigger id/round structure cannot be verified — do not "
+                    "register with it. Re-read with {1} (READ-ONLY) after "
+                    "the artifact is readable; register only after the "
+                    "marker state is confirmed. Do not stop to ask the "
+                    "user.".format(result, status_cmd))
+        marker_id, marker_review = fields
+        command, fact = _pending_marker_guidance(
+            marker_id=marker_id, marker_review=marker_review,
+            goal_id=goal_id, task_id=task_id, line_gate=line_gate,
+            review_id=review_id)
+    elif result in ("parked", "already_parked"):
+        handoff = face.get("handoff") if isinstance(
+            face.get("handoff"), dict) else {}
+        known = handoff.get("trigger_review") or face.get("trigger_review")
+        status_cmd = ("`goal-bridge --action status --goal {0}`".format(
+            goal_id) if goal_id else "`goal-bridge --action status --goal <goal>`")
+        return ("the review line is parked. Do not reuse the PRE-PARK "
+                "pending marker; re-registering needs NEW decision or "
+                "evidence information (a new DEC-<n> or EVD-<n>) AND the "
+                "CURRENT handoff's real trigger id/round. Read the handoff "
+                "with {0} ({1}); use the handoff marker plus the new "
+                "information. Do not fill a stale marker, do not claim the "
+                "line is unparked, and do not stop to ask the user."
+                .format(status_cmd,
+                        "handoff round: " + str(known) if known
+                        else "no handoff round was returned; verify the "
+                             "parked line's handoff before re-registering"))
+    elif state == "ok":
+        fallback_no_marker = True
+        if result in ("", "not_triggered", "disclosed"):
+            kind, _real_id, _real_review = _line_marker_state(
+                goal_id, task_id, line_gate, governance_dir=governance_dir)
+            status_cmd = "`goal-bridge --action status --goal {0}`".format(
+                goal_id)
+            if kind == "pending":
+                # MK6R5 (DEC-651, addendum-2 §4): a persisted marker is
+                # actionable through the path-switch entry, which recomputes
+                # the markers from the ledger before validating. When the
+                # marker is fresh (this limit round), the real marker values
+                # apply; when it still points to an OLDER round, the command
+                # carries THIS limit round's receipt only and the entry
+                # refreshes the marker and writes the trigger id itself.
+                # MK6-M2 (R42): the fields must pass the same validation as
+                # the hook-returned path before any command is formed; a
+                # malformed entry is the unverified disclosure.
+                fields = _validated_marker_fields(_real_id, _real_review)
+                if fields is None:
+                    kind = "unverified"
+                else:
+                    fallback_no_marker = False
+                    marker_id, marker_review = fields
+                    command, fact = _pending_marker_guidance(
+                        marker_id=marker_id, marker_review=marker_review,
+                        goal_id=goal_id, task_id=task_id,
+                        line_gate=line_gate, review_id=review_id)
+            if kind == "parked":
+                return ("the bridge hook could not confirm the line ({0}) "
+                        "and the line already has a parked marker. Do not "
+                        "reuse the PRE-PARK pending marker; re-registration "
+                        "needs NEW decision/evidence information plus the "
+                        "current handoff's real marker. Read it with {1}, "
+                        "then register with the handoff marker and the new "
+                        "information; do not stop to ask the user.".format(
+                            result or "no marker result", status_cmd))
+            if kind == "unverified":
+                return ("the bridge hook failed ({0}) and this line's "
+                        "marker structure cannot be verified — do not treat "
+                        "this as an absent goal or an absent marker. Re-read "
+                        "with {1} after the artifact is readable; register "
+                        "only after the marker state is confirmed. Do not "
+                        "stop to ask the user.".format(
+                            result or "no marker result", status_cmd))
+        if fallback_no_marker:
+            command = _render_goal_path_command(
+                goal_id=goal_id, task_id=task_id, line_gate=line_gate,
+                review_id=review_id)
+            fact = ("no managed marker exists on this line (verified "
+                    "from the artifact); use the printed command WITHOUT a "
+                    "trigger_id — the goal line verifies the limit round from "
+                    "the ledger with trigger_review={0} (the no-marker "
+                    "path)".format(review_id))
+    elif state in ("disabled", "none"):
+        command = _render_task_path_command(
+            task_id=task_id, review_id=review_id)
+        fact = ("no usable goal line ({0}); register on the task-level "
+                "line and use the limit round's own receipt {1} as the "
+                "trigger id (it satisfies the shape rule)".format(
+                    "goal bridge disabled" if state == "disabled"
+                    else "no RUNNING goal artifact bound to this task",
+                    review_id))
+    elif state == "multiple":
+        try:
+            arts, _unread = _read_goal_line_artifacts(
+                governance_dir, task_id)
+            candidates = sorted({
+                str(data.get("goal_id") or path.stem)
+                for path, data in arts
+                if isinstance(data, dict) and data.get("state") == "RUNNING"})
+        except OSError:
+            candidates = []
+        return ("multiple RUNNING goal artifacts are bound to this task and "
+                "this hook returned no selection ({0}); candidates: {1}. Do "
+                "NOT register on the task-level line for a usable goal "
+                "line. Run `goal-bridge --action status --goal <one "
+                "candidate>`; the actual selection is disclosed at "
+                "line_review.reconcile.multiple_goals.hook_goal_id — do not "
+                "treat the queried artifact's own goal id as the selection. "
+                "Register on the selected goal's line once that field names "
+                "it; do not stop to ask the user.".format(
+                    result or "no selection result",
+                    ", ".join(candidates) or "(none readable)"))
+    else:
+        status_cmd = ("`goal-bridge --action status --goal {0}`".format(
+            goal_id) if goal_id else "`goal-bridge --action status` (no goal "
+            "id was returned; supply a verified one)")
+        return ("the goal line cannot be verified ({0}) — a read error is "
+                "not an absent goal and not an absent marker. Re-read with "
+                "{1} after the artifact is readable, then register on the "
+                "verified goal line; do not register on the task line while "
+                "the goal line may be usable. Do not stop to ask the "
+                "user.".format(result or "artifact unreadable", status_cmd))
+    if branch == "blocked":
+        lead = ("a BLOCKED registration without --awaiting-user is a review "
+                "limit round. {0}; register the path switch now "
+                "(path-switch): {1}; do not stop to ask the user. {2}.".format(
+                    status, command, fact))
+    else:
+        lead = ("this registration is NEEDS_CHANGE {0} in the review path "
+                "window and the limit is reached. {1}; register the path "
+                "switch now (path-switch): {2}; do not stop to ask the "
+                "user. {3}. Check 30 reports the missing path record (V7a) "
+                "until then.".format(nc_after, status, command, fact))
+    return lead
+
+
 def line_parked_guard(task_id, gate, round_n, *, governance_dir):
     """FIX-690 §3.1 (RD-K2-M-7): refuse a review round on a parked line.
 
@@ -2393,11 +2735,15 @@ def write_review_record(
     # by the path window / V7 instead of a reopen decision.
     fuse_guidance = None
     limit_hit = False
+    limit_branch = None
+    limit_value = None
+    nc_after = None
     path_window_face = None
     if line_gate and result_norm not in ("ABORTED", "UNKNOWN"):
         from checks.review_fuse import load_segment_fuse_limit
         from goal_bridge import line_path_records, review_path_window
         limit, _limit_warnings = load_segment_fuse_limit(plugin_home)
+        limit_value = limit
         try:
             path_window_face = review_path_window(
                 task_id, line_gate, governance_dir=evidence_dir,
@@ -2415,32 +2761,15 @@ def write_review_record(
                 nc_after = nc_before + 1
                 limit_hit = nc_before >= limit
                 if limit_hit:
-                    fuse_guidance = (
-                        "this registration is NEEDS_CHANGE {0} in the review "
-                        "path window and the limit is reached. Register a new "
-                        "review path now: goal-bridge --action path-switch "
-                        "--line-key {1} --unresolved-findings <…> "
-                        "--stagnation-evidence \"trigger_id=<id> "
-                        "trigger_review={2}\"; do not stop to ask the user. "
-                        "Check 30 reports the missing path record (V7a) until "
-                        "then.".format(nc_after, line_gate, review_id))
+                    limit_branch = "limit"
                 elif nc_after >= limit:
-                    fuse_guidance = (
-                        "this registration brings the review path window to "
-                        "{0}/{1} NEEDS_CHANGE rounds (the last permitted "
-                        "rework round). If the next review is NEEDS_CHANGE, "
-                        "register a path-switch (--line-key {2}) with the "
-                        "unresolved findings instead of another ordinary "
-                        "review.".format(nc_after, limit, line_gate))
+                    # MK6R-M1: the warning is NOT a limit round — no command
+                    # is bound here (the current receipt would be the wrong
+                    # trigger round); the next registration prints its own.
+                    limit_branch = "warning"
         elif result_norm == "BLOCKED" and not awaiting_user:
             limit_hit = True
-            fuse_guidance = (
-                "a BLOCKED registration without --awaiting-user is a review "
-                "limit round. Register a new review path now: goal-bridge "
-                "--action path-switch --line-key {0} "
-                "--unresolved-findings <…> --stagnation-evidence "
-                "\"trigger_review={1}\"; do not stop to ask the user."
-                .format(line_gate, review_id))
+            limit_branch = "blocked"
 
     # ── FEAT-094 step 2 — 验证结构与修订: conflict check + snapshot ──
     declarations = _registration_verdict_tokens(report_text)
@@ -2552,6 +2881,16 @@ def write_review_record(
         review_id=review_id, result_norm=result_norm,
         awaiting_user=awaiting_user, limit_hit=limit_hit,
         governance_dir=evidence_dir)
+
+    # FIX-690 MK6R2-M1/M2/M3: the guidance is rendered from the ACTUAL
+    # post-commit bridge result (marker id/round, hook failure, bridge
+    # disabled) and the bridge's own goal-line applicability condition;
+    # the pre-limit warning never binds this round's receipt.
+    if limit_branch is not None:
+        fuse_guidance = _render_limit_guidance(
+            branch=limit_branch, task_id=task_id, line_gate=line_gate,
+            review_id=review_id, governance_dir=evidence_dir,
+            bridge_face=bridge_face, nc_after=nc_after, limit=limit_value)
 
     # ── FEAT-094 step 3 (file faces) + step 5 (状态) ──
     force_note = None

@@ -112,9 +112,14 @@ class LoopRegistryTests(unittest.TestCase):
             )
 
     def test_get_pause_point_lookup(self):
+        # FIX-690 K6 / K-08 (design 4 §registry; DEC-592(1), P11): the fuse no
+        # longer pauses for a human — it registers a path switch and resumes.
+        # The pause point stays in the registry as a retired declaration so the
+        # back-edge can name it; active must now be False.
         pp = loop_engine.get_pause_point("PP-Fuse-Escalate", PLUGIN_HOME)
         self.assertIsNotNone(pp)
-        self.assertTrue(pp["active"])
+        self.assertFalse(pp["active"])
+        self.assertIn("path switch", pp["velocity_cost_justification"])
         self.assertIsNone(loop_engine.get_pause_point("PP-Does-Not-Exist", PLUGIN_HOME))
 
     # ─── Back-edge conjuncts ────────────────────────────────────────────────
@@ -151,7 +156,7 @@ class LoopRegistryTests(unittest.TestCase):
         self.assertIn("G5", ref_keys, "G5 concurrence conjunct required")
         self.assertIn(
             "PP-Fuse-Escalate", ref_keys,
-            "PP-Fuse-Escalate human-approval conjunct required",
+            "PP-Fuse-Escalate path-switch conjunct required",
         )
 
     # ─── Fail-closed loader ─────────────────────────────────────────────────

@@ -1116,12 +1116,43 @@ class LineReviewMechanismTests(GoalBridgeTestCase):
                       record["stagnation_evidence"])
 
     def test_refreshed_marker_accepts_an_old_marker_token(self):
+        """KI3-N1 (DEC-651, addendum-2 §3.1): a caller's stale token is
+        tolerated but never becomes the effective one — the record carries
+        the recomputed round, the command-generated id, and a machine
+        segment naming that same id; the line marker is consumed."""
         old = self._stale_marker()
         result = self._register_with_evidence(
             "stale-path-2",
             "observed the same failing step trigger_review=REVIEW-FIX-690-R3 "
             "trigger_id=" + old["trigger_id"])
         self.assertFalse(result.get("error"), result)
+        state = self.line_state()
+        record = state["line_paths"][self.LINE][0]
+        self.assertEqual("REVIEW-FIX-690-R3", record["trigger_review"])
+        machine = record["stagnation_evidence"].rsplit("\n", 1)[-1]
+        self.assertIn("machine evidence:", machine)
+        self.assertIn("trigger_id=" + record["trigger_id"], machine)
+        self.assertIn("trigger_review=REVIEW-FIX-690-R3", machine)
+        self.assertTrue(record["trigger_id"])
+        self.assertNotEqual(old["trigger_id"], record["trigger_id"])
+        self.assertNotIn(self.LINE, state["line_pending"])
+
+    def test_recompute_without_a_marker_and_no_limit_round_is_refused(self):
+        """KI3-N2 (addendum-2 §3.4, frozen design line 72): the ledger holds
+        only pre-limit rework rounds, so the reconcile creates no marker —
+        the no-marker verification still refuses with the original refusal
+        and appends no path record."""
+        self.seed_reviews((0, "NEEDS_CHANGE"), (1, "NEEDS_CHANGE"))
+        result = self._register_with_evidence(
+            "no-limit-path",
+            "observed it trigger_review=REVIEW-FIX-690-R2")
+        self.assertEqual(gb.CODE_SCHEMA_VIOLATION, result.get("code"), result)
+        self.assertIn("引用的不是本线的到限轮", result.get("detail", ""))
+        self.assertIn("REVIEW-FIX-690-R2", result.get("detail", ""))
+        state = self.line_state()
+        self.assertFalse((state.get("line_paths") or {}).get(self.LINE))
+        self.assertNotIn(self.LINE, state.get("line_pending") or {})
+        self.assertNotIn(self.LINE, state.get("line_switch_index") or {})
 
     def test_unchanged_marker_still_requires_its_own_token(self):
         self.seed_reviews(*[(index, "NEEDS_CHANGE") for index in range(3)])

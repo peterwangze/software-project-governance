@@ -1228,13 +1228,13 @@ class LimitFaceIntegrationTests(unittest.TestCase):
 
 
 class LineReviewRoundsImportTests(unittest.TestCase):
-    """K2R review R-7 (FIX-690 KI2): the V7d reader's cross-module imports.
+    """K2R review R-7 (FIX-690 KI2): the bridge-side six-symbol signature pin.
 
-    ``review_fuse.line_review_rounds`` delegates the line attribution to the
-    goal bridge (K-05: one rule, never copied). No direct test pinned these
-    imports; a renamed parameter would only fail at runtime inside a V7d
-    path that a fixture reaches late. This checks the import set and every
-    call signature the reader uses.
+    KI2-N2 (integration small batch 2 note 2): this pins the signatures of
+    the six bridge symbols ``review_fuse.line_review_rounds`` resolves, plus
+    the reader's own signature. It does NOT call ``line_review_rounds`` and
+    does not read the reader's actual import set — a renamed parameter would
+    only fail at runtime inside a V7d path that a fixture reaches late.
     """
 
     def test_imports_and_signatures_match_the_reader_calls(self):

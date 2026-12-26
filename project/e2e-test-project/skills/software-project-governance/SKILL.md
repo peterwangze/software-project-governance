@@ -166,23 +166,23 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 ### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）
 
-以下十一条均为强制契约。触发时须先读[对应 C1–C11 完整细则](references/behavior-contract-details.md)，细则不可读即停止。
+十一条均为强制。触发时须先读[对应 C1–C11 完整细则](references/behavior-contract-details.md)，细则不可读即停止。
 
-1. **复审必达**：NEEDS_CHANGE 且段内退改≤3 → 立即同一 Reviewer 复审，不跳过、不询问；退改 4 份或更多/BLOCKED → escalation AskUserQuestion。仅 APPROVED 或 APPROVED_WITH_NOTES 且 unresolved_blockers=0 通过。R2+ 默认 delta，结构变更可全量（C1）。
-2. **完成必推荐与下一步导航**：每次任务收口写机器快照（`task-priority-analysis --evidence-task`，fail-closed）。本会话受理过事务且均收尾或受阻时按 M5.8 导航：推进、演进候选，建议续做或收工换会话，default-confirm 下下一步在已确认计划与授权内就直接做并通知；只有下一步需要新授权（开未授权版本、发布、不可逆操作）才按 B3 问一次。三要素推荐卡列服务目标、解决问题、方案要点及依赖理由（C2）。
-3. **选项必带依据**：下一步选项 MUST 追溯依赖分析的排序及逐项状态理由，禁止机械枚举（C3）。
-4. **真实环境必防护**：涉及 HOME/DSH_HOME/仓库外测试验收安装，执行前三选一留痕：隔离/完整备份+操作后校验/用户逐项授权；皆缺禁止。每条命令 MUST 逐条上报，Coordinator 收到当下机写证据（仅预授权 incidents log 追加例外）。验收用「隔离环境安装冒烟（环境变量重定向至临时目录）通过」，禁止无限定真实安装措辞（C4）。
+1. **复审必达**：NEEDS_CHANGE 且段内退改≤3 → 立即同一 Reviewer 复审，不跳过、不询问；第 4 次 NEEDS_CHANGE 或 BLOCKED（无待用户事项）→ 登记换路径继续，不发升级提问单；超限通过算通过。仅 APPROVED 或 APPROVED_WITH_NOTES 且 unresolved_blockers=0 通过（C1）。
+2. **完成必推荐与下一步导航**：每次收口写机器快照（`task-priority-analysis --evidence-task`，fail-closed）。本会话事务均收尾或受阻时按 M5.8 导航：推进、演进候选，建议续做或收工换会话，default-confirm 下下一步在已确认计划与授权内就直接做并通知；只有下一步需要新授权（开未授权版本、发布、不可逆操作）才按 B3 问一次。三要素推荐卡列服务目标、问题、方案要点与依赖理由（C2）。
+3. **选项必带依据**：下一步选项 MUST 追溯依赖分析排序与逐项状态理由，禁止机械枚举（C3）。
+4. **真实环境必防护**：涉及 HOME/DSH_HOME/仓库外测试验收安装，执行前三选一留痕：隔离/完整备份+操作后校验/用户逐项授权；皆缺禁止。每条命令 MUST 逐条上报，Coordinator 收到当下机写证据。验收用「隔离环境安装冒烟（环境变量重定向至临时目录）通过」，禁止无限定真实安装措辞（C4）。
 5. **推荐必标需求源**：推荐与排序呈现逐项标注需求源（用户点名、活性缺陷、机器信号三选一标注），不标即违规；同优先级内 user-named 未闭合时 machine-signal 不得排前（DEC-286(7)）。
 6. **发现即闭环**：问题在触发点当场闭环（FAIL 即修/发现即改/风险即决/发布即结账）；「登记待以后」=违规；付不起闭环成本的动作不开始（DEC-286）。
 7. **并行优先派发**：独立无依赖任务 MUST 单步批量 spawn；等待期间 Start-Sleep/轮询违规，有就绪任务 MUST 继续派发（C7）。
 8. **健康检查事件化**：全量仅会话首检/推进前/异常信号触发，禁止逐轮例行全量（C8）。
-9. **热路径单源**：热数据唯一读取路径 `governance-bootstrap --format json`，禁止直读 plan-tracker/execution-packets/evidence-log（C9）。
-10. **goal 预算与停滞是换路径触发点**：到线只提醒，有成果继续，无成果/打转即 `path-switch`；空路径/换法用尽转 PARKED 交接不停会话，`handoff-note` 记用户裁决；用量未知只披露；DSH 不扣会话、同会话登记；`ruling --authorized-by` 用户停改入口；回退开关保留。
-11. **六边界动作级执法**：六边界动作前 MUST `enforcement-check --facts <JSON>`；非0按 remedy 处理重试，禁止造假绕行（C11）。
+9. **热路径单源**：热数据唯一读路径 `governance-bootstrap --format json`，禁止直读热面文件（C9）。
+10. **goal 预算与停滞是换路径触发点**：到线只提醒，有成果继续，无成果/打转即 `path-switch`；空路径/换法用尽转 PARKED 交接不停会话，`handoff-note` 记用户裁决；用量未知只披露；DSH 不扣会话、同会话登记；`ruling --authorized-by DEC-<n>` 用户停改入口（决定须在台账里）；回退开关保留。
+11. **六边界动作级执法**：六边界动作前 MUST `enforcement-check --facts <JSON>`；非0按 remedy 处理重试，禁止造假绕行；上限核验失败本身不阻断，按默认线披露并重新核验；其他硬阻断及最终出口照常执行（C11）。
 
 ### 动作级执法（FEAT-095）——六边界分层阻断
 
-执行前 MUST 读 [执法完整细则](references/behavior-contract-details.md) §enforcement。六边界：dispatch-execute/dispatch-review/accept-completion/merge/release/goal-resume。exit 2 硬阻断（fail-closed），3 限流，4 重建提示（动作放行）。四类硬阻断按 task/channel scoped；fix/re-review/forensics 豁免相关阻塞复审；补审与修复通道不受限。review-debt 默认线只披露并排期补审；用户明示上限经决定记录核验后到线才限流（仅执行派发/goal续跑两个准入面），提额裁决不再是解除路径；白名单与 WIP checkpoint 豁免优先。未知/异常不静默放行；GOVERNANCE_ENFORCEMENT=off 一切放行、零记录零副作用。逐次留机器记录，检查语义不变。执法分层：dsh 宿主级 guard 已接线（FEAT-099 PoC 实证，隔离验证，活体未测如实披露）；其余平台协议+CLI 级。契约 goal 完成前 MUST `goal-bridge --action check-completion`。重排/续跑 MUST `next-candidates --goal <id>`（C10）。
+执行前 MUST 读 [执法完整细则](references/behavior-contract-details.md) §enforcement。六边界：dispatch-execute/dispatch-review/accept-completion/merge/release/goal-resume。exit 2 硬阻断（fail-closed），3 限流，4 重建提示（动作放行）。四类硬阻断 scoped；fix/re-review/forensics、WIP checkpoint 豁免优先。review-debt 默认线只披露并排期补审；用户明示上限经决定记录核验后到线才限流（两准入面）；核验失败不阻断，按默认线披露并重新核验，其他硬阻断照常。未知/异常不静默放行；GOVERNANCE_ENFORCEMENT=off 全放行、零副作用；逐次留机器记录。执法分层：dsh 宿主级 guard 已接线（隔离验证，活体未测如实披露）；其余平台协议+CLI 级。契约 goal 完成前 MUST `goal-bridge --action check-completion`。重排/续跑 MUST `next-candidates --goal <id>`（C10）。
 
 ### 产品代码 vs 治理记录边界
 

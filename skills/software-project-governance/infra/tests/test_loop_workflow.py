@@ -1,6 +1,7 @@
 """Native work units through the same entry points used by a host project."""
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -2221,14 +2222,24 @@ class NativeWorkflowTest(unittest.TestCase):
         # counters but PRESERVES the accumulated record — gate history, both
         # last-result fields, round evidence, return_to and the fuse's
         # max_rounds. The old test pinned only the reset values.
+        # KI2-N1 (integration small batch 2 note 1): ``return_to`` lives in
+        # ``loop_state`` (the reader reads it there), not at the unit top
+        # level; this fixture is a setup-G2 fuse resume and writes no
+        # rework frames, so the field is empty — pin that emptiness instead
+        # of comparing two absent top-level keys. The two last-result fields
+        # get the non-empty guards they were missing.
         self.assertEqual(resumed["gate_history"], blocked["gate_history"])
+        self.assertTrue(resumed["gate_state"]["last_result"])
         self.assertEqual(resumed["gate_state"]["last_result"],
                          blocked["gate_state"]["last_result"])
+        self.assertTrue(resumed["loop_state"]["last_gate_result"])
         self.assertEqual(resumed["loop_state"]["last_gate_result"],
                          blocked["loop_state"]["last_gate_result"])
         self.assertEqual(resumed["loop_state"]["round_evidence"],
                          blocked["loop_state"]["round_evidence"])
-        self.assertEqual(resumed.get("return_to"), blocked.get("return_to"))
+        self.assertEqual([], resumed["loop_state"].get("return_to", []))
+        self.assertEqual(resumed["loop_state"].get("return_to"),
+                         blocked["loop_state"].get("return_to"))
         self.assertEqual(resumed["loop_state"]["fuse"]["max_rounds"],
                          blocked["loop_state"]["fuse"]["max_rounds"])
         self.assertTrue(resumed["gate_history"])
@@ -2263,6 +2274,10 @@ class NativeWorkflowTest(unittest.TestCase):
         # trigger_review= and a bare "Task-only line: evidence-append" — all
         # refused when executed. Both channels now carry their full shapes,
         # the route rule, and the do-not-resume-after-a-refusal sentence.
+        # FIX-690 MK6R M1: the task-level channel also names --artifacts and
+        # the description's 目标对齐： skeleton (the real writer refuses a
+        # description without it); the shapes are the canonical constants
+        # pinned against the docs by the reconciliation test below.
         unit = "fuse-hint"
         loop_workflow.start(self.root, unit_id=unit, tier="setup", gate="G2",
                             goal="Deliver " + unit,
@@ -2271,23 +2286,220 @@ class NativeWorkflowTest(unittest.TestCase):
             self.assertNotIn("error", self.review(unit, "NEEDS_CHANGE"))
         action = self.cli("loop", "status", "--unit", unit, "--json")["next_action"]
         for fragment in (
-                "--line-key <task>:<gate>", "--unresolved-findings",
-                "trigger_id=<marker trigger id>",
-                "trigger_review=<marker round>",
+                "--line-key <task>:<gate>", "--idea",
+                "--unresolved-findings", "trigger_id=<trigger-id>",
+                "trigger_review=<REVIEW-{task}-R{n}>",
                 "--path-trigger-id", "--path-trigger-review",
                 "--path-switch-type", "--path-unresolved-findings",
                 "--path-line record_only", "任务级线", "do not resume"):
             self.assertIn(fragment, action)
-        # KI1 item 5 / KI2 item 8: the task-level command now names the
+        # KI1 item 5 / KI2 item 8: the task-level command names the
         # evidence-append base required fields too (the five --path-* alone
         # would be refused), and the goal-line guidance is relaxed to "at its
         # limit" — a marker only discloses/accelerates; the entry verifies
         # the limit round against the ledger without one (design §2.2).
-        for fragment in ("--task <task id>", "--description", "--basis",
-                         "base required fields"):
+        for fragment in ("--task <task-id>", "--description", "--basis",
+                         "--artifacts", "base required fields", "目标对齐："):
             self.assertIn(fragment, action)
         self.assertNotIn("at its limit and carries a marker", action)
         self.assertNotIn("Task-only line", action)
+        # MK6R-M3 (P11): the goal line requires a usable goal artifact and an
+        # enabled bridge — "at its limit" alone is NOT the route condition.
+        # The previous assertion pinned the unconditional route as correct;
+        # it encoded an incomplete assumption and is replaced here.
+        self.assertIn("has a usable goal line", action)
+        self.assertIn("RUNNING goal artifact", action)
+        self.assertIn("bridge disabled", action)
+        self.assertIn("no usable goal line", action)
+        # The resident projection clips next_action at 100 characters; both
+        # required actions must survive that bound (MK6R M1 keeps the
+        # sentence order, so the commands never push it out).
+        self.assertIn("run loop resume", action[:100])
+
+    def test_fuse_hint_commands_match_the_canonical_shapes(self):
+        """FIX-690 MK6R M1: one source for the two command shapes.
+
+        The fuse hint, ``infra/TOOLS.md`` TOOL-058 and
+        ``references/behavior-protocol.md`` M7.4 4.6 must not drift; any
+        hand-written command missing a required field goes red here.
+        """
+        from governance_readers import (GOAL_PATH_SWITCH_COMMAND,
+                                        TASK_PATH_SWITCH_COMMAND)
+
+        protocol = (INFRA.parent / "references" /
+                    "behavior-protocol.md").read_text(encoding="utf-8")
+        tools = (INFRA / "TOOLS.md").read_text(encoding="utf-8")
+        for command in (TASK_PATH_SWITCH_COMMAND, GOAL_PATH_SWITCH_COMMAND):
+            self.assertIn(command, protocol)
+            self.assertIn(command, tools)
+
+    def test_task_level_hint_command_parses_and_registers(self):
+        """FIX-690 MK6R M1 (DEC-592 (1), DEC-638, DEC-640, P11).
+
+        Replace the placeholders in the hint's task-level command with real
+        data: the result must pass the REAL argparse parser (the same
+        parser the CLI wires) and register through the REAL entry — a new
+        ``换路径`` row on the task line. The counter-examples keep the base
+        requirements: no ``--artifacts`` is an argparse error, and a
+        description without ``目标对齐：`` is refused by the writer.
+        """
+        from governance_readers import TASK_PATH_SWITCH_COMMAND
+
+        unit = "MKROW-690"  # a task-shaped id: the same task registers and recovers
+        loop_workflow.start(self.root, unit_id=unit, tier="setup", gate="G2",
+                            goal="Deliver " + unit,
+                            acceptance="The specified behavior is observed")
+        records = [self.review(unit, "NEEDS_CHANGE") for _ in range(4)]
+        for record in records:
+            self.assertNotIn("error", record)
+        action = self.cli("loop", "status", "--unit", unit, "--json")["next_action"]
+        start = action.index(TASK_PATH_SWITCH_COMMAND)
+        command = action[start:start + len(TASK_PATH_SWITCH_COMMAND)]
+        review_id = records[-1]["review_id"]
+        description = ("换路径登记；目标对齐：以新的审查路径继续验证同一验收标准，"
+                       "不停止等待用户，恢复后保留既有复审义务。")
+        substitutions = {
+            "<task-id>": unit,
+            "<change note; 目标对齐：<at least 30 chars>>": description,
+            "<fact basis>": review_id + " 到限回执",
+            "<artifacts>": "-",
+            "<trigger-id>": review_id,
+            "<REVIEW-{task}-R{n}>": review_id,
+            "<menu-id>": "narrow-step",
+            "<unresolved finding>": "The reviewed step is still failing",
+        }
+        argv = [substitutions.get(token, token) for token in shlex.split(command)]
+
+        def run(extra_args, *, expect_zero):
+            proc = subprocess.run(
+                [sys.executable, "-X", "utf8",
+                 str(INFRA / "verify_workflow.py"),
+                 "--project-root", str(self.root), *extra_args],
+                cwd=self.root, capture_output=True, encoding="utf-8")
+            if expect_zero:
+                self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+            else:
+                self.assertNotEqual(0, proc.returncode, proc.stdout + proc.stderr)
+            return proc
+
+        run(argv, expect_zero=True)
+        log = (self.root / ".governance" / "evidence-log.md").read_text(
+            encoding="utf-8")
+        self.assertIn("| MKROW-690 | 换路径 |", log)
+        self.assertIn("path-switch evidence:", log)
+        # MK6R3-N1: the LANDED row's machine fields must equal the last
+        # receipt, not just the substituted placeholder.
+        self.assertIn("trigger_review={0}".format(review_id), log)
+        self.assertIn("trigger_id={0}".format(review_id), log)
+
+        # Counter-example 1: --artifacts stays an argparse-required field.
+        missing = list(argv)
+        index = missing.index("--artifacts")
+        del missing[index:index + 2]
+        proc = run(missing, expect_zero=False)
+        self.assertIn("--artifacts", proc.stderr)
+
+        # Counter-example 2: a description without 目标对齐： is refused by
+        # the real registration entry (Check 16 skeleton mirror).
+        broken = list(argv)
+        broken[broken.index("--description") + 1] = "换路径登记但描述缺少必填字段"
+        proc = run(broken, expect_zero=False)
+        self.assertIn("目标对齐", proc.stdout + proc.stderr)
+
+    def test_double_limit_makes_no_user_parking_and_keeps_the_obligation(self):
+        """FIX-690 MK6R M2 (DEC-592 (1), DEC-638, DEC-640, P11).
+
+        One NEEDS_CHANGE receipt both reaches the review path window limit
+        and trips the unit's loop fuse, with no user decision pending. The
+        protocol no longer routes this to M5.6's observation receipt: no
+        ``--awaiting-user`` flag, no BLOCKED observation row and no question
+        sheet appear, and the resume keeps the existing re-review
+        obligation.
+        """
+        from authority_ledger import LedgerWriter, obligation_key
+
+        unit = "MKROW-690"  # task-shaped: the task-level row registers for it
+        loop_workflow.start(self.root, unit_id=unit, tier="setup", gate="G2",
+                            goal="Deliver " + unit,
+                            acceptance="The specified behavior is observed")
+        records = [self.review(unit, "NEEDS_CHANGE") for _ in range(4)]
+        last = records[-1]
+        self.assertNotIn("error", last, last)
+        self.assertNotIn("awaiting_user", last)
+        # MK6R-N2: the key exists on the pre-limit warning too; check this is
+        # the ACTUAL limit branch, then execute the final output's command.
+        guidance = last["next_round_guidance"]
+        self.assertIn("the limit is reached", guidance)
+        self.assertNotIn("last permitted rework round", guidance)
+        blocked = self.state(unit)
+        self.assertEqual("blocked", blocked["runtime_status"])
+        self.assertTrue(blocked["loop_state"]["fuse"]["tripped"])
+
+        gov = self.root / ".governance"
+        evidence = (gov / "evidence-log.md").read_text(encoding="utf-8")
+        self.assertNotIn("awaiting_user", evidence)
+        rows = [line for line in evidence.splitlines()
+                if line.startswith("| REVIEW-")]
+        self.assertTrue(rows)
+        self.assertFalse([line for line in rows if "BLOCKED" in line])
+        questions = gov / "pending-questions.json"
+        if questions.exists():
+            payload = json.loads(questions.read_text(encoding="utf-8"))
+            self.assertFalse(payload.get("questions") or payload.get("items"))
+
+        obligations = [obligation_key(item) for item in
+                       LedgerWriter(gov).state["open_recheck_obligations"]]
+        self.assertTrue(obligations)
+        # MK6R-N2: register ONE real path switch from the final output, for
+        # the same task that was fused (no goal artifact -> task-level exit).
+        review_id = last["review_id"]
+        substitutions = {
+            "<trigger-id>": review_id,
+            "<REVIEW-{task}-R{n}>": review_id,
+            "<change note; 目标对齐：<at least 30 chars>>":
+                "换路径登记；目标对齐：以新的审查路径继续验证同一验收标准，"
+                "不停止等待用户，恢复后保留既有复审义务。",
+            "<fact basis>": review_id + " 到限回执",
+            "<artifacts>": "-",
+            "<menu-id>": "narrow-step",
+            "<unresolved finding>": "The reviewed step is still failing",
+        }
+        argv = []
+        for token in shlex.split(guidance[guidance.index("evidence-append"):
+                                          guidance.index("; do not stop")]):
+            for key, value in substitutions.items():
+                token = token.replace(key, value)
+            argv.append(token)
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8",
+             str(INFRA / "verify_workflow.py"),
+             "--project-root", str(self.root), *argv],
+            cwd=self.root, capture_output=True, encoding="utf-8")
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        log = (gov / "evidence-log.md").read_text(encoding="utf-8")
+        path_rows = [line for line in log.splitlines()
+                     if line.startswith("| EVD-") and
+                     "| {0} | 换路径 |".format(unit) in line]
+        self.assertEqual(1, len(path_rows), path_rows)
+        # MK6R3-N1: the landed machine fields equal the last receipt.
+        self.assertIn("trigger_review={0}".format(review_id), path_rows[0])
+        self.assertIn("trigger_id={0}".format(review_id), path_rows[0])
+        (self.root / "resolution.md").write_text(
+            "Registered the path switch for this review line; resuming the "
+            "same gate.", encoding="utf-8")
+        resumed = self.cli("loop", "resume", "--unit", unit,
+                           "--evidence", "resolution.md", "--actor", "coordinator")
+        self.assertEqual("active", resumed["runtime_status"])
+        self.assertEqual(obligations,
+                         [obligation_key(item) for item in
+                          LedgerWriter(gov).state["open_recheck_obligations"]])
+
+        # The protocol sentence is the defect this case guards: N-10 must
+        # not route a double limit to M5.6 step 4's observation receipt.
+        protocol = (INFRA.parent / "references" /
+                    "behavior-protocol.md").read_text(encoding="utf-8")
+        self.assertNotIn("适用 M5.6「停放怎么落」第 4 条的观察回执", protocol)
+        self.assertIn("同一触发只登记一次有效换路径", protocol)
 
     def test_legacy_escalated_status_hint_covers_both_sides(self):
         # KI1 item 3 / KI2 item 8: no current writer produces gate_status

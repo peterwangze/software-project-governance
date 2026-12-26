@@ -443,6 +443,36 @@ def _project_loop_state(root, latest_learning_only, include_wip):
     return result(view, state)
 
 
+#: FIX-690 MK6R M1: ONE command shape for the task-level review line's
+#: path-switch registration.  The fuse hint, ``infra/TOOLS.md`` TOOL-058 and
+#: ``references/behavior-protocol.md`` M7.4 4.6 carry this verbatim;
+#: test_loop_workflow reconciles the three and runs the substituted command
+#: through the real parser and the real registration entry, so a
+#: hand-written copy cannot drift back to a shape the CLI refuses —
+#: ``--artifacts`` is argparse-required and the description must carry the
+#: writer's ``目标对齐：`` skeleton (>= 30 chars).
+TASK_PATH_SWITCH_COMMAND = (
+    "evidence-append --type 换路径 --task <task-id> "
+    '--description "<change note; 目标对齐：<at least 30 chars>>" '
+    '--basis "<fact basis>" --artifacts <artifacts> '
+    "--path-trigger-id <trigger-id> "
+    "--path-trigger-review <REVIEW-{task}-R{n}> "
+    "--path-switch-type <menu-id> "
+    '--path-unresolved-findings "<unresolved finding>" '
+    "--path-line record_only")
+
+#: FIX-690 MK6R N1/M1: ONE shape for the goal-line path switch.  The review
+#: receipt guidance, the fuse hint, TOOL-058 and the behavior protocol carry
+#: this verbatim; the old hand-written copies missed ``--idea``.
+GOAL_PATH_SWITCH_COMMAND = (
+    "goal-bridge --action path-switch --goal <goal-id> "
+    "--line-key <task>:<gate> --path-id <path-id> "
+    '--switch-type <menu-id> --idea "<idea>" '
+    '--unresolved-findings "<unresolved finding>" '
+    '--stagnation-evidence "trigger_id=<trigger-id> '
+    'trigger_review=<REVIEW-{task}-R{n}>"')
+
+
 def _pending_unit_action(unit, waiting, open_children):
     loop, gate = unit["loop_state"], unit["gate_state"]
     fuse = loop["fuse"]["tripped"]
@@ -466,35 +496,30 @@ def _pending_unit_action(unit, waiting, open_children):
                 "runtime validator judges this record invalid (an escalated "
                 "gate requires a blocked unit) — repair it as the validator's "
                 "diagnostic says.")
-        return (
+        hint = (
             "Fuse tripped: do not ask the user. Register the path switch, then "
             "run loop resume. Goal line (目标线), when this review line is at "
-            "its limit: goal-bridge --action path-switch "
-            "--goal <goal-id> --line-key <task>:<gate> --path-id <path-id> "
-            "--switch-type <menu-id> --idea <idea> "
-            "--unresolved-findings \"<unresolved finding>\" "
-            "--stagnation-evidence \"trigger_id=<marker trigger id> "
-            "trigger_review=<marker round>\". Task-level line (任务级线), "
-            "when the fuse tripped but the review line is not at its limit: "
-            "evidence-append --type 换路径 --task <task id> "
-            "--description \"<what changed>\" --basis \"<fact basis>\" "
-            "--path-trigger-id <valid token, e.g. loop-fuse-{0}> "
-            "--path-trigger-review <latest review round of this task> "
-            "--path-switch-type <menu-id> "
-            "--path-unresolved-findings \"<unresolved finding>\" --path-line "
-            "record_only. The task id, description and basis are the base "
-            "required fields of evidence-append (see its usage entry). Use "
-            "the line that matches the data: a limit marker for this line "
-            "means the goal line; otherwise the task-level line. If the "
-            "registration is refused, do not resume: a parked line needs a "
-            "new decision number or evidence number before it registers "
-            "again, and loop resume itself does not check that registration. "
-            "Resume: loop resume --unit {0} --evidence "
-            "<resolution file> --actor <actor>."
-            .format(unit["flow_unit_id"])
-            + (" Legacy escalated status: treat it as blocked."
-               if legacy_escalated else "")
-        )
+            "its limit: " + GOAL_PATH_SWITCH_COMMAND + ". Task-level line "
+            "(任务级线), when the fuse tripped but the review line is not at "
+            "its limit: " + TASK_PATH_SWITCH_COMMAND + ". The task id, "
+            "description, basis and artifacts are the base required fields of "
+            "evidence-append (see its usage entry); the description must carry "
+            "目标对齐： with at least 30 characters. Goal line (目标线), when "
+            "this task has a usable goal line (a RUNNING goal artifact bound "
+            "to the task, bridge enabled) and this review line is at its "
+            "limit; otherwise (no usable goal line, bridge disabled, or only "
+            "the loop fuse tripped while the review line is not at its "
+            "limit) use the task-level line. For the task-level line, the "
+            "trigger id can be this review line's latest review receipt id "
+            "(it satisfies the shape rule). If the registration is refused, do "
+            "not resume: a parked line needs a new decision number or evidence "
+            "number before it registers again, and loop resume itself does not "
+            "check that registration. Resume: loop resume --unit "
+            + unit["flow_unit_id"] + " --evidence <resolution file> "
+            "--actor <actor>.")
+        if legacy_escalated:
+            hint += " Legacy escalated status: treat it as blocked."
+        return hint
     if unit["blockers"] or unit["runtime_status"] == "blocked" or gate["status"] == "blocked":
         return "Resolve the blocker and record the evidence."
     if unit["runtime_status"] == "withdrawn":

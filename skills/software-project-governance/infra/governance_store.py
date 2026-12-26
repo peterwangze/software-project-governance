@@ -191,14 +191,18 @@ __all__ = [
     "LEDGER_FILE_NAME",
     "SCHEMA_VERSION",
     "SCHEMA_WINDOW",
+    "TargetLock",
+    "atomic_write_bytes",
     "build_parser",
     "decision_append",
     "evidence_append",
+    "lock_entry_expired",
     "locks_amend",
     "locks_extend",
     "locks_load",
     "locks_release",
     "main",
+    "reclaimed_expired_lock_warning",
 ]
 
 
@@ -567,7 +571,7 @@ def _fsync_dir(path: Path) -> None:
         os.close(fd)
 
 
-def _atomic_write_bytes(path: Path, data: bytes) -> None:
+def atomic_write_bytes(path: Path, data: bytes) -> None:
     """Same-directory temp file + fsync + os.replace + dir fsync (DoD 3)."""
     fd, tmp_name = tempfile.mkstemp(
         dir=str(path.parent), prefix=path.name + ".", suffix=".tmp")
@@ -585,6 +589,12 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
         except OSError:
             pass
         raise
+
+
+# FIX-709 G7: the atomic writer was consumed cross-module under the
+# underscore name; ``atomic_write_bytes`` is now the public spelling and the
+# old name stays a compatibility alias (no caller breaks).
+_atomic_write_bytes = atomic_write_bytes
 
 
 def _ledger_scan(line, *, expected_columns=None, ledger=None, source_cells=None):
@@ -632,7 +642,7 @@ def _inproc_mutex(key: str) -> threading.Lock:
         return lock
 
 
-class _TargetLock:
+class TargetLock:
     """O_EXCL lockfile + in-process mutex; contention is retryable.
 
     Lock order discipline: the record target first, then the ledger —
@@ -721,6 +731,12 @@ class _TargetLock:
                 pass
         self._inproc.release()
         return False
+
+
+# FIX-709 G7: the target-lock scaffold was consumed cross-module under the
+# underscore name; ``TargetLock`` is now the public spelling and the old name
+# stays a compatibility alias (no caller breaks).
+_TargetLock = TargetLock
 
 
 # ── operation ledger ─────────────────────────────────────────────────────────
@@ -3027,6 +3043,187 @@ def _decision_append_json(*, decider, content, basis, date_str,
 # ── agent-locks pipeline (acquire-pipeline schema reuse — B-3) ───────────────
 
 
+def lock_entry_expired(entry, moment):
+    """Whether a ``file_locks`` entry's ``locked_at + ttl_seconds`` has passed.
+
+    FIX-709 G7: the ONE expiry judgment of the lock family — acquisition
+    (``change_triage.acquire_dispatch_locks``), ``locks-amend``'s ``--add-file``
+    takeover and Check 26 (``collaboration_checks``) all call this function;
+    no second reading exists.
+
+    Strictness direction: an entry whose ``locked_at`` or TTL cannot establish
+    a positive expiry is NOT expired — ignorance never grants takeover.  This
+    is enforced by TYPE before any parsing (review G7-F1): ``locked_at`` must
+    be a plain non-empty string (a JSON number such as ``20200101`` is a
+    compact date to Python 3.11's ``fromisoformat`` but not a lock timestamp;
+    bool/list/dict/float are the same class of malformed input), and
+    ``ttl_seconds`` must be a non-bool number (``true`` is not a 1-second
+    lease).  A non-positive TTL is not an expiry either (the lock family only
+    writes TTL >= 1; a hand-written 0/negative TTL is malformed, not stale),
+    and an unparseable ``locked_at`` string is likewise not an expiry.
+
+    Never raises: Windows raises ``OSError`` for some pre-1970 naive
+    timestamps on ``.timestamp()`` — that (like any other unreadable shape)
+    reports "not expired", never a crash in acquisition or Check 26.
+    """
+    locked_at = entry.get("locked_at")
+    ttl = entry.get("ttl_seconds")
+    if not isinstance(locked_at, str) or not locked_at:
+        return False
+    if isinstance(ttl, bool) or not isinstance(ttl, (int, float)):
+        return False
+    try:
+        ttl_value = float(ttl)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    if ttl_value <= 0:
+        return False
+    try:
+        locked = datetime.fromisoformat(locked_at.replace("Z", "+00:00"))
+        return moment.timestamp() > locked.timestamp() + ttl_value
+    except (ValueError, TypeError, OverflowError, OSError):
+        return False
+
+
+def reclaimed_expired_lock_warning(file_path, entry, successor, *,
+                                   holder_has_active_entry, recovered=False):
+    """The ONE takeover disclosure line (FIX-709 design 7.2 / review G5N).
+
+    Shared by acquisition (``change_triage``) and ``locks-amend --add-file`` so
+    both surfaces say the same thing, including the holder's two possible
+    states: an ``active_tasks`` entry that is KEPT (it must release before it
+    acquires again, M7.6a) or no entry to release in the first place.
+
+    ``recovered`` (FIX-709 G7R2, review G7R-F1): the record was rebuilt from a
+    pre-G7R operation's baseline/target snapshots, so the disclosure keeps the
+    historical facts (holder, locked_at, ttl — from the baseline snapshot) and
+    the holder's CURRENT active_tasks state separate, and does not claim an
+    expiry reading the snapshots never recorded.
+    """
+    if recovered:
+        holder_state = (
+            "the previous holder currently has an active_tasks entry — it "
+            "must run `locks-release` before acquiring again (M7.6a)"
+            if holder_has_active_entry else
+            "the previous holder currently has no active_tasks entry — "
+            "nothing to release before it acquires again (M7.6a)")
+        return (
+            "reclaimed_expired_lock: file_locks[{0!r}] held by {1!r} "
+            "(baseline snapshot: locked_at {2}, ttl {3}s) is now held by {4}"
+            " — takeover recovered from the operation snapshots (the expiry "
+            "record was not kept); {5}".format(
+                file_path, entry.get("locked_by"), entry.get("locked_at"),
+                entry.get("ttl_seconds"), successor, holder_state))
+    return (
+        "reclaimed_expired_lock: file_locks[{0!r}] held by {1!r} expired "
+        "(locked_at {2}, ttl {3}s) — taken over by {4}; {5}".format(
+            file_path, entry.get("locked_by"), entry.get("locked_at"),
+            entry.get("ttl_seconds"), successor,
+            "the previous holder's active_tasks entry is KEPT — it must run "
+            "`locks-release` before acquiring again (M7.6a)"
+            if holder_has_active_entry else
+            "the previous holder has no active_tasks entry — nothing to "
+            "release before it acquires again (M7.6a)"))
+
+
+def _reclaimed_records_issue(records):
+    """Local shape check for the optional ``reclaimed_expired`` ledger field
+    (FIX-709 G7R2, review G7R-N2).  Returns an issue string or None; only
+    this one additive field is judged, the rest of the ledger keeps its
+    existing forward-compatible tolerance."""
+    if records is None:
+        return None
+    if not isinstance(records, list):
+        return ("reclaimed_expired must be a list of takeover records, got "
+                + type(records).__name__)
+    for index, record in enumerate(records):
+        if not isinstance(record, dict):
+            return "reclaimed_expired[%d] must be an object" % index
+        file_path = record.get("file")
+        if not isinstance(file_path, str) or not file_path.strip():
+            return ("reclaimed_expired[%d].file must be a non-empty string"
+                    % index)
+    return None
+
+
+def _reclaimed_records_refusal(op_id, issue):
+    """The ONE fail-closed refusal for a malformed ``reclaimed_expired`` field
+    (FIX-709 G7R2 / G7R3, review G7R-N2 / G7R2-F1): shared by the pre-write
+    check in ``_locks_execute`` and the check in ``_complete_pending`` so both
+    return the same envelope and text."""
+    return _error_result(
+        op_id, "manual_intervention",
+        "recorded reclaimed_expired takeover records are malformed ("
+        + issue + ") — refusing to complete the pending operation; "
+        "the ledger entry stays pending")
+
+
+def _reclaimed_warnings(records, successor):
+    """Disclosure lines rebuilt from the takeover records kept with the
+    ledger operation (FIX-709 G7R / G7R2, review G7-F2 / G7R-F1): one per
+    file, de-duplicated, so the first success receipt after a crash-resume
+    still discloses.  Callers validate the shape first via
+    :func:`_reclaimed_records_issue`."""
+    warnings, seen = [], set()
+    for record in records or ():
+        file_path = record["file"]
+        if file_path in seen:
+            continue
+        seen.add(file_path)
+        warnings.append(reclaimed_expired_lock_warning(
+            file_path, record, successor,
+            holder_has_active_entry=bool(
+                record.get("holder_has_active_entry")),
+            recovered=bool(record.get("recovered"))))
+    return warnings
+
+
+def _recover_reclaimed_records(baseline_effects, pending_effects, task_id,
+                               data):
+    """Rebuild takeover records for a pre-G7R pending operation (FIX-709
+    G7R2, review G7R-F1) from its still-registered baseline and target
+    snapshots.
+
+    A file counts only when the baseline snapshot shows it held by ANOTHER
+    task and the target snapshot shows it held by ``task_id`` — a newly added
+    file (no baseline entry) and a same-holder edit are never reported.  The
+    historical facts come from the baseline snapshot; the holder's current
+    active_tasks state comes from the live ``data`` read under the same
+    target lock; ``recovered`` tells the disclosure formatter to keep the two
+    separate.
+    """
+    if not isinstance(baseline_effects, dict) \
+            or not isinstance(pending_effects, dict):
+        return []
+    before = baseline_effects.get("file_locks")
+    after = pending_effects.get("file_locks")
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return []
+    active_tasks = data.get("active_tasks") if isinstance(data, dict) else {}
+    if not isinstance(active_tasks, dict):
+        active_tasks = {}
+    records = []
+    for file_path in sorted(after):
+        target = after.get(file_path)
+        if not isinstance(target, dict) or target.get("locked_by") != task_id:
+            continue
+        base = before.get(file_path)
+        if not isinstance(base, dict) or not base:
+            continue  # newly added file (empty baseline entry) — not a takeover
+        holder = base.get("locked_by")
+        if not isinstance(holder, str) or not holder or holder == task_id:
+            continue  # malformed baseline or same-holder edit
+        records.append({
+            "file": file_path,
+            "locked_by": holder,
+            "locked_at": base.get("locked_at"),
+            "ttl_seconds": base.get("ttl_seconds"),
+            "holder_has_active_entry": holder in active_tasks,
+            "recovered": True,
+        })
+    return records
+
+
 def _validate_locks_schema(data):
     """Mirror of the Check 26 validator — the same fields the acquire
     pipeline writes are the fields required here (no second schema)."""
@@ -3049,6 +3246,16 @@ def _validate_locks_schema(data):
         for key in ("locked_by", "locked_at", "ttl_seconds", "ttl_reason"):
             if key not in entry:
                 issues.append(f"file_locks[{file_path}] missing '{key}'")
+        if "locked_by" in entry and not (
+                isinstance(entry["locked_by"], str)
+                and entry["locked_by"].strip()):
+            # FIX-709 G7R (review G7-N1): the holder field is a task-id
+            # string; a list/dict/bool/empty shape is refused fail-closed on
+            # the existing schema boundary instead of being hashed in a
+            # membership test (or read as "no active holder").
+            issues.append(
+                f"file_locks[{file_path}].locked_by must be a non-empty "
+                f"string")
         if "ttl_seconds" in entry and not isinstance(
                 entry["ttl_seconds"], (int, float)):
             issues.append(
@@ -3198,7 +3405,7 @@ def _dispatch_target_lock(governance_dir, timeout_seconds):
 
 def _locks_execute(governance_dir, op_id, fingerprint, task_id, mutator,
                    effects_of, *, command, now, timeout_seconds,
-                   holds_lock=None):
+                   holds_lock=None, reclaimed_records=None):
     """Shared locks apply: world-judged resume → apply → verify → ok.
 
     The ledger records target AND baseline state; a re-run judges the world
@@ -3211,6 +3418,12 @@ def _locks_execute(governance_dir, op_id, fingerprint, task_id, mutator,
     the guard still runs AFTER the replay/resume legs, so a replay of a
     completed release stays a success no-op.  ``None`` keeps the default:
     the task must hold an active_tasks entry.
+
+    ``reclaimed_records`` (FIX-709 G7R, review G7-F2): the mutator appends
+    one record per expired foreign lock it took over; the records are kept
+    with the registered pending operation so the completion step (apply OR
+    resume) can rebuild the disclosure even when the mutator does not run
+    again.
     """
     ledger = _load_ledger(governance_dir)
     existing = ledger["operations"].get(op_id)
@@ -3226,15 +3439,45 @@ def _locks_execute(governance_dir, op_id, fingerprint, task_id, mutator,
                 observed_revision=len(_read_bytes(path))))
         if existing.get("status") == "ok":
             return _replay_payload(existing)
+        # FIX-709 G7R3 (review G7R2-F1): the registered optional record is
+        # shape-checked HERE, before either pending-restore branch — the
+        # baseline branch re-runs the mutator and ``_apply_locks`` writes the
+        # locks file, so a completion-time-only check would report failure
+        # after the lock had already changed hands.  Same validator and
+        # refusal envelope as the completion step.
+        issue = _reclaimed_records_issue(existing.get("reclaimed_expired"))
+        if issue:
+            _refuse(_reclaimed_records_refusal(op_id, issue))
         if _state_matches(data, existing.get("pending_effects")):
-            return _complete_pending(governance_dir, op_id, existing,
+            resume_entry = existing
+            if existing.get("reclaimed_expired") is None:
+                # FIX-709 G7R2 (review G7R-F1): a pre-G7R pending entry that
+                # already reached its target has no takeover record — rebuild
+                # it from the still-registered snapshots and the live
+                # active_tasks (read under this same target lock).  In-memory
+                # copy only: no re-registration, no extra ledger write, and
+                # the lock file (already at target) is not rewritten.
+                recovered = _recover_reclaimed_records(
+                    existing.get("baseline_effects"),
+                    existing.get("pending_effects"), task_id, data)
+                if recovered:
+                    resume_entry = dict(
+                        existing, reclaimed_expired=recovered)
+            return _complete_pending(governance_dir, op_id, resume_entry,
                                      source="resume")
         if _state_matches(data, existing.get("baseline_effects")):
             error = mutator(data, task_id)
             if error:
                 _refuse(_error_result(op_id, *error))
+            apply_entry = existing
+            if reclaimed_records and not existing.get("reclaimed_expired"):
+                # A pending entry recorded before the takeover records
+                # existed: carry the freshly re-derived records into the
+                # completion step without re-registering the operation.
+                apply_entry = dict(
+                    existing, reclaimed_expired=list(reclaimed_records))
             return _apply_locks(
-                governance_dir, path, data, op_id, existing, now,
+                governance_dir, path, data, op_id, apply_entry, now,
                 timeout_seconds)
         _refuse(_error_result(
             op_id, "manual_intervention",
@@ -3268,6 +3511,8 @@ def _locks_execute(governance_dir, op_id, fingerprint, task_id, mutator,
         op_id, command, task_id, fingerprint, status="pending",
         revision=None, now=now, pending_effects=target_state,
         baseline_effects=baseline)
+    if reclaimed_records:
+        entry["reclaimed_expired"] = list(reclaimed_records)
 
     def stage(operation_ledger):
         operation_ledger["operations"][op_id] = entry
@@ -3312,6 +3557,7 @@ def _complete_pending(governance_dir, op_id, entry, *, source,
     def complete(operation_ledger):
         stored = operation_ledger["operations"].get(op_id)
         released_files = None
+        warnings = None
         if (stored is not None and stored.get("status") == "pending"
                 and stored.get("command") == entry.get("command") == "locks-release"
                 and stored.get("input_fingerprint") == entry["input_fingerprint"]):
@@ -3323,6 +3569,24 @@ def _complete_pending(governance_dir, op_id, entry, *, source,
         if stored is None:
             stored = entry
             operation_ledger["operations"][op_id] = stored
+        # FIX-709 G7R (review G7-F2): the takeover records kept with the
+        # operation disclose on the FIRST successful completion — whether the
+        # mutator ran in this call (apply) or the pending world was completed
+        # directly (resume, where the local takeover list is empty).
+        records = None
+        for source in (stored, entry):
+            if isinstance(source, dict) \
+                    and source.get("reclaimed_expired") is not None:
+                records = source.get("reclaimed_expired")
+                break
+        issue = _reclaimed_records_issue(records)
+        if issue:
+            # FIX-709 G7R2 (review G7R-N2): a damaged takeover record is NOT
+            # silently "no takeover" — fail closed through the family
+            # envelope; the ledger entry stays pending, locks untouched.
+            _refuse(_reclaimed_records_refusal(op_id, issue))
+        warnings = _reclaimed_warnings(
+            records, stored.get("task_id") or entry.get("task_id"))
         stored["status"] = "ok"
         stored["result"]["execution"] = "succeeded"
         stored["result"]["new_revision"] = revision
@@ -3330,9 +3594,10 @@ def _complete_pending(governance_dir, op_id, entry, *, source,
         stored["baseline_effects"] = None
         stored["updated_at"] = now.replace(microsecond=0).isoformat()
 
-        return released_files
+        return released_files, warnings
 
-    released_files = _ledger_transaction(governance_dir, complete, timeout_seconds)
+    released_files, warnings = _ledger_transaction(
+        governance_dir, complete, timeout_seconds)
     payload = _replay_payload(
         {"result": {"operation_id": op_id, "code": RESULT_OK,
                     "new_revision": revision, "observed_revision": None,
@@ -3340,6 +3605,8 @@ def _complete_pending(governance_dir, op_id, entry, *, source,
         source=source)
     if released_files is not None:
         payload["released_files"] = released_files
+    if warnings:
+        payload["warnings"] = warnings
     return payload
 
 
@@ -3427,6 +3694,12 @@ def locks_amend(*, task_id, add_file=None, add_files=(), expected_new=False,
     ``file_locks`` entry (``locked_by``/``locked_at``/``ttl_seconds``/
     ``ttl_reason``, ``expected_new`` when declared) — the same shape the
     acquire pipeline writes, closing the hand-append incident class.
+
+    FIX-709 G7: a target held by ANOTHER task follows the acquisition rule —
+    an entry whose ``locked_at + ttl_seconds`` has passed is stale residue and
+    is taken over (same target lock, same atomic write), disclosed on the
+    receipt as ``reclaimed_expired_lock``; an unexpired one is refused as
+    before (``cross_record_violation``, zero writes).
     """
     now = now if now is not None else datetime.now()
     op_id = require_operation_id("locks_amend", operation_id) \
@@ -3478,18 +3751,37 @@ def locks_amend(*, task_id, add_file=None, add_files=(), expected_new=False,
     })
 
     locked_at = now.replace(microsecond=0).isoformat()
+    takeover_records = []
 
     def mutate(data, owner):
         active = data["active_tasks"][owner]
+        del takeover_records[:]
         for normalized_add in additions:
             existing = data["file_locks"].get(normalized_add)
+            takeover = False
             if isinstance(existing, dict) \
                     and existing.get("locked_by") != owner:
-                return ("cross_record_violation",
-                        f"file {normalized_add} is already locked by "
-                        f"{existing.get('locked_by')!r} — serialize per "
-                        f"M7.6")
-            if not isinstance(existing, dict):
+                if not lock_entry_expired(existing, now):
+                    return ("cross_record_violation",
+                            f"file {normalized_add} is already locked by "
+                            f"{existing.get('locked_by')!r} — serialize per "
+                            f"M7.6")
+                # FIX-709 G7: the same takeover rule as acquisition — an
+                # expired holder is stale residue, not a live lock; the entry
+                # changes hands under the same target lock and is disclosed.
+                # FIX-709 G7R (review G7-F2): the record is structured so the
+                # pending operation keeps it and the completion step (apply or
+                # resume) can rebuild the disclosure.
+                takeover_records.append({
+                    "file": normalized_add,
+                    "locked_by": existing.get("locked_by"),
+                    "locked_at": existing.get("locked_at"),
+                    "ttl_seconds": existing.get("ttl_seconds"),
+                    "holder_has_active_entry": (
+                        existing.get("locked_by") in data["active_tasks"]),
+                })
+                takeover = True
+            if not isinstance(existing, dict) or takeover:
                 entry = {
                     "locked_by": owner,
                     "locked_at": locked_at,
@@ -3546,7 +3838,8 @@ def locks_amend(*, task_id, add_file=None, add_files=(), expected_new=False,
                 locked_at = prior["recorded_at"]
         payload = _locks_execute(
             governance_dir, op_id, fingerprint, task_id, mutate, effects_of,
-            command="locks-amend", now=now, timeout_seconds=timeout_seconds)
+            command="locks-amend", now=now, timeout_seconds=timeout_seconds,
+            reclaimed_records=takeover_records)
         if not payload.get("error"):
             _, current = locks_load(governance_dir)
             held = sorted(path for path, entry in current["file_locks"].items()

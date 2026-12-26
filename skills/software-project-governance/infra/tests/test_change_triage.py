@@ -1579,9 +1579,9 @@ class DispatchLockAcquireTests(unittest.TestCase):
 
     def test_write_permission_refusal_resolves_the_actual_governance_path(self):
         """FIX-709 (review G5 N-6, P11 basis: the write path is now the lock
-        family's atomic ``_atomic_write_bytes``, so the failure is injected
-        there instead of on ``Path.write_text``; the payload contract is
-        unchanged)."""
+        family's atomic writer, so the failure is injected there instead of on
+        ``Path.write_text``; FIX-709 G7 renamed the injection point to the
+        public ``atomic_write_bytes`` — same object, same contract)."""
         from cli_diagnostics import refused
         import governance_store
 
@@ -1590,7 +1590,7 @@ class DispatchLockAcquireTests(unittest.TestCase):
         path = root / ".governance" / "custom-locks.json"
         path.parent.mkdir(parents=True)
         exc = PermissionError(13, "Permission denied", str(path))
-        with patch.object(governance_store, "_atomic_write_bytes",
+        with patch.object(governance_store, "atomic_write_bytes",
                           side_effect=exc) as write:
             payload = self._acquire(locks_path=path)
         write.assert_called_once()
@@ -1640,7 +1640,10 @@ class DispatchLockAcquireTests(unittest.TestCase):
         """Review G5 N-1: a failure while creating the target-lock scaffold
         (mkdir/os.open/os.write raise OSError, PermissionError included) must
         leave through the same refusal envelope as a write failure — never a
-        traceback — and leave the lock file byte-identical."""
+        traceback — and leave the lock file byte-identical.  FIX-709 G7 (P11
+        basis): acquisition resolves the public ``governance_store.TargetLock``
+        now, so the injection targets that name (the underscore name is only a
+        compatibility alias and no longer what the caller reads)."""
         from cli_diagnostics import refused
         import governance_store
 
@@ -1651,7 +1654,7 @@ class DispatchLockAcquireTests(unittest.TestCase):
             {"active_tasks": {}, "file_locks": {}}), encoding="utf-8")
         before = path.read_bytes()
         exc = PermissionError(13, "Permission denied", str(path))
-        with patch.object(governance_store, "_TargetLock", side_effect=exc):
+        with patch.object(governance_store, "TargetLock", side_effect=exc):
             payload = self._acquire(locks_path=path)
         expected = refused(f"cannot write agent-locks.json: {exc}")
         expected["details"] = {"root": str(root), "root_source": "project_root"}
@@ -1668,7 +1671,7 @@ class DispatchLockAcquireTests(unittest.TestCase):
         path = self.root / "unavailable-project" / ".governance" / "agent-locks.json"
         path.parent.mkdir(parents=True)
         exc = PermissionError(13, "Permission denied", str(path))
-        with patch.object(governance_store, "_atomic_write_bytes",
+        with patch.object(governance_store, "atomic_write_bytes",
                           side_effect=exc), \
                 patch.object(governance_store, "_root_hint",
                              side_effect=OSError("cwd unavailable")):
@@ -1943,16 +1946,91 @@ class DispatchLockAcquireTests(unittest.TestCase):
                 self.assertEqual(self._locks_path().read_bytes(), before)
 
     def test_expiry_judgment_never_raises_on_oserror(self):
-        """Review G5 N-7: Windows raises OSError for some pre-1970 naive
-        timestamps; the judgment must report "not expired", not crash."""
+        """Review G5 N-7 / FIX-709 G7: Windows raises OSError for some
+        pre-1970 naive timestamps; the judgment must report "not expired",
+        not crash.  P11 basis: the judgment now has ONE implementation
+        (``governance_store.lock_entry_expired``), so the test double patches
+        the enforcement point instead of ``change_triage.datetime``; the
+        asserted reading and the never-raises contract are unchanged."""
+        import governance_store as gs
+
         class _OutOfRangeDatetime(datetime):
             def timestamp(self):
                 raise OSError("timestamp out of range")
 
-        with patch.object(ct, "datetime", _OutOfRangeDatetime):
-            self.assertFalse(ct._lock_entry_expired(
-                {"locked_at": "1960-01-01T00:00:00", "ttl_seconds": 3600},
-                _LOCK_NOW))
+        entry = {"locked_at": "1960-01-01T00:00:00", "ttl_seconds": 3600}
+        with patch.object(gs, "datetime", _OutOfRangeDatetime):
+            self.assertFalse(ct._lock_entry_expired(entry, _LOCK_NOW))
+            self.assertFalse(gs.lock_entry_expired(entry, _LOCK_NOW))
+
+    def test_acquire_never_raises_on_out_of_range_expiry_timestamp(self):
+        """FIX-709 G7 / review G5 N-7: the acquisition entry point itself must
+        not end in a traceback when the expiry read raises OSError — the
+        unreadable entry is a live conflict (refused, file byte-identical)."""
+        import governance_store as gs
+
+        class _OutOfRangeDatetime(datetime):
+            def timestamp(self):
+                raise OSError("timestamp out of range")
+
+        self._locks_path().write_text(json.dumps({
+            "active_tasks": {"FIX-001": {
+                "spawned_at": "1960-01-01T00:00:00",
+                "coordinator_session": "s", "target_files": [],
+            }},
+            "file_locks": {"product/existing_a.py": {
+                "locked_by": "FIX-001",
+                "locked_at": "1960-01-01T00:00:00",
+                "ttl_seconds": 3600, "ttl_reason": "held",
+            }},
+        }), encoding="utf-8")
+        before = self._locks_path().read_bytes()
+        with patch.object(gs, "datetime", _OutOfRangeDatetime):
+            summary = self._acquire()
+        self.assertIn("error", summary)
+        self.assertIn("file lock conflict", summary["error"])
+        self.assertIn("FIX-001", summary["error"])
+        self.assertEqual(self._locks_path().read_bytes(), before)
+
+    def test_malformed_foreign_entries_never_take_over_on_acquire(self):
+        """G7R / review G7-F1 (acquisition entry): a compact numeric date, a
+        non-string date, a boolean TTL and a negative TTL are NOT expired —
+        acquisition refuses the conflict, writes nothing and registers no
+        operation.  A non-string holder field is refused fail-closed
+        (review G7-N1), never treated as "no active holder"."""
+        cases = {
+            "compact_numeric_date": {"locked_at": 20200101, "ttl_seconds": 60},
+            "date_list": {"locked_at": [2020, 1, 1], "ttl_seconds": 60},
+            "boolean_ttl": {"locked_at": "2020-01-01T00:00:00",
+                            "ttl_seconds": True},
+            "negative_ttl": {"locked_at": "2020-01-01T00:00:00",
+                             "ttl_seconds": -60},
+        }
+        for name, shape in cases.items():
+            with self.subTest(case=name):
+                entry = dict(shape, locked_by="FIX-001", ttl_reason="malformed")
+                self._locks_path().write_text(json.dumps({
+                    "active_tasks": {},
+                    "file_locks": {"product/existing_a.py": entry},
+                }), encoding="utf-8")
+                before = self._locks_path().read_bytes()
+                summary = self._acquire()
+                self.assertIn("error", summary)
+                self.assertIn("file lock conflict", summary["error"])
+                self.assertIn("FIX-001", summary["error"])
+                self.assertEqual(self._locks_path().read_bytes(), before)
+        with self.subTest(case="malformed_holder"):
+            self._locks_path().write_text(json.dumps({
+                "active_tasks": {},
+                "file_locks": {"product/existing_a.py": {
+                    "locked_by": ["FIX-001"], "locked_at": "2020-01-01T00:00:00",
+                    "ttl_seconds": 60, "ttl_reason": "malformed holder"}},
+            }), encoding="utf-8")
+            before = self._locks_path().read_bytes()
+            summary = self._acquire()
+            self.assertIn("error", summary)
+            self.assertIn("locked_by", summary["error"])
+            self.assertEqual(self._locks_path().read_bytes(), before)
 
     def test_tz_aware_entry_two_hours_old_is_taken_over(self):
         """Review G5 N-4 (positive direction): a timezone-aware timestamp two

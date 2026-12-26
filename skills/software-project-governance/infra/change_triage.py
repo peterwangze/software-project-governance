@@ -1508,34 +1508,17 @@ def cross_check_triage_files(task_id, lock_files, records, today):
 
 
 def _lock_entry_expired(entry, moment):
-    """Whether a ``file_locks`` entry's ``locked_at + ttl_seconds`` has passed.
+    """Compatibility alias for :func:`governance_store.lock_entry_expired`.
 
-    The reading matches the execution-isolation lease judgment
-    (``execution_isolation._lease_expiry``, consumed by ``judge_write``): an
-    entry whose ``locked_at`` or TTL cannot establish a positive expiry is
-    NOT expired — ignorance never grants takeover — and a non-positive TTL is
-    not an expiry either (the lock family only writes TTL >= 1; Check 26's
-    detector skips the same shapes via ``if locked_at_str and ttl``).
-    ``test_execution_isolation.py:724`` proves the neighbouring fact (a
-    legacy-shaped UNEXPIRED lock is judged active), not the no-TTL rule; the
-    no-TTL rule is pinned by this function's parameterized tests.  Never
-    raises: Windows raises ``OSError`` for some pre-1970 naive timestamps.
+    FIX-709 G7: the expiry judgment has ONE implementation (the lock family's
+    ``governance_store.lock_entry_expired``) consumed by acquisition,
+    ``locks-amend`` and Check 26; this name stays for existing callers/tests.
+    The reading (ignorance and non-positive TTL are NOT an expiry) and the
+    never-raises contract live in the implementation's docstring.
     """
-    locked_at = entry.get("locked_at")
-    ttl = entry.get("ttl_seconds")
-    if not locked_at or ttl is None:
-        return False
-    try:
-        ttl_value = float(ttl)
-    except (TypeError, ValueError, OverflowError):
-        return False
-    if ttl_value <= 0:
-        return False
-    try:
-        locked = datetime.fromisoformat(str(locked_at).replace("Z", "+00:00"))
-        return moment.timestamp() > locked.timestamp() + ttl_value
-    except (ValueError, TypeError, OverflowError, OSError):
-        return False
+    from governance_store import lock_entry_expired
+
+    return lock_entry_expired(entry, moment)
 
 
 #: Max wait for the lock-family target lock.  Contention is surfaced as the
@@ -1564,9 +1547,9 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
 
     FIX-709 (review G5 N-6): the read/judge/write sequence runs under the
     SAME cross-process target lock the ``locks-extend`` / ``locks-amend`` /
-    ``locks-release`` family uses (``governance_store._TargetLock`` on the
+    ``locks-release`` family uses (``governance_store.TargetLock`` on the
     agent-locks target), and the write is the family's atomic
-    ``_atomic_write_bytes``.  Two tasks taking over the same expired target
+    ``atomic_write_bytes``.  Two tasks taking over the same expired target
     therefore cannot both win: the second re-reads the world after the first
     releases the lock and is refused as an active conflict.  Lock contention
     is returned in this acquisition's own envelope carrying the family's
@@ -1597,14 +1580,14 @@ def acquire_dispatch_locks(*, task_id, files, expected_new=None,
             payload["details"].update(hint["details"])
             payload["remedy"] = hint["remedy"]
         return payload
-    from governance_store import StoreError, _TargetLock
+    from governance_store import StoreError, TargetLock
 
     # Review GXN N-1: only the scaffold's own creation (mkdir in
-    # ``_TargetLock.__init__``, os.open/os.write in ``__enter__``) is
+    # ``TargetLock.__init__``, os.open/os.write in ``__enter__``) is
     # reported as "cannot write the lock file".  The in-lock body runs
     # outside this branch, so an unrelated OSError there is not mislabelled.
     try:
-        lock = _TargetLock(target, _ACQUIRE_LOCK_TIMEOUT_SECONDS)
+        lock = TargetLock(target, _ACQUIRE_LOCK_TIMEOUT_SECONDS)
         lock.__enter__()
     except StoreError as exc:
         return _lock_store_refusal(exc)
@@ -1755,6 +1738,17 @@ def _acquire_dispatch_locks_under_lock(*, task_id, files, expected_new=None,
                                  "object — refusing to merge "
                                  "fail-closed".format(key))
             data[key] = dict(value)
+        for file_path, entry in data["file_locks"].items():
+            if isinstance(entry, dict) and "locked_by" in entry and not (
+                    isinstance(entry["locked_by"], str)
+                    and entry["locked_by"].strip()):
+                # FIX-709 G7R (review G7-N1): the holder field is a task-id
+                # string — a malformed shape is refused fail-closed here
+                # (never read as "no active holder" nor hashed later).
+                return refused(
+                    "agent-locks.json file_locks['{0}'].locked_by must be a "
+                    "non-empty string — refusing to merge fail-closed".format(
+                        file_path))
 
     if task_id in data["active_tasks"]:
         return refused("task {0} already holds an active dispatch lock "
@@ -1762,6 +1756,9 @@ def _acquire_dispatch_locks_under_lock(*, task_id, files, expected_new=None,
                              task_id))
 
     moment = now if now is not None else datetime.now()
+    from governance_store import (lock_entry_expired,
+                                  reclaimed_expired_lock_warning)
+
     held = []
     reclaimed = []
     for f in lock_files:
@@ -1770,7 +1767,7 @@ def _acquire_dispatch_locks_under_lock(*, task_id, files, expected_new=None,
                 and entry.get("locked_by")
                 and entry.get("locked_by") != task_id):
             continue
-        if _lock_entry_expired(entry, moment):
+        if lock_entry_expired(entry, moment):
             # FIX-709 (design 7.2): an expired entry is takeover-able.  The
             # holder is disclosed as ``reclaimed_expired_lock`` below — the
             # takeover must be visible, never a silent overwrite.
@@ -1800,17 +1797,12 @@ def _acquire_dispatch_locks_under_lock(*, task_id, files, expected_new=None,
     cross = cross_check_triage_files(
         task_id, lock_files, load_triage_records(governance_dir), today)
     warnings = [
-        "reclaimed_expired_lock: file_locks[{0!r}] held by {1!r} expired "
-        "(locked_at {2}, ttl {3}s) — taken over by {4}; {5}".format(
-            f, entry.get("locked_by"), entry.get("locked_at"),
-            entry.get("ttl_seconds"), task_id,
-            # Review G5 N-6: describe the actual state — the release-before-
-            # re-acquire rule is M7.6a (M7.6 is the lock protocol itself).
-            "the previous holder's active_tasks entry is KEPT — it must run "
-            "`locks-release` before acquiring again (M7.6a)"
-            if entry.get("locked_by") in data["active_tasks"] else
-            "the previous holder has no active_tasks entry — nothing to "
-            "release before it acquires again (M7.6a)")
+        # FIX-709 G7: ONE disclosure formatter shared with locks-amend, and it
+        # describes the actual state — the release-before-re-acquire rule is
+        # M7.6a (M7.6 is the lock protocol itself).
+        reclaimed_expired_lock_warning(
+            f, entry, task_id,
+            holder_has_active_entry=entry.get("locked_by") in data["active_tasks"])
         for f, entry in reclaimed
     ]
     if cross is not None and not cross["matches"]:
@@ -1847,9 +1839,9 @@ def _acquire_dispatch_locks_under_lock(*, task_id, files, expected_new=None,
     try:
         # FIX-709 (review G5 N-6): the lock-family atomic write, under the
         # same target lock the read/judge above ran in.
-        from governance_store import _atomic_write_bytes
+        from governance_store import atomic_write_bytes
 
-        _atomic_write_bytes(
+        atomic_write_bytes(
             locks_path,
             (json.dumps(data, ensure_ascii=False, indent=4) + "\n")
             .encode("utf-8"))

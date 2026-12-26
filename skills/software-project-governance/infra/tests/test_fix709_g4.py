@@ -30,6 +30,9 @@ import release_readiness
 import release_scope
 import status_cli
 from checks import sd_integrity
+from resolve_entry import read_active_version
+
+_ACTIVE_VERSION = read_active_version() or "0.0.0"
 
 
 _GATE_VERSION_SCRIPT = textwrap.dedent("""\
@@ -411,10 +414,10 @@ class E2eReleaseScopeTests(unittest.TestCase):
 
     def test_scope_is_passed_to_status_and_gates(self):
         entries = {entry["label"]: entry["command"]
-                   for entry in self._matrix("0.103.4")}
+                   for entry in self._matrix(_ACTIVE_VERSION)}
         for label in ("/governance-status", "/governance-gates"):
             self.assertEqual(entries[label][-2:],
-                             ["--release-scope", "0.103.4"], label)
+                             ["--release-scope", _ACTIVE_VERSION], label)
         # `loop status` needs loop_workflow.py (another task's file this
         # round) — the scope stays out until G4b.
         self.assertNotIn("--release-scope",
@@ -428,30 +431,31 @@ class E2eReleaseScopeTests(unittest.TestCase):
 
     def test_scope_units_view_limits_and_discloses(self):
         scope = release_scope.ReleaseScope(
-            version="0.103.4", unit_ids=frozenset({"REL-1"}),
+            version=_ACTIVE_VERSION, unit_ids=frozenset({"REL-1"}),
             source={"task_source": "task_table", "task_count": 1,
                     "unit_count": 1})
         view = {"state": "ready",
                 "units": [{"flow_unit_id": "REL-1"}, {"flow_unit_id": "REL-2"}]}
         with patch.object(release_scope, "build", return_value=scope):
-            scoped = release_scope.scope_units_view(view, "0.103.4")
+            scoped = release_scope.scope_units_view(view, _ACTIVE_VERSION)
         self.assertEqual([unit["flow_unit_id"] for unit in scoped["units"]],
                          ["REL-1"])
         self.assertEqual(scoped["omitted_units"], 1)
-        self.assertEqual(scoped["scope_message"], "scoped to release 0.103.4")
+        self.assertEqual(scoped["scope_message"],
+                         f"scoped to release {_ACTIVE_VERSION}")
         # The caller's view is never mutated.
         self.assertEqual(len(view["units"]), 2)
 
     def test_empty_closure_discloses_the_reason(self):
         scope = release_scope.ReleaseScope(
-            version="0.103.4", unit_ids=frozenset(),
+            version=_ACTIVE_VERSION, unit_ids=frozenset(),
             source={"task_source": "task_table", "task_count": 1,
                     "unit_count": 0,
                     "empty_units": ["flow-unit-runtime has no G9 unit"]})
         with patch.object(release_scope, "build", return_value=scope):
             scoped = release_scope.scope_units_view(
                 {"state": "ready", "units": [{"flow_unit_id": "U-9"}]},
-                "0.103.4")
+                _ACTIVE_VERSION)
         self.assertEqual(scoped["units"], [])
         self.assertIn("closure is empty", scoped["scope_message"])
         self.assertIn("no_conclusion", scoped["scope_message"])
@@ -461,10 +465,10 @@ class E2eReleaseScopeTests(unittest.TestCase):
                   "units": [{"flow_unit_id": "REL-1", "gate_id": "G9"},
                             {"flow_unit_id": "REL-2", "gate_id": "G6"}]}
         scope = release_scope.ReleaseScope(
-            version="0.103.4", unit_ids=frozenset({"REL-1"}),
+            version=_ACTIVE_VERSION, unit_ids=frozenset({"REL-1"}),
             source={"task_source": "task_table"})
         args = argparse.Namespace(unit=None, gate_id=None,
-                                  release_scope="0.103.4")
+                                  release_scope=_ACTIVE_VERSION)
         with patch("governance_readers.loop_state", return_value=report), \
              patch.object(release_scope, "build", return_value=scope), \
              redirect_stdout(io.StringIO()) as out:
@@ -474,22 +478,22 @@ class E2eReleaseScopeTests(unittest.TestCase):
                          ["REL-1"])
         self.assertEqual(payload["omitted_units"], 1)
         self.assertEqual(payload["scope_message"],
-                         "scoped to release 0.103.4")
+                         f"scoped to release {_ACTIVE_VERSION}")
 
     def test_status_view_scoping_helper(self):
         payload = {"loops": {"state": "ready",
                              "units": [{"flow_unit_id": "REL-1"},
                                        {"flow_unit_id": "REL-2"}]}}
         scope = release_scope.ReleaseScope(
-            version="0.103.4", unit_ids=frozenset({"REL-1"}),
+            version=_ACTIVE_VERSION, unit_ids=frozenset({"REL-1"}),
             source={"task_source": "task_table"})
         with patch.object(release_scope, "build", return_value=scope):
             scoped = bootstrap_aggregate._scope_release_view(
-                payload, "0.103.4", INFRA)
+                payload, _ACTIVE_VERSION, INFRA)
         self.assertEqual([unit["flow_unit_id"]
                           for unit in scoped["loops"]["units"]], ["REL-1"])
         self.assertEqual(scoped["scope_message"],
-                         "scoped to release 0.103.4")
+                         f"scoped to release {_ACTIVE_VERSION}")
         self.assertEqual(scoped["loops"]["omitted_units"], 1)
 
     def test_status_gates_and_e2e_parsers_accept_the_option(self):
@@ -541,7 +545,7 @@ class BootstrapReleaseScopeTests(unittest.TestCase):
                              "units": [{"flow_unit_id": "REL-1"},
                                        {"flow_unit_id": "OTHER-1"}]}}
         scope = release_scope.ReleaseScope(
-            version="0.103.4", unit_ids=frozenset({"REL-1"}),
+            version=_ACTIVE_VERSION, unit_ids=frozenset({"REL-1"}),
             source={"task_source": "task_table"})
         seen = {}
 
@@ -554,7 +558,7 @@ class BootstrapReleaseScopeTests(unittest.TestCase):
         envelope = {"resolved_root_ok": True,
                     "host_project_root": str(self.root)}
         args = argparse.Namespace(
-            release_scope="0.103.4", format="json", budget_ms=1000,
+            release_scope=_ACTIVE_VERSION, format="json", budget_ms=1000,
             profile="standard", project_root=None)
         with patch.object(bootstrap_aggregate.resolve_entry,
                           "resolve_host_root", return_value=str(self.root)), \
@@ -568,7 +572,8 @@ class BootstrapReleaseScopeTests(unittest.TestCase):
              redirect_stdout(io.StringIO()):
             bootstrap_aggregate.cmd_governance_bootstrap(args)
         self.assertEqual(seen["units"], ["REL-1"])
-        self.assertEqual(seen["scope_message"], "scoped to release 0.103.4")
+        self.assertEqual(seen["scope_message"],
+                         f"scoped to release {_ACTIVE_VERSION}")
 
     def test_budget_accumulates_units_already_omitted_by_the_scope(self):
         # Review R11 N-6: trimming adds to the omitted count the scope
@@ -595,8 +600,8 @@ class BootstrapReleaseScopeTests(unittest.TestCase):
     def test_text_face_shows_the_scope_message(self):
         # Review R11 N-7: the --format text face must disclose the same
         # scope the JSON face carries, including an empty-closure reason.
-        message = ("scoped to release 0.103.4 — release unit closure is "
-                   "empty: no_conclusion")
+        message = (f"scoped to release {_ACTIVE_VERSION} — "
+                   "release unit closure is empty: no_conclusion")
         text = bootstrap_aggregate.format_text(
             self._text_payload(scope_message=message))
         self.assertIn("scope: " + message, text)
@@ -621,7 +626,7 @@ class BootstrapReleaseScopeTests(unittest.TestCase):
                 "dependencies": [], "evidence_refs": []}
         daily = self._text_payload(units=[unit], omitted_units=0)
         scoped = self._text_payload(units=[unit], omitted_units=0,
-                                    scope_message="scoped to release 0.103.4")
+                                    scope_message=f"scoped to release {_ACTIVE_VERSION}")
         daily_lines = bootstrap_aggregate.format_text(daily).splitlines()
         scoped_lines = bootstrap_aggregate.format_text(scoped).splitlines()
         self.assertEqual(len(scoped_lines), len(daily_lines) + 1)
@@ -648,7 +653,7 @@ class BootstrapReleaseScopeTests(unittest.TestCase):
             omitted_units=2,
             issues=["issue one", "issue two", "issue three", "issue four"],
             message="loop message",
-            scope_message="scoped to release 0.103.4")
+            scope_message=f"scoped to release {_ACTIVE_VERSION}")
         payload.update({
             "tasks": {"total": 6, "completed": 3, "unblocked": 2,
                       "blocked": 1, "p0_pending": 0},

@@ -20,6 +20,9 @@ sys.path.insert(0, str(INFRA))
 
 from checks import dsh_boundary as boundary
 import release_scope
+from resolve_entry import read_active_version
+
+_ACTIVE_VERSION = read_active_version() or "0.0.0"
 
 
 class ReleaseTextTupleWarningTests(unittest.TestCase):
@@ -58,7 +61,8 @@ class RehearsalStalePlusStructureTests(unittest.TestCase):
     _STALE = "2020-01-01T00:00:00+00:00"
 
     def test_scoped_stale_plus_structure_keeps_the_structure_finding(self):
-        release_scope.activate(release_scope.ReleaseScope(version="0.103.4"))
+        release_scope.activate(release_scope.ReleaseScope(
+            version=_ACTIVE_VERSION))
         self.addCleanup(release_scope.activate, None)
         with redirect_stdout(io.StringIO()) as out:
             findings = boundary.rehearsal_findings(

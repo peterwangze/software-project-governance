@@ -34,6 +34,9 @@ if str(_INFRA_DIR) not in sys.path:
 from checks import dsh_boundary as boundary  # noqa: E402
 
 import dsh_contract  # noqa: E402
+from resolve_entry import read_active_version  # noqa: E402
+
+_ACTIVE_VERSION = read_active_version() or "0.0.0"
 
 _PACKAGE_ROOT = _INFRA_DIR.parents[2]
 _FIXTURES_DIR = _PACKAGE_ROOT / "adapters" / "dsh" / "fixtures"
@@ -773,7 +776,7 @@ class K7ScopedTtlReportOnlyTests(RepoCase):
     def _activate_scope(self):
         import release_scope
 
-        release_scope.activate(release_scope.ReleaseScope(version="0.103.4"))
+        release_scope.activate(release_scope.ReleaseScope(version=_ACTIVE_VERSION))
         self.addCleanup(release_scope.activate, None)
 
     def test_negative_scoped_ttl_expiry_is_disclosed_not_failed(self):
@@ -841,7 +844,7 @@ class K7UnparsableVerifiedOnTests(RepoCase):
     def _activate_scope(self):
         import release_scope
 
-        release_scope.activate(release_scope.ReleaseScope(version="0.103.4"))
+        release_scope.activate(release_scope.ReleaseScope(version=_ACTIVE_VERSION))
         self.addCleanup(release_scope.activate, None)
 
     def test_negative_unparsable_verified_on_fails_on_the_daily_path(self):
@@ -1482,7 +1485,7 @@ class K13ScopedTtlReportOnlyTests(RepoCase):
     def _activate_scope(self):
         import release_scope
 
-        release_scope.activate(release_scope.ReleaseScope(version="0.103.4"))
+        release_scope.activate(release_scope.ReleaseScope(version=_ACTIVE_VERSION))
         self.addCleanup(release_scope.activate, None)
 
     def _subject(self, tmp, document):

@@ -26,6 +26,9 @@ if str(INFRA) not in sys.path:
 import registry  # noqa: E402
 import release_gate_classes  # noqa: E402
 import release_scope  # noqa: E402
+from resolve_entry import read_active_version  # noqa: E402
+
+_ACTIVE_VERSION = read_active_version() or "0.0.0"
 
 # Design 1.1: A 27 / B 24 / C 22, 28l classified A by design 1.3.
 EXPECTED_A = frozenset({
@@ -176,7 +179,7 @@ class ReleaseScopeTests(unittest.TestCase):
         self.assertIsNone(release_scope.from_args(SimpleNamespace(release_scope=None)))
 
     def test_finalise_zeroes_only_class_c(self):
-        scope = release_scope.ReleaseScope(version="0.103.4")
+        scope = release_scope.ReleaseScope(version=_ACTIVE_VERSION)
         self.assertEqual(scope.finalise("11", 5), 5)   # A: unchanged
         self.assertEqual(scope.finalise("3", 4), 4)    # B: unchanged (fail_only filters)
         self.assertEqual(scope.finalise("9", 2), 0)    # C: report-only
@@ -184,7 +187,7 @@ class ReleaseScopeTests(unittest.TestCase):
             scope.finalise("999", 1)
 
     def test_fail_only_keeps_only_failure_severities_for_class_b(self):
-        scope = release_scope.ReleaseScope(version="0.103.4")
+        scope = release_scope.ReleaseScope(version=_ACTIVE_VERSION)
         for severity in ("FAIL", "BLOCKING", "ERROR", "FATAL"):
             self.assertEqual(scope.fail_only("5", severity, 3), 3)
         for severity in ("WARN", "WARNING", "ADVISORY", "INFO"):
@@ -209,9 +212,9 @@ class ReleaseScopeTests(unittest.TestCase):
                 release_version=release_version)
             return dict(seen)
 
-        scoped = commands_for("0.103.4")
+        scoped = commands_for(_ACTIVE_VERSION)
         self.assertEqual(scoped["governance health"][-2:],
-                         ["--release-scope", "0.103.4"])
+                         ["--release-scope", _ACTIVE_VERSION])
         daily = commands_for(None)
         self.assertNotIn("--release-scope", daily["governance health"])
         # FIX-709 (design 6.6; DEC-639/DEC-640/P11 — the e2e source-root
@@ -219,7 +222,7 @@ class ReleaseScopeTests(unittest.TestCase):
         # the scoped run passes the option to e2e-check; the daily run does
         # not.
         self.assertEqual(scoped["e2e check"][-2:],
-                         ["--release-scope", "0.103.4"])
+                         ["--release-scope", _ACTIVE_VERSION])
         self.assertNotIn("--release-scope", daily["e2e check"])
 
     def test_main_activates_the_scope_for_the_scoped_command(self):
@@ -236,8 +239,8 @@ class ReleaseScopeTests(unittest.TestCase):
 
         with patch.object(registry, "load_handler", return_value=handler):
             self.assertEqual(
-                workflow_cli.main(["check-governance", "--release-scope", "0.103.4"]), 0)
-        self.assertEqual(observed["scope"].version, "0.103.4")
+                workflow_cli.main(["check-governance", "--release-scope", _ACTIVE_VERSION]), 0)
+        self.assertEqual(observed["scope"].version, _ACTIVE_VERSION)
         # The next unscoped dispatch must not inherit the previous scope.
         with patch.object(registry, "load_handler", return_value=handler):
             self.assertEqual(workflow_cli.main(["check-governance"]), 0)
@@ -245,7 +248,7 @@ class ReleaseScopeTests(unittest.TestCase):
         self.assertIsNone(release_scope.active())
 
     def test_narrow_requires_a_registered_adapter(self):
-        scope = release_scope.ReleaseScope(version="0.103.4")
+        scope = release_scope.ReleaseScope(version=_ACTIVE_VERSION)
         # G2: every B-class check except 30 (which takes ``scope_task_ids``
         # as its own scan parameter, design 3) has one adapter registered.
         b_ids = {check_id for check_id, value
@@ -259,7 +262,7 @@ class ReleaseScopeTests(unittest.TestCase):
         self.assertEqual(release_scope.finalise("9", 4), 4)
 
     def test_module_finalise_applies_the_active_scope(self):
-        release_scope.activate(release_scope.ReleaseScope(version="0.103.4"))
+        release_scope.activate(release_scope.ReleaseScope(version=_ACTIVE_VERSION))
         try:
             self.assertEqual(release_scope.finalise("9", 4), 0)
             self.assertEqual(release_scope.finalise("11", 4), 4)
@@ -274,13 +277,13 @@ class ReleaseScopeTests(unittest.TestCase):
                 "# Plan\n\n### 优先级一览\n\n"
                 "| 优先级 | ID | 事项 | 依赖 | 目标版本 | 闭环路径 | 状态 |\n"
                 "|---|---|---|---|---|---|---|\n"
-                "| P0 | FIX-901 | a | — | 0.103.4 | — | 进行中 |\n"
+                f"| P0 | FIX-901 | a | — | {_ACTIVE_VERSION} | — | 进行中 |\n"
                 "| P1 | FIX-902 | b | — | 0.102.0 | — | 进行中 |\n"
-                "| P1 | FIX-903 | c | — | 0.103.4 | — | 进行中 |\n",
+                f"| P1 | FIX-903 | c | — | {_ACTIVE_VERSION} | — | 进行中 |\n",
                 encoding="utf-8",
             )
-            scope = release_scope.build("0.103.4", governance_dir=governance_dir)
-        self.assertEqual(scope.version, "0.103.4")
+            scope = release_scope.build(_ACTIVE_VERSION, governance_dir=governance_dir)
+        self.assertEqual(scope.version, _ACTIVE_VERSION)
         self.assertEqual(scope.task_ids, frozenset({"FIX-901", "FIX-903"}))
         self.assertEqual(scope.source["task_source"], "task_table")
         self.assertEqual(scope.source["unreadable"], [])
@@ -349,7 +352,7 @@ class ReleaseScopeTests(unittest.TestCase):
                 "| P0 | FIX-901 | a | — | 0.102.0 | — | 进行中 |\n",
                 encoding="utf-8",
             )
-            scope = release_scope.build("0.103.4", governance_dir=governance_dir)
+            scope = release_scope.build(_ACTIVE_VERSION, governance_dir=governance_dir)
         self.assertEqual(scope.task_ids, frozenset())
         self.assertTrue(any("目标版本" in reason for reason in scope.source["empty"]))
         self.assertTrue(any("本版任务集为空" in finding
@@ -365,10 +368,10 @@ class ReleaseScopeTests(unittest.TestCase):
                 "# Plan\n\n### 优先级一览\n\n"
                 "| 优先级 | ID | 事项 | 依赖 | 目标版本 | 闭环路径 | 状态 |\n"
                 "|---|---|---|---|---|---|---|\n"
-                "| P0 | FIX-901 | a | — | 0.103.4 | — | 进行中 |\n",
+                f"| P0 | FIX-901 | a | — | {_ACTIVE_VERSION} | — | 进行中 |\n",
                 encoding="utf-8",
             )
-            scope = release_scope.build("0.103.4", governance_dir=governance_dir)
+            scope = release_scope.build(_ACTIVE_VERSION, governance_dir=governance_dir)
         self.assertEqual(scope.task_ids, frozenset({"FIX-901"}))
         self.assertEqual(scope.source["empty"], [])
         self.assertTrue(scope.source["empty_units"])
@@ -408,7 +411,7 @@ class ReleaseScopeTests(unittest.TestCase):
     def test_release_unit_closure_walks_dependencies_and_children(self):
         units = [
             {"flow_unit_id": "REL-1", "gate_state": {"gate_id": "G9"},
-             "release_version": "0.103.4", "dependencies": ["REL-0"]},
+             "release_version": _ACTIVE_VERSION, "dependencies": ["REL-0"]},
             {"flow_unit_id": "REL-0", "gate_state": {"gate_id": "G8"},
              "dependencies": []},
             {"flow_unit_id": "REL-1.child", "gate_state": {"gate_id": "G5"},
@@ -417,7 +420,7 @@ class ReleaseScopeTests(unittest.TestCase):
              "release_version": "0.102.0", "dependencies": ["REL-9"]},
         ]
         self.assertEqual(
-            release_scope._release_unit_ids(units, "0.103.4"),
+            release_scope._release_unit_ids(units, _ACTIVE_VERSION),
             frozenset({"REL-1", "REL-0", "REL-1.child"}),
         )
 
@@ -445,7 +448,7 @@ class ReleaseScopeTaskFilterTests(unittest.TestCase):
         from contextlib import redirect_stdout
 
         release_scope.activate(release_scope.ReleaseScope(
-            version="0.103.4", task_ids=frozenset({"FIX-901"})))
+            version=_ACTIVE_VERSION, task_ids=frozenset({"FIX-901"})))
         try:
             with redirect_stdout(io.StringIO()) as out:
                 count = health_delivery_sections.section_16_goal_alignment(
@@ -460,7 +463,7 @@ class ReleaseScopeTaskFilterTests(unittest.TestCase):
         import health_delivery_sections
 
         release_scope.activate(release_scope.ReleaseScope(
-            version="0.103.4", task_ids=frozenset({"FIX-901"})))
+            version=_ACTIVE_VERSION, task_ids=frozenset({"FIX-901"})))
         try:
             count = health_delivery_sections.section_16_goal_alignment(
                 self._goal_result)
@@ -511,19 +514,19 @@ class ReleaseScopeDisclosureTests(unittest.TestCase):
 
     def test_summary_line_names_task_source_and_sizes(self):
         release_scope.activate(release_scope.ReleaseScope(
-            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            version=_ACTIVE_VERSION, task_ids=frozenset({"FIX-901"}),
             unit_ids=frozenset({"REL-1"}),
             source={"task_source": "task_table", "task_count": 1,
                     "unit_count": 1}))
         self.assertEqual(
             release_scope.summary_line(),
-            "release scope 0.103.4: 任务集来源=任务表，任务数=1，发布单元=1")
+            f"release scope {_ACTIVE_VERSION}: 任务集来源=任务表，任务数=1，发布单元=1")
 
     def test_summary_line_marks_the_active_version_fallback(self):
         """Review R5 N-1: the fallback judges ALL tasks, so the line names the
         range instead of printing the empty table's size as "任务数=0"."""
         release_scope.activate(release_scope.ReleaseScope(
-            version="0.103.4",
+            version=_ACTIVE_VERSION,
             source={"task_source": "active_version", "task_scope": "all_tasks",
                     "task_count": 0,
                     "unit_count": 2}))
@@ -544,7 +547,7 @@ class ReleaseScopeDisclosureTests(unittest.TestCase):
         from checks.evidence_domain import emit_evidence_completeness
 
         release_scope.activate(release_scope.ReleaseScope(
-            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            version=_ACTIVE_VERSION, task_ids=frozenset({"FIX-901"}),
             source={"task_source": "task_table", "task_count": 1,
                     "unit_count": 0}))
 
@@ -557,7 +560,7 @@ class ReleaseScopeDisclosureTests(unittest.TestCase):
             health_governance_sections.section_1_evidence_completeness(
                 emit_evidence_completeness, check)
         text = out.getvalue()
-        self.assertTrue(text.startswith("[INFO] release scope 0.103.4"))
+        self.assertTrue(text.startswith(f"[INFO] release scope {_ACTIVE_VERSION}"))
         self.assertLess(text.index("release scope"), text.index("Check 1"))
 
 
@@ -567,7 +570,7 @@ class ReleaseScopeCheck3ReceiptTests(unittest.TestCase):
 
     def setUp(self):
         self.scope = release_scope.ReleaseScope(
-            version="0.103.4", unit_ids=frozenset({"REL-1"}),
+            version=_ACTIVE_VERSION, unit_ids=frozenset({"REL-1"}),
             source={"task_source": "task_table"})
         self.addCleanup(release_scope.activate, None)
 
@@ -626,7 +629,7 @@ class ReleaseScopeCheck32TriageTests(unittest.TestCase):
 
     def setUp(self):
         self.scope = release_scope.ReleaseScope(
-            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            version=_ACTIVE_VERSION, task_ids=frozenset({"FIX-901"}),
             source={"task_source": "task_table"})
 
     def test_aggregate_line_is_rebuilt_from_the_filtered_task_set(self):
@@ -675,7 +678,7 @@ class ReleaseScopeFailureOnlyCountTests(unittest.TestCase):
 
     def _activate(self, unit_ids=()):
         release_scope.activate(release_scope.ReleaseScope(
-            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            version=_ACTIVE_VERSION, task_ids=frozenset({"FIX-901"}),
             unit_ids=frozenset(unit_ids),
             source={"task_source": "task_table"}))
 
@@ -869,7 +872,7 @@ class ReleaseScopeAdapterMatrixTests(unittest.TestCase):
 
     def setUp(self):
         self.scope = release_scope.ReleaseScope(
-            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            version=_ACTIVE_VERSION, task_ids=frozenset({"FIX-901"}),
             unit_ids=frozenset({"REL-1"}),
             source={"task_source": "task_table"})
 
@@ -1093,7 +1096,7 @@ class ReleaseScopeAttributionBoundaryTests(unittest.TestCase):
         self.assertEqual(issues["task_by_evidence"], {"EVD-1": "FIX-901"})
         self.assertEqual(len(issues["session_context"]), 1)
         scope = release_scope.ReleaseScope(
-            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            version=_ACTIVE_VERSION, task_ids=frozenset({"FIX-901"}),
             source={"task_source": "task_table"})
         narrowed = scope.narrow("4", issues)
         self.assertEqual(narrowed["session_context"], [])
@@ -1124,7 +1127,7 @@ class ReleaseScopeAttributionBoundaryTests(unittest.TestCase):
         self.assertEqual(len(issues["evidence_format"]), 1)
         self.assertEqual(issues["evidence_format_tasks"], [""])
         scope = release_scope.ReleaseScope(
-            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            version=_ACTIVE_VERSION, task_ids=frozenset({"FIX-901"}),
             source={"task_source": "task_table"})
         narrowed = scope.narrow("5", issues)
         self.assertEqual(narrowed["evidence_format"], [])
@@ -1158,7 +1161,7 @@ class ReleaseScopeAttributionBoundaryTests(unittest.TestCase):
         self.assertEqual(len(row_issues), 1)
         self.assertIsNone(row_issues[0].get("task_id"))
         scope = release_scope.ReleaseScope(
-            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            version=_ACTIVE_VERSION, task_ids=frozenset({"FIX-901"}),
             source={"task_source": "task_table"})
         self.assertEqual(scope.narrow("14", row_issues), row_issues)
 
@@ -1203,7 +1206,7 @@ class ReleaseScopeDisclosureR5Tests(unittest.TestCase):
 
     def setUp(self):
         release_scope.activate(release_scope.ReleaseScope(
-            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            version=_ACTIVE_VERSION, task_ids=frozenset({"FIX-901"}),
             source={"task_source": "task_table"}))
         self.addCleanup(release_scope.activate, None)
 
@@ -1298,7 +1301,7 @@ class ReleaseScopeDisclosureR5Tests(unittest.TestCase):
         release_scope.activate(None)
         self.assertEqual(release_scope.full_scope_marker(), "")
         release_scope.activate(release_scope.ReleaseScope(
-            version="0.103.4", task_ids=frozenset({"FIX-901"}),
+            version=_ACTIVE_VERSION, task_ids=frozenset({"FIX-901"}),
             source={"task_source": "task_table"}))
         self.assertEqual(release_scope.full_scope_marker(), "（全量）")
 
@@ -1333,7 +1336,7 @@ class ReleaseScopeRealProducerTests(unittest.TestCase):
 
     def _scope(self, task_ids=("FIX-901",), unit_ids=()):
         return release_scope.ReleaseScope(
-            version="0.103.4", task_ids=frozenset(task_ids),
+            version=_ACTIVE_VERSION, task_ids=frozenset(task_ids),
             unit_ids=frozenset(unit_ids),
             source={"task_source": "task_table"})
 

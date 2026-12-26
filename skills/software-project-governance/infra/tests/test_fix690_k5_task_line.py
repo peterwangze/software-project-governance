@@ -28,6 +28,7 @@ if str(_INFRA_DIR) not in sys.path:
 
 import goal_bridge as gb  # noqa: E402
 import governance_store as gs  # noqa: E402
+from resolve_entry import read_active_version  # noqa: E402
 
 TASK = "FIX-690"
 LINE = TASK + ":G6"
@@ -593,7 +594,8 @@ class RecordGateCliTests(TaskLineTestCase):
         path.write_text(json.dumps({
             "schema_version": 1, "goal_id": "goal-x", "state": "RUNNING",
             "task_ref": TASK, "revision": 2,
-            "rules_version": "0.103.4", "budget_config": {},
+            "rules_version": read_active_version() or "unknown",
+            "budget_config": {},
             "budget_consumption": {}, "scope_ruling": {},
             "unauthorized_attempts": [], "obligations": [],
             "checkpoint_materialized": False, "transition_history": [],

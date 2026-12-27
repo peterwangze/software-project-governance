@@ -162,7 +162,20 @@ class WebReaderContractTests(unittest.TestCase):
         self.assertEqual(view, self.payload(True)["loops"])
         payload = bootstrap._build_payload(self.root, resolve_entry.resolve(self.root),
                                            3000, "standard", time.monotonic())
-        self.assertEqual(payload["loops"], view)
+        # DEC-653 / FIX-715 design v3 §4.4 / commit abc9d617: only the full
+        # governance-bootstrap payload carries loops.review_pins; the fast
+        # loop_state() / status --json view does not. Exclude that designed
+        # difference before comparing the shared unit view.
+        bootstrap_loops = dict(payload["loops"])
+        review_pins = bootstrap_loops.pop("review_pins", None)
+        self.assertEqual(bootstrap_loops, view)
+        self.assertNotIn("review_pins", view)
+        self.assertIsInstance(review_pins, dict)
+        self.assertIn("complete", review_pins)
+        self.assertIn("missing", review_pins)
+        self.assertIn("protected", review_pins)
+        import review_record
+        self.assertEqual(review_pins, review_record.review_pin_inventory_summary(self.root))
         self.assertNotIn("candidates", payload)
         self.assertEqual(view["units"][0]["open_children"], ["child"])
         unit = view["units"][1]

@@ -31,7 +31,10 @@ if str(_INFRA_DIR) not in sys.path:
 from contract_matrix import generator as cmg  # noqa: E402
 
 # Independently pin the public size when the snapshot is regenerated.
-FROZEN_CLI_KEY_COUNT = 107
+# 108: DEC-653 — FIX-715 (commit abc9d617) added the read-only `review-pins`
+# command; contract_matrix/snapshots.json faces.cli_dispatch.key_count was
+# regenerated to 108 (test_keys_match_snapshot proves runtime == snapshot).
+FROZEN_CLI_KEY_COUNT = 108
 FROZEN_CHECK_SEGMENT_COUNT = 72
 
 

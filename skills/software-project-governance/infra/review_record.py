@@ -95,8 +95,24 @@ from datetime import date, datetime
 from pathlib import Path
 
 from cli_diagnostics import Refusal, refused, refused_exc
+from governance_store import is_task_id
 
-_TASK_ID_RE = re.compile(r"^[A-Z]+-\d+$")
+try:
+    import goal_bridge as _goal_bridge_impl
+except Exception:  # noqa: BLE001 — disclosed by the reader as unreadable
+    _goal_bridge_impl = None
+
+
+def _goal_api():
+    """Resolve the goal_bridge typed-field API (fake-module safe)."""
+    import sys
+    module = sys.modules.get("goal_bridge")
+    if module is not None and hasattr(module, "goal_field_str"):
+        return module
+    if _goal_bridge_impl is not None and hasattr(_goal_bridge_impl, "goal_field_str"):
+        return _goal_bridge_impl
+    import goal_bridge as module
+    return module
 # REL-108 S4: the one command shape for a fresh round (--task, --result and
 # --report are required) and the one overwrite command shape shared by the
 # refusal remedy and the help text. The help lives in another module and
@@ -261,74 +277,225 @@ def _goal_line_state_dir(governance_dir) -> Path:
     return Path(governance_dir) / "goal-bridge"
 
 
+def _shared_goal_artifact_scan(governance_dir, task_id):
+    """Call the ONE shared goal-artifact reader in goal_bridge."""
+    import sys
+    module = sys.modules.get("goal_bridge")
+    scan_fn = (getattr(module, "_scan_task_artifacts", None)
+               if module is not None else None)
+    if scan_fn is None and _goal_bridge_impl is not None:
+        scan_fn = getattr(_goal_bridge_impl, "_scan_task_artifacts", None)
+    if scan_fn is None:
+        raise ImportError("goal_bridge shared artifact reader unavailable")
+    return scan_fn(governance_dir, task_id)
+
+
 def _read_goal_line_artifacts(governance_dir, task_id):
-    """Goal artifacts bound to one task; unreadable ones are returned too."""
-    base = _goal_line_state_dir(governance_dir)
-    artifacts = []
-    unreadable = []
-    if not base.is_dir():
-        return artifacts, unreadable
-    for path in sorted(base.glob("*.json")):
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError) as exc:
-            unreadable.append((path, exc))
-            continue
-        if not isinstance(data, dict):
-            unreadable.append((path, ValueError("not a JSON object")))
-            continue
-        if str(data.get("task_ref") or "") != str(task_id):
-            continue
-        artifacts.append((path, data))
-    return artifacts, unreadable
+    """Compatibility wrapper returning the shared reader snapshot."""
+    return _shared_goal_artifact_scan(governance_dir, task_id)
+
+
+def _goal_line_snapshot(governance_dir, task_id):
+    """One validated artifact snapshot for one judgment (never raises)."""
+    try:
+        scan = _read_goal_line_artifacts(governance_dir, task_id)
+    except Exception as exc:  # noqa: BLE001 — fail closed, never crash
+        return {
+            "status": "enumeration_failed",
+            "directory": str(_goal_line_state_dir(governance_dir)),
+            "artifacts": [],
+            "unreadable": [],
+            "detail": ("cannot read the goal-bridge state directory: {0}"
+                       .format(exc)),
+            "path": "",
+            "field": "",
+        }
+    if not isinstance(scan, dict):
+        return {
+            "status": "enumeration_failed",
+            "directory": str(_goal_line_state_dir(governance_dir)),
+            "artifacts": [],
+            "unreadable": [],
+            "detail": ("goal-bridge shared artifact reader returned an "
+                       "invalid snapshot"),
+            "path": "",
+            "field": "",
+        }
+    return scan
+
+
+def _snapshot_failure(scan):
+    return str(scan.get("status") or "") not in (
+        "ok", "no_match", "directory_absent")
+
+
+def _goal_line_unreadable_detail(scan):
+    detail = str(scan.get("detail") or "")
+    if detail:
+        return detail
+    entries = scan.get("unreadable") or []
+    if entries and isinstance(entries[0], dict):
+        return "goal artifact unreadable: {0} ({1})".format(
+            entries[0].get("path") or "", entries[0].get("error") or "")
+    return "goal artifact unreadable (status: {0})".format(
+        scan.get("status") or "unknown")
+
+
+def _snapshot_fail_closed_detail(scan):
+    detail = _goal_line_unreadable_detail(scan)
+    if detail.startswith("goal artifact unreadable"):
+        return (detail + " — the parked-line guard has no conclusion; "
+                "fix or remove the artifact (fail-closed)")
+    return detail + " — the parked-line guard has no conclusion (fail-closed)"
+
+
+def goal_line_parked_state(governance_dir, task_id, gate, *, snapshot=None):
+    """Shared read-only effective parked judgment (addendum 2 B3).
+
+    Uses the ONE validated snapshot when supplied (one read per judgment);
+    otherwise reads the shared snapshot once.  The scope is every goal
+    artifact whose ``task_ref`` equals ``task_id`` (no RUNNING filter, no
+    bridge switch); a ``line_parked`` entry after which the same line has a
+    later ``recorded_at`` path record is already recovered and not parked.
+    Unreadable/invalid input is ``unverified`` — the guard refuses
+    fail-closed, the status face discloses it.  Every consumed field is read
+    through goal_bridge's typed fail-closed accessors; recovery compares
+    parsed timestamps, never raw string order.
+    """
+    line_key = "{0}:{1}".format(task_id, gate) if gate else None
+    scan = (snapshot if snapshot is not None
+            else _goal_line_snapshot(governance_dir, task_id))
+    if _snapshot_failure(scan):
+        return {"state": "unverified", "line_key": line_key,
+                "detail": _snapshot_fail_closed_detail(scan)}
+    try:
+        api = _goal_api()
+        GoalFieldError = api.GoalFieldError
+        for path, artifact in scan.get("artifacts") or []:
+            path_text = str(path)
+            if "path_state" not in artifact:
+                continue
+            path_state = api.goal_field_dict(
+                artifact, "path_state", "path_state",
+                artifact_path=path_text)
+            parked_map = api.goal_field_dict(
+                path_state, "line_parked", "path_state.line_parked",
+                artifact_path=path_text, default={})
+            line_paths = api.goal_field_dict(
+                path_state, "line_paths", "path_state.line_paths",
+                artifact_path=path_text, default={})
+            for key in sorted(parked_map):
+                if line_key is not None and key != line_key:
+                    continue
+                entry = api.goal_field_dict(
+                    parked_map, key,
+                    "path_state.line_parked[{0!r}]".format(key),
+                    artifact_path=path_text)
+                parked_at_raw = api.goal_field_optional_str(
+                    entry, "parked_at",
+                    "path_state.line_parked[{0!r}].parked_at".format(key),
+                    artifact_path=path_text)
+                records = api.goal_field_list(
+                    line_paths, key,
+                    "path_state.line_paths[{0!r}]".format(key),
+                    artifact_path=path_text, default=[])
+                reopened = False
+                for index, record in enumerate(records):
+                    record_field = "path_state.line_paths[{0!r}][{1}]".format(
+                        key, index)
+                    record = api.goal_field_checked(
+                        record, record_field, "dict",
+                        artifact_path=path_text)
+                    recorded_at = api.goal_field_optional_str(
+                        record, "recorded_at", record_field + ".recorded_at",
+                        artifact_path=path_text)
+                    if recorded_at is None:
+                        continue
+                    if parked_at_raw is None:
+                        raise GoalFieldError(
+                            "path_state.line_parked[{0!r}].parked_at".format(
+                                key),
+                            "is missing and cannot prove recovery order",
+                            artifact_path=path_text)
+                    cmp = api.goal_compare_times(
+                        parked_at_raw, recorded_at,
+                        earlier_field="path_state.line_parked[{0!r}]"
+                                      ".parked_at".format(key),
+                        later_field=record_field + ".recorded_at",
+                        artifact_path=path_text)
+                    if cmp > 0:
+                        reopened = True
+                        break
+                if reopened:
+                    continue
+                handoff = api.goal_field_dict(
+                    entry, "handoff",
+                    "path_state.line_parked[{0!r}].handoff".format(key),
+                    artifact_path=path_text, default={})
+                try:
+                    judgment = api.goal_path_switch_judgment(
+                        artifact, line_key=key,
+                        governance_dir=governance_dir,
+                        artifact_path=path_text)
+                    line_judgment = (judgment.get("lines") or {}).get(key) or {}
+                except Exception as exc:  # noqa: BLE001 — fail closed, no fake command
+                    return {"state": "unverified", "line_key": line_key,
+                            "detail": "goal applicability judgment failed: {0}"
+                                      " — the parked-line guard has no conclusion "
+                                      "(fail-closed)".format(exc)}
+                goal_id = api.goal_field_optional_str(
+                    artifact, "goal_id", "goal_id",
+                    artifact_path=path_text) or path.stem
+                goal_state = api.goal_field_optional_str(
+                    artifact, "state", "state",
+                    artifact_path=path_text) or ""
+                tree_stop = api.goal_field_nullable(
+                    artifact, "tree_stop", "tree_stop", kind="dict",
+                    artifact_path=path_text, default=None)
+                tree_pending = False
+                if isinstance(tree_stop, dict):
+                    tree_status = api.goal_field_optional_str(
+                        tree_stop, "status", "tree_stop.status",
+                        artifact_path=path_text)
+                    tree_pending = tree_status == "PENDING"
+                return {"state": "parked", "line_key": key,
+                        "goal_id": goal_id,
+                        "trigger_id": line_judgment.get("trigger_id"),
+                        "trigger_review": line_judgment.get("trigger_review"),
+                        "goal_state": goal_state,
+                        "tree_stop_pending": tree_pending,
+                        "parked_at": parked_at_raw or "",
+                        "handoff": handoff,
+                        "applicability": line_judgment,
+                        "verify_reason": line_judgment.get("verify_reason") or ""}
+    except Exception as exc:
+        if type(exc).__name__ == "GoalFieldError" or isinstance(exc, ValueError):
+            return {"state": "unverified", "line_key": line_key,
+                    "detail": str(exc) + " — the parked-line guard has no "
+                              "conclusion (fail-closed)"}
+        raise
+    return {"state": "open", "line_key": line_key}
 
 
 def _task_line_parked_row(governance_dir, task_id):
     """The task-level line's parked evidence row (``换路径-停放``), if any.
 
-    K5 (design §3.8): the read covers the evidence archives through the
-    shared row reader — K1's hot-only read lost the parking row after it
-    was archived, silently reopening the task line.  The task cell is
-    compared WHOLE (N-8); a read failure returns
-    ``{"unreadable": True, ...}`` so the guard stays fail-closed.  When the
-    bridge module itself is unavailable (a packaging problem, or the
-    post-commit fixture that removes it), the same hot+archive read runs
-    here directly — the bridge is optional for the guard.
+    FIX-717 D4/E1: normal reads and the bridge-unavailable fallback are ONE
+    path through the low-level ``task_line_events`` module — it runs the
+    same field validation and parking calculation with or without the goal
+    bridge.  A read failure returns ``{"unreadable": True, ...}`` so the
+    guard stays fail-closed.
     """
     try:
-        from goal_bridge import task_line_parked_row
-    except (ImportError, AttributeError):
-        task_line_parked_row = None
-    try:
-        if task_line_parked_row is not None:
-            return task_line_parked_row(governance_dir, task_id)
-        # Direct hot+archive scan (same source, append order and type cells
-        # as ``goal_bridge.task_line_rows``); only the parking state matters.
-        from governance_archive_data import GovernanceDataSource
-        from governance_store import (PATH_SWITCH_EVD_TYPE,
-                                      PATH_SWITCH_PARKED_EVD_TYPE)
-        rows = GovernanceDataSource(
-            Path(governance_dir)).get_all_family_rows("EVD")
-        ordered = ([item for item in rows if item.get("source") == "cold"]
-                   + [item for item in rows if item.get("source") != "cold"])
-        parked = None
-        for item in ordered:
-            cells = [cell.strip() for cell in
-                     (item.get("line") or "").strip().strip("|").split("|")]
-            if len(cells) < 3 or cells[1] != str(task_id):
-                continue
-            if cells[2] == PATH_SWITCH_PARKED_EVD_TYPE:
-                parked = cells[0]
-            elif cells[2] == PATH_SWITCH_EVD_TYPE:
-                parked = None
-        return parked
+        from task_line_events import task_line_parked_row
+        return task_line_parked_row(governance_dir, task_id)
     except (OSError, ValueError, UnicodeError, ImportError) as exc:
         return {"unreadable": True,
                 "path": str(Path(governance_dir) / "evidence-log.md"),
                 "error": str(exc)}
 
 
-def _usable_goal_line(task_id, *, governance_dir):
+def _usable_goal_line(task_id, *, governance_dir, snapshot=None):
     """MK6R-M3: the bridge's own applicability condition for a goal line.
 
     Returns ``(state, goal_id)`` with state one of ``ok`` / ``disabled`` /
@@ -337,92 +504,185 @@ def _usable_goal_line(task_id, *, governance_dir):
     read error is reported as ``unreadable`` (never as "no artifact"), and
     multiple RUNNING artifacts defer to the bridge hook's own selection.
     """
+    scan = (snapshot if snapshot is not None
+            else _goal_line_snapshot(governance_dir, task_id))
+    if _snapshot_failure(scan):
+        return "unreadable", None
     try:
-        from goal_bridge import bridge_disabled
-        if bridge_disabled():
+        api = _goal_api()
+        GoalFieldError = api.GoalFieldError
+        if api.bridge_disabled():
             return "disabled", None
-    except Exception:  # noqa: BLE001 — an unavailable bridge cannot be proven usable
-        return "unreadable", None
-    try:
-        artifacts, unreadable = _read_goal_line_artifacts(
-            governance_dir, task_id)
-    except OSError:
-        return "unreadable", None
-    usable = [(path, data) for path, data in artifacts
-              if str(data.get("state") or "") == "RUNNING"]
+        usable = []
+        for path, data in scan.get("artifacts") or []:
+            path_text = str(path)
+            state = api.goal_field_str(
+                data, "state", "state", artifact_path=path_text, default="")
+            if state != "RUNNING":
+                continue
+            goal_id = api.goal_field_optional_str(
+                data, "goal_id", "goal_id", artifact_path=path_text)
+            usable.append((path, goal_id or path.stem))
+    except Exception as exc:
+        if type(exc).__name__ == "GoalFieldError" or isinstance(exc, ValueError):
+            return "unreadable", None
+        raise
     if not usable:
-        return ("unreadable" if unreadable else "none"), None
+        return "none", None
     if len(usable) > 1:
         return "multiple", None
-    path, data = usable[0]
-    return "ok", str(data.get("goal_id") or path.stem)
+    _path, goal_id = usable[0]
+    return "ok", goal_id
+
+
+def _selected_goal_applicability(goal_id, task_id, line_gate, *,
+                                 governance_dir, snapshot=None):
+    """M2-02: the selected goal's ONE applicability judgment for guidance.
+
+    Uses the passed validated snapshot (no second artifact read) and calls
+    ``goal_path_switch_judgment`` so the post-registration guidance uses the
+    same registration facts as the status and actual entry (tree tail,
+    marker state, reconcile).  Returns ``{"judgment": ..., "tree_pending":
+    bool}`` or ``None`` when the selected artifact cannot be verified.
+    """
+    if not goal_id:
+        return None
+    scan = (snapshot if snapshot is not None
+            else _goal_line_snapshot(governance_dir, task_id))
+    if _snapshot_failure(scan):
+        return None
+    try:
+        api = _goal_api()
+        selected = None
+        selected_path = None
+        for path, data in scan.get("artifacts") or []:
+            if not isinstance(data, dict):
+                continue
+            candidate_goal = api.goal_field_optional_str(
+                data, "goal_id", "goal_id", artifact_path=str(path))                 or path.stem
+            if str(candidate_goal) == str(goal_id):
+                selected = data
+                selected_path = str(path)
+                break
+        if selected is None:
+            return None
+        tree_stop = api.goal_field_nullable(
+            selected, "tree_stop", "tree_stop", kind="dict",
+            artifact_path=selected_path, default=None)
+        tree_pending = False
+        if isinstance(tree_stop, dict):
+            status = api.goal_field_optional_str(
+                tree_stop, "status", "tree_stop.status",
+                artifact_path=selected_path)
+            tree_pending = status == "PENDING"
+    except Exception as exc:
+        if type(exc).__name__ == "GoalFieldError" or isinstance(exc, ValueError):
+            return None
+        raise
+    judgment = None
+    try:
+        line_key = ("{0}:{1}".format(task_id, line_gate)
+                    if line_gate else None)
+        judgment = api.goal_path_switch_judgment(
+            selected, line_key=line_key, governance_dir=governance_dir,
+            artifact_path=selected_path)
+    except Exception:  # noqa: BLE001 — disclose/block, never fail registration
+        judgment = None
+    return {"judgment": judgment, "tree_pending": tree_pending}
 
 
 def _render_goal_path_command(*, goal_id, task_id, line_gate, review_id,
                               trigger_id=None):
     """One goal-line command; without a managed marker the trigger_id slot
     is dropped so the bridge's no-marker verification path runs."""
-    from governance_readers import GOAL_PATH_SWITCH_COMMAND
-    command = (GOAL_PATH_SWITCH_COMMAND
-               .replace("<goal-id>", str(goal_id))
-               .replace("<task>:<gate>", "{0}:{1}".format(task_id, line_gate))
-               .replace("<REVIEW-{task}-R{n}>", review_id))
-    if trigger_id:
-        return command.replace("<trigger-id>", str(trigger_id))
-    return command.replace("trigger_id=<trigger-id> ", "")
+    from governance_readers import render_goal_path_switch_command
+    return render_goal_path_switch_command(
+        goal_id=goal_id, line_key="{0}:{1}".format(task_id, line_gate),
+        review_id=review_id, trigger_id=trigger_id)
 
 
 def _render_task_path_command(*, task_id, review_id):
     """The task-level exit (MK6R M1); the trigger id example is the limit
     round's own receipt, which satisfies the shape rule."""
-    from governance_readers import TASK_PATH_SWITCH_COMMAND
-    return (TASK_PATH_SWITCH_COMMAND
-            .replace("<task-id>", str(task_id))
-            .replace("<REVIEW-{task}-R{n}>", review_id))
+    from governance_readers import render_task_path_switch_command
+    return render_task_path_switch_command(task_id, review_id)
 
 
-def _line_marker_state(goal_id, task_id, line_gate, *, governance_dir):
+def _line_marker_state(goal_id, task_id, line_gate, *, governance_dir,
+                       snapshot=None):
     """The persisted marker on ONE line (MK6R2-M1 / N2).
 
-    Reuses the same task-bound artifact reader the parked-line guard uses;
+    Uses the same validated task-bound snapshot as the parked-line guard;
     returns ``(kind, trigger_id, trigger_review)`` with kind ``pending`` /
     ``parked`` / ``none`` / ``unverified``.  This is a READ of what exists —
-    it never claims a recomputed id.
+    it never claims a recomputed id.  ``line_pending`` keeps its existing
+    semantics: a non-object collection/entry is ``unverified``.
     """
     line_key = "{0}:{1}".format(task_id, line_gate) if line_gate else None
-    try:
-        artifacts, _unreadable = _read_goal_line_artifacts(
-            governance_dir, task_id)
-    except OSError:
+    scan = (snapshot if snapshot is not None
+            else _goal_line_snapshot(governance_dir, task_id))
+    if _snapshot_failure(scan):
         return "unverified", None, None
-    for _path, data in artifacts:
-        if not isinstance(data, dict):
-            continue
-        if str(data.get("goal_id") or "") != str(goal_id):
-            continue
-        path_state = data.get("path_state")
-        if not isinstance(path_state, dict):
-            # Exists but has the wrong shape: cannot verify (MK6R3-M2).
+    try:
+        api = _goal_api()
+        for path, data in scan.get("artifacts") or []:
+            path_text = str(path)
+            if not isinstance(data, dict):
+                continue
+            data_goal = api.goal_field_optional_str(
+                data, "goal_id", "goal_id", artifact_path=path_text) or ""
+            if str(data_goal) != str(goal_id):
+                continue
+            if "path_state" not in data:
+                return "unverified", None, None
+            path_state = api.goal_field_dict(
+                data, "path_state", "path_state", artifact_path=path_text)
+            parked = api.goal_field_dict(
+                path_state, "line_parked", "path_state.line_parked",
+                artifact_path=path_text, default={})
+            pending = api.goal_field_nullable(
+                path_state, "line_pending", "path_state.line_pending",
+                kind="dict", artifact_path=path_text, default=None)
+            if pending is None:
+                pending = {}
+            if line_key and line_key in parked:
+                entry = api.goal_field_dict(
+                    parked, line_key,
+                    "path_state.line_parked[{0!r}]".format(line_key),
+                    artifact_path=path_text)
+                handoff = api.goal_field_dict(
+                    entry, "handoff",
+                    "path_state.line_parked[{0!r}].handoff".format(line_key),
+                    artifact_path=path_text, default={})
+                return ("parked",
+                        api.goal_field_optional_str(
+                            entry, "trigger_id",
+                            "path_state.line_parked[{0!r}].trigger_id".format(
+                                line_key), artifact_path=path_text),
+                        api.goal_field_optional_str(
+                            handoff, "trigger_review",
+                            "path_state.line_parked[{0!r}].handoff"
+                            ".trigger_review".format(line_key),
+                            artifact_path=path_text))
+            if line_key and line_key in pending:
+                entry = api.goal_field_dict(
+                    pending, line_key,
+                    "path_state.line_pending[{0!r}]".format(line_key),
+                    artifact_path=path_text)
+                return ("pending",
+                        api.goal_field_optional_str(
+                            entry, "trigger_id",
+                            "path_state.line_pending[{0!r}].trigger_id".format(
+                                line_key), artifact_path=path_text),
+                        api.goal_field_optional_str(
+                            entry, "trigger_review",
+                            "path_state.line_pending[{0!r}].trigger_review"
+                            .format(line_key), artifact_path=path_text))
+            return "none", None, None
+    except Exception as exc:
+        if type(exc).__name__ == "GoalFieldError" or isinstance(exc, ValueError):
             return "unverified", None, None
-        parked = path_state.get("line_parked", {})
-        pending = path_state.get("line_pending", {})
-        if not isinstance(parked, dict) or not isinstance(pending, dict):
-            return "unverified", None, None
-        if line_key and line_key in parked:
-            entry = parked.get(line_key)
-            if not isinstance(entry, dict):
-                return "unverified", None, None
-            handoff = entry.get("handoff", {})
-            if not isinstance(handoff, dict):
-                return "unverified", None, None
-            return "parked", entry.get("trigger_id"), handoff.get("trigger_review")
-        if line_key and line_key in pending:
-            entry = pending.get(line_key)
-            if not isinstance(entry, dict):
-                return "unverified", None, None
-            return ("pending", entry.get("trigger_id"),
-                    entry.get("trigger_review"))
-        return "none", None, None
+        raise
     return "unverified", None, None
 
 
@@ -453,34 +713,67 @@ def _validated_marker_fields(trigger_id, trigger_review):
     return trigger_id, trigger_review
 
 
-def _pending_marker_guidance(*, marker_id, marker_review, goal_id, task_id,
-                             line_gate, review_id):
-    """MK6R5 / MK6-M2 (DEC-651): the executable command and its fact for a
-    VERIFIED pending marker. Same round as this limit round → the marker's
-    own id and round; an older round → this limit round's receipt only (the
-    path-switch entry recomputes and refreshes the marker from the ledger).
+def _validated_judgment_trigger_facts(line_face):
+    """Validate the trigger facts the unified judgment confirmed for a line.
+
+    Returns ``(trigger_review, trigger_id)`` (``trigger_id`` may be ``None``
+    for the stale/no-marker paths) or ``None`` when the judgment does not
+    carry valid trigger facts.  The command renderer must use exactly these
+    facts, never the hook face or an unverified marker comparison.
     """
-    if marker_review == str(review_id):
-        return (_render_goal_path_command(
-                    goal_id=goal_id, task_id=task_id, line_gate=line_gate,
-                    review_id=marker_review, trigger_id=marker_id),
-                "use the marker's own trigger id and round as printed")
-    return (_render_goal_path_command(
-                goal_id=goal_id, task_id=task_id, line_gate=line_gate,
-                review_id=review_id),
-            "the line's marker still points to an older round ({0}); this "
-            "command carries only THIS limit round's receipt and no trigger "
-            "id — the path-switch entry recomputes the marker from the "
-            "ledger, refreshes it and writes the trigger id itself; do not "
-            "fill the stale marker's id or round and do not query the "
-            "status first".format(marker_review))
+    review = line_face.get("trigger_review")
+    trigger_id = line_face.get("trigger_id")
+    if not isinstance(review, str) or not review.strip():
+        return None
+    try:
+        from goal_bridge import _PATH_TRIGGER_ID_RE, _REVIEW_ROUND_RE
+    except Exception:  # noqa: BLE001 — no bridge field rules: cannot verify
+        return None
+    if not _REVIEW_ROUND_RE.fullmatch(review):
+        return None
+    if trigger_id is not None:
+        if not isinstance(trigger_id, str) or not trigger_id.strip() \
+                or not _PATH_TRIGGER_ID_RE.fullmatch(trigger_id):
+            return None
+    return review, trigger_id
+
+
+def _target_line_command(*, goal_id, task_id, line_gate, trigger_review,
+                         trigger_id, marker_state):
+    """The ONE target-line command generation point for limit guidance.
+
+    The caller must have established the unified gate first and passes the
+    trigger facts confirmed by the unified judgment.  The rendered command
+    therefore has the same trigger round and trigger id as the status face
+    for the same line.
+    """
+    command = _render_goal_path_command(
+        goal_id=goal_id, task_id=task_id, line_gate=line_gate,
+        review_id=trigger_review, trigger_id=trigger_id)
+    if trigger_id:
+        fact = "use the marker's own trigger id and round as printed"
+    elif marker_state == "stale":
+        fact = ("the line's marker does not match the current limit round "
+                "({0}); this command carries only that current limit round's "
+                "receipt and no trigger id — the path-switch entry recomputes "
+                "the marker from the ledger, refreshes it and writes the "
+                "trigger id itself; do not fill the stale marker's id or "
+                "round and do not query the status first".format(
+                    trigger_review))
+    else:
+        fact = ("no managed marker exists on this line (verified from the "
+                "artifact); use the printed command WITHOUT a trigger_id — the "
+                "goal line verifies the limit round from the ledger with "
+                "trigger_review={0} (the no-marker path)".format(
+                    trigger_review))
+    return command, fact
 
 
 def _render_limit_guidance(*, branch, task_id, line_gate, review_id,
                            governance_dir, bridge_face, nc_after=None,
-                           limit=None):
-    """MK6R-M1/M2/M3 + MK6R2-M1/M2/N2 + MK6R5 + MK6-M1/M2: render from the
-    ACTUAL result.
+                           limit=None, unit_id=None):
+    """MK6R-M1/M2/M3 + MK6R2-M1/M2/N2 + MK6R5 + MK6-M1/M2 + M3-01: render
+    from the ACTUAL result.
 
     Three facts stay separate: whether the hook returned a marker, whether a
     goal line is usable, and whether this line truly has no managed marker.
@@ -493,13 +786,15 @@ def _render_limit_guidance(*, branch, task_id, line_gate, review_id,
     conclusion is NOT a verified current marker — disclose, no command.
     MK6-M2 (R42): marker fields are validated against the bridge's field
     contracts before any command is formed.
+    M3-01: every target-line executable command goes through ONE gate,
+    computed once after the hook returned: the selected goal artifact is
+    readable, the unified applicability judgment exists, and the target
+    line is explicitly executable.  String-valid marker fields never
+    substitute for that judgment; a failed gate yields only a verification
+    path (for both NEEDS_CHANGE and non-awaiting-user BLOCKED).
     """
     face = bridge_face or {}
     result = str(face.get("result") or "")
-    state, goal_id = _usable_goal_line(task_id, governance_dir=governance_dir)
-    hook_goal = str(face.get("goal_id") or "")
-    if state in ("ok", "multiple") and hook_goal:
-        state, goal_id = "ok", hook_goal
     if branch == "warning":
         return ("this registration brings the review path window to "
                 "{0}/{1} NEEDS_CHANGE rounds (the last permitted rework "
@@ -508,6 +803,69 @@ def _render_limit_guidance(*, branch, task_id, line_gate, review_id,
                 "(its receipt is the trigger round); do not reuse this "
                 "round's receipt and do not stop to ask the user.".format(
                     nc_after, limit))
+    snapshot = _goal_line_snapshot(governance_dir, task_id)
+    state, goal_id = _usable_goal_line(
+        task_id, governance_dir=governance_dir, snapshot=snapshot)
+    hook_goal = str(face.get("goal_id") or "")
+    if state in ("ok", "multiple") and hook_goal:
+        state, goal_id = "ok", hook_goal
+    line_key = "{0}:{1}".format(task_id, line_gate) if line_gate else ""
+    # ONE target-line gate, computed once after the hook returned.  All
+    # three conditions are required: selected target readable, unified
+    # judgment present, and the target line explicitly executable.
+    applicability = None
+    judgment = None
+    line_face = {}
+    if state == "ok" and goal_id and line_gate:
+        applicability = _selected_goal_applicability(
+            goal_id, task_id, line_gate, governance_dir=governance_dir,
+            snapshot=snapshot)
+        if isinstance(applicability, dict):
+            judgment = applicability.get("judgment")
+            if isinstance(judgment, dict):
+                raw_face = (judgment.get("lines") or {}).get(line_key)
+                line_face = raw_face if isinstance(raw_face, dict) else {}
+    if state == "ok" and applicability is None:
+        return ("the selected goal line cannot be verified for registration "
+                "now. Run `goal-bridge --action status --goal {0}` "
+                "(READ-ONLY) and register only after the goal artifact and "
+                "marker state are confirmed. Do not register on the "
+                "task-level line; do not stop to ask the user.".format(
+                    goal_id or "<goal>"))
+    if state == "ok" and applicability.get("tree_pending"):
+        lead = (
+            "a BLOCKED registration without --awaiting-user is a review "
+            "limit round. " if branch == "blocked" else
+            "this registration is NEEDS_CHANGE {0} in the review path "
+            "window and the limit is reached. ".format(nc_after))
+        return (lead + "the selected goal {0} has an unsettled DSH tree tail "
+                "(tree_stop PENDING). Settle the DSH tree tail first, then "
+                "run `goal-bridge --action status --goal {0}` (READ-ONLY) "
+                "to confirm the line marker and current command. Do not "
+                "register a goal-line or task-level path switch now; do not "
+                "stop to ask the user.".format(goal_id))
+    status_goal = goal_id or hook_goal
+    status_cmd = ("`goal-bridge --action status --goal {0}`".format(
+        status_goal) if status_goal else
+        "`goal-bridge --action status --goal <goal>`")
+    trigger_facts = (
+        _validated_judgment_trigger_facts(line_face)
+        if isinstance(judgment, dict) else None)
+    target_line_executable = bool(
+        state == "ok"
+        and applicability is not None
+        and isinstance(judgment, dict)
+        and line_face.get("executable") is True
+        and line_face.get("command_kind") == "goal_line_pending"
+        and trigger_facts is not None)
+    if isinstance(applicability, dict) and not isinstance(judgment, dict):
+        gate_reason = "the unified goal-line judgment is unavailable"
+    elif isinstance(judgment, dict) and trigger_facts is None:
+        gate_reason = ("the unified goal-line judgment has no valid trigger "
+                       "facts")
+    else:
+        gate_reason = str(line_face.get("verify_reason")
+                          or "goal-line registration is not executable")
     status = "the review ledger holds this limit round"
     if result in ("pending", "already_pending"):
         # MK6-M1 (R42): pending/already_pending does not prove the hook's
@@ -515,9 +873,6 @@ def _render_limit_guidance(*, branch, task_id, line_gate, review_id,
         # the OLD entry unrefreshed (goal_bridge._review_limit_trigger).
         reconcile = face.get("reconcile") if isinstance(
             face.get("reconcile"), dict) else {}
-        status_cmd = ("`goal-bridge --action status --goal {0}`".format(
-            goal_id) if goal_id else
-            "`goal-bridge --action status --goal <goal>`")
         if str(reconcile.get("result") or "") == "no_conclusion":
             return ("the bridge hook returned a pending marker ({0}) but its "
                     "ledger recompute had NO CONCLUSION ({1}) — the returned "
@@ -531,26 +886,10 @@ def _render_limit_guidance(*, branch, task_id, line_gate, review_id,
                     "not stop to ask the user.".format(
                         result, str(reconcile.get("detail") or
                                     "no detail returned"), status_cmd))
-        fields = _validated_marker_fields(face.get("trigger_id"),
-                                          face.get("trigger_review"))
-        if fields is None:
-            return ("the bridge hook returned a pending marker ({0}) whose "
-                    "trigger id/round structure cannot be verified — do not "
-                    "register with it. Re-read with {1} (READ-ONLY) after "
-                    "the artifact is readable; register only after the "
-                    "marker state is confirmed. Do not stop to ask the "
-                    "user.".format(result, status_cmd))
-        marker_id, marker_review = fields
-        command, fact = _pending_marker_guidance(
-            marker_id=marker_id, marker_review=marker_review,
-            goal_id=goal_id, task_id=task_id, line_gate=line_gate,
-            review_id=review_id)
     elif result in ("parked", "already_parked"):
         handoff = face.get("handoff") if isinstance(
             face.get("handoff"), dict) else {}
         known = handoff.get("trigger_review") or face.get("trigger_review")
-        status_cmd = ("`goal-bridge --action status --goal {0}`".format(
-            goal_id) if goal_id else "`goal-bridge --action status --goal <goal>`")
         return ("the review line is parked. Do not reuse the PRE-PARK "
                 "pending marker; re-registering needs NEW decision or "
                 "evidence information (a new DEC-<n> or EVD-<n>) AND the "
@@ -562,34 +901,33 @@ def _render_limit_guidance(*, branch, task_id, line_gate, review_id,
                         "handoff round: " + str(known) if known
                         else "no handoff round was returned; verify the "
                              "parked line's handoff before re-registering"))
-    elif state == "ok":
-        fallback_no_marker = True
-        if result in ("", "not_triggered", "disclosed"):
+    command = None
+    fact = None
+    if state == "ok":
+        if result in ("pending", "already_pending"):
+            fields = _validated_marker_fields(face.get("trigger_id"),
+                                              face.get("trigger_review"))
+            if fields is None:
+                return ("the bridge hook returned a pending marker ({0}) whose "
+                        "trigger id/round structure cannot be verified — do not "
+                        "register with it. Re-read with {1} (READ-ONLY) after "
+                        "the artifact is readable; register only after the "
+                        "marker state is confirmed. Do not stop to ask the "
+                        "user.".format(result, status_cmd))
+        elif result in ("", "not_triggered", "disclosed"):
             kind, _real_id, _real_review = _line_marker_state(
-                goal_id, task_id, line_gate, governance_dir=governance_dir)
-            status_cmd = "`goal-bridge --action status --goal {0}`".format(
-                goal_id)
+                goal_id, task_id, line_gate,
+                governance_dir=governance_dir, snapshot=snapshot)
             if kind == "pending":
                 # MK6R5 (DEC-651, addendum-2 §4): a persisted marker is
                 # actionable through the path-switch entry, which recomputes
-                # the markers from the ledger before validating. When the
-                # marker is fresh (this limit round), the real marker values
-                # apply; when it still points to an OLDER round, the command
-                # carries THIS limit round's receipt only and the entry
-                # refreshes the marker and writes the trigger id itself.
+                # the markers from the ledger before validating.
                 # MK6-M2 (R42): the fields must pass the same validation as
                 # the hook-returned path before any command is formed; a
                 # malformed entry is the unverified disclosure.
                 fields = _validated_marker_fields(_real_id, _real_review)
                 if fields is None:
                     kind = "unverified"
-                else:
-                    fallback_no_marker = False
-                    marker_id, marker_review = fields
-                    command, fact = _pending_marker_guidance(
-                        marker_id=marker_id, marker_review=marker_review,
-                        goal_id=goal_id, task_id=task_id,
-                        line_gate=line_gate, review_id=review_id)
             if kind == "parked":
                 return ("the bridge hook could not confirm the line ({0}) "
                         "and the line already has a parked marker. Do not "
@@ -607,16 +945,69 @@ def _render_limit_guidance(*, branch, task_id, line_gate, review_id,
                         "only after the marker state is confirmed. Do not "
                         "stop to ask the user.".format(
                             result or "no marker result", status_cmd))
-        if fallback_no_marker:
-            command = _render_goal_path_command(
-                goal_id=goal_id, task_id=task_id, line_gate=line_gate,
-                review_id=review_id)
-            fact = ("no managed marker exists on this line (verified "
-                    "from the artifact); use the printed command WITHOUT a "
-                    "trigger_id — the goal line verifies the limit round from "
-                    "the ledger with trigger_review={0} (the no-marker "
-                    "path)".format(review_id))
+        # THE single gate before every target-line executable command exit.
+        if not target_line_executable:
+            return ("the bridge hook could not confirm a registrable goal "
+                    "line ({0}) and the selected goal line cannot be "
+                    "verified as registrable now ({1}). Run {2} (READ-ONLY) "
+                    "and register only after the goal artifact and line "
+                    "marker state are confirmed. Do not register on the "
+                    "task-level line; do not stop to ask the user.".format(
+                        result or "no marker result", gate_reason, status_cmd))
+        judgment_review, judgment_trigger_id = trigger_facts
+        if judgment_review != str(review_id):
+            # M4-01 case 2: this registration receipt is not the current
+            # latest limit round.  Never render a command that the real
+            # entry would reject; name the actual pending round and verify.
+            return ("the review ledger's current pending limit round for "
+                    "this line is {0}, not this registration round {1}; "
+                    "this registration does not print an immediate switch "
+                    "command for {1}. Run {2} (READ-ONLY) and register only "
+                    "after the goal artifact and line marker state are "
+                    "confirmed. Do not register on the task-level line; do "
+                    "not stop to ask the user.".format(
+                        judgment_review, str(review_id), status_cmd))
+        command, fact = _target_line_command(
+            goal_id=goal_id, task_id=task_id, line_gate=line_gate,
+            trigger_review=judgment_review,
+            trigger_id=judgment_trigger_id,
+            marker_state=str(line_face.get("marker_state") or "none"))
     elif state in ("disabled", "none"):
+        if not is_task_id(task_id):
+            return ("this review line is at its limit, but task id {0} has "
+                    "no PREFIX-NNN owning task: the task-level path record "
+                    "cannot be registered under it. Two exits: (1) bind a "
+                    "goal artifact to this task and register through the "
+                    "goal line (goal-bridge --action path-switch, or the "
+                    "whole-goal switch when that is the trigger); (2) start "
+                    "a new unit under a PREFIX-NNN task (loop start --unit "
+                    "<id> --task <PREFIX-NNN> ...) and continue the work "
+                    "there — the existing unit is not rebound and its "
+                    "history stays where it is. Do not stop to ask the "
+                    "user.".format(task_id))
+        try:
+            from goal_bridge import verify_task_line_path_candidate
+            candidate = verify_task_line_path_candidate(
+                governance_dir, task_id, str(review_id))
+        except Exception as exc:  # noqa: BLE001 — disclose, never command
+            candidate = {"accepted": False, "reason": str(exc)}
+        if not candidate.get("accepted"):
+            reason = str(candidate.get("reason")
+                         or "not accepted as a valid current boundary")
+            verify_cmd = ("loop status --unit {0} --json".format(unit_id)
+                          if unit_id else "loop status --json")
+            lead = (
+                "a BLOCKED registration without --awaiting-user is a "
+                "review limit round" if branch == "blocked" else
+                "this registration is NEEDS_CHANGE {0} in the review path "
+                "window and the limit is reached".format(nc_after))
+            return (
+                "{0}. This registration receipt {1} cannot be registered "
+                "as a task-level path boundary now: {2}. Do not append a "
+                "task-level path row for {1}. Run `{3}` (READ-ONLY) to "
+                "verify the current task line and accepted boundary, then "
+                "continue with a new review round; do not stop to ask the "
+                "user.".format(lead, review_id, reason, verify_cmd))
         command = _render_task_path_command(
             task_id=task_id, review_id=review_id)
         fact = ("no usable goal line ({0}); register on the task-level "
@@ -626,15 +1017,29 @@ def _render_limit_guidance(*, branch, task_id, line_gate, review_id,
                     else "no RUNNING goal artifact bound to this task",
                     review_id))
     elif state == "multiple":
-        try:
-            arts, _unread = _read_goal_line_artifacts(
-                governance_dir, task_id)
-            candidates = sorted({
-                str(data.get("goal_id") or path.stem)
-                for path, data in arts
-                if isinstance(data, dict) and data.get("state") == "RUNNING"})
-        except OSError:
-            candidates = []
+        if _snapshot_failure(snapshot):
+            return ("the goal line cannot be verified (artifact unreadable) — "
+                    "a read error is not an absent goal and not an absent "
+                    "marker. Re-read with {0} after the artifact is readable, "
+                    "then register on the verified goal line; do not register "
+                    "on the task line while the goal line may be usable. Do "
+                    "not stop to ask the user.".format(status_cmd))
+        arts = snapshot.get("artifacts") or []
+        api = _goal_api()
+        candidates = set()
+        for path, data in arts:
+            if not isinstance(data, dict):
+                continue
+            path_text = str(path)
+            state = api.goal_field_str(
+                data, "state", "state", artifact_path=path_text, default="")
+            if state != "RUNNING":
+                continue
+            goal = api.goal_field_optional_str(
+                data, "goal_id", "goal_id", artifact_path=path_text) \
+                or path.stem
+            candidates.add(str(goal))
+        candidates = sorted(candidates)
         return ("multiple RUNNING goal artifacts are bound to this task and "
                 "this hook returned no selection ({0}); candidates: {1}. Do "
                 "NOT register on the task-level line for a usable goal "
@@ -647,15 +1052,14 @@ def _render_limit_guidance(*, branch, task_id, line_gate, review_id,
                     result or "no selection result",
                     ", ".join(candidates) or "(none readable)"))
     else:
-        status_cmd = ("`goal-bridge --action status --goal {0}`".format(
-            goal_id) if goal_id else "`goal-bridge --action status` (no goal "
-            "id was returned; supply a verified one)")
         return ("the goal line cannot be verified ({0}) — a read error is "
                 "not an absent goal and not an absent marker. Re-read with "
                 "{1} after the artifact is readable, then register on the "
                 "verified goal line; do not register on the task line while "
                 "the goal line may be usable. Do not stop to ask the "
-                "user.".format(result or "artifact unreadable", status_cmd))
+                "user.".format(
+                    "artifact unreadable" if state == "unreadable"
+                    else (result or "artifact unreadable"), status_cmd))
     if branch == "blocked":
         lead = ("a BLOCKED registration without --awaiting-user is a review "
                 "limit round. {0}; register the path switch now "
@@ -670,7 +1074,8 @@ def _render_limit_guidance(*, branch, task_id, line_gate, review_id,
     return lead
 
 
-def line_parked_guard(task_id, gate, round_n, *, governance_dir):
+def line_parked_guard(task_id, gate, round_n, *, governance_dir,
+                      snapshot=None):
     """FIX-690 §3.1 (RD-K2-M-7): refuse a review round on a parked line.
 
     Applies to every registration, including ``--record-only`` observation
@@ -679,85 +1084,55 @@ def line_parked_guard(task_id, gate, round_n, *, governance_dir):
     collection cannot prove the line is open and is refused.  The exit is a
     NEW-information re-registration, named in the refusal text.
     """
-    try:
-        artifacts, unreadable = _read_goal_line_artifacts(
-            governance_dir, task_id)
-    except OSError as exc:
+    target_state = goal_line_parked_state(
+        governance_dir, task_id, gate, snapshot=snapshot)
+    if target_state.get("state") == "unverified":
         return refused(
-            "cannot read the goal-bridge state directory: {0} — the "
-            "parked-line guard has no conclusion (fail-closed)".format(exc),
+            str(target_state.get("detail")
+                or "the parked-line guard has no conclusion (fail-closed)"),
             code="command_refused", cause_key="line_parked_unverified")
-    if unreadable:
-        path, exc = unreadable[0]
+    if target_state.get("state") == "parked":
+        from governance_readers import render_goal_parked_guidance
+        guidance = render_goal_parked_guidance(
+            goal_id=str(target_state.get("goal_id") or ""),
+            line_key=str(target_state.get("line_key") or ""),
+            trigger_id=target_state.get("trigger_id"),
+            trigger_review=str(target_state.get("trigger_review") or ""),
+            goal_state=str(target_state.get("goal_state") or "RUNNING"),
+            tree_stop_pending=bool(target_state.get("tree_stop_pending")),
+            include_legacy_correction=True,
+            judgment=target_state.get("applicability"))
         return refused(
-            "goal artifact unreadable: {0} ({1}) — the parked-line guard has "
-            "no conclusion; fix or remove the artifact (fail-closed)".format(
-                path, exc), code="command_refused",
-                cause_key="line_parked_unverified")
-    wanted = "{0}:{1}".format(task_id, gate) if gate else None
-    for _path, artifact in artifacts:
-        path_state = artifact.get("path_state")
-        if path_state is None:
-            continue
-        if not isinstance(path_state, dict):
-            return refused(
-                "goal artifact path_state is invalid — the parked-line guard "
-                "has no conclusion (fail-closed)", code="command_refused",
-                cause_key="line_parked_unverified")
-        parked_map = path_state.get("line_parked") or {}
-        line_paths = path_state.get("line_paths") or {}
-        if not isinstance(parked_map, dict) or not isinstance(line_paths, dict):
-            return refused(
-                "goal artifact line collections are invalid — the parked-line "
-                "guard has no conclusion (fail-closed)",
-                code="command_refused",
-                cause_key="line_parked_unverified")
-        for line_key, entry in sorted(parked_map.items()):
-            if wanted is not None and line_key != wanted:
-                continue
-            if not isinstance(entry, dict):
-                return refused(
-                    "goal artifact line_parked entry is invalid — the "
-                    "parked-line guard has no conclusion (fail-closed)",
-                    code="command_refused",
-                    cause_key="line_parked_unverified")
-            parked_at = str(entry.get("parked_at") or "")
-            reopened = any(
-                isinstance(record, dict)
-                and str(record.get("recorded_at") or "") > parked_at
-                for record in (line_paths.get(line_key) or []))
-            if reopened:
-                continue
-            handoff = entry.get("handoff") if isinstance(
-                entry.get("handoff"), dict) else {}
-            return refused(
-                "review line {0} is parked (3 path switches without an "
-                "accepted result, or the menu is exhausted): round R{1} and "
-                "every other review round on it are refused, including "
-                "--record-only observations and the blocking receipt. The "
-                "way out is new information — run goal-bridge --action "
-                "path-switch --line-key {0} with a new user decision DEC-<n> "
-                "or a new EVD-<n> row, then send the next review round "
-                "(parked_at={2}, trigger_review={3})".format(
-                    line_key, round_n, parked_at or "-",
-                    (handoff or {}).get("trigger_review") or "-"),
-                code="command_refused", cause_key="line_parked")
+            "review line {0} is parked (3 path switches without an "
+            "accepted result, or the menu is exhausted): round R{1} and "
+            "every other review round on it are refused, including "
+            "--record-only observations and the blocking receipt. {2} "
+            "(parked_at={3}, trigger_review={4})".format(
+                target_state.get("line_key"), round_n, guidance["text"],
+                target_state.get("parked_at") or "-",
+                target_state.get("trigger_review") or "-"),
+            code="command_refused", cause_key="line_parked")
     parked_row = _task_line_parked_row(governance_dir, task_id)
     if isinstance(parked_row, dict) and parked_row.get("unreadable"):
         return refused(
             "evidence-log.md unreadable ({0}) — the parked-line guard has no "
             "conclusion (fail-closed); repair the evidence ledger".format(
                 parked_row.get("error")), code="command_refused",
-                cause_key="line_parked_unverified")
+            cause_key="line_parked_unverified")
     if parked_row:
+        from governance_readers import render_task_parked_guidance
+        from task_line_events import task_line_parking_handoff
+        try:
+            handoff = task_line_parking_handoff(governance_dir, task_id)
+        except (OSError, ValueError) as exc:
+            handoff = {"ok": False, "parked_row": parked_row,
+                       "trigger_review": None, "diagnostic": str(exc)}
+        guidance = render_task_parked_guidance(
+            task_id=task_id, parked_row=parked_row, handoff=handoff)
         return refused(
             "the task-level review line for {0} is parked ({1}): review "
-            "rounds are refused until new information is registered with "
-            "evidence-append --type 换路径 --path-trigger-id <id> "
-            "--path-trigger-review REVIEW-<task>-R<n> --path-switch-type "
-            "<menu id> --path-unresolved-findings <text> --path-line "
-            "record_only, with a new user decision DEC-<n> or a new EVD-<n> "
-            "row named in its description or basis".format(task_id, parked_row),
+            "rounds are refused until new information is registered. "
+            "{2}".format(task_id, parked_row, guidance["text"]),
             code="command_refused", cause_key="line_parked")
     return None
 
@@ -1801,10 +2176,18 @@ def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed,
 
 
 
+def _single_line_json(value):
+    """Compact single-line JSON with Unicode line separators escaped."""
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True,
+                       separators=(",", ":"))
+            .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+
+
 def _review_file_text(task_id, round_n, result, reviewer, report_path,
                       date_str, wiring_note, force_note=None,
                       scope="full", delta_base=None, trust_fields=None,
-                      abort_reason=None, awaiting_user=False):
+                      abort_reason=None, awaiting_user=False,
+                      path_window=None):
     """Machine-written review record markdown (Check 30 file-scan parseable).
 
     ``force_note`` (FIX-289⑤) is the backup filename when this write is a
@@ -1836,6 +2219,8 @@ def _review_file_text(task_id, round_n, result, reviewer, report_path,
         lines.append("- delta_base: {0}".format(delta_base))
     if trust_fields:
         lines.extend(trust_fields)
+    if path_window is not None:
+        lines.append("- path_window: " + _single_line_json(path_window))
     if abort_reason:
         lines.append("- abort_reason: {0}".format(abort_reason))
     if force_note:
@@ -2177,7 +2562,7 @@ def _review_summary_artifacts(report, record, review_id, wiring):
 
 def _existing_gate_review(root, units, events, review_id, task, rnd, reviewer, result, report_path,
                           unit_id, gate_id, scope, record_only, ledger, bind_files, bind_tree, delta_base,
-                          awaiting_user):
+                          awaiting_user, *, alias_identity=False):
     from loop_workflow import _review_receipt
     txns = [e.get("transaction_id") for e in events]
     try:
@@ -2188,7 +2573,13 @@ def _existing_gate_review(root, units, events, review_id, task, rnd, reviewer, r
         unit = next((u for u in units if u["flow_unit_id"] == binding["unit"]), None)
         if unit is None:
             raise ValueError(f"original unit {binding['unit']} is missing")
-        name, _, receipt = _review_receipt(root, unit, binding["gate"], review_id, ledger=ledger,
+        # FIX-717 E3: only a confirmed old alias receipt is verified under
+        # its ORIGINAL task identity (the caller passes the alias unit id
+        # and receipt id).  Canonical receipts keep the real unit ownership.
+        verify_unit = unit
+        if alias_identity and str(unit.get("task_id") or "") != str(task):
+            verify_unit = {**unit, "task_id": str(task)}
+        name, _, receipt = _review_receipt(root, verify_unit, binding["gate"], review_id, ledger=ledger,
                                            expected_delta_base=delta_base)
         if awaiting_user != (receipt.get("awaiting_user") is True):
             raise ValueError("requested --awaiting-user mode differs from the original registration")
@@ -2224,6 +2615,376 @@ def _existing_gate_review(root, units, events, review_id, task, rnd, reviewer, r
         return refused(f"{review_id} original transaction(s) {txns}: {exc}", code="loop_gate_pending",
                        review_id=review_id, transactions=txns,
                        remedy="Preserve the original registration and restore its verified originals before gate consumption.")
+
+
+def _path_window_output(*, evidence_dir, task_id, raw_task_id, task_contract,
+                        line_gate, round_n, result_norm, limit,
+                        alias_note=None, snapshot=None):
+    """FIX-717 4.1 — the registration's path_window output contract.
+
+    Returns ``(face, window)``; ``window`` is the underlying
+    ``review_path_window`` result (or None) used for the limit judgment.
+    When the state is not ``ok`` the numeric fields are null and ``reason``
+    is present (A7 note 2); a third-contract input is
+    ``{"line": "alias:<id>", "state": "not_applicable"}``.  The route
+    selection handles every non-success snapshot classification explicitly:
+    an unreadable/shape-invalid/parse-failed snapshot is a no-conclusion
+    window, never an ``ok`` window and never "no path records".
+    """
+    face = {"line": None, "state": None, "nc": None, "limit": None,
+            "switches": None}
+    window = None
+    if task_contract == "third":
+        face["line"] = "alias:{0}".format(raw_task_id)
+        face["state"] = "not_applicable"
+        face["reason"] = ("this id has no PREFIX-NNN owning task; "
+                          "task-level path records cannot be registered "
+                          "under it")
+    if line_gate and result_norm not in ("ABORTED", "UNKNOWN"):
+        usable_state = "none"
+        switches = None
+        line_name = ("goal:{0}".format(line_gate)
+                     if task_contract == "third" else "task")
+        try:
+            from goal_bridge import (line_path_records, review_path_window,
+                                     _review_event_rows,
+                                     _review_round_number,
+                                     verified_task_line_path_records)
+            scan = (snapshot if snapshot is not None
+                    else _goal_line_snapshot(evidence_dir, task_id))
+            if _snapshot_failure(scan):
+                detail = (_goal_line_unreadable_detail(scan)
+                          or "goal artifact unreadable")
+                window = {"ok": False, "result": "no_conclusion",
+                          "detail": detail}
+                switches = None
+                line_name = "goal:{0}".format(line_gate)
+            elif task_contract != "third":
+                usable_state, _goal_id = _usable_goal_line(
+                    task_id, governance_dir=evidence_dir,
+                    snapshot=scan)
+            if window is None:
+                if task_contract == "third" \
+                        or usable_state in ("ok", "multiple"):
+                    line_name = "goal:{0}".format(line_gate)
+                    raw_paths = line_path_records(
+                        task_id, line_gate, governance_dir=evidence_dir,
+                        snapshot=scan)
+                    api = _goal_api()
+                    line_paths = []
+                    line_key = "{0}:{1}".format(task_id, line_gate)
+                    for index, record in enumerate(raw_paths):
+                        record_field = "path_state.line_paths[{0!r}][{1}]".format(
+                            line_key, index)
+                        record = api.goal_field_checked(
+                            record, record_field, "dict")
+                        trigger_review = api.goal_field_optional_str(
+                            record, "trigger_review",
+                            record_field + ".trigger_review")
+                        parsed = _review_round_number(trigger_review)
+                        if round_n is None or parsed is None \
+                                or parsed < int(round_n):
+                            line_paths.append(record)
+                    window = review_path_window(
+                        task_id, line_gate, governance_dir=evidence_dir,
+                        line_paths=line_paths, before_round=round_n,
+                        max_rounds=limit)
+                    switches = len(line_paths)
+                elif usable_state in ("disabled", "none"):
+                    line_name = "task"
+                    review_rows = _review_event_rows(evidence_dir)
+                    accepted, _rejected = verified_task_line_path_records(
+                        evidence_dir, task_id, rows=review_rows,
+                        max_rounds=limit, before_round=round_n)
+                    boundaries = [item for item in accepted
+                                  if item.get("kind") == "boundary"]
+                    window = review_path_window(
+                        task_id, "", governance_dir=evidence_dir,
+                        line_paths=boundaries, before_round=round_n,
+                        max_rounds=limit, rows=review_rows)
+                    switches = len(accepted)
+                else:
+                    detail = (_goal_line_unreadable_detail(scan)
+                              or "goal artifact unreadable")
+                    window = {"ok": False, "result": "no_conclusion",
+                              "detail": detail}
+                    switches = None
+                    line_name = "goal:{0}".format(line_gate)
+        except Exception as exc:  # noqa: BLE001 — disclosed as no conclusion
+            window = {"ok": False, "result": "no_conclusion",
+                      "detail": str(exc)}
+            switches = None
+        if task_contract != "third":
+            face["line"] = line_name
+            if window and window.get("ok"):
+                nc = 0
+                if result_norm == "NEEDS_CHANGE":
+                    nc = int(window.get("nc", 0)) + 1
+                face.update({"state": "ok", "nc": nc,
+                             "limit": int(limit) if limit is not None else None,
+                             "switches": switches})
+            else:
+                face.update({
+                    "state": "no_conclusion",
+                    "reason": str((window or {}).get("detail")
+                                  or "review path window has no conclusion"),
+                })
+    elif task_contract != "third":
+        face["line"] = "task"
+        face["state"] = "not_judged"
+        face["reason"] = ("no bound review line" if not line_gate
+                          else "supervisor terminal result")
+    if alias_note:
+        face["note"] = alias_note
+    return face, window
+
+
+def _alias_disclosure_note(units, ledger, task_id, alias_unit=None):
+    """Design 4.4 — disclose old alias-era receipts in path_window.note."""
+    if ledger is None:
+        return None
+    unit_ids = {str(u.get("flow_unit_id") or "") for u in units or ()
+                if str(u.get("task_id") or "") == str(task_id)
+                and not is_task_id(str(u.get("flow_unit_id") or ""))}
+    old_ids = []
+    for event in ledger.events:
+        if event.get("kind") != "review_recorded":
+            continue
+        payload = event.get("payload") or {}
+        if str(payload.get("task_id") or "") in unit_ids \
+                and str(payload.get("task_id") or "") != str(task_id):
+            rid = str(payload.get("review_id") or "")
+            if rid and rid not in old_ids:
+                old_ids.append(rid)
+    if alias_unit or old_ids:
+        detail = ", ".join(sorted(old_ids)) or "none"
+        return ("alias-era receipts ({0}) stay under their original unit "
+                "identity in the ledger; they are not migrated and do not "
+                "participate in task {1}'s task-level path window".format(
+                    detail, task_id))
+    return None
+
+
+def _alias_receipt_candidates(evidence_dir, ledger, units, task_id, round_n,
+                              reviewer):
+    """Old alias-era receipts for canonical task ``task_id`` at round ``n``.
+
+    Candidates are found by identity (unit of the canonical task, round,
+    reviewer key) — report differences never exclude a candidate (D1).
+    """
+    from checks.loop_receipts import review_events
+    reviewer_text = str(reviewer).strip() if reviewer else None
+    slug = _reviewer_slug(reviewer) if reviewer else None
+    candidates = {}
+    for unit in units or ():
+        if str(unit.get("task_id") or "") != str(task_id):
+            continue
+        uid = str(unit.get("flow_unit_id") or "")
+        if not uid or is_task_id(uid):
+            continue
+        review_ids = ["REVIEW-{0}-R{1}".format(uid, round_n)]
+        if slug:
+            review_ids.append("REVIEW-{0}-R{1}-{2}".format(
+                uid, round_n, slug.upper()))
+        for rid in review_ids:
+            events = review_events(ledger, rid)
+            if not events:
+                continue
+            matching_events = []
+            for event in events:
+                payload = event.get("payload") or {}
+                if event.get("actor") != "review_record":
+                    continue
+                event_reviewer = payload.get("reviewer")
+                if reviewer_text is not None:
+                    if str(event_reviewer or "").strip() != reviewer_text:
+                        continue
+                elif event_reviewer not in (None, "", "unknown"):
+                    continue
+                if str(payload.get("task_id") or "") != uid:
+                    continue
+                binding = payload.get("loop_binding")
+                if binding is not None and (
+                        not isinstance(binding, dict)
+                        or str(binding.get("unit") or "") != uid):
+                    continue
+                matching_events.append(event)
+            if not matching_events:
+                continue
+            bound = any((e.get("payload") or {}).get("loop_binding")
+                        for e in matching_events)
+            event_reviewer = (matching_events[0].get("payload") or {}).get(
+                "reviewer")
+            if rid == "REVIEW-{0}-R{1}".format(uid, round_n):
+                fname = "review-{0}-R{1}.md".format(uid, round_n)
+            else:
+                event_slug = _reviewer_slug(
+                    event_reviewer or reviewer or "")
+                fname = "review-{0}-R{1}-{2}.md".format(
+                    uid, round_n, event_slug)
+            candidates[(uid, rid)] = {
+                "unit": uid, "review_id": rid, "events": events,
+                "bound": bound, "file": evidence_dir / fname,
+                "reviewer": event_reviewer,
+            }
+    return list(candidates.values())
+
+
+_PATH_WINDOW_FIELD_PREFIX = "- path_window:"
+_PATH_WINDOW_GOAL_LINE_RE = re.compile(r"^goal:[A-Za-z0-9][A-Za-z0-9._-]*$")
+_PATH_WINDOW_ALIAS_LINE_RE = re.compile(
+    r"^alias:[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$")
+
+
+def _path_window_field_lines(text):
+    """Every line carrying the path_window field name, in file order.
+
+    Existence and duplicate counting use this ONE definition across the
+    reader, replay and ``_review_receipt``: a line whose field name is
+    ``- path_window:`` exists even when its value is empty, truncated or
+    corrupt.  Content validation happens only after the count is decided.
+    """
+    return [line for line in str(text).split("\n")
+            if line.startswith(_PATH_WINDOW_FIELD_PREFIX)]
+
+
+def _path_window_invalid_reason(face):
+    """Validate a stored path_window fact against the H1/H6 contract."""
+    if not isinstance(face, dict):
+        return "stored path_window is not a JSON object"
+    required = ("line", "state", "nc", "limit", "switches")
+    missing = [key for key in required if key not in face]
+    if missing:
+        return "stored path_window is missing required keys: {0}".format(
+            ", ".join(missing))
+    line = face.get("line")
+    if not isinstance(line, str) or not line:
+        return "stored path_window line must be a non-empty string"
+    state = face.get("state")
+    if state not in ("ok", "no_conclusion", "not_judged", "not_applicable"):
+        return "stored path_window state is invalid: {0!r}".format(state)
+    if line == "task":
+        allowed_states = ("ok", "no_conclusion", "not_judged")
+    elif _PATH_WINDOW_GOAL_LINE_RE.fullmatch(line):
+        allowed_states = ("ok", "no_conclusion")
+    elif _PATH_WINDOW_ALIAS_LINE_RE.fullmatch(line):
+        allowed_states = ("not_applicable",)
+    else:
+        return ("stored path_window line is not a valid line identity: "
+                "{0!r}".format(line))
+    if state not in allowed_states:
+        return ("stored path_window line {0!r} cannot have state {1!r}".format(
+            line, state))
+    nc, limit, switches = face.get("nc"), face.get("limit"), face.get("switches")
+    reason = face.get("reason")
+    if state == "ok":
+        if type(nc) is not int or nc < 0:
+            return "stored path_window nc must be a non-negative integer"
+        if type(limit) is not int or limit < 1:
+            return "stored path_window limit must be a positive integer"
+        if type(switches) is not int or switches < 0:
+            return "stored path_window switches must be a non-negative integer"
+        if "reason" in face and not isinstance(reason, str):
+            return "stored path_window reason must be a string"
+    else:
+        if nc is not None or limit is not None or switches is not None:
+            return ("stored path_window numeric fields must be null when "
+                    "state is {0}".format(state))
+        if not isinstance(reason, str) or not reason.strip():
+            return ("stored path_window requires a non-empty reason when "
+                    "state is {0}".format(state))
+    if "note" in face and not isinstance(face.get("note"), str):
+        return "stored path_window note must be a string"
+    return None
+
+
+def _stored_path_window(result):
+    """Read and classify the first-registration path_window field.
+
+    Returns a dict with status ``missing`` (legacy receipt), ``ok``
+    (verbatim stored face), ``invalid`` (line exists but fails the contract;
+    reason included) or ``duplicate`` (more than one field line).
+    """
+    raw = result.get("review_file")
+    if not raw:
+        return {"status": "missing"}
+    try:
+        text = Path(raw).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return {"status": "invalid",
+                "reason": "review record unreadable: {0}".format(exc)}
+    lines = _path_window_field_lines(text)
+    if not lines:
+        return {"status": "missing"}
+    if len(lines) > 1:
+        return {"status": "duplicate"}
+    remainder = lines[0][len(_PATH_WINDOW_FIELD_PREFIX):]
+    if not remainder.strip():
+        return {"status": "invalid",
+                "reason": "stored path_window value is empty"}
+    if not remainder.startswith(" "):
+        return {"status": "invalid",
+                "reason": "stored path_window field must use "
+                          "'- path_window: <json>'"}
+    value = remainder[1:]
+    try:
+        face = json.loads(value)
+    except (ValueError, RecursionError) as exc:
+        return {"status": "invalid",
+                "reason": "stored path_window is not valid JSON: {0}".format(
+                    exc)}
+    problem = _path_window_invalid_reason(face)
+    if problem:
+        return {"status": "invalid", "reason": problem}
+    return {"status": "ok", "face": face}
+
+
+def _with_path_window(result, *, evidence_dir, task_id, raw_task_id,
+                      task_contract, units, ledger, unit_id, gate_id,
+                      round_n, result_norm, plugin_home, alias_note,
+                      events=None):
+    """Return the first-registration path_window verbatim on replay.
+
+    A legacy receipt without the field recomputes and is marked
+    ``replay: "recomputed"``.  A present-but-invalid field is never silently
+    treated as legacy: the display face is recomputed but marked
+    ``replay: "stored_invalid"`` with ``replay_reason``.  Duplicate field
+    lines are refused by the same duplicate-field contract.
+    """
+    if result.get("error"):
+        return result
+    stored = _stored_path_window(result)
+    status = stored.get("status")
+    if status == "ok":
+        result["path_window"] = stored["face"]
+        return result
+    if status == "duplicate":
+        return refused("duplicate review receipt field path_window",
+                       code="loop_gate_pending")
+    from checks.review_fuse import load_segment_fuse_limit
+    limit, _warnings = load_segment_fuse_limit(plugin_home)
+    line_gate = gate_id
+    if not line_gate and events:
+        for event in events:
+            binding = (event.get("payload") or {}).get("loop_binding") or {}
+            if binding.get("gate"):
+                line_gate = binding.get("gate")
+                break
+    if not line_gate:
+        line_gate = _line_binding(
+            task_id, units=units, ledger=ledger, unit_id=unit_id).get("gate")
+    face, _window = _path_window_output(
+        evidence_dir=evidence_dir, task_id=task_id, raw_task_id=raw_task_id,
+        task_contract=task_contract, line_gate=line_gate, round_n=round_n,
+        result_norm=result_norm, limit=limit, alias_note=alias_note)
+    if status == "invalid":
+        face["replay"] = "stored_invalid"
+        face["replay_reason"] = (stored.get("reason")
+                                 or "stored path_window is invalid")
+    else:
+        face["replay"] = "recomputed"
+    result["path_window"] = face
+    return result
 
 
 _REQUIRE_RUNTIME_LOCK = object()
@@ -2370,10 +3131,14 @@ def write_review_record(
         the transaction (integrity broken / obligation contract). Never
         raises.
     """
-    # Input validation (fail-closed).
-    if not _TASK_ID_RE.match(str(task_id or "")):
+    # Input validation (fail-closed).  FIX-717 4.4: two input contracts —
+    # a PREFIX-NNN task id, or a unit alias registered in the runtime ledger
+    # whose task_id is PREFIX-NNN; anything else is the compatibility third
+    # input (existing registration behavior kept).
+    raw_task_id = str(task_id or "")
+    if not is_task_id(raw_task_id):
         from loop_workflow import UNIT_ID
-        if not (root and UNIT_ID.fullmatch(str(task_id or "")) and
+        if not (root and UNIT_ID.fullmatch(raw_task_id) and
                 (Path(root) / ".governance" / "flow-unit-runtime.json").is_file()):
             return refused("task_id must name a registered work unit or PREFIX-NNN task")
     try:
@@ -2436,6 +3201,19 @@ def write_review_record(
     from loop_workflow import _payload, review_binding
     try:
         units = _payload(runtime_path)["flow_units"]
+        alias_unit = None
+        task_contract = "task" if is_task_id(raw_task_id) else "third"
+        canonical_task = raw_task_id
+        if task_contract == "third":
+            alias_source = next(
+                (u for u in units
+                 if u.get("flow_unit_id") == raw_task_id), None)
+            if alias_source is not None and is_task_id(
+                    str(alias_source.get("task_id") or "")):
+                canonical_task = str(alias_source["task_id"])
+                alias_unit = raw_task_id
+                task_contract = "alias"
+        task_id = canonical_task
         matching = [u for u in units if u["task_id"] == task_id and (not unit_id or u["flow_unit_id"] == unit_id)]
         assigned = any(u["runtime_status"] in ("active", "dormant") for u in matching)
         if record_only and unit_id and not matching and result_norm != "BLOCKED":
@@ -2526,14 +3304,23 @@ def write_review_record(
     # with an audit trail.
     file_preexisted = review_file.exists()
     prior_events = review_events(original_ledger, review_id) if original_ledger else []
+    alias_note = _alias_disclosure_note(
+        units, original_ledger, task_id, alias_unit)
     if any(e["payload"].get("loop_binding") for e in prior_events):
         if force:
             return refused("the existing review record is bound to a unit or gate and is immutable; --force does not overwrite it",
                            code="loop_binding", cause_key="force_on_bound_existing_record", remedy=_NEW_ROUND_REMEDY)
-        return _existing_gate_review(evidence_dir.parent, units, prior_events, review_id, task_id, round_n,
+        replay = _existing_gate_review(evidence_dir.parent, units, prior_events, review_id, task_id, round_n,
                                      reviewer, result_norm, report_path, unit_id, gate_id, scope_norm,
                                      record_only, original_ledger, bind_files, bind_tree, delta_base,
                                      awaiting_user)
+        return _with_path_window(
+            replay, evidence_dir=evidence_dir, task_id=task_id,
+            raw_task_id=raw_task_id, task_contract=task_contract,
+            units=units, ledger=original_ledger, unit_id=unit_id,
+            gate_id=gate_id, round_n=round_n, result_norm=result_norm,
+            plugin_home=plugin_home, alias_note=alias_note,
+            events=prior_events)
     if file_preexisted and not force:
         return refused(
             "review record already exists: {0} — refusing to overwrite "
@@ -2546,6 +3333,69 @@ def write_review_record(
             "register a new review round instead.".format(review_file),
             code="review_record_exists",
             remedy=_NEW_ROUND_REMEDY)
+
+    # FIX-717 D1/C2/E3: canonical receipt priority is already applied above.
+    # With no canonical receipt/file at this key, look up old alias-era
+    # receipts by identity (unit of the canonical task, round, reviewer).
+    if not file_preexisted and not prior_events and original_ledger is not None:
+        candidates = _alias_receipt_candidates(
+            evidence_dir, original_ledger, units, task_id, round_n, reviewer)
+        if len(candidates) > 1:
+            if unit_id:
+                matches = [item for item in candidates
+                           if item.get("unit") == unit_id]
+                if len(matches) == 1:
+                    candidates = matches
+                else:
+                    return refused(
+                        "multiple alias-era review receipts match task {0} "
+                        "round R{1}, and --unit {2} matches none of them: "
+                        "{3}".format(
+                            task_id, round_n, unit_id,
+                            ", ".join(sorted(item["review_id"]
+                                             for item in candidates))),
+                        code="loop_gate_pending",
+                        candidates=sorted(item["review_id"]
+                                          for item in candidates))
+            else:
+                return refused(
+                    "multiple alias-era review receipts match task {0} round "
+                    "R{1}: {2}; name one with --unit".format(
+                        task_id, round_n,
+                        ", ".join(sorted(item["review_id"]
+                                         for item in candidates))),
+                    code="loop_gate_pending",
+                    candidates=sorted(item["review_id"]
+                                      for item in candidates))
+        if candidates:
+            candidate = candidates[0]
+            if candidate.get("bound"):
+                replay = _existing_gate_review(
+                    evidence_dir.parent, units, candidate["events"],
+                    candidate["review_id"], candidate["unit"], round_n,
+                    reviewer, result_norm, report_path, unit_id, gate_id,
+                    scope_norm, record_only, original_ledger, bind_files,
+                    bind_tree, delta_base, awaiting_user,
+                    alias_identity=True)
+                return _with_path_window(
+                    replay, evidence_dir=evidence_dir, task_id=task_id,
+                    raw_task_id=raw_task_id, task_contract=task_contract,
+                    units=units, ledger=original_ledger, unit_id=unit_id,
+                    gate_id=gate_id, round_n=round_n,
+                    result_norm=result_norm, plugin_home=plugin_home,
+                    alias_note=alias_note, events=candidate["events"])
+            return refused(
+                "review record already exists: {0} — refusing to overwrite "
+                "(FIX-289⑤ task+round+reviewer record guard; historical "
+                "backfill data is protected). An independent record can be "
+                "replaced deliberately with force=True (CLI: --record-only "
+                "--force, plus the record's own --reviewer when it names "
+                "one): the previous record is backed up and the overwrite "
+                "is marked in the new record. A gate review cannot be "
+                "overwritten — register a new review round instead.".format(
+                    candidate["file"]),
+                code="review_record_exists",
+                remedy=_NEW_ROUND_REMEDY)
 
     # 0b. REL-108 S4 overwrite guards (CR0-01): an existing record is read
     # once here — the binding face and the reviewer-signature face share this
@@ -2725,9 +3575,12 @@ def write_review_record(
     # round, including --record-only observations and the blocking receipt
     # (N-38); the exit is a new-information re-registration.  ABORTED /
     # UNKNOWN are supervisor terminal facts, not review rounds (N-12).
+    registration_snapshot = None
     if result_norm not in ("ABORTED", "UNKNOWN"):
+        registration_snapshot = _goal_line_snapshot(evidence_dir, task_id)
         parked_guard = line_parked_guard(
-            task_id, line_gate, round_n, governance_dir=evidence_dir)
+            task_id, line_gate, round_n, governance_dir=evidence_dir,
+            snapshot=registration_snapshot)
         if parked_guard is not None:
             return parked_guard
     # FIX-690 K2: the accepted-degraded line chain (FIX-664 C5) is retired
@@ -2739,22 +3592,19 @@ def write_review_record(
     limit_value = None
     nc_after = None
     path_window_face = None
+    path_window_out = None
     if line_gate and result_norm not in ("ABORTED", "UNKNOWN"):
         from checks.review_fuse import load_segment_fuse_limit
-        from goal_bridge import line_path_records, review_path_window
         limit, _limit_warnings = load_segment_fuse_limit(plugin_home)
         limit_value = limit
-        try:
-            path_window_face = review_path_window(
-                task_id, line_gate, governance_dir=evidence_dir,
-                line_paths=line_path_records(
-                    task_id, line_gate, governance_dir=evidence_dir),
-                before_round=round_n, max_rounds=limit)
-        except Exception as exc:  # noqa: BLE001 — disclosed, never raises
-            path_window_face = {"ok": False, "result": "no_conclusion",
-                                "detail": str(exc)}
+        path_window_out, path_window_face = _path_window_output(
+            evidence_dir=evidence_dir, task_id=task_id,
+            raw_task_id=raw_task_id, task_contract=task_contract,
+            line_gate=line_gate, round_n=round_n, result_norm=result_norm,
+            limit=limit, alias_note=alias_note,
+            snapshot=registration_snapshot)
         if result_norm == "NEEDS_CHANGE":
-            if not path_window_face.get("ok"):
+            if not path_window_face or not path_window_face.get("ok"):
                 limit_hit = False
             else:
                 nc_before = int(path_window_face.get("nc", 0))
@@ -2770,6 +3620,13 @@ def write_review_record(
         elif result_norm == "BLOCKED" and not awaiting_user:
             limit_hit = True
             limit_branch = "blocked"
+    else:
+        path_window_out, _window = _path_window_output(
+            evidence_dir=evidence_dir, task_id=task_id,
+            raw_task_id=raw_task_id, task_contract=task_contract,
+            line_gate=line_gate, round_n=round_n, result_norm=result_norm,
+            limit=limit_value or 3, alias_note=alias_note,
+            snapshot=registration_snapshot)
 
     # ── FEAT-094 step 2 — 验证结构与修订: conflict check + snapshot ──
     declarations = _registration_verdict_tokens(report_text)
@@ -2887,10 +3744,30 @@ def write_review_record(
     # disabled) and the bridge's own goal-line applicability condition;
     # the pre-limit warning never binds this round's receipt.
     if limit_branch is not None:
-        fuse_guidance = _render_limit_guidance(
-            branch=limit_branch, task_id=task_id, line_gate=line_gate,
-            review_id=review_id, governance_dir=evidence_dir,
-            bridge_face=bridge_face, nc_after=nc_after, limit=limit_value)
+        try:
+            fuse_guidance = _render_limit_guidance(
+                branch=limit_branch, task_id=task_id, line_gate=line_gate,
+                review_id=review_id, governance_dir=evidence_dir,
+                bridge_face=bridge_face, nc_after=nc_after,
+                limit=limit_value,
+                unit_id=(line.get("unit")
+                         or (native_binding or {}).get("unit")))
+        except Exception as exc:  # noqa: BLE001 — post-commit guidance read
+            # failure: keep the committed registration and finish the record
+            # and evidence row; disclose only a verification path.
+            goal_hint = ""
+            if isinstance(bridge_face, dict):
+                goal_hint = str(bridge_face.get("goal_id") or "")
+            verify = ("`goal-bridge --action status --goal {0}`".format(
+                goal_hint) if goal_hint else
+                "`goal-bridge --action status --goal <goal>`")
+            fuse_guidance = (
+                "the goal line cannot be verified (limit guidance read "
+                "failure: {0}) — a read error is not an absent goal and not "
+                "an absent marker. Run {1} (READ-ONLY) and register only "
+                "after the goal artifact and line marker state are confirmed. "
+                "Do not register on the task-level line; do not stop to ask "
+                "the user.".format(exc, verify))
 
     # ── FEAT-094 step 3 (file faces) + step 5 (状态) ──
     force_note = None
@@ -2940,7 +3817,8 @@ def write_review_record(
         task_id, round_n, result_norm, reviewer, report_path, today, "pending",
         force_note=force_note, scope=scope_norm, delta_base=delta_base,
         trust_fields=trust_fields,
-        abort_reason=str(abort_reason) if abort_reason else None, awaiting_user=awaiting_user)
+        abort_reason=str(abort_reason) if abort_reason else None,
+        awaiting_user=awaiting_user, path_window=path_window_out)
     try:
         review_file.write_text(review_text, encoding="utf-8")
     except OSError as exc:
@@ -3019,6 +3897,7 @@ def write_review_record(
         "obligations": obligations,
         "binding_scope": binding_scope,
         "line": line,
+        "path_window": path_window_out,
     }
     if awaiting_user:
         summary["awaiting_user"] = True

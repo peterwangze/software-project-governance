@@ -20,8 +20,9 @@ from checks.flow_unit_runtime_v2 import missing_runtime_issue, validate_native_l
 from loop_gate_processor import _map_result, process_gate_result
 
 
+from governance_store import is_task_id
+
 UNIT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}\Z")
-TASK_ID = re.compile(r"[A-Z]+-\d+\Z")
 REVIEW_ID = re.compile(r"REVIEW-([A-Za-z0-9][A-Za-z0-9_.-]*)-R(\d+)(?:-([A-Z0-9-]+))?\Z")
 TIERS = ("setup", "inner", "middle", "outer")
 _VERIFY_DEFAULT_TIMEOUT_SECONDS = 1800
@@ -200,7 +201,7 @@ def _dependency_waits(unit, units, successors, child_ids, verify_receipt, verify
 
 def _triage_intake(root, task):
     """Read the immutable intake belonging to this task, when it has one."""
-    if not TASK_ID.fullmatch(task):
+    if not is_task_id(task):
         return {}
     from change_triage import DEMAND_SOURCES, TRIAGE_SCHEMA_VERSION
     from delivery_acceptance import _json_object, _project_path, _regular_stat
@@ -256,7 +257,7 @@ def _intake_intent(task, intake, explicit, delivery_goal, goal, enclosing, previ
 def _check_archived_task(root, path, unit_id, task, *, shared, after, goal, acceptance, state=None,
                          defer_intake_error=False):
     """Return True only when the formal writer needs to reread a disputed intake under its locks."""
-    if not TASK_ID.fullmatch(task) or not os.path.lexists(path.parent / "archive"):
+    if not is_task_id(task) or not os.path.lexists(path.parent / "archive"):
         return
     if state is None:
         state = _payload(path)
@@ -424,7 +425,7 @@ def _original_unit_intake(root, uid, task, intake):
             raise ValueError(f"expected intake directory: {directory}")
         for record_path in sorted(directory.glob("*.json")):
             owner = record_path.stem
-            if not TASK_ID.fullmatch(owner):
+            if not is_task_id(owner):
                 continue
             if owner == task:
                 record = intake
@@ -482,7 +483,7 @@ def _prepare_direct_start(root, state, options):
             raise ValueError(f"{uid}: original intake belongs to {record['task_id']}")
         # The caller's current contract and the independently saved original must both describe this unit.
         _prepare_start(root, state, record, **_formal_start_options(record["task_id"], record["loop_intake"]))
-    if not existing and TASK_ID.fullmatch(task) and not os.path.lexists(directory / (task + ".json")):
+    if not existing and is_task_id(task) and not os.path.lexists(directory / (task + ".json")):
         _require_intake_row(gov, task, None)
     return _prepare_start(root, state, intake, **options)
 
@@ -1528,7 +1529,7 @@ def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None
                     published_scan=None, expected_delta_base=None):
     """Match the machine record to its committed review transaction and pinned report."""
     from checks.loop_receipts import checked_review_ledger, formal_review, health_receipt_scan
-    from review_record import verify_review_trust
+    from review_record import verify_review_trust, _path_window_field_lines
     if not REVIEW_ID.fullmatch(review_id):
         raise ValueError("expected a recorded review id")
     trust_scan = health_receipt_scan(root, published_scan if published else None)
@@ -1540,8 +1541,12 @@ def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None
     fields = dict(field_lines)
     for key in ("unit", "gate", "task", "round", "report", "report_sha256", "snapshot_commit", "snapshot_worktree",
                 "snapshot_tree", "reviewer", "iteration", "attempt", "date", "scope", "outcome_check",
-                "release_reviewer", "release_version"):
-        if sum(name == key for name, value in field_lines) > 1:
+                "release_reviewer", "release_version", "path_window"):
+        if key == "path_window":
+            count = len(_path_window_field_lines(text))
+        else:
+            count = sum(name == key for name, value in field_lines)
+        if count > 1:
             raise ValueError(f"duplicate review receipt field {key}")
     verdicts = re.findall(r"^\*\*审查结论\*\*: \*\*([A-Z_]+)\*\*$", text, re.MULTILINE)
     if len(verdicts) != 1:

@@ -86,14 +86,8 @@ def _request(stream):
     for field, value in usage.items():
         _number(value, "wall_clock" if field == "seconds" else field)
     if "adapter_round_limit_edit" in request:
-        edit = request["adapter_round_limit_edit"]
-        if (not isinstance(edit, dict) or edit.keys() != _ADAPTER_EDIT_FIELDS
-                or edit.get("reason") != "resume_after_rounds_exhausted"
-                or any(type(edit.get(field)) is not int or edit[field] < 0
-                       for field in ("old_max_rounds", "new_max_rounds", "rounds_started"))
-                or edit["old_max_rounds"] <= 0
-                or edit["new_max_rounds"] <= edit["old_max_rounds"]):
-            raise ValueError("invalid adapter round-limit edit record")
+        bridge._validate_adapter_round_limit_edit(
+            request["adapter_round_limit_edit"])
     if tree:
         branch = request["tree"]
         if (not isinstance(branch, dict) or branch.keys() != {"id", "observation"}
@@ -280,7 +274,7 @@ def _snapshot(artifact):
         "checkpoint_materialized": artifact["checkpoint_materialized"],
         "open_obligations": len(artifact["obligations"]),
         "budget": {"zones": zones, "unmeasured_dimensions": sorted(artifact["budget_config"].keys() - used.keys())},
-        "artifact_revision": int(artifact.get("revision", 0)),
+        "artifact_revision": bridge._goal_revision_value(artifact),
         "current_path_id": path_state.get("current_path_id"),
         "path_state": bridge._progress_summary(artifact),
         "path_budget": bridge._path_budget_summary(artifact),
@@ -409,6 +403,16 @@ def _run_locked(root, target, request):
     artifact, error = bridge._load_artifact(target, goal, bridge.DEFAULT_BUDGET_CONFIG)
     if error:
         return _reply(request, "HOLD", "STATE_INVALID")
+    # M10-03/DEC-665: every request payload value this native operation can
+    # consume later is validated here, before any business save.  The
+    # artifact's consumed fields (including each path's round-limit edit
+    # history) are already covered by _load_artifact's complete schema gate.
+    if "adapter_round_limit_edit" in request:
+        try:
+            bridge._validate_adapter_round_limit_edit(
+                request["adapter_round_limit_edit"])
+        except (TypeError, ValueError):
+            return _reply(request, "HOLD", "STATE_INVALID")
     scope = artifact.get("native_dsh")
     if not _optional_path(root / PROFILE):
         return (_reply(request, "HOLD", "CONFIG_MISSING") if scope
@@ -456,6 +460,13 @@ def _run_locked(root, target, request):
             return _reply(request, "HOLD", "STALE_REVISION")
         return _tree_report(request, target, artifact, governance_dir)
 
+    stop = artifact.get("tree_stop")
+    awaiting_native_resume = stop is not None and "resumed_revision" not in stop
+    if awaiting_native_resume and (action != "admit" or request["revision"] <= stop["revision"]):
+        return _reply(request, "HOLD", "NATIVE_RESUME_REQUIRED", **_snapshot(artifact))
+    if awaiting_native_resume and stop["status"] == "PENDING":
+        return _reply(request, "HOLD", "TREE_SETTLE_REQUIRED", **_snapshot(artifact))
+
     if scope is None:
         artifact["budget_config"] = config
         artifact.update(bridge._intent_fields(intent, digest), checkpoint_materialized=False)
@@ -472,11 +483,6 @@ def _run_locked(root, target, request):
         if artifact["state"] in ("DRAINING", "CHECKPOINTED"):
             return _reply(request, "HOLD", "PATH_SWITCH_REQUIRED", **snapshot)
         return _reply(request, "HOLD", "AUTHORIZED_RESUME_REQUIRED", **snapshot)
-
-    stop = artifact.get("tree_stop")
-    awaiting_native_resume = stop is not None and "resumed_revision" not in stop
-    if awaiting_native_resume and (action != "admit" or request["revision"] <= stop["revision"]):
-        return _reply(request, "HOLD", "NATIVE_RESUME_REQUIRED", **_snapshot(artifact))
 
     if direct_repair is not None:
         # Persist the observed association, leaving each admission to validate its live claim.

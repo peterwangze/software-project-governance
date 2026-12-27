@@ -260,6 +260,11 @@ _FACT_BASIS_RE = re.compile(
     r"事实依据[:：]\s*(.+?)(?:\s*(?:目标对齐[:：]|用户影响[:：]|范围[:：]|依赖[:：]|架构影响[:：]|$))")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 _TASK_ID_RE = re.compile(r"^[A-Z]+-\d+$")
+
+
+def is_task_id(value):
+    """FIX-717 4.4 — the ONE task-id shape predicate (current PREFIX-NNN)."""
+    return bool(_TASK_ID_RE.match(str(value or "")))
 _GIT_OBJECT_RE = re.compile(r"^[0-9a-f]{7,40}$|^HEAD(?:~[0-9]+)?$")
 
 #: governance_id → the hot file (+ archive) whose rows carry that family.

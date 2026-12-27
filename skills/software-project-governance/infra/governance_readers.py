@@ -238,7 +238,7 @@ def _project_loop_state(root, latest_learning_only, include_wip):
         state, flags = _read_loop_runtime(path)
     summary = {"total_units": 0, "active_loops": 0,
                "by_tier": dict.fromkeys(("setup", "inner", "middle", "outer"), 0)}
-    view = {"no_global_stage": True, "units": [], "summary": summary, **flags}
+    view = {"no_global_stage": True, "units": [], "summary": summary, "disclosures": [], **flags}
 
     def result(report, runtime=None):
         if include_wip:
@@ -265,35 +265,40 @@ def _project_loop_state(root, latest_learning_only, include_wip):
             children[unit["parent_unit_id"]].append(unit["flow_unit_id"])
     receipts = {}
     ledger = None
-    from checks.loop_receipts import PublishedReceiptScan, verify_attempt
+    from checks.loop_receipts import PublishedReceiptScan, receipt_purpose, verify_attempt
     published_scan = PublishedReceiptScan(u["gate_history"][-1]["evidence_ref"] for u in units if u.get("gate_history"))
-    for unit in units:
-        history = unit.get("gate_history") or []
-        if not history:
-            continue
-        key, latest = unit["flow_unit_id"], history[-1]
-        receipts[key] = latest
-        receipt_verified = False
-        try:
-            if ledger is None and latest["evidence_ref"].startswith("review-"):
-                from authority_ledger import LedgerWriter
-                ledger = LedgerWriter(path.parent)
-            verify_attempt(root, unit, latest, len(history) - 1, ledger=ledger, published_scan=published_scan)
-            receipt_verified = True
-            if unit["runtime_status"] == "completed" and key not in historical:
-                scan = StatusProductFrontiers(units) if include_wip else None
-                issue = exit_issue(root, unit, root_unit(unit, by_id),
-                                   prerequisites=scan if scan is not None else True)
-                if scan is not None and scan.frontiers:
-                    product_scopes[key] = scan.frontiers
-                if issue:
-                    issues_by_id[key] = f"{key}: {issue}. Reopen the stale exit with loop recheck --unit {key}."
-        except (ValueError, OSError, TypeError, KeyError, AttributeError) as exc:
-            issues_by_id[key] = f"{key}: restore or verify {latest['evidence_ref']} ({exc})"
-        if include_wip and key in issues_by_id:
-            # A historical link may consume its signed receipt even if its current exit is stale.
-            errors = exit_errors if receipt_verified else receipt_errors
-            errors[key] = issues_by_id[key]
+    with receipt_purpose("history") as receipt_context:
+        for unit in units:
+            history = unit.get("gate_history") or []
+            if not history:
+                continue
+            key, latest = unit["flow_unit_id"], history[-1]
+            receipts[key] = latest
+            receipt_verified = False
+            try:
+                if ledger is None and latest["evidence_ref"].startswith("review-"):
+                    from authority_ledger import LedgerWriter
+                    ledger = LedgerWriter(path.parent)
+                verify_attempt(root, unit, latest, len(history) - 1, ledger=ledger, published_scan=published_scan)
+                receipt_verified = True
+                if unit["runtime_status"] == "completed" and key not in historical:
+                    scan = StatusProductFrontiers(units) if include_wip else None
+                    issue = exit_issue(root, unit, root_unit(unit, by_id),
+                                       prerequisites=scan if scan is not None else True)
+                    if scan is not None and scan.frontiers:
+                        product_scopes[key] = scan.frontiers
+                    if issue:
+                        issues_by_id[key] = f"{key}: {issue}. Reopen the stale exit with loop recheck --unit {key}."
+            except (ValueError, OSError, TypeError, KeyError, AttributeError) as exc:
+                issues_by_id[key] = f"{key}: restore or verify {latest['evidence_ref']} ({exc})"
+            if include_wip and key in issues_by_id:
+                # A historical link may consume its signed receipt even if its current exit is stale.
+                errors = exit_errors if receipt_verified else receipt_errors
+                errors[key] = issues_by_id[key]
+    if receipt_context.disclosures:
+        items = list(receipt_context.disclosures)
+        view["disclosures"] = [{"kind": "pruned_review_pins", "count": len(items),
+                                "items": items[:5], "items_truncated": len(items) > 5}]
 
     def check_receipt(required, history):
         if issue := receipt_errors.get(required["flow_unit_id"]):

@@ -61,6 +61,35 @@ def _prepare_review_repository(root):
     return subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
 
 
+def _git_query_counts(capture, output):
+    """Classify exact Git calls across the capture/output execution boundaries."""
+    counts = {"config": 0, "batch": 0, "tree": 0, "commit": 0, "head": 0, "other": []}
+    for call in capture.call_args_list:
+        args = call.args[1:]
+        if args and args[0] == "config":
+            counts["config"] += 1
+        elif args and args[0] == "cat-file" and call.kwargs.get("input_bytes"):
+            lines = call.kwargs["input_bytes"].decode("ascii", errors="replace").splitlines()
+            if len(lines) > 1:
+                counts["batch"] += 1
+            elif len(lines) == 1:
+                counts["tree"] += 1
+            else:
+                counts["other"].append(("capture", *args))
+        else:
+            counts["other"].append(("capture", *args))
+    for call in output.call_args_list:
+        args = call.args[1:]
+        if args and args[0] == "config":
+            counts["config"] += 1
+        elif args and args[0] == "rev-parse" and any(
+                isinstance(arg, str) and arg.endswith("^{commit}") for arg in args[1:]):
+            counts["commit"] += 1
+        elif args and args[0] == "rev-parse" and "HEAD" in args[1:]:
+            counts["head"] += 1
+        else:
+            counts["other"].append(("output", *args))
+    return counts
 
 
 class PublishedObjectVerificationTests(unittest.TestCase):
@@ -414,7 +443,7 @@ class PublishedObjectVerificationTests(unittest.TestCase):
             ("Git unavailable", self.commit, self.tree, self.pinned, "UNKNOWN"),
             ("report changed", self.commit, self.tree, "0"*64, "CONFLICT"),
             ("commit used as tree", self.commit, self.commit, self.pinned, "CONFLICT"),
-            ("missing tree", self.commit, "f"*40, self.pinned, "UNKNOWN"),
+            ("missing tree", self.commit, "f"*40, self.pinned, "PRUNED"),
             ("legacy unpinned", None, None, None, "UNPINNED"),
         ]:
             with self.subTest(name=name):
@@ -442,12 +471,17 @@ class PublishedObjectVerificationTests(unittest.TestCase):
                 task_id=task, round_n=0, result="APPROVED", report_path=path.name,
                 bind_tree=self.tree, reviewer="independent QA", root=self.root, require_loop=True)
             self.assertNotIn("error", result)
-        with mock.patch.object(review_record, "_git_output", wraps=review_record._git_output) as git:
+        with mock.patch.object(review_record, "_git_capture", wraps=review_record._git_capture) as git, \
+                mock.patch.object(review_record, "_git_output", wraps=review_record._git_output) as output:
             valid = governance_readers.loop_state(self.root)
         self.assertEqual(valid["state"], "ready", valid.get("issues"))
-        self.assertEqual([call.args[1] for call in git.call_args_list], ["cat-file"])
-        self.assertEqual(set(git.call_args.kwargs["input_bytes"].decode().splitlines()),
-                         {self.tree, self.commit + "^{commit}"})
+        counts = _git_query_counts(git, output)
+        self.assertEqual(counts, {"config": 3, "batch": 1, "tree": 0, "commit": 0,
+                                  "head": 0, "other": []})
+        cat_calls = [call for call in git.call_args_list if call.args[1] == "cat-file"]
+        self.assertEqual(len(cat_calls), 1)
+        self.assertEqual(cat_calls[0].kwargs["input_bytes"].decode().splitlines(),
+                         [self.commit + "^{commit}", self.tree])
         reports[0].write_bytes(b"changed after publication")
         second = governance_readers.loop_state(self.root)
         self.assertEqual(second["state"], "invalid")
@@ -472,18 +506,57 @@ class PublishedObjectVerificationTests(unittest.TestCase):
         pins = self.record_pins(tag, self.tree, self.pinned)
         self.assert_face(review_record.PublishedReviewObjects(self.root, pins), "CONFLICT")
         pins = self.record_pins(self.commit, self.tree, self.pinned)
-        with mock.patch.object(review_record, "_git_output", return_value="truncated"):
+        individual = review_record._git_capture
+
+        def truncated(root, *args, **kwargs):
+            if args and args[0] == "cat-file" and kwargs.get("input_bytes") and \
+                    kwargs["input_bytes"].count(b"\n") > 1:
+                return {"returncode": 0, "stdout": b"truncated\n", "stderr": b""}
+            return individual(root, *args, **kwargs)
+
+        with mock.patch.object(review_record, "_git_capture", side_effect=truncated) as capture, \
+                mock.patch.object(review_record, "_git_output", wraps=review_record._git_output) as output:
             objects = review_record.PublishedReviewObjects(self.root, pins)
-        self.assert_face(objects, "CLEAN")
+            face = objects.verify(self.record, self.root)
+        self.assertEqual(face["verdict"], "CLEAN")
+        self.assertEqual(_git_query_counts(capture, output),
+                         {"config": 3, "batch": 1, "tree": 1, "commit": 1,
+                          "head": 0, "other": []})
+        batch_calls = [call for call in capture.call_args_list
+                       if call.args[1] == "cat-file" and call.kwargs.get("input_bytes")
+                       and call.kwargs["input_bytes"].count(b"\n") > 1]
+        self.assertEqual(len(batch_calls), 1)
+        self.assertEqual(batch_calls[0].kwargs["input_bytes"].decode().splitlines(),
+                         [self.commit + "^{commit}", self.tree])
+        tree_calls = [call for call in capture.call_args_list
+                      if call.args[1] == "cat-file" and call.kwargs.get("input_bytes")
+                      and call.kwargs["input_bytes"].count(b"\n") == 1]
+        self.assertEqual(len(tree_calls), 1)
+        self.assertEqual(tree_calls[0].kwargs["input_bytes"].decode().splitlines(), [self.tree])
+        commit_calls = [call for call in output.call_args_list
+                        if call.args[1] == "rev-parse"
+                        and any(isinstance(arg, str) and arg.endswith("^{commit}")
+                                for arg in call.args[2:])]
+        self.assertEqual(len(commit_calls), 1)
+        self.assertEqual(commit_calls[0].args[-1], self.commit + "^{commit}")
+        self.assertFalse([call for call in output.call_args_list
+                          if call.args[1] == "rev-parse" and "HEAD" in call.args[2:]])
+        self.assertEqual(face, review_record.verify_review_trust(
+            self.record, self.root, current_worktree=False))
 
     def test_bulk_read_is_scoped_to_its_repo_and_untracked_bindings_remain_live(self):
         pins = self.record_pins(self.commit, self.tree, self.pinned)
-        with mock.patch.object(review_record, "_git_output", wraps=review_record._git_output) as git:
+        with mock.patch.object(review_record, "_git_capture", wraps=review_record._git_capture) as git, \
+                mock.patch.object(review_record, "_git_output", wraps=review_record._git_output) as output:
             objects = review_record.PublishedReviewObjects(self.root, pins * 3)
             self.assertEqual(objects.verify(self.record, self.root)["verdict"], "CLEAN")
-            self.assertEqual(git.call_count, 1)
-            self.assertEqual(set(git.call_args.kwargs["input_bytes"].decode().splitlines()),
-                             {self.commit + "^{commit}", self.tree})
+        self.assertEqual(_git_query_counts(git, output),
+                         {"config": 3, "batch": 1, "tree": 0, "commit": 0,
+                          "head": 0, "other": []})
+        cat_calls = [call for call in git.call_args_list if call.args[1] == "cat-file"]
+        self.assertEqual(len(cat_calls), 1)
+        self.assertEqual(cat_calls[0].kwargs["input_bytes"].decode().splitlines(),
+                         [self.commit + "^{commit}", self.tree])
         with tempfile.TemporaryDirectory() as other:
             root = Path(other)
             (root / "report.md").write_bytes(self.report.read_bytes())

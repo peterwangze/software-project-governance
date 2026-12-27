@@ -4046,6 +4046,26 @@ def _review_limit_path_face(governance_dir, *, task_ids=None):
     return violations, disclosures, suppressed
 
 
+def _prefix_tree_pin_matches_text(text, record):
+    """FIX-715: the prefix record's tree field must match the ledger tree.
+
+    Ledger has a tree: exactly one well-formed field whose raw value is
+    literally the ledger tree. Ledger and record both have no tree: the
+    existing no-tree compatibility shape. Ledger has no tree but the record
+    carries any snapshot_tree field: inconsistent (no existing legal shape).
+    """
+    if not isinstance(text, str):
+        return False
+    values = [line[len("- snapshot_tree:"):] for line in text.splitlines()
+              if line.startswith("- snapshot_tree:")]
+    tree = record.get("tree")
+    if tree is None or tree == "":
+        return not values
+    if not isinstance(tree, str):
+        return False
+    return len(values) == 1 and values[0] == " " + tree
+
+
 def _verified_gate_sequence(governance_dir, task, entries, missing):
     """Explain every skipped label by consecutive, authenticated native approvals.
 
@@ -4054,12 +4074,13 @@ def _verified_gate_sequence(governance_dir, task, entries, missing):
     but no observation can supply an endpoint or stand in for an attempt.
     """
     from checks.loop_receipts import (PublishedReceiptScan, checked_review_ledger,
-                                      health_receipt_scan, verify_attempt)
+                                      health_receipt_scan, receipt_purpose, verify_attempt)
     from governance_readers import read_health_snapshot
     from loop_engine import load_loop_registry
     from loop_event_log import _forward_gate_options
     from loop_revalidation import exit_issue, owner_for
     from loop_workflow import _payload, _unfinished, runtime_path
+    from review_record import closed_history_pruned
 
     if (not entries or any("registered_round" not in entry for entry in entries)
             or _sources.plan_path() != governance_dir / "plan-tracker.md"
@@ -4067,83 +4088,97 @@ def _verified_gate_sequence(governance_dir, task, entries, missing):
         return None
     root = governance_dir.parent
     try:
-        state = read_health_snapshot(_payload, runtime_path(root))
-        units = [u for u in state["flow_units"] if u["task_id"] == task]
-        if len(units) != 1 or units[0]["runtime_status"] != "completed":
-            return None
-        unit = units[0]
-        uid, history = unit["flow_unit_id"], unit["gate_history"]
-        loop = unit["loop_state"]
-        if (len(history) < 2 or unit.get("blockers") or unit.get("recheck")
-                or loop.get("return_to") or loop["loop_count"] != 0
-                or loop["active_loop_tier"] != unit["entry_tier"]
-                or unit["gate_state"]["evidence_refs"] != [history[-1]["evidence_ref"]]):
-            return None
-        registry, issues = load_loop_registry()
-        if issues:
-            return None
-        ledger = checked_review_ledger(root)
-        if any(o["task_id"] == task for o in ledger.state["open_recheck_obligations"]):
-            return None
-        # Match the complete ledger in transaction order. Reject ambiguous
-        # identities, hidden/superseded records and unconsumed gate reviews.
-        records = [r for r in ledger.state["reviews"] if r.get("task_id") == task]
-        by_id = {e["id"]: e for e in entries}
-        if (len(records) != len(entries) or len(records) < len(history)
-                or len(by_id) != len(entries) or set(by_id) != {r["review_id"] for r in records}):
-            return None
-        scan = health_receipt_scan(root, PublishedReceiptScan(e["filename"] for e in entries))
-        prefix, attempts = records[:-len(history)], records[-len(history):]
-        objects = scan.objects_for(root, ledger)
-        if objects is None:
-            return None
-        for record in prefix:
-            entry = by_id[record["review_id"]]
-            observed = record.get("observed_loop") or {}
-            if (record.get("loop_binding") or observed.get("unit") != uid
-                    or type(observed.get("attempt")) is not int or observed["attempt"] != 0
-                    or record["round"] >= attempts[0]["round"]
-                    or record["verdict"] not in (*_REVIEW_APPROVAL_CONCLUSIONS, "NEEDS_CHANGE")
-                    or objects.verify(governance_dir / entry["filename"], root)["verdict"] != "CLEAN"):
+        with receipt_purpose("history"):
+            state = read_health_snapshot(_payload, runtime_path(root))
+            units = [u for u in state["flow_units"] if u["task_id"] == task]
+            if len(units) != 1 or units[0]["runtime_status"] != "completed":
                 return None
-            if record["verdict"] == "APPROVED_WITH_NOTES":
-                facts = entry["blocker_evidence"]
-                if not ((facts["status"] == "valid" and facts["value"] == 0)
-                        or _blocker_evidence_provably_zero(facts)):
+            unit = units[0]
+            uid, history = unit["flow_unit_id"], unit["gate_history"]
+            loop = unit["loop_state"]
+            if (len(history) < 2 or unit.get("blockers") or unit.get("recheck")
+                    or loop.get("return_to") or loop["loop_count"] != 0
+                    or loop["active_loop_tier"] != unit["entry_tier"]
+                    or unit["gate_state"]["evidence_refs"] != [history[-1]["evidence_ref"]]):
+                return None
+            registry, issues = load_loop_registry()
+            if issues:
+                return None
+            ledger = checked_review_ledger(root)
+            if any(o["task_id"] == task for o in ledger.state["open_recheck_obligations"]):
+                return None
+            # Match the complete ledger in transaction order. Reject ambiguous
+            # identities, hidden/superseded records and unconsumed gate reviews.
+            records = [r for r in ledger.state["reviews"] if r.get("task_id") == task]
+            by_id = {e["id"]: e for e in entries}
+            if (len(records) != len(entries) or len(records) < len(history)
+                    or len(by_id) != len(entries) or set(by_id) != {r["review_id"] for r in records}):
+                return None
+            scan = health_receipt_scan(root, PublishedReceiptScan(e["filename"] for e in entries))
+            prefix, attempts = records[:-len(history)], records[-len(history):]
+            objects = scan.objects_for(root, ledger)
+            if objects is None:
+                return None
+            for record in prefix:
+                entry = by_id[record["review_id"]]
+                observed = record.get("observed_loop") or {}
+                if (record.get("loop_binding") or observed.get("unit") != uid
+                        or type(observed.get("attempt")) is not int or observed["attempt"] != 0
+                        or record["round"] >= attempts[0]["round"]
+                        or record["verdict"] not in (*_REVIEW_APPROVAL_CONCLUSIONS, "NEEDS_CHANGE")):
                     return None
+                record_path = governance_dir / entry["filename"]
+                try:
+                    record_text = record_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    return None
+                if not _prefix_tree_pin_matches_text(record_text, record):
+                    return None
+                trust = objects.verify_record(record_path, root, current_worktree=False,
+                                              record_text=record_text)
+                if trust["verdict"] == "PRUNED":
+                    if not closed_history_pruned(trust, unit):
+                        return None
+                elif trust["verdict"] != "CLEAN":
+                    return None
+                if record["verdict"] == "APPROVED_WITH_NOTES":
+                    facts = entry["blocker_evidence"]
+                    if not ((facts["status"] == "valid" and facts["value"] == 0)
+                            or _blocker_evidence_provably_zero(facts)):
+                        return None
 
-        transitions = []
-        unexplained = set(missing)
-        expected = {(unit["entry_tier"], unit["entry_gate"])}
-        for index, (item, record) in enumerate(zip(history, attempts)):
-            tier, gate = item["tier"], item["gate"]
-            entry = by_id[record["review_id"]]
-            rnd = record["round"]
-            last = index == len(history) - 1
-            if ((tier, gate) not in expected or item["iteration"] != 0 or record.get("observed_loop")
-                    or item["decision"] != ("exit" if last else "advance")
-                    or item["result"] not in _REVIEW_APPROVAL_CONCLUSIONS
-                    or item["actor"] != record["reviewer"] or item["evidence_ref"] != entry["filename"]
-                    or (entry.get("unit"), entry.get("gate"), entry["registered_round"],
-                        entry["conclusion"]) != (uid, gate, rnd, item["result"])):
-                return None
-            binding = verify_attempt(root, unit, item, index, ledger=ledger, published_scan=scan)
-            if not binding or type(binding["attempt"]) is not int or type(binding["iteration"]) is not int:
-                return None
-            expected = _forward_gate_options(registry, tier, gate, unit)
-            if len(expected) != (0 if last else 1):
-                return None
-            if index:
-                prior_gate, prior = history[index - 1]["gate"], attempts[index - 1]["round"]
-                if gate == prior_gate or rnd <= prior:
+            transitions = []
+            unexplained = set(missing)
+            expected = {(unit["entry_tier"], unit["entry_gate"])}
+            for index, (item, record) in enumerate(zip(history, attempts)):
+                tier, gate = item["tier"], item["gate"]
+                entry = by_id[record["review_id"]]
+                rnd = record["round"]
+                last = index == len(history) - 1
+                if ((tier, gate) not in expected or item["iteration"] != 0 or record.get("observed_loop")
+                        or item["decision"] != ("exit" if last else "advance")
+                        or item["result"] not in _REVIEW_APPROVAL_CONCLUSIONS
+                        or item["actor"] != record["reviewer"] or item["evidence_ref"] != entry["filename"]
+                        or (entry.get("unit"), entry.get("gate"), entry["registered_round"],
+                            entry["conclusion"]) != (uid, gate, rnd, item["result"])):
                     return None
-                if rnd > prior + 1:
-                    unexplained.difference_update(range(prior + 1, rnd))
-                    transitions.append(f"{prior_gate} R{prior} → {gate} R{rnd}")
-        if (unexplained or not transitions or exit_issue(root, unit, owner_for(state, unit))
-                or _unfinished(root, state, unit, children=True, published_scan=scan)):
-            return None
-        return f"verified consecutive gate approvals on completed unit {uid} ({', '.join(transitions)})"
+                binding = verify_attempt(root, unit, item, index, ledger=ledger, published_scan=scan)
+                if not binding or type(binding["attempt"]) is not int or type(binding["iteration"]) is not int:
+                    return None
+                expected = _forward_gate_options(registry, tier, gate, unit)
+                if len(expected) != (0 if last else 1):
+                    return None
+                if index:
+                    prior_gate, prior = history[index - 1]["gate"], attempts[index - 1]["round"]
+                    if gate == prior_gate or rnd <= prior:
+                        return None
+                    if rnd > prior + 1:
+                        unexplained.difference_update(range(prior + 1, rnd))
+                        transitions.append(f"{prior_gate} R{prior} → {gate} R{rnd}")
+            if (unexplained or not transitions or exit_issue(root, unit, owner_for(state, unit))
+                    or _unfinished(root, state, unit, children=True, published_scan=scan)):
+                return None
+            return f"verified consecutive gate approvals on completed unit {uid} ({', '.join(transitions)})"
     except (AttributeError, IndexError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         # Incomplete, unreadable or contradictory originals never excuse V2.
         return None

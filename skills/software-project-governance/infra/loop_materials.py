@@ -516,60 +516,61 @@ def _rank(record, query, words):
 
 
 def _check_review_gates(root, unit, result):
-    from checks.loop_receipts import PublishedReceiptScan, verify_attempt
+    from checks.loop_receipts import PublishedReceiptScan, receipt_purpose, verify_attempt
 
-    reviews = [(i, item, review_id_from_ref(item["evidence_ref"]))
-               for i, item in enumerate(unit.get("gate_history", ()))
-               if str(item.get("evidence_ref", "")).startswith("review-")]
-    if not reviews and not any(e.get("path") == ".governance" for e in result["examples"]):
-        return result
+    with receipt_purpose("history"):
+        reviews = [(i, item, review_id_from_ref(item["evidence_ref"]))
+                   for i, item in enumerate(unit.get("gate_history", ()))
+                   if str(item.get("evidence_ref", "")).startswith("review-")]
+        if not reviews and not any(e.get("path") == ".governance" for e in result["examples"]):
+            return result
 
-    try:
-        ledger, _, _ = _unit_review_view(root, unit)
-        identities = _review_identities(root, ledger)
-    except (OSError, ValueError) as exc:
-        result.update(state="invalid", next=f"{str(exc)[:600]} Restore the original sources, then recheck.")
-        return result
-    scan = PublishedReceiptScan(item["evidence_ref"] for _, item, _ in reviews)
-    issues = []
-    count = 0
-    for attempt, item, ref in reviews:
         try:
-            signed = identities.resolve(ref, task=unit["task_id"])
-            binding = signed.candidate.payload.get("loop_binding") or {}
-            if (signed.file.path.name != item["evidence_ref"]
-                    or (binding.get("unit"), binding.get("gate"), binding.get("iteration"), binding.get("attempt"))
-                    != (unit["flow_unit_id"], item["gate"], item["iteration"], attempt)):
-                raise ValueError("the review transaction is not bound to this gate attempt")
-            verify_attempt(root, unit, item, attempt, ledger=ledger, published_scan=scan)
-        except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
-            count += 1
-            if len(issues) >= MAX_ITEMS:
-                continue
-            rows = identities.rows.get(ref, ())
-            issue = {"review": ref, "gate": item["gate"], "attempt": attempt,
-                     "reason": str(exc)[:400], "sources": [r.location for r in rows[:MAX_ITEMS]]}
-            if len(rows) == 1:
-                cells = governance_table_cells(rows[0].text)
-                if len(cells) == 10:
-                    issue["recorded_gate"] = cells[8]
-            transactions = [c.event["transaction_id"] for c in identities.by_id.get(ref, ())
-                            if c.identity.task == unit["task_id"]]
-            if transactions:
-                issue["transactions"] = transactions[:MAX_ITEMS]
-            issues.append(issue)
-    if count:
-        result.update(state="invalid", gate_issue_count=count, gate_issues=[],
-                      next="Preserve the original transaction. Restore the verified evidence row and receipt, then rerun --check.")
-        for issue in issues:
-            result["gate_issues"].append(issue)
-            if _size(result) > MAX_BYTES:
-                result["gate_issues"].pop()
-                if not result["gate_issues"]:
-                    result["gate_issues"].append({"gate": issue["gate"], "attempt": issue["attempt"],
-                                                 "detail": "Inspect the registered review and its evidence sources."})
-                break
-    return result
+            ledger, _, _ = _unit_review_view(root, unit)
+            identities = _review_identities(root, ledger)
+        except (OSError, ValueError) as exc:
+            result.update(state="invalid", next=f"{str(exc)[:600]} Restore the original sources, then recheck.")
+            return result
+        scan = PublishedReceiptScan(item["evidence_ref"] for _, item, _ in reviews)
+        issues = []
+        count = 0
+        for attempt, item, ref in reviews:
+            try:
+                signed = identities.resolve(ref, task=unit["task_id"])
+                binding = signed.candidate.payload.get("loop_binding") or {}
+                if (signed.file.path.name != item["evidence_ref"]
+                        or (binding.get("unit"), binding.get("gate"), binding.get("iteration"), binding.get("attempt"))
+                        != (unit["flow_unit_id"], item["gate"], item["iteration"], attempt)):
+                    raise ValueError("the review transaction is not bound to this gate attempt")
+                verify_attempt(root, unit, item, attempt, ledger=ledger, published_scan=scan)
+            except (AttributeError, KeyError, OSError, TypeError, ValueError) as exc:
+                count += 1
+                if len(issues) >= MAX_ITEMS:
+                    continue
+                rows = identities.rows.get(ref, ())
+                issue = {"review": ref, "gate": item["gate"], "attempt": attempt,
+                         "reason": str(exc)[:400], "sources": [r.location for r in rows[:MAX_ITEMS]]}
+                if len(rows) == 1:
+                    cells = governance_table_cells(rows[0].text)
+                    if len(cells) == 10:
+                        issue["recorded_gate"] = cells[8]
+                transactions = [c.event["transaction_id"] for c in identities.by_id.get(ref, ())
+                                if c.identity.task == unit["task_id"]]
+                if transactions:
+                    issue["transactions"] = transactions[:MAX_ITEMS]
+                issues.append(issue)
+        if count:
+            result.update(state="invalid", gate_issue_count=count, gate_issues=[],
+                          next="Preserve the original transaction. Restore the verified evidence row and receipt, then rerun --check.")
+            for issue in issues:
+                result["gate_issues"].append(issue)
+                if _size(result) > MAX_BYTES:
+                    result["gate_issues"].pop()
+                    if not result["gate_issues"]:
+                        result["gate_issues"].append({"gate": issue["gate"], "attempt": issue["attempt"],
+                                                     "detail": "Inspect the registered review and its evidence sources."})
+                    break
+        return result
 
 
 def _find(root, unit_id, query, ref, check, offset):

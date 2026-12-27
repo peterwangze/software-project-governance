@@ -1410,6 +1410,267 @@ def _git_output(repo_root, *argv, input_bytes=None):
     return text if "\0" in text else text.strip()
 
 
+_GIT_CAPABILITY_CACHE = {}
+
+
+def _reset_git_capability_cache():
+    """Drop the per-process ``git --no-lazy-fetch`` capability cache (tests)."""
+    _GIT_CAPABILITY_CACHE.clear()
+
+
+def _resolve_git_program():
+    """Resolve the git executable once for this invocation."""
+    import shutil
+
+    return shutil.which("git") or "git"
+
+
+def _git_program_cache_key(program):
+    """Identify the executable object, or None when identity is unavailable."""
+    try:
+        stat = os.stat(program)
+    except OSError:
+        return None
+    return (program, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+def _git_run(program, repo_root, *argv, input_bytes=None, no_lazy_fetch=False, timeout=30):
+    command = [program, "--no-optional-locks"]
+    if no_lazy_fetch:
+        command.append("--no-lazy-fetch")
+    command.extend(["-c", "core.optionalLocks=false", "-C", str(repo_root), *argv])
+    env = os.environ.copy()
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    try:
+        proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout, input=input_bytes, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {"returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+
+
+def _git_capture(repo_root, *argv, input_bytes=None, no_lazy_fetch=False, timeout=30,
+                 program=None, _probe=False):
+    """The stderr-carrying variant of :func:`_git_output`.
+
+    FIX-715: object probing and pin protection need the exit code, stdout and
+    stderr together; the older no-stderr reader above stays unchanged for its
+    existing callers. Every invocation carries ``GIT_NO_LAZY_FETCH=1`` and
+    ``core.optionalLocks=false``; ``--no-lazy-fetch`` is only added when the
+    same resolved executable is confirmed to understand it.
+    """
+    if program is None:
+        program = _resolve_git_program()
+    if no_lazy_fetch and not _probe:
+        if not _git_program_capability(program, repo_root):
+            return None
+    return _git_run(program, repo_root, *argv, input_bytes=input_bytes,
+                    no_lazy_fetch=no_lazy_fetch, timeout=timeout)
+
+
+def _git_program_capability(program, repo_root=None):
+    """Probe the selected executable; cache only when its identity is known.
+
+    The accepted version string grammar is ``git version <digits>(.<digits>)+``,
+    optionally followed by ``.windows.<digits>``: at least two dot-separated
+    decimal components are required, and the major version is not fixed. The
+    Unix ``git version 2.x.y`` and Windows ``git version 2.x.y.windows.n``
+    forms are typical examples, not an exhaustive list; for example
+    ``git version 2.43``, ``git version 2.43.0.1`` and ``git version 3.0.0``
+    are also accepted. Distribution-suffixed output such as
+    ``git version 2.39.5 (Apple Git-154)`` and any extra text are conservatively
+    rejected: full clones still query locally without the flag, partial clones
+    skip new inventory/backup object queries, and ``--protect`` cannot safely
+    complete.
+    """
+    key = _git_program_cache_key(program)
+    if key is not None and key in _GIT_CAPABILITY_CACHE:
+        return _GIT_CAPABILITY_CACHE[key]
+    root = Path(repo_root) if repo_root is not None else Path.cwd()
+    result = _git_capture(root, "version", no_lazy_fetch=True, program=program, _probe=True)
+    capable = False
+    if result is not None and result["returncode"] == 0 and not result["stderr"]:
+        try:
+            text = result["stdout"].decode("utf-8")
+        except UnicodeDecodeError:
+            text = ""
+        if re.fullmatch(r"git version \d+(?:\.\d+)+(?:\.windows\.\d+)?", text.strip()):
+            capable = True
+    if key is not None:
+        _GIT_CAPABILITY_CACHE[key] = capable
+    return capable
+
+
+def _git_no_lazy_fetch_capability(repo_root=None):
+    """Whether the selected git executable recognizes ``--no-lazy-fetch``.
+
+    The probe runs ``git --no-lazy-fetch version`` with the exact executable
+    object resolved for the call. Timeouts, execution failures, nonzero exits
+    and missing/malformed version output all mean "not capable". Cached per
+    process when executable identity is available (path + stat identity);
+    replacement detection is limited to observable identity changes. When
+    stat identity cannot be obtained, no reading is reused and every call
+    re-probes.
+    """
+    program = _resolve_git_program()
+    return _git_program_capability(program, repo_root)
+
+
+def _clone_completeness(repo_root):
+    """Classify the repository as ``full``, ``partial`` or ``unknown``.
+
+    ``extensions.partialClone`` is a remote name (read as a plain string);
+    ``remote.<name>.promisor`` is a boolean read through Git's own type
+    conversion; a non-empty ``remote.<name>.partialclonefilter`` alone also
+    creates an on-demand fetch environment. Any family that reliably proves
+    a partial clone wins; only when all families were read reliably and none
+    proves it is the repository a confirmed full clone.
+    """
+    partial = False
+    unknown = False
+    result = _git_capture(repo_root, "config", "--get", "extensions.partialClone")
+    if result is None or result["stderr"]:
+        unknown = True
+    else:
+        code = result["returncode"]
+        if code == 0:
+            try:
+                value = result["stdout"].decode("utf-8").strip()
+            except UnicodeDecodeError:
+                unknown = True
+            else:
+                if value:
+                    partial = True
+                else:
+                    unknown = True
+        elif code != 1:
+            unknown = True
+    result = _git_capture(repo_root, "config", "--type=bool", "--get-regexp",
+                          r"^remote\..*\.promisor$")
+    if result is None or result["stderr"]:
+        unknown = True
+    else:
+        code = result["returncode"]
+        if code == 0:
+            try:
+                text = result["stdout"].decode("utf-8")
+            except UnicodeDecodeError:
+                unknown = True
+            else:
+                lines = [line for line in text.splitlines() if line.strip()]
+                if not lines:
+                    unknown = True
+                for line in lines:
+                    parts = line.split(None, 1)
+                    if len(parts) != 2 or parts[1].strip().lower() not in ("true", "false"):
+                        unknown = True
+                        break
+                    if parts[1].strip().lower() == "true":
+                        partial = True
+        elif code != 1:
+            unknown = True
+    result = _git_capture(repo_root, "config", "--get-regexp",
+                          r"^remote\..*\.partialclonefilter$")
+    if result is None or result["stderr"]:
+        unknown = True
+    else:
+        code = result["returncode"]
+        if code == 0:
+            try:
+                text = result["stdout"].decode("utf-8")
+            except UnicodeDecodeError:
+                unknown = True
+            else:
+                lines = [line for line in text.splitlines() if line.strip()]
+                if not lines:
+                    unknown = True
+                for line in lines:
+                    parts = line.split(None, 1)
+                    if len(parts) != 2 or not parts[1].strip():
+                        unknown = True
+                        break
+                    partial = True
+        elif code != 1:
+            unknown = True
+    if partial:
+        return "partial"
+    if unknown:
+        return "unknown"
+    return "full"
+
+
+def _cat_file_batch(repo_root, queries, *, no_lazy_fetch=False):
+    """Run one ``cat-file --batch-check`` query and return its exact lines, or None."""
+    if not queries:
+        return []
+    payload = ("\n".join(queries) + "\n").encode("ascii")
+    result = _git_capture(repo_root, "cat-file", "--batch-check=%(objectname) %(objecttype)",
+                          input_bytes=payload, no_lazy_fetch=no_lazy_fetch)
+    if result is None or result["returncode"] != 0 or result["stderr"]:
+        return None
+    try:
+        text = result["stdout"].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    lines = text.splitlines()
+    if len(lines) != len(queries):
+        return None
+    return lines
+
+
+def _tree_object_probe(repo_root, tree_oid, *, no_lazy_fetch=False):
+    """One bare tree-OID probe → (state, actual_object_type).
+
+    state ∈ ``present`` / ``absent`` / ``wrong_type`` / None. Any protocol
+    deviation (nonzero exit, stderr, wrong line count, unexpected line) is
+    None — never a fabricated absent.
+    """
+    if not isinstance(tree_oid, str) or not re.fullmatch(_GIT_OID, tree_oid):
+        return None, None
+    from review_pin_objects import parse_bare_object_line, tree_state_from_object_type
+    lines = _cat_file_batch(repo_root, [tree_oid], no_lazy_fetch=no_lazy_fetch)
+    if lines is None:
+        return None, None
+    parsed = parse_bare_object_line(lines[0], expected_oid=tree_oid)
+    if parsed is None:
+        return None, None
+    _oid, obj_type = parsed
+    state = tree_state_from_object_type(obj_type)
+    if state is None:
+        return None, None
+    if state == "absent":
+        return "absent", None
+    if state == "wrong_type":
+        return "wrong_type", obj_type
+    return "present", "tree"
+
+
+def _tree_object_state(repo_root, tree_oid, *, no_lazy_fetch=False):
+    """FIX-715 shared probe: ``present`` / ``absent`` / ``wrong_type`` / None."""
+    return _tree_object_probe(repo_root, tree_oid, no_lazy_fetch=no_lazy_fetch)[0]
+
+
+def _tree_states_batch(repo_root, oids, *, no_lazy_fetch=False):
+    """Batch probe distinct tree OIDs; any malformed response voids the batch."""
+    queries = list(oids)
+    if not queries:
+        return {}
+    from review_pin_objects import parse_bare_object_lines, tree_state_from_object_type
+    lines = _cat_file_batch(repo_root, queries, no_lazy_fetch=no_lazy_fetch)
+    if lines is None:
+        return None
+    parsed = parse_bare_object_lines(lines, queries)
+    if parsed is None:
+        return None
+    states = {}
+    for oid, obj_type in parsed:
+        state = tree_state_from_object_type(obj_type)
+        if state is None:
+            return None
+        states[oid] = state
+    return states
+
+
 def _file_binding(root, spec):
     """Pin working bytes using Git clean filters and Git's recorded file types."""
     from delivery_acceptance import _plain_stat
@@ -1617,10 +1878,17 @@ def _snapshot_binding(repo_root, bind_files, reviewed_tree):
     }
 
 
-def _pin_check(checks, kind, pinned, current, note=""):
-    """Append one standardized pin-check record (single literal site)."""
-    state = "unverified" if current is None else (
-        "match" if current == pinned else "mismatch")
+def _pin_check(checks, kind, pinned, current, note="", *, absent=False):
+    """Append one standardized pin-check record (single literal site).
+
+    FIX-715: only a snapshot-tree pin may produce the explicit ``absent``
+    state; callers pass their probe outcome rather than a special string.
+    """
+    if absent and current is None:
+        state = "absent"
+    else:
+        state = "unverified" if current is None else (
+            "match" if current == pinned else "mismatch")
     record = {"check": kind, "pinned": pinned, "state": state}
     if current is not None:
         record["current"] = current
@@ -1631,7 +1899,7 @@ def _pin_check(checks, kind, pinned, current, note=""):
 
 
 class PublishedReviewObjects:
-    """Git-confirmed object types for one repository during one receipt scan."""
+    """Git-confirmed object states for one repository during one receipt scan."""
 
     def __init__(self, root, receipts):
         self.root = Path(root).resolve()
@@ -1643,25 +1911,41 @@ class PublishedReviewObjects:
                 if isinstance(oid, str) and re.fullmatch(_GIT_OID, oid):
                     # Preserve rev-parse's commit peeling and verification.
                     query = oid + "^{commit}" if key == "commit" else oid
-                    queries[query] = (oid, key)
+                    queries.setdefault(query, (oid, key))
         if not queries:
             return
-        output = _git_output(self.root, "cat-file", "--batch-check=%(objectname) %(objecttype)",
-                             input_bytes=("\n".join(queries) + "\n").encode("ascii"))
-        lines = output.splitlines() if output else []
-        if len(lines) != len(queries):
+        try:
+            completeness = _clone_completeness(self.root)
+        except (OSError, ValueError):
+            completeness = "unknown"
+        from review_pin_objects import parse_bare_object_lines
+        items = list(queries.values())
+        lines = _cat_file_batch(self.root, list(queries))
+        if lines is None:
             return
-        for (oid, expected), line in zip(queries.values(), lines):
-            if line == f"{oid} {expected}":
-                self._types[oid] = expected
+        parsed = parse_bare_object_lines(lines, [oid for oid, _key in items])
+        if parsed is None:
+            # Any misaligned or malformed response voids the whole batch:
+            # no positive or negative record survives it.
+            return
+        for (oid, key), (_parsed_oid, obj_type) in zip(items, parsed):
+            if key == "commit":
+                if obj_type == "commit":
+                    self._types[oid] = "commit"
+            elif obj_type == "tree":
+                self._types[oid] = "tree"
+            elif obj_type == "missing" and completeness == "full":
+                # Absent is only provable for a confirmed full clone.
+                self._types[oid] = "absent"
 
     def verify(self, review_file, root):
         return self.verify_record(review_file, root, current_worktree=False)
 
     def verify_record(self, review_file, root, *, current_worktree, record_text=None):
         # Only directly confirmed, matching OIDs take the fast path. Missing
-        # objects, tags, abbreviated names and failed/malformed Git responses
-        # retain the individual reader's HEAD and type-discrimination checks.
+        # objects (absent only for a confirmed full clone), tags, abbreviated
+        # names and failed/malformed Git responses retain the individual
+        # reader's HEAD and type-discrimination checks.
         try:
             confirmed = self._types if Path(root).resolve() == self.root else {}
         except (OSError, RuntimeError):
@@ -1670,25 +1954,432 @@ class PublishedReviewObjects:
                                     confirmed=confirmed, record_text=record_text)
 
 
-def verify_review_trust(review_file, repo_root=None, *, current_worktree=True):
+def verify_review_trust(review_file, repo_root=None, *, current_worktree=True, record_text=None):
     """FEAT-094 — re-verify a record's trust pins (tamper detection face).
 
     Re-reads the pinned report bytes and re-hashes them against the
     record's ``- report_sha256:`` pin; resolves the pinned commit and any
-    ``- snapshot_bind:`` blob pins against the repo. Returns a structured
-    verdict dict — never raises:
+    ``- snapshot_bind:`` blob pins against the repo. ``record_text`` lets a
+    caller that already verified the original machine record reuse that exact
+    text instead of reading the file again. Returns a structured verdict dict
+    — never raises:
 
     * ``CLEAN`` — every pin re-verified;
+    * ``PRUNED`` — git is up and the pinned snapshot tree object is absent
+      from the object store; the record, its report pin and its other pins
+      re-verified, but the reviewed snapshot itself cannot be re-verified;
     * ``CONFLICT`` — a pin no longer matches (the report was rewritten
-      after the record / the bound file drifted / the commit vanished);
-      disposition is MANUAL (re-review or supersede — the record itself is
-      immutable, provenance honest);
+      after the record / the bound file drifted / the commit vanished /
+      the wrong object type was pinned); disposition is MANUAL (re-review or
+      supersede — the record itself is immutable, provenance honest);
     * ``UNKNOWN`` — a pin exists but cannot be re-verified now (report
-      unreadable / git unavailable);
+      unreadable / git unavailable / partial clone / any other unverified
+      pin takes priority over PRUNED);
     * ``UNPINNED`` — a legacy pre-FEAT-094 record (no pins by design;
       deliberately NOT a conflict — assumption_record compatibility).
     """
-    return _verify_review_trust(review_file, repo_root, current_worktree=current_worktree, confirmed={})
+    return _verify_review_trust(review_file, repo_root, current_worktree=current_worktree,
+                                confirmed={}, record_text=record_text)
+
+
+def closed_history_pruned(trust, unit):
+    """FIX-715 shared predicate: a closed unit's pure snapshot-tree absence.
+
+    Only the historical read purpose may accept this outcome; the consumer
+    never compares verdict strings itself.
+    """
+    if not isinstance(trust, dict) or trust.get("verdict") != "PRUNED":
+        return False
+    if not isinstance(unit, dict) or unit.get("runtime_status") != "completed":
+        return False
+    checks = trust.get("checks") or []
+    tree_absent = any(check.get("check") == "snapshot_tree" and check.get("state") == "absent"
+                      for check in checks if isinstance(check, dict))
+    others_match = all(check.get("state") == "match" for check in checks
+                       if isinstance(check, dict) and check.get("check") != "snapshot_tree")
+    return tree_absent and others_match
+
+
+# ── FIX-715 pin protection, inventory and review-pins command ───────────────
+
+
+def _tree_protection_ref(tree_oid):
+    return f"refs/governance/review-trees/tree-{tree_oid}"
+
+
+def _read_ref_target(repo_root, ref, *, no_lazy_fetch=False):
+    """Return ``(symbolic_target, target_oid, error)`` for one protection ref."""
+    symbolic = _git_capture(repo_root, "symbolic-ref", "-q", ref, no_lazy_fetch=no_lazy_fetch)
+    if symbolic is None:
+        return None, None, "git unavailable"
+    if symbolic["stderr"]:
+        return None, None, "symbolic-ref diagnostic"
+    if symbolic["returncode"] == 0:
+        try:
+            return symbolic["stdout"].decode("utf-8").strip(), None, None
+        except UnicodeDecodeError:
+            return None, None, "cannot decode symbolic-ref output"
+    if symbolic["returncode"] != 1:
+        return None, None, "symbolic-ref failed"
+    target = _git_capture(repo_root, "rev-parse", "--verify", "--quiet", ref,
+                          no_lazy_fetch=no_lazy_fetch)
+    if target is None:
+        return None, None, "git unavailable"
+    if target["stderr"]:
+        return None, None, "rev-parse diagnostic"
+    if target["returncode"] == 0:
+        try:
+            value = target["stdout"].decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return None, None, "cannot decode ref target"
+        return None, value, None
+    if target["returncode"] == 1:
+        return None, None, None
+    return None, None, "rev-parse failed"
+
+
+def _protect_tree(repo_root, tree_oid, *, no_lazy_fetch=False, verified_present=False):
+    """Create-only protection ref for one tree; never moves or deletes refs."""
+    if not isinstance(tree_oid, str) or not re.fullmatch(_GIT_OID, tree_oid):
+        return {"result": "unavailable", "detail": "invalid tree object id"}
+    if not verified_present:
+        state = _tree_object_state(repo_root, tree_oid, no_lazy_fetch=no_lazy_fetch)
+        if state != "present":
+            return {"result": "unavailable",
+                    "detail": f"tree object not present ({state or 'unverified'})"}
+    ref = _tree_protection_ref(tree_oid)
+    symbolic, existing, error = _read_ref_target(repo_root, ref, no_lazy_fetch=no_lazy_fetch)
+    if error:
+        return {"result": "unavailable", "detail": error}
+    if symbolic is not None:
+        return {"result": "unavailable", "detail": f"protection ref is symbolic: {ref}"}
+    if existing is not None:
+        if existing == tree_oid:
+            return {"result": "protected", "ref": ref, "created": False}
+        return {"result": "unavailable",
+                "detail": f"protection ref already points to {existing}"}
+    zeros = "0" * len(tree_oid)
+    result = _git_capture(repo_root, "update-ref", "--no-deref", ref, tree_oid, zeros,
+                          no_lazy_fetch=no_lazy_fetch)
+    if result is not None and result["returncode"] == 0 and not result["stderr"]:
+        return {"result": "protected", "ref": ref, "created": True}
+    # A concurrent worktree may have created the same non-symbolic target.
+    symbolic, existing, error = _read_ref_target(repo_root, ref, no_lazy_fetch=no_lazy_fetch)
+    if error is None and symbolic is None and existing == tree_oid:
+        return {"result": "protected", "ref": ref, "created": False}
+    detail = "update-ref failed"
+    if result is not None:
+        try:
+            text = result["stderr"].decode("utf-8", errors="replace").strip()
+        except (AttributeError, UnicodeDecodeError):
+            text = ""
+        if text:
+            detail = text
+    return {"result": "unavailable", "detail": detail}
+
+
+def _tree_pins_from_record(text):
+    return [match.group(1) for match in _TREE_FIELD_RE.finditer(text)]
+
+
+def _protect_backup_trees(repo_root, previous_text, *, new_tree=None, new_tree_verified=False):
+    """Protect the historical trees in a ``--force`` backup record.
+
+    The backup's trees were not written by this registration, so they use the
+    same local-query boundary as the new inventory: a confirmed full clone
+    probes normally (with the flag when git knows it); a partial clone needs
+    the capability and the flag; otherwise the probe is skipped and disclosed.
+    """
+    trees = list(dict.fromkeys(_tree_pins_from_record(previous_text)))
+    if not trees:
+        return None
+    from review_pin_objects import SKIP_REASON, local_query_eligibility
+    completeness = _clone_completeness(repo_root)
+    capability = _git_no_lazy_fetch_capability(repo_root)
+    eligibility = local_query_eligibility(completeness, capability)
+    no_lazy = eligibility["no_lazy_fetch"]
+    results = []
+    for tree in trees:
+        if new_tree_verified and tree == new_tree:
+            outcome = _protect_tree(repo_root, tree, no_lazy_fetch=no_lazy,
+                                    verified_present=True)
+        elif not eligibility["allowed"]:
+            outcome = {"result": "unavailable", "reason": SKIP_REASON}
+        else:
+            state = _tree_object_state(repo_root, tree, no_lazy_fetch=no_lazy)
+            if state == "present":
+                outcome = _protect_tree(repo_root, tree, no_lazy_fetch=no_lazy,
+                                        verified_present=True)
+            else:
+                outcome = {"result": "unavailable",
+                           "detail": f"backup tree object not present ({state or 'unverified'})"}
+        results.append(outcome)
+    if len(results) == 1:
+        return results[0]
+    unavailable = next((item for item in results if item.get("result") == "unavailable"), None)
+    return unavailable if unavailable is not None else {"result": "protected", "items": results}
+
+
+def _scan_review_pins(repo_root):
+    governance = Path(repo_root) / ".governance"
+    try:
+        with os.scandir(governance) as iterator:
+            entries = list(iterator)
+    except FileNotFoundError:
+        entries = []
+    except OSError as exc:
+        return {"records": None, "pins": [], "problem": f"cannot list review records: {exc}"}
+    files = sorted(
+        Path(entry.path) for entry in entries
+        if entry.name.startswith("review-") and entry.name.endswith(".md"))
+    pins = []
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return {"records": None, "pins": [],
+                    "problem": f"cannot read review record {path.name}: {exc}"}
+        for match in _TREE_FIELD_RE.finditer(text):
+            pins.append((path.name, match.group(1)))
+    return {"records": len(files), "pins": pins, "problem": None}
+
+
+def _review_pin_inventory_details(repo_root):
+    root = Path(repo_root)
+    scan = _scan_review_pins(root)
+    base = {
+        "records": scan["records"],
+        "tree_pins": None if scan["problem"] else len(scan["pins"]),
+        "distinct_trees": None if scan["problem"] else len({oid for _, oid in scan["pins"]}),
+        "present": None,
+        "protected": None,
+        "unprotected": None,
+        "missing": None,
+        "unresolved": None,
+        "symbolic_refs": None,
+        "complete": False,
+        "unprotected_records": [],
+        "missing_records": [],
+    }
+    if scan["problem"]:
+        base["reason"] = scan["problem"]
+        return base, None
+    probe = _git_capture(root, "rev-parse", "--git-dir")
+    if probe is None or probe["returncode"] != 0 or probe["stderr"]:
+        base["reason"] = "inventory unreadable: git repository unavailable"
+        return base, None
+    completeness = _clone_completeness(root)
+    capability = _git_no_lazy_fetch_capability(root)
+    from review_pin_objects import SKIP_REASON, local_query_eligibility, tree_is_protected
+    eligibility = local_query_eligibility(completeness, capability)
+    if not eligibility["allowed"]:
+        base["reason"] = "inventory skipped: " + SKIP_REASON
+        return base, None
+    no_lazy = eligibility["no_lazy_fetch"]
+    partial_mode = eligibility["partial"]
+    boundary_reason = eligibility["boundary_reason"]
+    refs_result = _git_capture(root, "for-each-ref", "--format=%(objectname) %(symref)",
+                               "refs/governance/review-trees/", no_lazy_fetch=no_lazy)
+    if refs_result is None or refs_result["returncode"] != 0 or refs_result["stderr"]:
+        base["reason"] = "inventory unreadable: cannot read protection refs"
+        return base, None
+    try:
+        refs_text = refs_result["stdout"].decode("utf-8")
+    except UnicodeDecodeError:
+        base["reason"] = "inventory unreadable: cannot decode protection refs"
+        return base, None
+    symbolic_refs = 0
+    protected_oids = set()
+    for line in refs_text.splitlines():
+        parts = line.split(" ", 1)
+        if len(parts) < 2:
+            continue
+        oid, symref = parts[0].strip(), parts[1].strip()
+        if symref:
+            symbolic_refs += 1
+        elif re.fullmatch(_GIT_OID, oid):
+            protected_oids.add(oid)
+    pins = scan["pins"]
+    oids = list(dict.fromkeys(oid for _, oid in pins))
+    states = _tree_states_batch(root, oids, no_lazy_fetch=no_lazy) if oids else {}
+    if states is None:
+        states = {oid: _tree_object_state(root, oid, no_lazy_fetch=no_lazy) for oid in oids}
+    present = protected = unprotected = missing = unresolved = 0
+    unprotected_records = []
+    missing_records = []
+    for record_name, oid in pins:
+        state = states.get(oid)
+        if state == "present":
+            present += 1
+            if tree_is_protected(state, oid, protected_oids):
+                protected += 1
+            else:
+                unprotected += 1
+                if len(unprotected_records) < 50 and record_name not in unprotected_records:
+                    unprotected_records.append(record_name)
+        elif state == "absent" and not partial_mode:
+            missing += 1
+            if len(missing_records) < 50 and record_name not in missing_records:
+                missing_records.append(record_name)
+        else:
+            unresolved += 1
+    if partial_mode:
+        complete = False
+        reason = boundary_reason
+        missing_value = None
+    else:
+        complete = unresolved == 0
+        reason = None if complete else "inventory incomplete: some tree states could not be determined"
+        missing_value = missing
+    result = dict(base)
+    result.update({
+        "present": present,
+        "protected": protected,
+        "unprotected": unprotected,
+        "missing": missing_value,
+        "unresolved": unresolved,
+        "symbolic_refs": symbolic_refs,
+        "complete": complete,
+        "unprotected_records": unprotected_records,
+        "missing_records": missing_records,
+    })
+    if reason:
+        result["reason"] = reason
+    details = {"states": states, "protected_oids": protected_oids, "pins": pins,
+               "no_lazy": no_lazy, "partial": partial_mode, "capability": capability}
+    return result, details
+
+
+def review_pin_inventory(repo_root):
+    """FIX-715 shared read-only inventory of review snapshot-tree pins."""
+    return _review_pin_inventory_details(repo_root)[0]
+
+
+_INVENTORY_SUMMARY_KEYS = (
+    "records", "tree_pins", "distinct_trees", "present", "protected",
+    "unprotected", "missing", "unresolved", "symbolic_refs", "complete", "reason",
+)
+
+
+def review_pin_inventory_summary(repo_root):
+    """Compact startup projection: numbers, completeness and reason only."""
+    inventory = review_pin_inventory(repo_root)
+    return {key: inventory[key] for key in _INVENTORY_SUMMARY_KEYS if key in inventory}
+
+
+def protect_review_pins(repo_root):
+    """FIX-715 idempotent protection for present, unprotected tree pins."""
+    root = Path(repo_root)
+    inventory, details = _review_pin_inventory_details(root)
+    result = {
+        "created": 0,
+        "kept": 0,
+        "failed": [],
+        "missing": inventory.get("missing"),
+        "symbolic_refs": inventory.get("symbolic_refs"),
+        "remaining_unprotected": None,
+        "complete": inventory.get("complete", False),
+    }
+    if details is None:
+        result["reason"] = inventory.get("reason", "inventory unreadable")
+        result["complete"] = False
+        return result
+    from review_pin_objects import tree_is_protected
+    states = details["states"]
+    protected_oids = set(details["protected_oids"])
+    pins = details["pins"]
+    no_lazy = details["no_lazy"]
+    partial = details["partial"]
+    distinct = list(dict.fromkeys(oid for _, oid in pins))
+    for oid in distinct:
+        state = states.get(oid)
+        if tree_is_protected(state, oid, protected_oids):
+            result["kept"] += 1
+            continue
+        if state == "absent" and not partial:
+            continue
+        if state != "present":
+            result["failed"].append({
+                "tree": oid,
+                "reason": f"tree object not present ({state or 'unverified'})",
+            })
+            continue
+        outcome = _protect_tree(root, oid, no_lazy_fetch=no_lazy, verified_present=True)
+        if outcome.get("result") == "protected":
+            if outcome.get("created"):
+                result["created"] += 1
+            else:
+                result["kept"] += 1
+            protected_oids.add(oid)
+        else:
+            result["failed"].append({"tree": oid,
+                                     "reason": outcome.get("detail", "unavailable")})
+    remaining = 0
+    for _record_name, oid in pins:
+        state = states.get(oid)
+        if tree_is_protected(state, oid, protected_oids):
+            continue
+        if state == "absent" and not partial:
+            continue
+        remaining += 1
+    result["remaining_unprotected"] = remaining
+    result["complete"] = bool(result["complete"] and remaining == 0)
+    return result
+
+
+def _format_inventory_text(inventory):
+    first = (
+        f"review pins: complete: {str(bool(inventory.get('complete'))).lower()} | "
+        f"tree_pins {inventory.get('tree_pins')} present {inventory.get('present')} "
+        f"protected {inventory.get('protected')} unprotected {inventory.get('unprotected')} "
+        f"missing {inventory.get('missing')}")
+    if inventory.get("reason"):
+        first += f" | reason: {inventory['reason']}"
+    return "\n".join([
+        first,
+        f"records {inventory.get('records')} distinct_trees {inventory.get('distinct_trees')} "
+        f"unresolved {inventory.get('unresolved')} symbolic_refs {inventory.get('symbolic_refs')}",
+    ])
+
+
+def _format_protect_text(result):
+    first = (
+        f"review-pins protect: skipped(symbolic_refs) {result.get('symbolic_refs')} | "
+        f"failed {len(result.get('failed') or [])} | "
+        f"remaining_unprotected {result.get('remaining_unprotected')} | "
+        f"created {result.get('created')} kept {result.get('kept')} "
+        f"missing {result.get('missing')} complete: {str(bool(result.get('complete'))).lower()}")
+    if result.get("reason"):
+        first += f" | reason: {result['reason']}"
+    lines = [first]
+    for item in result.get("failed") or []:
+        lines.append(f"failed: {item.get('tree')} — {item.get('reason')}")
+    return "\n".join(lines)
+
+
+def cmd_review_pins(args, *, host_root):
+    """Thin entry — review-pins CLI (FIX-715 read-only inventory / protect)."""
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    fmt = getattr(args, "format", None) or ("text" if getattr(args, "text", False) else "json")
+    if getattr(args, "json", False):
+        fmt = "json"
+    if getattr(args, "protect", False):
+        result = protect_review_pins(host_root)
+        print(_format_protect_text(result) if fmt == "text"
+              else json.dumps(result, ensure_ascii=False, indent=2))
+        if result.get("remaining_unprotected") is None:
+            sys.exit(2)
+        if result.get("failed") or result.get("remaining_unprotected", 0) > 0:
+            sys.exit(1)
+        return
+    inventory = review_pin_inventory(host_root)
+    print(_format_inventory_text(inventory) if fmt == "text"
+          else json.dumps(inventory, ensure_ascii=False, indent=2))
+    if inventory.get("records") is None or inventory.get("reason", "").startswith("inventory unreadable"):
+        sys.exit(2)
 
 
 def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed, record_text=None):
@@ -1713,7 +2404,7 @@ def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed,
             "not conflict-judged by design")
         return face
     root = Path(repo_root) if repo_root is not None else Path.cwd()
-    conflict = unknown = False
+    conflict = unknown = pruned = False
 
     # 1. report bytes vs the pinned hash
     current = None
@@ -1753,11 +2444,26 @@ def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed,
     tree_match = _TREE_FIELD_RE.search(text)
     if tree_match:
         tree = tree_match[1]
-        obj_type = "tree" if confirmed.get(tree) == "tree" else _git_output(root, "cat-file", "-t", tree)
-        state = _pin_check(face["checks"], "snapshot_tree", tree,
-                           tree if obj_type == "tree" else obj_type)
+        if confirmed.get(tree) == "tree":
+            state = _pin_check(face["checks"], "snapshot_tree", tree, tree)
+        elif confirmed.get(tree) == "absent":
+            state = _pin_check(face["checks"], "snapshot_tree", tree, None, absent=True)
+        else:
+            probe_state, obj_type = _tree_object_probe(root, tree)
+            if probe_state == "present":
+                state = _pin_check(face["checks"], "snapshot_tree", tree, tree)
+            elif probe_state == "absent":
+                if _clone_completeness(root) == "full":
+                    state = _pin_check(face["checks"], "snapshot_tree", tree, None, absent=True)
+                else:
+                    state = _pin_check(face["checks"], "snapshot_tree", tree, None)
+            elif probe_state == "wrong_type":
+                state = _pin_check(face["checks"], "snapshot_tree", tree, obj_type)
+            else:
+                state = _pin_check(face["checks"], "snapshot_tree", tree, None)
         conflict |= state == "mismatch"
         unknown |= state == "unverified"
+        pruned |= state == "absent"
 
     # 3. per-file blob pins (the untracked-safe bindings)
     modes = dict(_MODE_FIELD_RE.findall(text))
@@ -1793,6 +2499,13 @@ def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed,
     elif unknown:
         face["verdict"] = "UNKNOWN"
         face["reason"] = "pins present but not fully re-verifiable right now"
+    elif pruned:
+        face["verdict"] = "PRUNED"
+        face["reason"] = (
+            "the pinned snapshot tree is no longer in the object store "
+            "(git is up, the object is absent); the record, its report pin and "
+            "its other pins re-verified; the reviewed snapshot itself cannot be "
+            "re-verified")
     else:
         face["verdict"] = "CLEAN"
         face["reason"] = "all trust pins re-verified"
@@ -2894,6 +3607,7 @@ def write_review_record(
 
     # ── FEAT-094 step 3 (file faces) + step 5 (状态) ──
     force_note = None
+    backup_pin_protection = None
     if file_preexisted:
         try:
             previous_text = review_file.read_text(encoding="utf-8")
@@ -2919,6 +3633,12 @@ def write_review_record(
                          "transaction {1} already committed)".format(
                              exc, ledger_face.get("transaction_id")), code="backup_unwritable", ledger=ledger_face)
         force_note = backup_name
+        try:
+            backup_pin_protection = _protect_backup_trees(
+                repo_root, previous_text, new_tree=binding.get("tree"),
+                new_tree_verified="tree" in binding)
+        except Exception as exc:  # protection is a disclosure, never a refusal
+            backup_pin_protection = {"result": "unavailable", "detail": str(exc)}
 
     trust_fields = [
         "- report_sha256: {0}".format(report_sha256),
@@ -2981,6 +3701,15 @@ def write_review_record(
                     "{0}) ".format(force_note),
                     ledger_face.get("transaction_id")), code="evidence_row_unwritable", ledger=ledger_face)
 
+    pin_protection = None
+    if "tree" in binding:
+        try:
+            capability = _git_no_lazy_fetch_capability(repo_root)
+            pin_protection = _protect_tree(repo_root, binding["tree"],
+                                           no_lazy_fetch=capability, verified_present=True)
+        except Exception as exc:  # protection is a disclosure, never a refusal
+            pin_protection = {"result": "unavailable", "detail": str(exc)}
+
     wiring = {"wired": False, "decision": "recorded", "reason": "independent or interrupted observation"}
     if gate_action:
         _registration.close()
@@ -3020,6 +3749,11 @@ def write_review_record(
         "binding_scope": binding_scope,
         "line": line,
     }
+    if pin_protection is not None or backup_pin_protection is not None:
+        protection = dict(pin_protection or {})
+        if backup_pin_protection is not None:
+            protection["backup"] = backup_pin_protection
+        summary["pin_protection"] = protection
     if awaiting_user:
         summary["awaiting_user"] = True
     if delta_base is not None:

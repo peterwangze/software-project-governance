@@ -1525,12 +1525,13 @@ def review_binding(root, task, unit_id=None, gate=None, *, allowed_gates=None, p
 
 
 def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None, review_objects=None,
-                    published_scan=None, expected_delta_base=None):
+                    published_scan=None, expected_delta_base=None, purpose="authorize", disclosures=None):
     """Match the machine record to its committed review transaction and pinned report."""
     from checks.loop_receipts import checked_review_ledger, formal_review, health_receipt_scan
-    from review_record import verify_review_trust
+    from review_record import closed_history_pruned, verify_review_trust
     if not REVIEW_ID.fullmatch(review_id):
         raise ValueError("expected a recorded review id")
+    effective_purpose = "history" if purpose == "history" else "authorize"
     trust_scan = health_receipt_scan(root, published_scan if published else None)
     writer = ledger if ledger is not None else checked_review_ledger(root)
     name, text, receipt = formal_review(root, unit, gate, review_id, ledger=writer, scan=published_scan)
@@ -1590,14 +1591,24 @@ def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None
             raise ValueError("review snapshot file bindings disagree with ledger")
     if trust_scan is not None:
         review_objects = trust_scan.objects_for(root, writer)
-    if review_objects is not None and trust_scan is not None and trust_scan is not published_scan:
-        trust = review_objects.verify_record(review, root, current_worktree=not published, record_text=text)
-    elif published and review_objects is not None:
-        trust = review_objects.verify(review, root)
+    if review_objects is not None:
+        trust = review_objects.verify_record(review, root, current_worktree=not published,
+                                              record_text=text)
     else:
-        trust = verify_review_trust(review, repo_root=root, current_worktree=not published)
+        trust = verify_review_trust(review, repo_root=root, current_worktree=not published,
+                                    record_text=text)
     if trust["verdict"] != "CLEAN":
-        raise ValueError(f"review evidence {trust['verdict']}: {trust['reason']}")
+        if (trust["verdict"] == "PRUNED" and effective_purpose == "history"
+                and closed_history_pruned(trust, unit)):
+            item = {"unit": unit["flow_unit_id"], "review": review_id,
+                    "tree": fields.get("snapshot_tree") or receipt.get("tree")}
+            if disclosures is not None:
+                disclosures.append(item)
+            else:
+                from checks.loop_receipts import merge_receipt_disclosures
+                merge_receipt_disclosures([item])
+        else:
+            raise ValueError(f"review evidence {trust['verdict']}: {trust['reason']}")
     return name, binding, receipt
 
 

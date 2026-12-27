@@ -269,6 +269,20 @@ def register_task_review(subparsers):
                       help="FEAT-094: supervisor's reason for an ABORTED / "
                            "UNKNOWN terminal record (agent death)")
 
+    # review-pins (FIX-715 — read-only inventory / create-only protection
+    # refs for review snapshot-tree pins; TOOL-059)
+    rp_p = subparsers.add_parser(
+        "review-pins",
+        help="Inspect or protect pinned review snapshot trees (FIX-715)",
+    )
+    rp_mode = rp_p.add_mutually_exclusive_group(required=True)
+    rp_mode.add_argument("--status", action="store_true",
+                         help="Read-only inventory of review snapshot-tree pins")
+    rp_mode.add_argument("--protect", action="store_true",
+                         help="Create missing create-only protection refs for present tree pins")
+    rp_p.add_argument("--format", choices=["json", "text"], default="json",
+                      help="Output format (default json)")
+
     # next-candidates (FIX-236.3 / ADR-017 §3.4, P3-5 — read end of the
     # loop_exit → next-unit recommendation bridge)
     nc_p = subparsers.add_parser(

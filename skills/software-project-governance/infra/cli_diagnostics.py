@@ -137,6 +137,8 @@ COMMAND_REMEDIES = MappingProxyType({
                      "记录已存在且范围不同时先人工处置 change-triage/<ID>.json",
     "review-record": "按 `cause` 修正输入后重新登记；报告须可读且与候选树一致，"
                      "状态用 `loop status --unit <id> --json` 查看",
+    "review-pins": "按 `cause` 修正输入后重试；库存读数用 "
+                   "`review-pins --status --format json` 查看",
     "gate-check": "按 `cause` 修正单元/门/回执参数后重试；"
                   "状态用 `loop status --unit <id> --json` 查看",
     "isolation-write": "按 `cause` 处理后重试；当前状态用 `isolation-status` 查看"

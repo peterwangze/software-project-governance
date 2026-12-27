@@ -564,6 +564,7 @@ def _project_product_scope(plan_path, plan_text, units, builder):
 def _build_payload(
     host_root, envelope, budget_ms, profile, started, *,
     include_session_closure=True, include_wip=False, include_pending_questions=False,
+    include_review_pins=True,
 ):
     caps = PROFILE_CAPS[profile]
     payload = {
@@ -591,6 +592,13 @@ def _build_payload(
         from governance_readers import loop_state, project_name
         builder.check_budget("loops")
         loops = loop_state(host_root, latest_learning_only=True, include_wip=include_wip)
+        if include_review_pins:
+            try:
+                from review_record import review_pin_inventory_summary
+                loops["review_pins"] = review_pin_inventory_summary(host_root)
+            except Exception as exc:  # inventory failure is a disclosure, never a bootstrap failure
+                loops["review_pins"] = {"complete": False,
+                                        "reason": f"review pin inventory unavailable: {exc}"}
         payload["loops"] = loops
         from task_row_mutations import reconcile_tasks
 
@@ -904,6 +912,25 @@ def _enforce_projection_budget(payload, limit=MAX_JSON_BYTES):
         return payload
 
     loops = payload.get("loops") or {}
+    disclosures = loops.get("disclosures") or []
+    if any(isinstance(item, dict) and item.get("items") for item in disclosures):
+        for item in disclosures:
+            if isinstance(item, dict) and item.get("items"):
+                item["items"] = []
+                item["items_truncated"] = True
+        disclose("loops.disclosures items dropped; run review-pins --status for details")
+    if not over():
+        return payload
+
+    pins = loops.get("review_pins")
+    if isinstance(pins, dict) and any(
+            key in pins for key in ("unprotected_records", "missing_records")):
+        for key in ("unprotected_records", "missing_records"):
+            pins.pop(key, None)
+        disclose("loops.review_pins record lists dropped; run review-pins --status for details")
+    if not over():
+        return payload
+
     units = loops.get("units") or []
     if units:
         if len(loops.get("issues", [])) > 1:
@@ -1046,6 +1073,20 @@ def format_loop_lines(loops, *, limit=None):
             evidence, " | " + " | ".join(details) if details else ""))
     if loops.get("message"):
         lines.append(loops["message"])
+    for disclosure in loops.get("disclosures") or []:
+        if isinstance(disclosure, dict) and disclosure.get("count"):
+            lines.append("pruned review pins: %s closed historical receipt(s) disclosed; "
+                         "run review-pins --status for details" % disclosure["count"])
+    pins = loops.get("review_pins")
+    if isinstance(pins, dict):
+        pin_line = ("review pins: tree_pins %s present %s protected %s unprotected %s "
+                    "missing %s complete: %s" % (
+                        pins.get("tree_pins"), pins.get("present"), pins.get("protected"),
+                        pins.get("unprotected"), pins.get("missing"),
+                        str(bool(pins.get("complete"))).lower()))
+        if pins.get("reason"):
+            pin_line += " | reason: " + brief(pins["reason"], 160)
+        lines.append(pin_line)
     for issue in (loops.get("issues") or [])[:3]:
         lines.append("  evidence issue: " + brief(issue, 240) + " | check the affected unit with loop status --unit <id> --json")
     if len(loops.get("issues") or []) > 3:
@@ -1230,6 +1271,9 @@ def cmd_governance_bootstrap(args):
         Path(envelope["host_project_root"]), envelope, budget_ms, profile, started,
         include_session_closure=not status_fast_path, include_wip=status_fast_path,
         include_pending_questions=report_format == "json" and not status_fast_path,
+        # 设计 4.4 输出口与 DEC-653：status --json 快速路径保持与 loop status --json 相等，
+        # loops.review_pins 只随完整 governance-bootstrap 输出。
+        include_review_pins=not status_fast_path,
     )
 
     # FIX-709 (design 6.6): the internal --release-scope option limits the

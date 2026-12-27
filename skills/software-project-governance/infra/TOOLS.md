@@ -658,6 +658,16 @@
 - **边界**：0.58.0 line-based proxy（AST 圈复杂度留 0.59.0+）；advisory-only。
 - **被以下子工作流使用**：架构（architecture）、维护（maintenance）
 
+### TOOL-059：审查快照树钉子库存与补齐（FIX-715）
+
+- **文件**：`infra/review_record.py`（`review_pin_inventory`、`protect_review_pins`、`cmd_review_pins`）+ `infra/workflow_guard_bindings.py`
+- **子命令**：`review-pins --status [--format json|text]`（只读库存；读得出退出 0，读不出退出 2）；`review-pins --protect`（给对象在、未受保护的树建 `refs/governance/review-trees/tree-<完整树号>` 只创建引用；库存读不出或无法证明不联网退出 2，仍有未保护/失败退出 1，其余 0）
+- **输入**：`.governance/review-*.md`（含 `.pre-*.md`）的 `snapshot_tree` 钉子、`refs/governance/review-trees/` 保护引用、git 对象库
+- **输出**：`records / tree_pins / distinct_trees / present / protected / unprotected / missing / unresolved / symbolic_refs / complete / reason / unprotected_records / missing_records`；补齐另给 `created / kept / failed / remaining_unprotected`
+- **边界**：新增库存查询只在确认的完整克隆，或部分克隆且 `git --no-lazy-fetch` 能力具备（实际带开关）时执行；其余情形不发出对象查询并披露 `complete: false`，不把未查询对象伪计为缺失。`review-record` 登记时自动为本次绑定树建保护引用，失败仅披露 `pin_protection.result = "unavailable"`，不是登记失败。
+- **审查信任结论**：`CLEAN`（全部钉子复验通过）、`PRUNED`（git 可用而钉住的快照树对象已不在对象库，记录/报告/其余钉子复验通过，被审快照本身无法复验）、`CONFLICT`（钉子不一致或类型错误）、`UNKNOWN`（当前无法完整复验，优先级高于 `PRUNED`）、`UNPINNED`（旧式无钉子记录）。已闭合单元的历史回读只披露 `PRUNED`；提交授权、当前发布候选与门操作仍拒绝。
+- **被以下子工作流使用**：开发（development）、测试（testing）、维护（maintenance）
+
 ## 工具与子工作流的关系矩阵
 
 | 工具 | 立项 | 调研 | 选型 | 环境 | 架构 | 开发 | 测试 | CI/CD | 发布 | 运营 | 维护 |

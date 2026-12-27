@@ -225,7 +225,11 @@ def loop_state(root, *, latest_learning_only=False, include_wip=False):
     """Read and validate one committed snapshot for every unit in this project."""
     root = Path(root)
     slot = _health_snapshot.get()
-    if include_wip or slot is None or slot[0] is None:
+    if slot is None or slot[0] is None:
+        # One read-only status pass: every observer shares its ledger reads.
+        with health_snapshot():
+            return _project_loop_state(root, latest_learning_only, include_wip)
+    if include_wip:
         return _project_loop_state(root, latest_learning_only, include_wip)
     return deepcopy(read_health_snapshot(_project_loop_state, root, latest_learning_only, False))
 

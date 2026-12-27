@@ -5,7 +5,9 @@ Pure definitions and read-only classification shared by the goal bridge,
 This module never imports ``goal_bridge``: the path-record field validation,
 its menu and regexes, the machine marker parser/renderer and the task-level
 event grouping all live here (design addendum 5 E1).  Only the archive row
-source (``governance_archive_data``) and the evidence row types are needed.
+source (``governance_archive_data``), the evidence row types and the shared
+read-only snapshot helper (``governance_readers.read_health_snapshot``) are
+needed.
 """
 
 from __future__ import annotations
@@ -114,32 +116,26 @@ def review_round_parts(value):
     return match.group("task"), int(match.group("round"))
 
 
-def task_line_rows(governance_dir, task_id):
-    """FIX-690 §3.8 — the task-level line's EVD rows, archives included.
-
-    Returns ``(rows, error)`` in append order: archive volumes first, then
-    the hot working set.  Each row is ``{"evd_id", "type", "date", "text",
-    "cells", "marker"}``; ``marker`` is the parsed machine segment or None.
-    """
+def _task_line_row_index(governance_dir):
+    """Read the EVD family once and group task-line rows by task id."""
     from governance_archive_data import GovernanceDataSource
 
     try:
         rows = GovernanceDataSource(Path(governance_dir)).get_all_family_rows(
             "EVD")
     except (OSError, ValueError, UnicodeError) as exc:
-        return [], "evidence ledger unreadable: {0}".format(exc)
-    wanted = str(task_id or "")
+        return None, "evidence ledger unreadable: {0}".format(exc)
     ordered = ([item for item in rows if item.get("source") == "cold"]
                + [item for item in rows if item.get("source") != "cold"])
-    selected = []
+    grouped = {}
     for item in ordered:
         line = item.get("line") or ""
         cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
-        if len(cells) < 3 or cells[1] != wanted:
+        if len(cells) < 3:
             continue
         if cells[2] not in (TASK_LINE_PATH_TYPE, TASK_LINE_PARKED_TYPE):
             continue
-        selected.append({
+        grouped.setdefault(cells[1], []).append({
             "evd_id": cells[0],
             "type": cells[2],
             "date": cells[7] if len(cells) > 7 else "",
@@ -147,7 +143,25 @@ def task_line_rows(governance_dir, task_id):
             "cells": cells,
             "marker": parse_path_switch_marker(line),
         })
-    return selected, None
+    return grouped, None
+
+
+def task_line_rows(governance_dir, task_id):
+    """FIX-690 §3.8 — the task-level line's EVD rows, archives included.
+
+    Returns ``(rows, error)`` in append order: archive volumes first, then
+    the hot working set.  Each row is ``{"evd_id", "type", "date", "text",
+    "cells", "marker"}``; ``marker`` is the parsed machine segment or None.
+    The grouped row index is shared inside one read-only snapshot pass
+    (``read_health_snapshot``) and read fresh outside it.
+    """
+    from governance_readers import read_health_snapshot
+
+    grouped, error = read_health_snapshot(
+        _task_line_row_index, Path(governance_dir))
+    if error:
+        return [], error
+    return list(grouped.get(str(task_id or ""), [])), None
 
 
 def _marker_fields_valid(marker):

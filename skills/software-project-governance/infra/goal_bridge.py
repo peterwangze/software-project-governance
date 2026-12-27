@@ -2195,8 +2195,18 @@ def _review_event_rows(governance_dir) -> dict:
       diagnostics bypass guard stays untouched).
 
     The runtime gate view is loaded at most once and only when an event
-    actually needs the ``observed_loop`` mapping.
+    actually needs the ``observed_loop`` mapping.  The parsed rows are
+    shared inside one read-only snapshot pass (``read_health_snapshot``)
+    and read fresh outside it.
     """
+    from governance_readers import read_health_snapshot
+
+    return read_health_snapshot(
+        _read_review_event_rows, Path(governance_dir))
+
+
+def _read_review_event_rows(governance_dir) -> dict:
+    """Build the parsed review events from one ledger read."""
     from checks.loop_receipts import checked_review_ledger
 
     try:

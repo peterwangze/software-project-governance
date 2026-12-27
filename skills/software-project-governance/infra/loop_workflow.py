@@ -754,9 +754,10 @@ _ARCHIVE_CONCLUSION_FAILURES = (
 #: release date as a plain ``datetime.date`` — never a string or a
 #: ``datetime`` — the same day the K-chain constant
 #: ``PATH_RECORD_EFFECTIVE_DATE`` records (``infra/checks/review_fuse.py``,
-#: ``date(2026, 12, 27)``: this release's day, set at candidate freeze on the
-#: night of 2026-12-26 as the earliest possible release day).  The date MUST
-#: EQUAL the actual release day: a release unit started by the older
+#: ``date(2026, 12, 28)``: this release's day, re-pinned at the candidate
+#: re-freeze (C4, the night of 2026-12-27) from C3's value, 12-27, the
+#: earliest possible release day then, because C3 was not released).  The
+#: date MUST EQUAL the actual release day: a release unit started by the older
 #: procedure on or after the effective date cannot have the archive evidence
 #: row this stop demands, so a date set too early would JUDGE it as missing
 #: evidence instead of disclosing the stop as not applicable.  If the release
@@ -769,7 +770,7 @@ _ARCHIVE_CONCLUSION_FAILURES = (
 #: every unit was not applicable and disclosed the same way.  The disclosures
 #: degrade a mis-typed value to an INFO line instead of aborting (review R17
 #: N-2); ``test_effective_date_constant_is_empty_or_a_date`` pins the type.
-ARCHIVE_EVIDENCE_EFFECTIVE_DATE = date(2026, 12, 27)
+ARCHIVE_EVIDENCE_EFFECTIVE_DATE = date(2026, 12, 28)
 
 
 def _release_unit_started_on(root, unit_id):

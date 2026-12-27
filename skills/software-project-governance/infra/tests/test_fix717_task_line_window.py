@@ -300,6 +300,17 @@ def _goal_command_argv(command, *, path_id="path-2", idea="Narrow the failing st
 
 class Fix717TestCase(unittest.TestCase):
     def setUp(self):
+        # P11: these fixtures are dated 2026-12-27 (DAY).  Pin the
+        # historical path-record cut-off to that same fixture day so the
+        # task-line judgment cases stay judged after the release-day
+        # constant moved to 2026-12-28 at candidate re-freeze C4 (K2 design
+        # line 64, addendum G-11, release checklist step 2).
+        from datetime import date as _date
+        from checks import review_fuse
+        patcher = mock.patch.object(
+            review_fuse, "PATH_RECORD_EFFECTIVE_DATE", _date(2026, 12, 27))
+        patcher.start()
+        self.addCleanup(patcher.stop)
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)

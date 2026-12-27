@@ -51,9 +51,11 @@ __all__ = [
 # ``infra/loop_workflow.py``'s ``ARCHIVE_EVIDENCE_EFFECTIVE_DATE`` to the
 # actual release day, and re-take the readings and the review binding on the
 # changed tree before the release (the release checklist names this step).
-# The current value, date(2026, 12, 27), was set at candidate freeze (the
-# night of 2026-12-26) as the earliest possible release day.
-PATH_RECORD_EFFECTIVE_DATE = date(2026, 12, 27)
+# The current value, date(2026, 12, 28), is release 0.103.4's release day,
+# re-pinned at the candidate re-freeze (C4, the night of 2026-12-27) from
+# C3's value (date(2026, 12, 27), the earliest possible release day then)
+# because C3 was not released.
+PATH_RECORD_EFFECTIVE_DATE = date(2026, 12, 28)
 
 FUSE_FALLBACK_LIMIT = 3  # REVIEW_MAX_ROUNDS fallback (registry unreadable)
 

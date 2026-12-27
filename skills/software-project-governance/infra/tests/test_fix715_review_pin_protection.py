@@ -25,6 +25,9 @@ import checks.loop_receipts as loop_receipts  # noqa: E402
 import governance_readers  # noqa: E402
 import loop_workflow  # noqa: E402
 import review_record  # noqa: E402
+from resolve_entry import read_active_version  # noqa: E402
+
+_ACTIVE_VERSION = read_active_version() or "0.0.0"
 
 _REAL_GIT = shutil.which("git") or "git"
 _WRAPPER_SOURCE = r'''import json, os, subprocess, sys
@@ -2006,7 +2009,7 @@ class BootstrapProjectionTests(_RepoCase):
             "# 项目计划跟踪\n\n## 项目配置\n\n"
             "- **项目名称**: FIX-715 夹具\n- **Profile**: standard\n"
             "- **触发模式**: always-on\n- **操作权限模式**: default-confirm\n"
-            "- **工作流版本**: 0.103.4\n", encoding="utf-8")
+            f"- **工作流版本**: {_ACTIVE_VERSION}\n", encoding="utf-8")
         for name in ("risk-log.md", "decision-log.md"):
             (gov / name).write_text("", encoding="utf-8")
         args = ba.build_arg_parser().parse_args(
@@ -2063,7 +2066,7 @@ class BootstrapProjectionTests(_RepoCase):
             "# 项目计划跟踪\n\n## 项目配置\n\n"
             "- **项目名称**: FIX-715 夹具\n- **Profile**: standard\n"
             "- **触发模式**: always-on\n- **操作权限模式**: default-confirm\n"
-            "- **工作流版本**: 0.103.4\n", encoding="utf-8")
+            f"- **工作流版本**: {_ACTIVE_VERSION}\n", encoding="utf-8")
         for name in ("risk-log.md", "decision-log.md"):
             (self.root / ".governance" / name).write_text("", encoding="utf-8")
         args = ba.build_arg_parser().parse_args(

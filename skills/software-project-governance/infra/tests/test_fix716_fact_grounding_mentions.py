@@ -41,6 +41,9 @@ from test_hooks import (  # noqa: E402
     _fix658_env,
     _fix658_plugin,
 )
+from resolve_entry import read_active_version  # noqa: E402
+
+_ACTIVE_VERSION = read_active_version() or "0.0.0"
 
 _SAFE_BASIS = "已核对命令输出与文件清单，读数逐项记录于日志。"
 _CLAIM_RE_TEXT = (
@@ -548,18 +551,18 @@ def _equal_rows(kind):
             _hook_row(bad, evd="EVD-716002")]
 
 
-_CHECK18_PLAN = """# 计划跟踪
+_CHECK18_PLAN = f"""# 计划跟踪
 ## 项目配置
 - **项目目标**: 提供一套完整的软件项目治理工作流插件
 ## 当前活跃事项
 | 优先级 | ID | 事项 | 依赖 | 目标版本 | 闭环路径 | 状态 |
 |--------|----|------|------|---------|---------|------|
-| **P1** | FIX-716 | fixture 事项 | — | 0.103.4 | tests | 🔄 进行中 |
+| **P1** | FIX-716 | fixture 事项 | — | {_ACTIVE_VERSION} | tests | 🔄 进行中 |
 ### 最近完成
 （fixture：无）
 ## 版本规划
 | 版本 | 状态 | 预计日期 | 核心范围 | 包含 Tier/Layer | 关键交付物 |
-| 0.103.4 | 进行中 | 2026-12-27 | fix716 面 | FIX-716 | delivery |
+| {_ACTIVE_VERSION} | 进行中 | 2026-12-27 | fix716 面 | FIX-716 | delivery |
 """
 
 

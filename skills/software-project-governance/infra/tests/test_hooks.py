@@ -1449,6 +1449,7 @@ _FIX689_HELPER_CLOSURE = (
     "hot_governance_facts.py",
     "governance_archive_data.py",
     "governance_readers.py",
+    "fact_grounding_terms.py",
     "checks/__init__.py",
     "checks/evidence_domain.py",
 )

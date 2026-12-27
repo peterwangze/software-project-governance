@@ -107,13 +107,33 @@ _fix445_engine_code() {
 import sys, os, re, json, glob as _glob
 from datetime import datetime, timezone, timedelta
 try:
-    sys.stdin.reconfigure(encoding="utf-8")
-    sys.stdout.reconfigure(encoding="utf-8")
+    sys.stdout.reconfigure(encoding="utf-8", newline="\n")
+    sys.stderr.reconfigure(encoding="utf-8", newline="\n")
 except Exception:
     pass
 task_id = sys.argv[1] if len(sys.argv) > 1 else ""
 repo = sys.argv[2] if len(sys.argv) > 2 else "."
-raw = sys.stdin.read()
+raw = sys.stdin.buffer.read().decode("utf-8")
+masked_path = sys.argv[3] if len(sys.argv) > 3 else ""
+masked_raw = None
+mask_state = ""
+if masked_path:
+    try:
+        with open(masked_path, "rb") as masked_handle:
+            masked_raw = masked_handle.read().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        masked_raw = None
+        mask_state = "mask-unavailable"
+    if masked_raw is not None:
+        raw_lines_check = raw.split("\n")
+        masked_lines_check = masked_raw.split("\n")
+        if (len(raw_lines_check) != len(masked_lines_check)
+                or any(len(a) != len(b) for a, b in
+                       zip(raw_lines_check, masked_lines_check))):
+            masked_raw = None
+            mask_state = "mask-length"
+        else:
+            mask_state = "ok"
 
 class ToolFault(Exception):
     pass
@@ -666,9 +686,12 @@ def main():
             sys.stdout.write("FIX712_REF_UNREADABLE {0} {1}\n".format(rid, p))
         return
     out_lines = []
+    raw_lines = raw.split("\n")
+    masked_lines = masked_raw.split("\n") if masked_raw is not None else None
+    masked_out_lines = []
     unverified = 0
     verified = 0
-    for line in raw.split("\n"):
+    for line_index, line in enumerate(raw_lines):
         regs = regions(line)
         valid = []
         for (rs, re_) in regs:
@@ -681,6 +704,8 @@ def main():
             valid.append((rs, re_, obj, fs))
         if not valid:
             out_lines.append(line)
+            if masked_lines is not None:
+                masked_out_lines.append(masked_lines[line_index])
             continue
         recs = corpus_records()
         dels = []
@@ -743,15 +768,31 @@ def main():
             pos = se
         res.append(line[pos:])
         out_lines.append("".join(res))
+        if masked_lines is not None:
+            masked_line = masked_lines[line_index]
+            masked_res = []
+            masked_pos = 0
+            for (ss, se) in dels:
+                masked_res.append(masked_line[masked_pos:ss])
+                masked_pos = se
+            masked_res.append(masked_line[masked_pos:])
+            masked_out_lines.append("".join(masked_res))
     residual = "\n".join(out_lines)
     sys.stdout.write("FIX445_ENGINE_RC 0\n")
     for p in _cache.get("skips", []):
         # FIX-712: free-text path mentions that could not be read are
         # skipped, never a fault; the caller forwards each note to stderr.
         sys.stdout.write("FIX712_SKIP {0}\n".format(p))
+    if masked_path:
+        sys.stdout.write("FIX445_MASK_STATE {0}\n".format(mask_state))
     sys.stdout.write("FIX445_RESIDUAL_7F3A_BEGIN\n")
     sys.stdout.write(residual)
     sys.stdout.write("\nFIX445_RESIDUAL_7F3A_END\n")
+    if masked_lines is not None:
+        masked_residual = "\n".join(masked_out_lines)
+        sys.stdout.write("FIX445_MASKED_RESIDUAL_7F3A_BEGIN\n")
+        sys.stdout.write(masked_residual)
+        sys.stdout.write("\nFIX445_MASKED_RESIDUAL_7F3A_END\n")
     sys.stdout.write("FIX445_DIAG VERIFIED={0} UNVERIFIED={1} PATHDROP={2} PARSEERR={3} DIRSKIP={4}\n".format(
         verified, unverified, _cache.get("drop", 0), _cache.get("perr", 0),
         _cache.get("dirskip", 0)))
@@ -769,7 +810,44 @@ FIX445_PY_ENGINE
 }
 
 _fix445_verify() {
-    local pybin code out cand first
+    local pybin code out cand first masked_file="${3:-}"
+    local old_residual masked_residual mask_state mask_state_rc masked_present
+    fix716_extract_block() {
+        local input="$1" begin="$2" end="$3"
+        local line begin_count=0 end_count=0 order_ok=1 block stripped
+        while IFS= read -r line; do
+            if [ "$line" = "$begin" ]; then
+                begin_count=$((begin_count + 1))
+                if [ "$begin_count" -ne 1 ] || [ "$end_count" -ne 0 ]; then
+                    order_ok=0
+                fi
+            elif [ "$line" = "$end" ]; then
+                end_count=$((end_count + 1))
+                if [ "$end_count" -ne 1 ] || [ "$begin_count" -ne 1 ]; then
+                    order_ok=0
+                fi
+            fi
+        done <<< "$input"
+        if [ "$order_ok" -ne 1 ] || [ "$begin_count" -ne 1 ] || [ "$end_count" -ne 1 ]; then
+            return 1
+        fi
+        block=$(printf '%s\n' "$input" | sed -n "/^${begin}$/,/^${end}$/p") || return 1
+        case "$block" in
+            "$begin"$'\n'*) ;;
+            *) return 1 ;;
+        esac
+        case "$block" in
+            *$'\n'"$end") ;;
+            *) return 1 ;;
+        esac
+        stripped=${block#"$begin"$'\n'}
+        if [ "$stripped" = "$end" ]; then
+            stripped=""
+        else
+            stripped=${stripped%$'\n'"$end"}
+        fi
+        printf '%s\n' "$stripped"
+    }
     pybin=""
     for cand in python3 python py; do
         if command -v "$cand" >/dev/null 2>&1 && \
@@ -783,28 +861,78 @@ _fix445_verify() {
         return 2
     fi
     code=$(_fix445_engine_code)
-    out=$(printf '%s\n' "$1" | "$pybin" -c "$code" "$2" "$REPO_ROOT" 2>/dev/null) || {
-        printf 'FIX712_TOOL_FAULT engine-exit\n'
-        return 2
-    }
-    first=$(printf '%s\n' "$out" | head -n 1)
+    if [ -n "$masked_file" ]; then
+        out=$(printf '%s\n' "$1" | "$pybin" -c "$code" "$2" "$REPO_ROOT" "$masked_file" 2>/dev/null) || {
+            printf 'FIX712_TOOL_FAULT engine-exit\n'
+            return 2
+        }
+    else
+        out=$(printf '%s\n' "$1" | "$pybin" -c "$code" "$2" "$REPO_ROOT" 2>/dev/null) || {
+            printf 'FIX712_TOOL_FAULT engine-exit\n'
+            return 2
+        }
+    fi
+    IFS= read -r first <<< "$out"
     case "$first" in
         "FIX445_ENGINE_RC 0")
-            if ! printf '%s\n' "$out" | grep -q '^FIX445_RESIDUAL_7F3A_BEGIN$'; then
-                printf 'FIX712_TOOL_FAULT residual-begin\n'
-                return 2
-            fi
-            if ! printf '%s\n' "$out" | grep -q '^FIX445_RESIDUAL_7F3A_END$'; then
-                printf 'FIX712_TOOL_FAULT residual-end\n'
-                return 2
-            fi
             # FIX-712: free-text path mentions that could not be read are
             # skipped by the engine; disclose each on stderr (never a block).
-            printf '%s\n' "$out" | \
-                awk '/^FIX712_SKIP / { print "FACT GROUNDING: note: skipped unreadable free-text path " substr($0, 13) }' >&2
-            printf '%s\n' "$out" | \
-                sed -n '/^FIX445_RESIDUAL_7F3A_BEGIN$/,/^FIX445_RESIDUAL_7F3A_END$/p' | \
-                sed '1d;$d'
+            while IFS= read -r skip_line; do
+                case "$skip_line" in
+                    "FIX712_SKIP "*)
+                        printf 'FACT GROUNDING: note: skipped unreadable free-text path %s\n' "${skip_line#FIX712_SKIP }" >&2
+                        ;;
+                esac
+            done <<< "$out"
+            if ! old_residual=$(fix716_extract_block "$out" \
+                    "FIX445_RESIDUAL_7F3A_BEGIN" \
+                    "FIX445_RESIDUAL_7F3A_END"); then
+                printf 'FIX712_TOOL_FAULT residual-extract\n'
+                return 2
+            fi
+            if [ -z "$masked_file" ]; then
+                printf '%s\n' "$old_residual"
+                return 0
+            fi
+            mask_state_rc=0
+            mask_state=$(printf '%s\n' "$out" | \
+                awk '/^FIX445_MASK_STATE / { print $2; exit }') || mask_state_rc=$?
+            if [ "$mask_state_rc" -ne 0 ]; then
+                printf 'FIX712_TOOL_FAULT mask-state-extract\n'
+                return 2
+            fi
+            case "$mask_state" in
+                ok|mask-length|mask-unavailable) ;;
+                "")
+                    printf 'FIX712_TOOL_FAULT mask-state-missing\n'
+                    return 2
+                    ;;
+                *)
+                    printf 'FIX712_TOOL_FAULT mask-state-unknown\n'
+                    return 2
+                    ;;
+            esac
+            masked_present=0
+            masked_residual=""
+            if [ "$mask_state" = "ok" ]; then
+                if ! masked_residual=$(fix716_extract_block "$out" \
+                        "FIX445_MASKED_RESIDUAL_7F3A_BEGIN" \
+                        "FIX445_MASKED_RESIDUAL_7F3A_END"); then
+                    printf 'FIX712_TOOL_FAULT masked-residual-extract\n'
+                    return 2
+                fi
+                masked_present=1
+            fi
+            printf 'FIX716_OLD_BEGIN\n'
+            printf '%s\n' "$old_residual"
+            printf 'FIX716_OLD_END\n'
+            printf 'FIX716_MASK_STATE %s\n' "$mask_state"
+            if [ "$masked_present" -eq 1 ]; then
+                printf 'FIX716_MASKED_BEGIN\n'
+                printf '%s\n' "$masked_residual"
+                printf 'FIX716_MASKED_END\n'
+            fi
+            return 0
             ;;
         "FIX445_ENGINE_RC 3")
             # FIX-712: declared reference-field paths that cannot be read.
@@ -1006,14 +1134,86 @@ strip_mention_clauses() {
     }'
 }
 
+fix716_filter_exempt_rows() {
+    local skip_ids="$1"
+    shift
+    awk -v skip_ids="$skip_ids" '
+        BEGIN {
+            n = split(skip_ids, list, "\n")
+            for (i = 1; i <= n; i++) if (list[i] != "") skip[list[i]] = 1
+        }
+        {
+            row = $0
+            sub(/^[[:space:]]*/, "", row)
+            if (substr(row, 1, 1) == "|") {
+                count = split(row, cells, "|")
+                if (count >= 2) {
+                    id = cells[2]
+                    gsub(/^[[:space:]]+|[[:space:]]+$/, "", id)
+                    if (id in skip) next
+                }
+            }
+            print
+        }' "$@"
+}
+
 # M0 orchestration: any leg error -> BLOCK (return 0) with a reason line on
 # stderr; clean -> PASS (return 1).  FIX-712: tool faults, unreadable
 # DECLARED references and fabrication wording are distinct causes — each
 # gets its own reason so Step 12 can render an honest banner.  (Speculation
 # wording stays at the Step-12 grep; it never reaches this function.)
 has_unnegated_fabrication_terms() {
-    local input="$1" task_id="${2:-}"
+    local input="$1" task_id="${2:-}" masked_file="${3:-}"
     local prose residual stripped rc verify_out verify_rc
+    local old_residual masked_residual mask_state mask_state_rc masked_stripped
+    local transform_rc
+    fix716_extract_block() {
+        local input="$1" begin="$2" end="$3"
+        local line begin_count=0 end_count=0 order_ok=1 block stripped
+        while IFS= read -r line; do
+            if [ "$line" = "$begin" ]; then
+                begin_count=$((begin_count + 1))
+                if [ "$begin_count" -ne 1 ] || [ "$end_count" -ne 0 ]; then
+                    order_ok=0
+                fi
+            elif [ "$line" = "$end" ]; then
+                end_count=$((end_count + 1))
+                if [ "$end_count" -ne 1 ] || [ "$begin_count" -ne 1 ]; then
+                    order_ok=0
+                fi
+            fi
+        done <<< "$input"
+        if [ "$order_ok" -ne 1 ] || [ "$begin_count" -ne 1 ] || [ "$end_count" -ne 1 ]; then
+            return 1
+        fi
+        block=$(printf '%s\n' "$input" | sed -n "/^${begin}$/,/^${end}$/p") || return 1
+        case "$block" in
+            "$begin"$'\n'*) ;;
+            *) return 1 ;;
+        esac
+        case "$block" in
+            *$'\n'"$end") ;;
+            *) return 1 ;;
+        esac
+        stripped=${block#"$begin"$'\n'}
+        if [ "$stripped" = "$end" ]; then
+            stripped=""
+        else
+            stripped=${stripped%$'\n'"$end"}
+        fi
+        printf '%s\n' "$stripped"
+    }
+    fix716_transform_residual() {
+        local text="$1" out
+        out=$(printf '%s\n' "$text" | strip_mention_clauses) || return 11
+        out=$(printf '%s\n' "$out" | sed -E \
+            -e "s/(双否定|发现|边界|命名|引用)“(不|未|别|勿|莫|无|非|禁止|拒绝|杜绝|避免|防止|绝不|决不|从不|从未|毫无|没有|不会|不能|不得|不可|并非|并无)(允许)?(不|未|别|勿|莫|无|非|禁止|拒绝|杜绝|避免|防止|绝不|决不|从不|从未|毫无|没有|不会|不能|不得|不可|并非|并无)(产生|出现|发生|进行|会有|再次|任何|一切|再)?(编造|幻觉)”(为边界|已实证|是攻击|是逃逸)/\1/g" \
+            -e "s/(不|未|别|勿|莫|无|非|禁止|拒绝|杜绝|避免|防止|绝不|决不|从不|从未|毫无|没有|不会|不能|不得|不可|并非|并无)(允许)?(不|未|别|勿|莫|无|非|禁止|拒绝|杜绝|避免|防止|绝不|决不|从不|从未|毫无|没有|不会|不能|不得|不可|并非|并无)(产生|出现|发生|进行|会有|再次|任何|一切|再)?(编造|幻觉)/\5/g" \
+            -e "s/(不|未|无|禁止|拒绝|避免)(追加扫描|新增扫描|预算|时间|权限|异常隐藏)或(事后|先|预先|再|反复|PASS)?(编造|幻觉)//g" \
+            -e "s/(不|未|别|勿|莫|无|非|禁止|拒绝|杜绝|避免|防止|绝不|决不|从不|从未|毫无|没有|不会|不能|不得|不可|并非|并无)(产生|出现|发生|进行|会有|再次|任何|一切|再)?(编造|幻觉)//g" \
+            ) || return 12
+        printf '%s\n' "$out"
+    }
     prose=$(printf '%s\n' "$input" | json_region_mask prose) || {
         printf 'FIX712_REASON tool-fault\nFIX712_TOOL_FAULT json-region-mask\n' >&2
         return 0
@@ -1025,9 +1225,53 @@ has_unnegated_fabrication_terms() {
     # FIX-712: the engine runs for every line set — declared reference
     # fields must be verified even when the rows carry no JSON record.
     verify_rc=0
-    verify_out=$(_fix445_verify "$input" "$task_id") || verify_rc=$?
+    if [ -n "$masked_file" ]; then
+        verify_out=$(_fix445_verify "$input" "$task_id" "$masked_file") || verify_rc=$?
+    else
+        verify_out=$(_fix445_verify "$input" "$task_id") || verify_rc=$?
+    fi
     case "$verify_rc" in
-        0) residual="$verify_out" ;;
+        0)
+            if [ -n "$masked_file" ]; then
+                if ! old_residual=$(fix716_extract_block "$verify_out" \
+                        "FIX716_OLD_BEGIN" "FIX716_OLD_END"); then
+                    printf 'FIX712_REASON tool-fault\nFIX712_TOOL_FAULT old-residual-extract\n' >&2
+                    return 0
+                fi
+                mask_state_rc=0
+                mask_state=$(printf '%s\n' "$verify_out" | \
+                    awk '/^FIX716_MASK_STATE / { print $2; exit }') || mask_state_rc=$?
+                if [ "$mask_state_rc" -ne 0 ]; then
+                    printf 'FIX712_REASON tool-fault\nFIX712_TOOL_FAULT mask-state-extract\n' >&2
+                    return 0
+                fi
+                masked_residual=""
+                case "$mask_state" in
+                    ok)
+                        if ! masked_residual=$(fix716_extract_block "$verify_out" \
+                                "FIX716_MASKED_BEGIN" "FIX716_MASKED_END"); then
+                            printf 'FIX712_REASON tool-fault\nFIX712_TOOL_FAULT masked-residual-extract\n' >&2
+                            return 0
+                        fi
+                        ;;
+                    mask-length|mask-unavailable)
+                        masked_file=""
+                        printf 'FACT GROUNDING: note: mention mask unavailable (%s); scanning unmasked\n' "$mask_state" >&2
+                        ;;
+                    "")
+                        printf 'FIX712_REASON tool-fault\nFIX712_TOOL_FAULT mask-state-missing\n' >&2
+                        return 0
+                        ;;
+                    *)
+                        printf 'FIX712_REASON tool-fault\nFIX712_TOOL_FAULT mask-state-unknown\n' >&2
+                        return 0
+                        ;;
+                esac
+                residual="$old_residual"
+            else
+                residual="$verify_out"
+            fi
+            ;;
         3)
             printf 'FIX712_REASON ref-unreadable\n' >&2
             if [ -n "$verify_out" ]; then
@@ -1046,19 +1290,17 @@ has_unnegated_fabrication_terms() {
             return 0
             ;;
     esac
-    residual=$(printf '%s\n' "$residual" | strip_mention_clauses) || {
-        printf 'FIX712_REASON tool-fault\nFIX712_TOOL_FAULT mention-strip\n' >&2
+    transform_rc=0
+    stripped=$(fix716_transform_residual "$residual") || transform_rc=$?
+    if [ "$transform_rc" -ne 0 ]; then
+        printf 'FIX712_REASON tool-fault\n' >&2
+        if [ "$transform_rc" -eq 11 ]; then
+            printf 'FIX712_TOOL_FAULT mention-strip\n' >&2
+        else
+            printf 'FIX712_TOOL_FAULT negation-strip\n' >&2
+        fi
         return 0
-    }
-    stripped=$(printf '%s\n' "$residual" | sed -E \
-        -e "s/(双否定|发现|边界|命名|引用)“(不|未|别|勿|莫|无|非|禁止|拒绝|杜绝|避免|防止|绝不|决不|从不|从未|毫无|没有|不会|不能|不得|不可|并非|并无)(允许)?(不|未|别|勿|莫|无|非|禁止|拒绝|杜绝|避免|防止|绝不|决不|从不|从未|毫无|没有|不会|不能|不得|不可|并非|并无)(产生|出现|发生|进行|会有|再次|任何|一切|再)?(编造|幻觉)”(为边界|已实证|是攻击|是逃逸)/\1/g" \
-        -e "s/(不|未|别|勿|莫|无|非|禁止|拒绝|杜绝|避免|防止|绝不|决不|从不|从未|毫无|没有|不会|不能|不得|不可|并非|并无)(允许)?(不|未|别|勿|莫|无|非|禁止|拒绝|杜绝|避免|防止|绝不|决不|从不|从未|毫无|没有|不会|不能|不得|不可|并非|并无)(产生|出现|发生|进行|会有|再次|任何|一切|再)?(编造|幻觉)/\5/g" \
-        -e "s/(不|未|无|禁止|拒绝|避免)(追加扫描|新增扫描|预算|时间|权限|异常隐藏)或(事后|先|预先|再|反复|PASS)?(编造|幻觉)//g" \
-        -e "s/(不|未|别|勿|莫|无|非|禁止|拒绝|杜绝|避免|防止|绝不|决不|从不|从未|毫无|没有|不会|不能|不得|不可|并非|并无)(产生|出现|发生|进行|会有|再次|任何|一切|再)?(编造|幻觉)//g" \
-        ) || {
-        printf 'FIX712_REASON tool-fault\nFIX712_TOOL_FAULT negation-strip\n' >&2
-        return 0
-    }
+    fi
     printf '%s\n' "$stripped" | endorsement_frame_check; rc=$?
     if [ "$rc" -eq 0 ]; then
         printf 'FIX712_REASON fabrication\n' >&2
@@ -1067,6 +1309,29 @@ has_unnegated_fabrication_terms() {
     if [ "$rc" -ge 2 ]; then
         printf 'FIX712_REASON tool-fault\nFIX712_TOOL_FAULT endorsement-scan\n' >&2
         return 0
+    fi
+    if [ -n "$masked_file" ]; then
+        transform_rc=0
+        masked_stripped=$(fix716_transform_residual "$masked_residual") || transform_rc=$?
+        if [ "$transform_rc" -ne 0 ]; then
+            printf 'FIX712_REASON tool-fault\n' >&2
+            if [ "$transform_rc" -eq 11 ]; then
+                printf 'FIX712_TOOL_FAULT mention-strip\n' >&2
+            else
+                printf 'FIX712_TOOL_FAULT negation-strip\n' >&2
+            fi
+            return 0
+        fi
+        printf '%s\n' "$masked_stripped" | LC_ALL=C grep -Eq "编造|幻觉"; rc=$?
+        if [ "$rc" -eq 0 ]; then
+            printf 'FIX712_REASON fabrication\n' >&2
+            return 0
+        fi
+        if [ "$rc" -ge 2 ]; then
+            printf 'FIX712_REASON tool-fault\nFIX712_TOOL_FAULT fabrication-grep\n' >&2
+            return 0
+        fi
+        return 1
     fi
     printf '%s\n' "$stripped" | LC_ALL=C grep -Eq "编造|幻觉"; rc=$?
     if [ "$rc" -eq 0 ]; then
@@ -1078,6 +1343,229 @@ has_unnegated_fabrication_terms() {
         return 0
     fi
     return 1
+}
+
+# FIX-716: shell-side transport validation for the mention mask.  Only byte
+# tools are used (wc/cmp/head/tail/od/cut/tr); no character-counting shell or
+# awk expansion is involved in length or coordinate checks.
+fix716_parse_fact_scan_fields() {
+    local input="$1" scan_line scan_key scan_v1 scan_v2
+    local IFS=$' \t\n'
+    local seen_reason=0 seen_tool=0 ref_lines=""
+    FACT_SCAN_REASON=""
+    FACT_TOOL_CLASS=""
+    FACT_REF_LINES=""
+    while IFS= read -r scan_line; do
+        scan_key=""
+        scan_v1=""
+        scan_v2=""
+        read -r scan_key scan_v1 scan_v2 _ <<< "$scan_line" || true
+        case "$scan_key" in
+            FIX712_REASON)
+                if [ "$seen_reason" -eq 0 ]; then
+                    FACT_SCAN_REASON="${scan_v1:-}"
+                    seen_reason=1
+                fi
+                ;;
+            FIX712_TOOL_FAULT)
+                if [ "$seen_tool" -eq 0 ]; then
+                    FACT_TOOL_CLASS="${scan_v1:-}"
+                    seen_tool=1
+                fi
+                ;;
+            FIX712_REF_UNREADABLE)
+                if [ -n "$ref_lines" ]; then
+                    ref_lines="${ref_lines}
+${scan_v1:-} ${scan_v2:-}"
+                else
+                    ref_lines="${scan_v1:-} ${scan_v2:-}"
+                fi
+                ;;
+        esac
+    done <<< "$input"
+    FACT_REF_LINES="$ref_lines"
+}
+
+cleanup_fix716_mask_tmp() {
+    if [ -n "${FIX716_MASK_TMP:-}" ] && [ -d "$FIX716_MASK_TMP" ]; then
+        rm -rf -- "$FIX716_MASK_TMP" 2>/dev/null || true
+    fi
+    FIX716_MASK_TMP=""
+}
+
+fix716_uint_valid() {
+    local value="$1"
+    case "$value" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    if [ "${#value}" -gt 12 ]; then
+        return 1
+    fi
+    if [ "$value" != "0" ] && [ "${value#0}" != "$value" ]; then
+        return 1
+    fi
+    return 0
+}
+
+fix716_validate_mask() {
+    local orig="$1" masked="$2" spans="$3" tmp="$4"
+    if [ ! -f "$orig" ] || [ ! -r "$orig" ]; then return 1; fi
+    if [ ! -f "$masked" ] || [ ! -r "$masked" ]; then return 1; fi
+    if [ ! -f "$spans" ] || [ ! -r "$spans" ]; then return 1; fi
+
+    # J2: the spans file itself must be read completely; od failure is a fault,
+    # and a NUL byte is rejected before Bash read (which silently drops NUL).
+    local spans_raw spans_od_rc b
+    spans_od_rc=0
+    spans_raw=$(od -An -tu1 -v "$spans" 2>/dev/null) || spans_od_rc=$?
+    if [ "$spans_od_rc" -ne 0 ]; then return 1; fi
+    for b in $spans_raw; do
+        case "$b" in
+            ''|*[!0-9]*) return 1 ;;
+            0) return 1 ;;
+        esac
+    done
+
+    local wc_out orig_lines masked_lines orig_total masked_total
+    wc_out=$(wc -l -c "$orig" "$masked") || return 1
+    {
+        IFS=' ' read -r orig_lines orig_total _ || return 1
+        IFS=' ' read -r masked_lines masked_total _ || return 1
+    } <<< "$wc_out"
+    fix716_uint_valid "$orig_lines" || return 1
+    fix716_uint_valid "$masked_lines" || return 1
+    fix716_uint_valid "$orig_total" || return 1
+    fix716_uint_valid "$masked_total" || return 1
+    if [ "$orig_lines" != "$masked_lines" ]; then return 1; fi
+    if [ "$orig_total" != "$masked_total" ]; then return 1; fi
+    orig_lines=$((10#$orig_lines))
+    masked_lines=$((10#$masked_lines))
+    orig_total=$((10#$orig_total))
+    masked_total=$((10#$masked_total))
+    if [ "$orig_lines" -eq 0 ]; then
+        cmp -s "$orig" "$masked" || return 1
+        if [ -s "$spans" ]; then return 1; fi
+        return 0
+    fi
+
+    local expected="$tmp/fix716-expected-mask"
+    local masked_extract="$tmp/fix716-masked-extract"
+    local slice_file="$tmp/fix716-slice-check"
+    local field_file="$tmp/fix716-field-check"
+    local rep_file="$tmp/fix716-rep-check"
+
+    # J2: both whole-file extraction tools must succeed; cmp then proves the
+    # extracted bytes equal the complete source (including any final partial
+    # line or CR bytes), so a partial/empty head failure degrades the mask.
+    head -n "$orig_lines" "$orig" > "$expected" || return 1
+    head -n "$masked_lines" "$masked" > "$masked_extract" || return 1
+    cmp -s "$expected" "$orig" || return 1
+    cmp -s "$masked_extract" "$masked" || return 1
+
+    # One od scan builds the byte map/line boundaries and validates the
+    # original byte accounting; shell loops below spawn no processes.
+    local orig_bytes byte_idx=0 line_no=1 line_start_idx=0
+    local -a orig_byte line_start line_end
+    orig_bytes=$(od -An -tu1 -v "$orig" 2>/dev/null) || return 1
+    for b in $orig_bytes; do
+        case "$b" in ''|*[!0-9]*) return 1 ;; esac
+        orig_byte[$byte_idx]=$b
+        if [ "$b" = "10" ]; then
+            line_start[$line_no]=$line_start_idx
+            line_end[$line_no]=$byte_idx
+            line_no=$((line_no + 1))
+            line_start_idx=$((byte_idx + 1))
+        fi
+        byte_idx=$((byte_idx + 1))
+    done
+    if [ "$byte_idx" -ne "$orig_total" ]; then return 1; fi
+    if [ $((line_no - 1)) -ne "$orig_lines" ]; then return 1; fi
+
+    if [ ! -s "$spans" ]; then
+        cmp -s "$expected" "$masked_extract" || return 1
+        return 0
+    fi
+
+    local span_line lineno start end form original rest tab_count
+    local prev_lineno=0 prev_start=0 prev_end=0
+    local line_start_pos line_end_pos line_bytes span_len abs_start abs_end
+    local idx b1 b2 b3 cp n rep j
+    while IFS= read -r span_line || [ -n "${span_line:-}" ]; do
+        span_line=${span_line%$'\r'}
+        if [ -z "$span_line" ]; then return 1; fi
+        tab_count=0
+        rest="$span_line"
+        while :; do
+            case "$rest" in
+                *$'\t'*) tab_count=$((tab_count + 1)); rest="${rest#*$'\t'}" ;;
+                *) break ;;
+            esac
+        done
+        if [ "$tab_count" -ne 4 ]; then return 1; fi
+        IFS=$'\t' read -r lineno start end form original <<< "$span_line"
+        if ! fix716_uint_valid "$lineno" || [ "$lineno" = "0" ]; then return 1; fi
+        if ! fix716_uint_valid "$start"; then return 1; fi
+        if ! fix716_uint_valid "$end" || [ "$end" = "0" ]; then return 1; fi
+        lineno=$((10#$lineno))
+        start=$((10#$start))
+        end=$((10#$end))
+        if [ "$lineno" -gt "$orig_lines" ]; then return 1; fi
+        if [ "$lineno" -lt "$prev_lineno" ]; then return 1; fi
+        if [ "$start" -ge "$end" ]; then return 1; fi
+        case "$form" in A|B) ;; *) return 1 ;; esac
+        if [ -z "$original" ]; then return 1; fi
+        if [ "$lineno" -eq "$prev_lineno" ]; then
+            if [ "$start" -lt "$prev_end" ]; then return 1; fi
+            if [ "$start" -le "$prev_start" ]; then return 1; fi
+        fi
+        line_start_pos=${line_start[$lineno]}
+        line_end_pos=${line_end[$lineno]}
+        line_bytes=$((line_end_pos - line_start_pos))
+        if [ "$end" -gt "$line_bytes" ]; then return 1; fi
+        span_len=$((end - start))
+        if [ $((span_len % 3)) -ne 0 ]; then return 1; fi
+        abs_start=$((line_start_pos + start))
+        abs_end=$((line_start_pos + end))
+
+        # Han range check (U+4E00..U+9FFF) on the single od byte map.
+        idx=$abs_start
+        while [ "$idx" -lt "$abs_end" ]; do
+            b1=${orig_byte[$idx]:-}
+            b2=${orig_byte[$((idx + 1))]:-}
+            b3=${orig_byte[$((idx + 2))]:-}
+            case "$b1$b2$b3" in ''|*[!0-9]*) return 1 ;; esac
+            if (( b1 < 228 || b1 > 233 || b2 < 128 || b2 > 191 || b3 < 128 || b3 > 191 )); then
+                return 1
+            fi
+            cp=$(( ((b1 & 15) << 12) | ((b2 & 63) << 6) | (b3 & 63) ))
+            if (( cp < 19968 || cp > 40959 )); then return 1; fi
+            idx=$((idx + 3))
+        done
+
+        # Declared original field must equal the original bytes at the span.
+        printf '%s' "$original" > "$field_file" || return 1
+        dd if="$orig" of="$slice_file" bs=1 skip="$abs_start" count="$span_len" 2>/dev/null || return 1
+        cmp -s "$slice_file" "$field_file" || return 1
+
+        # Reconstruct the expected masked file: one dd write of equal-length
+        # box characters per span, then one whole-file cmp at the end.
+        n=$((span_len / 3))
+        rep=""
+        j=0
+        while [ "$j" -lt "$n" ]; do
+            rep="${rep}□"
+            j=$((j + 1))
+        done
+        printf '%s' "$rep" > "$rep_file" || return 1
+        dd if="$rep_file" of="$expected" bs=1 seek="$abs_start" conv=notrunc 2>/dev/null || return 1
+
+        prev_lineno=$lineno
+        prev_start=$start
+        prev_end=$end
+    done < "$spans"
+
+    cmp -s "$expected" "$masked_extract" || return 1
+    return 0
 }
 
 resolve_spg_home_candidate() {
@@ -1364,12 +1852,51 @@ if [ -n "$TASK_EVD_LINES" ]; then
         echo ""
         exit 1
     fi
+    # FIX-716: compute the mention mask on the original line set before any
+    # text transform.  The private temp dir is removed on EXIT/INT/TERM.
+    FIX716_MASK_TMP=""
+    trap cleanup_fix716_mask_tmp EXIT
+    trap 'cleanup_fix716_mask_tmp; exit 130' INT
+    trap 'cleanup_fix716_mask_tmp; exit 143' TERM
+    MASK_RC=0
+    MASK_OK=0
+    MASKED_FILE=""
+    MASK_TMP=$(mktemp -d "${TMPDIR:-/tmp}/fix716-mask.XXXXXX" 2>/dev/null) || { MASK_TMP=""; MASK_RC=127; }
+    if [ -n "$MASK_TMP" ]; then
+        FIX716_MASK_TMP="$MASK_TMP"
+        printf '%s\n' "$TASK_EVD_LINES" > "$MASK_TMP/original.txt" || MASK_RC=$?
+        if [ "$MASK_RC" -eq 0 ]; then
+            MASK_MODULE="$SPG_RESOLVED_HOME/infra/fact_grounding_terms.py"
+            if [ -n "$SPG_RESOLVED_HOME" ] && [ -f "$MASK_MODULE" ]; then
+                "$py" -X utf8 "$MASK_MODULE" --mask --spans "$MASK_TMP/spans.tsv" \
+                    < "$MASK_TMP/original.txt" > "$MASK_TMP/masked.txt" \
+                    2>"$MASK_TMP/mask.err" || MASK_RC=$?
+            else
+                MASK_RC=127
+            fi
+        fi
+        if [ "$MASK_RC" -eq 0 ]; then
+            MASK_VALID_RC=0
+            ( fix716_validate_mask "$MASK_TMP/original.txt" "$MASK_TMP/masked.txt" \
+                "$MASK_TMP/spans.tsv" "$MASK_TMP" ) 2>>"$MASK_TMP/mask.err" || MASK_VALID_RC=$?
+            if [ "$MASK_VALID_RC" -eq 0 ]; then
+                MASK_OK=1
+                MASKED_FILE="$MASK_TMP/masked.txt"
+            else
+                MASK_RC=$MASK_VALID_RC
+            fi
+        fi
+    fi
+    if [ "$MASK_OK" -ne 1 ]; then
+        printf 'FACT GROUNDING: mention mask unavailable (rc=%s); scanning unmasked\n' "$MASK_RC" >&2
+    fi
     # DEC-563: a frozen-allowlist annotation row may exempt one historical
     # row (EVD-2788) from the speculation grep only.  The helper is the sole
     # judge; a fault is fail-closed (no exemption).  The fact-basis presence
     # check above and the fabrication scan below keep the FULL line set.
     TASK_EVD_SCAN_LINES="$TASK_EVD_LINES"
     EXEMPT_ROWS=""
+    EXEMPT_IDS=""
     FACT_NOTES_RC=0
     FACT_NOTES_HELPER="$SPG_RESOLVED_HOME/infra/fact_grounding_notes.py"
     if [ -n "$SPG_RESOLVED_HOME" ] && [ -f "$FACT_NOTES_HELPER" ]; then
@@ -1385,41 +1912,65 @@ if [ -n "$TASK_EVD_LINES" ]; then
         EXEMPT_IDS=$(printf '%s\n' "$EXEMPT_ROWS" | awk -F'\t' 'NF >= 2 { print $1; print $2 }' | sort -u)
         # Remove the frozen target row and the valid annotation row by exact
         # first-cell EVD id (never by free text).
-        TASK_EVD_SCAN_LINES=$(printf '%s\n' "$TASK_EVD_LINES" | awk -v skip_ids="$EXEMPT_IDS" '
-            BEGIN {
-                n = split(skip_ids, list, "\n")
-                for (i = 1; i <= n; i++) if (list[i] != "") skip[list[i]] = 1
-            }
-            {
-                row = $0
-                sub(/^[[:space:]]*/, "", row)
-                if (substr(row, 1, 1) == "|") {
-                    count = split(row, cells, "|")
-                    if (count >= 2) {
-                        id = cells[2]
-                        gsub(/^[[:space:]]+|[[:space:]]+$/, "", id)
-                        if (id in skip) next
-                    }
-                }
-                print
-            }')
+        TASK_EVD_SCAN_LINES=$(printf '%s\n' "$TASK_EVD_LINES" | fix716_filter_exempt_rows "$EXEMPT_IDS")
         printf '%s\n' "$EXEMPT_ROWS" | awk -F'\t' 'NF >= 3 { print "FACT GROUNDING: exempt " $1 " per DEC-563 (historical wording)" }' >&2
+    fi
+    MASKED_SCAN_LINES=""
+    if [ "$MASK_OK" -eq 1 ]; then
+        MASK_READ_RC=0
+        if [ -n "$EXEMPT_IDS" ]; then
+            MASKED_SCAN_LINES=$(fix716_filter_exempt_rows "$EXEMPT_IDS" "$MASKED_FILE") || MASK_READ_RC=$?
+        else
+            MASKED_SCAN_LINES=$(cat "$MASKED_FILE") || MASK_READ_RC=$?
+        fi
+        if [ "$MASK_READ_RC" -ne 0 ]; then
+            MASK_OK=0
+            MASK_RC=$MASK_READ_RC
+            MASKED_SCAN_LINES=""
+            printf 'FACT GROUNDING: mention mask unavailable (rc=%s); scanning unmasked\n' "$MASK_RC" >&2
+        fi
     fi
     # FIX-444: speculation patterns stay verbatim (no negation handling
     # for them); 编造|幻觉 moved to the occurrence-local negation scan.
     # DEC-563: only this speculation grep uses the scan lines; the
     # fabrication scan keeps TASK_EVD_LINES (full ledger).
+    # FIX-716: both scan inputs use the masked copy when the mask is valid.
     # FIX-712: the speculation grep and the fabrication scan are separate
     # causes — tool faults, unreadable DECLARED references, fabrication
     # wording and speculation wording each render their own banner.
     FACT_SPEC_RC=0
-    echo "$TASK_EVD_SCAN_LINES" | grep -Eq "我[[:space:]]*(假设|猜测|推测|估计)|(大概|应该|可能)(已经|是|可以|完成|存在)" || FACT_SPEC_RC=$?
+    FACT_SPEC_INPUT="$TASK_EVD_SCAN_LINES"
+    if [ "$MASK_OK" -eq 1 ]; then
+        FACT_SPEC_INPUT="$MASKED_SCAN_LINES"
+    fi
+    printf '%s\n' "$FACT_SPEC_INPUT" | grep -Eq "我[[:space:]]*(假设|猜测|推测|估计)|(大概|应该|可能)(已经|是|可以|完成|存在)" || FACT_SPEC_RC=$?
     FACT_SCAN_RC=0
-    FACT_SCAN_OUT=$(has_unnegated_fabrication_terms "$TASK_EVD_LINES" 2>&1) || FACT_SCAN_RC=$?
-    printf '%s\n' "$FACT_SCAN_OUT" | awk '/^FACT GROUNDING: note: / { print }' >&2
-    FACT_SCAN_REASON=$(printf '%s\n' "$FACT_SCAN_OUT" | awk '$1 == "FIX712_REASON" { print $2; exit }')
-    FACT_TOOL_CLASS=$(printf '%s\n' "$FACT_SCAN_OUT" | awk '$1 == "FIX712_TOOL_FAULT" { print $2; exit }')
-    FACT_REF_LINES=$(printf '%s\n' "$FACT_SCAN_OUT" | awk '$1 == "FIX712_REF_UNREADABLE" { print $2 " " $3 }')
+    if [ "$MASK_OK" -eq 1 ]; then
+        FACT_SCAN_OUT=$(has_unnegated_fabrication_terms "$TASK_EVD_LINES" "" "$MASKED_FILE" 2>&1) || FACT_SCAN_RC=$?
+    else
+        FACT_SCAN_OUT=$(has_unnegated_fabrication_terms "$TASK_EVD_LINES" 2>&1) || FACT_SCAN_RC=$?
+    fi
+    while IFS= read -r fact_scan_line; do
+        case "$fact_scan_line" in
+            "FACT GROUNDING: note: "*) printf '%s\n' "$fact_scan_line" >&2 ;;
+        esac
+    done <<< "$FACT_SCAN_OUT"
+    FACT_LATE_TOOL_FAULT=0
+    FACT_LATE_FAULT_RC=0
+    if [ "$MASK_OK" -eq 1 ]; then
+        FACT_LATE_SIGNAL_RC=0
+        printf '%s\n' "$FACT_SCAN_OUT" | \
+            grep -q '^FACT GROUNDING: note: mention mask unavailable' || FACT_LATE_SIGNAL_RC=$?
+        if [ "$FACT_LATE_SIGNAL_RC" -eq 0 ]; then
+            MASK_OK=0
+            FACT_SPEC_RC=0
+            printf '%s\n' "$TASK_EVD_SCAN_LINES" | grep -Eq "我[[:space:]]*(假设|猜测|推测|估计)|(大概|应该|可能)(已经|是|可以|完成|存在)" || FACT_SPEC_RC=$?
+        elif [ "$FACT_LATE_SIGNAL_RC" -ne 1 ]; then
+            FACT_LATE_TOOL_FAULT=1
+            FACT_LATE_FAULT_RC=$FACT_LATE_SIGNAL_RC
+        fi
+    fi
+    fix716_parse_fact_scan_fields "$FACT_SCAN_OUT"
     FACT_BLOCK=""
     if [ "$FACT_SPEC_RC" -ge 2 ]; then
         FACT_BLOCK="tool-fault"
@@ -1439,6 +1990,10 @@ if [ -n "$TASK_EVD_LINES" ]; then
         FACT_TOOL_CLASS="scan rc=$FACT_SCAN_RC"
     elif [ "$FACT_SPEC_RC" -eq 0 ]; then
         FACT_BLOCK="speculation"
+    fi
+    if [ "$FACT_LATE_TOOL_FAULT" -eq 1 ]; then
+        FACT_BLOCK="tool-fault"
+        FACT_TOOL_CLASS="late-mask-signal-grep rc=$FACT_LATE_FAULT_RC"
     fi
     if [ "$FACT_BLOCK" = "tool-fault" ]; then
         [ -n "$FACT_TOOL_CLASS" ] || FACT_TOOL_CLASS="unspecified"

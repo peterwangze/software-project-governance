@@ -100,10 +100,23 @@ UNGROUNDED_CLAIM_RE = re.compile(
 )
 
 
+def resolve_first_ungrounded_claim():
+    """FIX-716: use the shared mention classifier when it is available.
+
+    Only a missing helper falls back to the literal regex scan; other
+    exceptions from the classifier are not swallowed here.
+    """
+    try:
+        from fact_grounding_terms import first_ungrounded_claim
+    except ImportError:
+        return UNGROUNDED_CLAIM_RE.search
+    return first_ungrounded_claim
+
+
 def _grounding_inputs():
     from plan_impact import release_impact_entries_for
     return (lambda: release_impact_entries_for(_governance_directory(), requires_impact_evidence),
-            FACT_BASIS_RE, UNGROUNDED_CLAIM_RE)
+            FACT_BASIS_RE, resolve_first_ungrounded_claim())
 
 
 def _structured_inputs():
@@ -548,9 +561,9 @@ def check_fact_grounding():
             status = "FAIL"
             result["pass"] = False
 
-        speculative_match = ungrounded_claim.search(desc)
+        speculative_match = ungrounded_claim(desc)
         if speculative_match is None and basis_text:
-            speculative_match = ungrounded_claim.search(basis_text)
+            speculative_match = ungrounded_claim(basis_text)
         if speculative_match:
             issues.append(f"含未落地推断词: {speculative_match.group(0)}")
             status = "FAIL"

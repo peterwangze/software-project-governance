@@ -21,6 +21,13 @@ WINDOWS_TESTS = {
     "test_utf8_read_guard.Utf8ReadSimulationTests.test_bare_getcontent_reproduces_gbk_mojibake_on_gbk_codepage",
 }
 
+# This test needs the locally installed legacy 0.103.3 reader (SPG_LEGACY_READER_INFRA,
+# FIX-717 design addendum 6 H3). Ubuntu CI has no such install, so skipping is expected;
+# the always-on structural compatibility test covers CI.
+LEGACY_READER_TESTS = {
+    "test_fix717_task_line_window.Round1ReworkTests.test_m1_02_0_103_3_reader_reads_new_path_window_field",
+}
+
 
 def main():
     root = Path(__file__).resolve().parents[2]
@@ -29,7 +36,7 @@ def main():
         str(root / "skills/software-project-governance/infra/tests")
     )
     result = unittest.TextTestRunner(verbosity=2).run(suite)
-    allowed = PRIVATE_DATA_TESTS | WINDOWS_TESTS
+    allowed = PRIVATE_DATA_TESTS | WINDOWS_TESTS | LEGACY_READER_TESTS
     unexpected = [(test.id(), reason) for test, reason in result.skipped
                   if test.id() not in allowed]
     for test_id, reason in unexpected:

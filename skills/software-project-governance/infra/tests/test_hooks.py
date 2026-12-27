@@ -1450,6 +1450,7 @@ _FIX689_HELPER_CLOSURE = (
     "governance_archive_data.py",
     "governance_readers.py",
     "fact_grounding_terms.py",
+    "task_line_events.py",
     "checks/__init__.py",
     "checks/evidence_domain.py",
 )

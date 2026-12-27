@@ -352,6 +352,10 @@ def _project_loop_state(root, latest_learning_only, include_wip):
     unfinished = {unit["flow_unit_id"] for unit in units if unit["runtime_status"] != "completed"} | set(issues_by_id)
     selected = {(unit.get("previous_unit_id"), unit["source_learning"])
                 for unit in units if unit.get("source_learning")}
+    gov_dir = root / ".governance"
+    task_face_cache = {}
+    goal_face_cache = {}
+    goal_snapshot_cache = {}
     for unit in units:
         loop = unit["loop_state"]
         gate = unit["gate_state"]
@@ -375,6 +379,38 @@ def _project_loop_state(root, latest_learning_only, include_wip):
         issue = issues_by_id.get(unit_id)
         receipt = receipts.get(unit_id)
         return_to = returns[-1] if returns else None
+        task_id = unit.get("task_id")
+        if task_id not in task_face_cache:
+            task_face_cache[task_id] = (
+                _task_line_review_face(task_id, gov_dir) if task_id
+                else {"state": "open"})
+        task_face = task_face_cache[task_id]
+        goal_key = (task_id, gate["gate_id"])
+        if goal_key not in goal_face_cache:
+            snapshot = None
+            if task_id:
+                if task_id not in goal_snapshot_cache:
+                    try:
+                        from review_record import _goal_line_snapshot
+                        goal_snapshot_cache[task_id] = _goal_line_snapshot(
+                            gov_dir, task_id)
+                    except Exception:  # noqa: BLE001 — face discloses unverified
+                        goal_snapshot_cache[task_id] = None
+                snapshot = goal_snapshot_cache[task_id]
+            goal_face_cache[goal_key] = (
+                _goal_line_review_face(task_id, gate["gate_id"], gov_dir,
+                                       snapshot=snapshot)
+                if task_id else None)
+        goal_face = goal_face_cache[goal_key]
+        review_line = {"task": {**task_face, "kind": "task"}}
+        if goal_face is not None:
+            review_line["goal"] = {**goal_face, "kind": "goal"}
+        task_parked = task_face.get("state") == "parked"
+        task_unverified = task_face.get("state") == "unverified"
+        goal_parked = bool(goal_face and goal_face.get("state") == "parked")
+        goal_unverified = bool(goal_face and goal_face.get("state") == "unverified")
+        parked = task_parked or goal_parked
+        suppressed = parked or task_unverified or goal_unverified
         owner = root_unit(unit, by_id)
         learning = _learning_view(root, unit, latest_only=latest_learning_only, owner=owner)
         if contract := contract_view(owner):
@@ -383,23 +419,36 @@ def _project_loop_state(root, latest_learning_only, include_wip):
                 learning["criterion_scope"] = unit["criterion_scope"]
         else:
             learning["root_provenance"] = "legacy: original root contract not recorded; historical goal and receipts retained"
-        waiting_action = issue or _pending_unit_action(unit, waiting, open_children)
+        waiting_action = issue or _pending_unit_action(
+            unit, waiting, open_children, suppressed=suppressed)
         # DEC-570: assemble the registered-review sentence once; decorations
         # below may describe the same state but must never change it.
         registered_action = (release_review_next_action(root, unit)[0]
                              if unit.get("release_version") and gate["gate_id"] == "G9" else None)
-        next_action = waiting_action or registered_action or _active_unit_action(unit, return_to, root)
+        next_action = waiting_action or registered_action or _active_unit_action(
+            unit, return_to, root, suppressed=suppressed)
+        recovery_note = None
         if not issue and unit_id in successors:
             learning["scope_successors"] = successors[unit_id]
             next_action = "Historical scoped exit. Continue with " + ", ".join(successors[unit_id]) + "."
         elif not issue and not waiting and not open_children:
             from loop_revalidation import recovery
-            gaps, next_action = recovery(root, unit, owner, learning, next_action)
+            gaps, recovered_action = recovery(
+                root, unit, owner, learning, next_action)
             if gaps:
                 learning["criterion_gaps"] = gaps
+            if suppressed:
+                if recovered_action and recovered_action != next_action:
+                    recovery_note = recovered_action
+            else:
+                next_action = recovered_action
+        task_lock_note = None
         if not waiting_action and unit_id not in successors and unit["runtime_status"] == "active":
             if remedy := task_lock_remedy(unit.get("task_id"), registered_tasks):
-                next_action = f"{remedy} {next_action}"
+                if suppressed:
+                    task_lock_note = remedy
+                else:
+                    next_action = f"{remedy} {next_action}"
         if not issue and unit["runtime_status"] == "completed":
             opportunity = next((entry for entry in reversed(learning.get("learning", []))
                                 if entry["kind"] == "opportunity"), None)
@@ -413,6 +462,53 @@ def _project_loop_state(root, latest_learning_only, include_wip):
             if next_action != registered_action:
                 next_action_note = next_action.replace(registered_action, "").strip() or next_action
             next_action = registered_action
+        if suppressed and not issue and unit["runtime_status"] not in (
+                "completed", "withdrawn"):
+            if parked:
+                goal_guidance = None
+                if task_parked:
+                    parked_text = task_face.get("guidance") or ""
+                else:
+                    goal_guidance = render_goal_parked_guidance(
+                        goal_id=str(goal_face.get("goal_id") or ""),
+                        line_key=goal_face.get("line_key")
+                        or "{0}:{1}".format(task_id, gate["gate_id"]),
+                        trigger_id=goal_face.get("trigger_id"),
+                        trigger_review=goal_face.get("trigger_review"),
+                        goal_state=goal_face.get("goal_state") or "RUNNING",
+                        tree_stop_pending=bool(
+                            goal_face.get("tree_stop_pending")),
+                        judgment=goal_face.get("applicability"))
+                    parked_text = goal_guidance["text"]
+                suffix = _real_blocker_sentence(unit, waiting, open_children)
+                next_action = " ".join(
+                    part for part in (parked_text, suffix) if part)
+                # Addendum 5 E2: an unverifiable handoff asks for verification
+                # first and makes no register-then-resume promise.
+                can_resume = True
+                if task_parked and task_face.get("unverifiable"):
+                    can_resume = False
+                if (not task_parked and goal_guidance is not None
+                        and not goal_guidance.get("command")):
+                    can_resume = False
+                resume = (_conditional_resume_sentence(
+                    unit, waiting, open_children) if can_resume else "")
+                if resume:
+                    next_action += resume
+            else:
+                detail = (task_face.get("detail") if task_unverified
+                          else (goal_face or {}).get("detail", ""))
+                next_action = (
+                    "Review line state unverified: {0}. Verify the evidence "
+                    "ledger and archive before continuing.".format(detail))
+            if task_lock_note:
+                next_action_note = (
+                    (next_action_note + " ") if next_action_note else ""
+                ) + task_lock_note
+        if recovery_note:
+            next_action_note = (
+                (next_action_note + " ") if next_action_note else ""
+            ) + recovery_note
         view["units"].append({
             "flow_unit_id": unit_id, "title": unit.get("title") or unit["goal"],
             "task_id": unit.get("task_id"), "unit_type": unit.get("unit_type", "work-unit"),
@@ -430,6 +526,7 @@ def _project_loop_state(root, latest_learning_only, include_wip):
             "evidence_refs": gate["evidence_refs"], "blockers": unit["blockers"],
             "dependencies": unit["dependencies"], "waiting_on": waiting,
             "open_children": open_children,
+            "review_line": review_line,
             **({"dependency_evidence_issue": dependency_issue} if dependency_issue else {}),
             "next_action": next_action,
             **({"next_action_note": next_action_note} if next_action_note else {}),
@@ -477,8 +574,268 @@ GOAL_PATH_SWITCH_COMMAND = (
     '--stagnation-evidence "trigger_id=<trigger-id> '
     'trigger_review=<REVIEW-{task}-R{n}>"')
 
+#: FIX-717 4.3: the third command shape — the WHOLE goal (budget or
+#: stagnation trigger), no ``--line-key`` and no trigger round.
+GOAL_WHOLE_PATH_SWITCH_COMMAND = (
+    "goal-bridge --action path-switch --goal <goal-id> "
+    "--path-id <path-id> --switch-type <menu-id> "
+    '--idea "<idea>" --unresolved-findings "<unresolved finding>" '
+    '--stagnation-evidence "trigger_id=<trigger-id>"')
 
-def _pending_unit_action(unit, waiting, open_children):
+
+def render_task_path_switch_command(task_id, review_id):
+    return (TASK_PATH_SWITCH_COMMAND
+            .replace("<task-id>", str(task_id))
+            .replace("<REVIEW-{task}-R{n}>", str(review_id)))
+
+
+def render_goal_path_switch_command(goal_id, line_key, review_id,
+                                    trigger_id=None):
+    command = (GOAL_PATH_SWITCH_COMMAND
+               .replace("<goal-id>", str(goal_id))
+               .replace("<task>:<gate>", str(line_key))
+               .replace("<REVIEW-{task}-R{n}>", str(review_id)))
+    if trigger_id:
+        return command.replace("<trigger-id>", str(trigger_id))
+    return command.replace("trigger_id=<trigger-id> ", "")
+
+
+def render_goal_whole_path_switch_command(goal_id, trigger_id):
+    return (GOAL_WHOLE_PATH_SWITCH_COMMAND
+            .replace("<goal-id>", str(goal_id))
+            .replace("<trigger-id>", str(trigger_id)))
+
+
+def render_task_parked_guidance(*, task_id, parked_row, handoff):
+    """FIX-717 4.2 / addendum 5 E2 — the task-level parked guidance face.
+
+    With a verified same-write handoff the executable command carries the
+    real task id and trigger round.  Without a conclusion the order is:
+    parked fact (with row id) -> integrity diagnostic -> verification path
+    -> explicit non-executable marker -> the raw command template; the
+    structured ``command`` stays None (addendum 5 E2).
+    """
+    if handoff and handoff.get("ok"):
+        command = render_task_path_switch_command(
+            task_id, handoff["trigger_review"])
+        text = ("Review line parked ({0}): review rounds on it are refused. "
+                "Register new information first — evidence-append --type 换路径 "
+                "with a new DEC-<n> or EVD-<n> named in its description or "
+                "basis: {1}. Do not ask the user.").format(parked_row, command)
+        return {"text": text, "command": command, "unverifiable": False,
+                "diagnostic": ""}
+    diagnostic = ((handoff or {}).get("diagnostic")
+                  or "找不到同一笔写入的主行")
+    text = ("Review line parked ({0}): handoff cannot be verified; verify "
+            "first — {1}. Verification: evidence ledger and archive "
+            "(evidence-log.md, .governance/archive/evidence). "
+            "以下仅为参数格式示例，当前不可执行；恢复还需新的 DEC-<n> 或 "
+            "EVD-<n>: {2}").format(parked_row, diagnostic,
+                                   TASK_PATH_SWITCH_COMMAND)
+    return {"text": text, "command": None, "unverifiable": True,
+            "diagnostic": diagnostic}
+
+
+#: FIX-717 N-02: correction note for the old incomplete short form.  It is
+#: kept ONLY in the parked-line guard refusal text (existing K-chain
+#: assertion face); the status face never prints it.  It is an independent
+#: named constant, not a slice of the full command.
+GOAL_PARKED_LEGACY_SHORT_FORM_CORRECTION = (
+    "The short goal-bridge --action path-switch --line-key form is "
+    "incomplete (old usage); the executable shape is:")
+
+
+def render_goal_parked_guidance(*, goal_id, line_key, trigger_id,
+                                trigger_review, goal_state="RUNNING",
+                                tree_stop_pending=False,
+                                include_legacy_correction=False,
+                                judgment=None):
+    """Render the goal-line parked guidance under its real conditions.
+
+    With a ``judgment`` from ``goal_bridge.goal_path_switch_judgment`` this
+    only formats the already-decided registration facts (M1-01/N1-02).
+    The legacy fallback below is retained only for direct callers that
+    still pass the old fields.
+    """
+    if isinstance(judgment, dict):
+        if judgment.get("command_kind") == "goal_line_parked":
+            j_id = str(judgment.get("trigger_id") or "")
+            j_review = str(judgment.get("trigger_review") or "")
+            command = render_goal_path_switch_command(
+                goal_id=goal_id, line_key=line_key, review_id=j_review,
+                trigger_id=j_id)
+            correction = ((GOAL_PARKED_LEGACY_SHORT_FORM_CORRECTION + " ")
+                          if include_legacy_correction else "")
+            text = ("Review line parked ({0}): review rounds on it are "
+                    "refused. Register new information first — a new DEC-<n> "
+                    "or EVD-<n> in --stagnation-evidence. {1}The executable "
+                    "shape is: {2}. Do not ask the user.").format(
+                        line_key, correction, command)
+            return {"text": text, "command": command, "unverifiable": False,
+                    "diagnostic": ""}
+        reason = (judgment.get("verify_reason")
+                  or "registration cannot be verified")
+        text = ("Review line parked ({0}): review rounds on it are refused. "
+                "No executable command can be formed — {1}. Verify first with "
+                "goal-bridge --action status --goal {2}. Do not ask the "
+                "user.").format(line_key, reason, goal_id)
+        return {"text": text, "command": None, "unverifiable": True,
+                "diagnostic": reason}
+    trigger_id = str(trigger_id or "")
+    trigger_review = str(trigger_review or "")
+    if tree_stop_pending:
+        text = ("Review line parked ({0}): review rounds on it are refused. "
+                "The DSH tree tail is PENDING — settle the tree tail first; "
+                "verify with goal-bridge --action status --goal {1}. Do not "
+                "ask the user.").format(line_key, goal_id)
+        return {"text": text, "command": None, "unverifiable": True,
+                "diagnostic": "tree_stop PENDING"}
+    if goal_state != "RUNNING":
+        text = ("Review line parked ({0}): review rounds on it are refused. "
+                "The goal is {1}; line-level path-switch requires a RUNNING "
+                "goal — recover the target path first or verify with "
+                "goal-bridge --action status --goal {2}. Do not ask the "
+                "user.").format(line_key, goal_state or "not RUNNING", goal_id)
+        return {"text": text, "command": None, "unverifiable": True,
+                "diagnostic": "goal state {0}".format(goal_state)}
+    if not trigger_id or not trigger_review:
+        text = ("Review line parked ({0}): the handoff trigger facts are "
+                "missing, so no executable command can be formed; verify "
+                "first with goal-bridge --action status --goal {1} and "
+                "repair the handoff. Do not ask the user.").format(
+                    line_key, goal_id)
+        return {"text": text, "command": None, "unverifiable": True,
+                "diagnostic": "missing handoff trigger_id/trigger_review"}
+    command = render_goal_path_switch_command(
+        goal_id=goal_id, line_key=line_key, review_id=trigger_review,
+        trigger_id=trigger_id)
+    correction = ((GOAL_PARKED_LEGACY_SHORT_FORM_CORRECTION + " ")
+                  if include_legacy_correction else "")
+    text = ("Review line parked ({0}): review rounds on it are refused. "
+            "Register new information first — a new DEC-<n> or EVD-<n> in "
+            "--stagnation-evidence. {1}The executable shape is: {2}. Do not "
+            "ask the user.").format(line_key, correction, command)
+    return {"text": text, "command": command, "unverifiable": False,
+            "diagnostic": ""}
+
+
+def _task_line_review_face(task_id, governance_dir):
+    """Read-only task-level review_line face (never exits the status read)."""
+    try:
+        from goal_bridge import task_line_state
+        from task_line_events import (task_line_events,
+                                      task_line_parking_handoff)
+    except Exception as exc:  # noqa: BLE001 — disclosed as unverified
+        return {"state": "unverified", "detail": str(exc)}
+    try:
+        events = task_line_events(governance_dir, task_id)
+        state = task_line_state(governance_dir, task_id, events=events)
+    except Exception as exc:  # noqa: BLE001 — never crash the status face
+        return {"state": "unverified", "detail": str(exc)}
+    if not state.get("ok"):
+        return {"state": "unverified",
+                "detail": str(state.get("reason") or "task line unavailable")}
+    parked_row = state.get("parked_row")
+    if not parked_row:
+        return {"state": "open"}
+    try:
+        handoff = task_line_parking_handoff(
+            governance_dir, task_id, events=events)
+    except Exception as exc:  # noqa: BLE001 — no conclusion, never fake one
+        handoff = {"ok": False, "parked_row": parked_row,
+                   "trigger_review": None, "diagnostic": str(exc)}
+    guidance = render_task_parked_guidance(
+        task_id=task_id, parked_row=parked_row, handoff=handoff)
+    face = {"state": "parked", "parked_row": parked_row,
+            "guidance": guidance["text"]}
+    if guidance.get("command"):
+        face["command"] = guidance["command"]
+        face["trigger_review"] = handoff.get("trigger_review")
+    else:
+        face["unverifiable"] = True
+        face["diagnostic"] = guidance.get("diagnostic") or ""
+        face["handoff"] = {
+            "ok": False,
+            "main_row": (handoff or {}).get("main_row"),
+            "diagnostic": guidance.get("diagnostic") or "",
+        }
+    return face
+
+
+def _goal_line_review_face(task_id, gate, governance_dir, *, snapshot=None):
+    """Read-only goal-line parked face shared with the registration guard.
+
+    One validated snapshot is read once and passed to both the parked
+    judgment and the usable-line judgment; a failure/read error is
+    ``unverified`` with its reason, never "no goal line".
+    """
+    try:
+        from review_record import (goal_line_parked_state, _usable_goal_line,
+                                   _goal_line_snapshot)
+    except Exception as exc:  # noqa: BLE001 — disclosed as unverified
+        return {"state": "unverified", "detail": str(exc)}
+    if snapshot is None:
+        snapshot = _goal_line_snapshot(governance_dir, task_id)
+    state = goal_line_parked_state(
+        governance_dir, task_id, gate, snapshot=snapshot)
+    kind = state.get("state")
+    if kind == "parked":
+        return {"state": "parked",
+                "goal_id": state.get("goal_id"),
+                "line_key": state.get("line_key"),
+                "trigger_id": state.get("trigger_id"),
+                "trigger_review": state.get("trigger_review"),
+                "goal_state": state.get("goal_state") or "RUNNING",
+                "tree_stop_pending": bool(state.get("tree_stop_pending")),
+                "parked_at": state.get("parked_at"),
+                "applicability": state.get("applicability"),
+                "verify_reason": state.get("verify_reason") or ""}
+    if kind == "unverified":
+        return {"state": "unverified", "detail": state.get("detail") or ""}
+    usable, _goal_id = _usable_goal_line(
+        task_id, governance_dir=governance_dir, snapshot=snapshot)
+    if usable == "unreadable":
+        detail = (str(snapshot.get("detail") or "")
+                  if isinstance(snapshot, dict) else "")
+        return {"state": "unverified",
+                "detail": detail or "goal line applicability is unreadable"}
+    if usable in ("ok", "multiple"):
+        return {"state": "see goal-bridge"}
+    return None
+
+def _real_blocker_sentence(unit, waiting, open_children):
+    """The part of the pending action that still holds while parked."""
+    if unit.get("blockers"):
+        return "Resolve the blocker and record the evidence."
+    if waiting:
+        return "Resume after verifying dependencies: " + ", ".join(waiting) + "."
+    if open_children:
+        from loop_engine import gate_requires_children
+        gate = unit["gate_state"]
+        if gate_requires_children(gate["gate_id"]):
+            return f"Wait for child work before {gate['gate_id']}: " + ", ".join(open_children) + "."
+    if unit["runtime_status"] == "blocked" and not unit["loop_state"]["fuse"]["tripped"]:
+        return "Resolve the blocker and record the evidence."
+    return ""
+
+
+def _conditional_resume_sentence(unit, waiting, open_children):
+    if unit.get("runtime_status") != "blocked":
+        return ""
+    if not unit["loop_state"]["fuse"]["tripped"]:
+        return ""
+    if unit.get("blockers") or waiting:
+        return ""
+    if open_children:
+        from loop_engine import gate_requires_children
+        if gate_requires_children(unit["gate_state"]["gate_id"]):
+            return ""
+    return (" 新信息登记成功之后再 `loop resume --unit {0} --evidence <文件> "
+            "--actor <角色>`；停放期间不要 resume。".format(
+                unit["flow_unit_id"]))
+
+
+def _pending_unit_action(unit, waiting, open_children, suppressed=False):
     loop, gate = unit["loop_state"], unit["gate_state"]
     fuse = loop["fuse"]["tripped"]
     legacy_escalated = gate["status"] == "escalated" and not fuse
@@ -501,6 +858,8 @@ def _pending_unit_action(unit, waiting, open_children):
                 "runtime validator judges this record invalid (an escalated "
                 "gate requires a blocked unit) — repair it as the validator's "
                 "diagnostic says.")
+        if suppressed:
+            return _real_blocker_sentence(unit, waiting, open_children)
         hint = (
             "Fuse tripped: do not ask the user. Register the path switch, then "
             "run loop resume. Goal line (目标线), when this review line is at "
@@ -623,7 +982,7 @@ def release_review_next_action(root, unit, registration=None):
         return None, None
 
 
-def _active_unit_action(unit, return_to, root=None):
+def _active_unit_action(unit, return_to, root=None, suppressed=False):
     loop, gate = unit["loop_state"], unit["gate_state"]
     if unit.get("delivery_goal") and gate["gate_id"] == "G9":
         return "Verify the delivered product on the user’s path. Have the host check its independent acceptance receipt and open work."
@@ -642,7 +1001,11 @@ def _active_unit_action(unit, return_to, root=None):
         "reflect": "Review the evidence against this unit’s gate.",
     }
     if (gate["status"] == "failed" or return_to) and loop["agent_phase"] == "plan":
+        if suppressed:
+            return None
         return "Rework the recorded finding and repeat its acceptance check."
+    if suppressed:
+        return None
     return actions[loop["agent_phase"]]
 
 

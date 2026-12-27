@@ -376,6 +376,10 @@ class NativeGoalTests(unittest.TestCase):
         tree = {"id": "ef" * 16, "observation": observation}
         self.native("HOLD", "PATH_SWITCH_REQUIRED", action="tree-stop", tree=tree,
                     usage={"rounds": 1, "tokens": 1_025, "seconds": 59})
+        settled = self.native("HOLD", "TREE_TAIL_RECORDED", action="tree-settle",
+                              tree=tree,
+                              usage={"rounds": 1, "tokens": 1_025, "seconds": 59})
+        self.assertEqual("INCOMPLETE", settled["tree_stop"]["status"])
         runtime_path = self.gov / "flow-unit-runtime.json"
         runtime = json.loads(runtime_path.read_text(encoding="utf-8"))
         for unit in runtime["flow_units"]:

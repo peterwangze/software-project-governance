@@ -3308,6 +3308,34 @@ def _task_level_path_rows(governance_dir):
     return rows, None
 
 
+def _all_task_level_path_tasks(governance_dir):
+    """Tasks that carry any task-level path row (cold archive included)."""
+    from governance_archive_data import GovernanceDataSource
+    try:
+        data = GovernanceDataSource(Path(governance_dir)).get_all_family_rows(
+            "EVD")
+    except (OSError, ValueError, UnicodeError):
+        return set()
+    tasks = set()
+    for item in data or ():
+        line = item.get("line") or ""
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) < 3 or cells[2] not in _PATH_EVD_TYPES:
+            continue
+        if cells[2] == "换路径":
+            try:
+                from goal_bridge import parse_path_switch_marker
+                marker = parse_path_switch_marker(line)
+            except ImportError:
+                marker = None
+            if marker is not None and str(
+                    marker.get("line") or "").startswith("goal="):
+                continue
+        if cells[1]:
+            tasks.add(cells[1])
+    return tasks
+
+
 def _parse_switch_marker(*texts):
     """Parse one task-level row's ``path-switch evidence:`` marker tail.
 
@@ -3756,9 +3784,47 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
     rf = _review_fuse_module()
     gb = _goal_bridge_module()
     switch_rows = [row for row in rows if row["type"] == "换路径"]
-    if not switch_rows:
+    # FIX-717 4.1 / C4: the shared verifier decides which rows are accepted
+    # boundaries; V7 keeps its own raw-row audit and reports the rejected
+    # trigger rounds with the shared reasons.
+    try:
+        accepted, rejected = gb.verified_task_line_path_records(
+            governance_dir, task, rows=None, max_rounds=None,
+            before_round=None)
+    except (OSError, ValueError) as exc:
+        violations.append(_v7_error(
+            task, "-", "review path window no conclusion: {0}".format(exc)))
         return False
-    parked = bool(rows) and rows[-1]["type"] == "换路径-停放"
+    shared_events = gb.task_line_events(governance_dir, task)
+    if not shared_events.get("ok"):
+        violations.append(_v7_error(
+            task, "-", str(shared_events.get("reason")
+                           or "task line no conclusion")))
+        return False
+    parked = bool(shared_events.get("parked_row"))
+    rejected_by_id = {item["evd_id"]: item for item in rejected}
+    hot_ids = {row["id"] for row in rows}
+    for item in rejected:
+        if item.get("category") != "trigger":
+            continue
+        if item.get("evd_id") not in hot_ids:
+            continue
+        if item.get("task_part_mismatch"):
+            violations.append({
+                "rule": "V7", "task_id": task,
+                "reason": "[FAIL] {0} [line -] 任务级路径行 {1} 的触发轮任务"
+                          "部分不同：{2}（本任务 {0}）。不问用户，出路由工作"
+                          "流自己补记录（补字段后重登）".format(
+                              task, item["evd_id"],
+                              item.get("trigger_review") or "-")})
+        else:
+            violations.append({
+                "rule": "V7", "task_id": task,
+                "reason": "[FAIL] {0} [line -] 任务级路径行 {1} 的触发轮没有"
+                          "通过核验：{2}。不问用户，出路由工作流自己补记录"
+                          "（补字段后重登）".format(
+                              task, item["evd_id"],
+                              item.get("reason") or "")})
     # K2R3 must fix 1: a parking row after a path is that path's recorded
     # exit.  K5 writes the parking row in the same write as the third
     # consecutive path, and the line's guard then refuses EVERY new round —
@@ -3774,9 +3840,9 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
             seen_park = True
     parsed_rows = [(row, _parse_switch_marker(*_row_marker_text(row)))
                    for row in switch_rows]
-    window_rows = [
-        {"trigger_review": str((fields or {}).get("trigger_review") or "")}
-        for _row, (fields, _problems) in parsed_rows]
+    window_rows = [{"trigger_review": item["trigger_review"]}
+                   for item in accepted
+                   if item.get("kind") == "boundary"]
     try:
         window = rf.line_path_window(task, "", governance_dir=governance_dir,
                                      line_paths=window_rows)
@@ -3804,6 +3870,30 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
             if fields is not None:
                 valid_rows.append(fields)
             continue
+        shared_field = rejected_by_id.get(row["id"])
+        if shared_field and shared_field.get("category") == "field":
+            reasons = list(problems or [])
+            if fields is not None:
+                switch_type = str(fields.get("switch_type") or "")
+                if switch_type not in menu:
+                    menu_problem = (
+                        "switch_type {0!r} is not in the switch menu"
+                        .format(switch_type))
+                    if menu_problem not in reasons:
+                        reasons.append(menu_problem)
+                _text, unresolved_problem = gb._validate_unresolved_findings(
+                    fields.get("unresolved_findings"), "")
+                if unresolved_problem and unresolved_problem not in reasons:
+                    reasons.append(unresolved_problem)
+            reason = str(shared_field.get("reason") or "")
+            if reason and reason not in reasons:
+                reasons.append(reason)
+            violations.append({
+                "rule": "V7", "task_id": task,
+                "reason": "[FAIL] {0} [line -] 任务级路径行 {1} 字段非法：{2}。"
+                          "不问用户，出路由工作流自己补记录（补字段后重登）"
+                          .format(task, row["id"], "；".join(reasons))})
+            continue
         if problems:
             violations.append({
                 "rule": "V7", "task_id": task,
@@ -3812,41 +3902,7 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
                           .format(task, row["id"], "；".join(problems))})
             continue
         trigger_review = str(fields.get("trigger_review") or "")
-        parsed = gb._review_round_number(trigger_review)
         row_problems = []
-        if parsed is None:
-            row_problems.append("trigger_review unparseable")
-        else:
-            earlier_rows = [
-                {"trigger_review": str(prior_fields.get("trigger_review") or "")}
-                for _prior_row, (prior_fields, _prior_problems)
-                in parsed_rows[:index]
-                if prior_fields is not None
-                and gb._review_round_number(
-                    str(prior_fields.get("trigger_review") or "")) is not None
-                and gb._review_round_number(
-                    str(prior_fields.get("trigger_review") or "")) < parsed]
-            try:
-                before = rf.line_path_window(
-                    task, "", governance_dir=governance_dir,
-                    line_paths=earlier_rows, before_round=parsed + 1)
-            except (OSError, ValueError) as exc:
-                violations.append(_v7_error(
-                    task, "-", "review ledger unreadable: {0}".format(exc)))
-                return False
-            if not before.get("ok"):
-                violations.append(_v7_error(
-                    task, "-", "review ledger no conclusion: {0}".format(
-                        before.get("detail", ""))))
-                return False
-            limit = before.get("latest_limit") or {}
-            limit_round = limit.get("round")
-            # N-4: id OR round number (the K1 entry's own rule).
-            if not (str(limit.get("review_id") or "") == trigger_review
-                    or (type(limit_round) is int and limit_round == parsed)):
-                row_problems.append(
-                    "trigger_review {0!r} does not name this task's limit "
-                    "round".format(trigger_review))
         switch_type = str(fields.get("switch_type") or "")
         if switch_type not in menu:
             row_problems.append("switch_type {0!r} is not in the switch menu"
@@ -3861,6 +3917,9 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
                 "reason": "[FAIL] {0} [line -] 任务级路径行 {1} 字段非法：{2}。"
                           "不问用户，出路由工作流自己补记录（补字段后重登）"
                           .format(task, row["id"], "；".join(row_problems))})
+            continue
+        rejected_item = rejected_by_id.get(row["id"])
+        if rejected_item and rejected_item.get("category") == "trigger":
             continue
         if row["id"] in park_after:
             # K2R3 must fix 1: the parking row is the recorded exit, and the
@@ -3909,12 +3968,12 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
                                             "APPROVED_WITH_NOTES")),
                     default=None)
     counted = []
-    for fields in valid_rows:
+    for item in valid_rows:
         parsed = gb._review_round_number(
-            str(fields.get("trigger_review") or ""))
+            str(item.get("trigger_review") or ""))
         if last_pass is None or (parsed is not None and parsed > last_pass):
-            counted.append(fields)
-    used = [str(fields.get("switch_type") or "") for fields in counted]
+            counted.append(item)
+    used = [str(item.get("switch_type") or "") for item in counted]
     exhausted = len(counted) >= gb.LINE_PARK_AFTER_SWITCHES \
         or (bool(used) and set(used) >= menu)
     # K2R must fix 1: the parking is written by the bridge only when the
@@ -3957,7 +4016,7 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
                     task, "-", "；".join(failures)))
         earlier_text.append(_row_text(row))
         park_seen = False
-    return bool(valid_rows or parked)
+    return bool(valid_rows or parked or accepted)
 
 
 def _review_limit_path_face(governance_dir, *, task_ids=None):
@@ -4035,12 +4094,13 @@ def _review_limit_path_face(governance_dir, *, task_ids=None):
             "reason": "[ERROR] {0} — 没有结论（no conclusion）；修复后重跑 "
                       "Check 30".format(error)})
     else:
-        for task in sorted(rows):
+        all_tasks = set(rows) | _all_task_level_path_tasks(governance_dir)
+        for task in sorted(all_tasks):
             if task_ids is not None and task not in task_ids:
                 continue
             if task in artifact_tasks:
                 continue
-            if _judge_task_level_line(governance_dir, task, rows[task],
+            if _judge_task_level_line(governance_dir, task, rows.get(task, []),
                                       violations, disclosures):
                 suppressed.add(task)
     return violations, disclosures, suppressed

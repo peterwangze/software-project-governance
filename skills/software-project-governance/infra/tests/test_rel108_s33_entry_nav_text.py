@@ -47,12 +47,17 @@ class EntryNavigationTextTests(unittest.TestCase):
                     self.assertIn("下一步导航", text[start:end])
 
     def test_persona_and_dsh_preserve_their_distinct_navigation_roles(self):
+        # FIX-708 R1 (design §2 items 36/37; DEC-639/P11): the rest-point
+        # confirmation clause is replaced by "authorized work continues and
+        # notifies; only new authorization asks". The old mode anchors are
+        # updated instead of pinning the removed copy.
         persona = (REPO / "agent-presets/governance/persona.md.template").read_text(encoding="utf-8")
         for anchor in ("完成必推荐", "下一步导航", "task-priority-analysis", "三要素", "推荐卡",
-                       "default-confirm", "maximum-autonomy"):
+                       "已授权直接继续并通知", "需要新授权才问"):
             self.assertIn(anchor, persona)
         dsh = (REPO / "adapters/dsh/AGENTS.md.template").read_text(encoding="utf-8")
-        for anchor in ("关键行为契约", "下一步导航", "全部收尾或被阻断", "升级、授权与范围裁决仍即时问"):
+        for anchor in ("关键行为契约", "下一步导航", "全部收尾或被阻断",
+                       "已授权直接继续并通知", "需要新授权才问"):
             self.assertIn(anchor, dsh)
 
     def test_navigation_command_help_and_schema_are_mirrored(self):

@@ -74,6 +74,10 @@ def _run_release_validation_command(label, command, timeout=None, *, package_roo
             "exit_code": None,
             "issue": f"{label}: command did not complete: {exc}",
             "command": " ".join(str(part) for part in command),
+            # FIX-709 (design 5): environment failures are "no conclusion",
+            # not content failures — the gate still fails, but the report
+            # must say why and how to rerun.
+            "outcome": "no_conclusion",
         }
 
     output = ((completed.stdout or "") + "\n" + (completed.stderr or "")).strip()
@@ -90,20 +94,33 @@ def _run_release_validation_command(label, command, timeout=None, *, package_roo
     }
 
 
-def run_release_execution_gates(runner=_run_release_validation_command, timeout=None, *, package_root=None):
+def run_release_execution_gates(runner=_run_release_validation_command, timeout=None, *, package_root=None,
+                                release_version=None):
     """Run command-backed release gates that must be green before publishing.
 
     timeout: optional explicit seconds forwarded to the runner. When omitted,
     the runner resolves its own timeout (SPG_RELEASE_GATE_TIMEOUT env var,
     module default — FIX-234, recalibrated by FIX-400). Custom two-arg
     runners keep working unchanged.
+
+    release_version: FIX-709 (design 2.3) — the release gate's governance
+    health run is the one ``check-governance`` invocation that carries its
+    release scope (``--release-scope``); the daily run stays unscoped.
     """
     package_root = package_root if package_root is not None else _package_root()
     verify_script = package_root / "skills/software-project-governance/infra/verify_workflow.py"
+    governance_health = [sys.executable, str(verify_script), "check-governance", "--fail-on-issues"]
+    e2e_check = [sys.executable, str(verify_script), "e2e-check"]
+    if release_version:
+        governance_health.extend(["--release-scope", str(release_version)])
+        # FIX-709 (design 6.6): the e2e source-root proxies read project
+        # state; the release gate scopes their loops view to this release's
+        # work-unit closure.
+        e2e_check.extend(["--release-scope", str(release_version)])
     commands = [
         ("verify", [sys.executable, str(verify_script), "verify"]),
-        ("governance health", [sys.executable, str(verify_script), "check-governance", "--fail-on-issues"]),
-        ("e2e check", [sys.executable, str(verify_script), "e2e-check"]),
+        ("governance health", governance_health),
+        ("e2e check", e2e_check),
         ("unit tests", [sys.executable, "-m", "unittest", "skills/software-project-governance/infra/tests/test_verify_workflow.py", "-v"]),
     ]
     if timeout is None:

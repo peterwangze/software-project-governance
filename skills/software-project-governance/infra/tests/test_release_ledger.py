@@ -18,7 +18,7 @@ from checks.commit import check_release_lineage
 from release.context import RepositoryContext
 from release.ledger import (
     default_decision_resolver, derive_effective_state, event_integrity,
-    validate_release_ledger,
+    read_release_decision_projection, validate_release_ledger,
 )
 from release.projection import build_projection_plan, check_projections, write_projections
 from release.schema_validation import validate_schema
@@ -540,12 +540,65 @@ class ReleaseLedgerTests(unittest.TestCase, TempRepoMixin):
         item=json.loads(json.dumps(base)); item["version"]="not-semver"; variants.append(item)
         item=json.loads(json.dumps(base)); item["schema_version"]="1"; variants.append(item)
         item=json.loads(json.dumps(base)); item["trust"]={}; variants.append(item)
-        item=json.loads(json.dumps(base)); item["trust"]["candidate_commit"]="a"*40; variants.append(item)
+        # FIX-730: native manifests may declare a 40-hex candidate SHA directly;
+        # the rejected shape is a truncated or non-hex reference.
+        item=json.loads(json.dumps(base)); item["trust"]["candidate_commit"]="a"*39; variants.append(item)
         item=json.loads(json.dumps(base)); item["events"]=[{"id":"x","type":"amendment","recorded_at":"bad",
                                                            "claims":[],"integrity":"sha256:"+"0"*64}]; variants.append(item)
         for payload in variants:
             with self.subTest(payload=payload):
                 self.assertTrue(validate_schema(payload,schema))
+
+    def test_native_schema_accepts_direct_commit_sha_for_candidate_and_released(self):
+        # FIX-730: DEC-673 conversion manifests write the frozen candidate SHA
+        # directly; both lifecycle states already share the commitRef contract.
+        schema=json.loads((INFRA.parent/"core/release-ledger.schema.json").read_text(encoding="utf-8"))
+        candidate_sha="0255afddbd99dad29174970952662bf7eb33b44b"
+        base={"schema_version":1,"version":"0.66.0","lifecycle_state":"candidate","provenance":"native",
+              "artifacts":{"changelog":"x","release_docs":["x"],"review_evidence":["x"]},
+              "trust":{"candidate_commit":candidate_sha},"events":[],
+              "effective_state":{"lifecycle_state":"candidate","withdrawn":False,"amendments":[]}}
+        for state in ("candidate","released"):
+            for ref in (candidate_sha,{"derivation":"git_commit_adding_path"}):
+                with self.subTest(state=state,ref=ref):
+                    payload=json.loads(json.dumps(base))
+                    payload["lifecycle_state"]=state
+                    payload["effective_state"]["lifecycle_state"]=state
+                    payload["trust"]["candidate_commit"]=ref
+                    self.assertEqual([],validate_schema(payload,schema))
+
+    def test_native_schema_rejects_invalid_candidate_commit_values(self):
+        schema=json.loads((INFRA.parent/"core/release-ledger.schema.json").read_text(encoding="utf-8"))
+        base={"schema_version":1,"version":"0.66.0","lifecycle_state":"candidate","provenance":"native",
+              "artifacts":{"changelog":"x","release_docs":["x"],"review_evidence":["x"]},
+              "trust":{"candidate_commit":"a"*40},"events":[],
+              "effective_state":{"lifecycle_state":"candidate","withdrawn":False,"amendments":[]}}
+        invalid=(
+            ("short sha","a"*39),
+            ("non-hex string","g"*40),
+            ("uppercase hex","A"*40),
+            ("padded commit"," "+"a"*40),
+            ("unknown derivation",{"derivation":"git_commit_last"}),
+            ("unknown object",{"commit":"a"*40}),
+            ("derived object with extra key",{"derivation":"git_commit_adding_path","commit":"a"*40}),
+            ("integer",123),
+            ("null",None),
+        )
+        for label,ref in invalid:
+            with self.subTest(label=label):
+                payload=json.loads(json.dumps(base))
+                payload["trust"]["candidate_commit"]=ref
+                self.assertTrue(validate_schema(payload,schema))
+        missing=json.loads(json.dumps(base))
+        missing["trust"]={}
+        self.assertTrue(validate_schema(missing,schema))
+        # The historical_backfill branch is unchanged: a direct candidate SHA
+        # cannot replace its required original/backfill provenance fields.
+        historical=json.loads(json.dumps(base))
+        historical["provenance"]="historical_backfill"
+        historical["lifecycle_state"]="released"
+        historical["effective_state"]["lifecycle_state"]="released"
+        self.assertTrue(validate_schema(historical,schema))
 
     def test_rfc3339_rejects_date_only_naive_and_space_separated_values(self):
         schema=json.loads((INFRA.parent/"core/release-ledger.schema.json").read_text(encoding="utf-8"))
@@ -775,6 +828,71 @@ class ReleaseLedgerTests(unittest.TestCase, TempRepoMixin):
             invalid = validate_release_ledger(RepositoryContext(root), manifests_dir=releases, verify_remote=False)
             self.assertEqual(invalid.state, "FAIL", invalid.issues)
             self.assertIn(f"release document missing at {release_commit}: docs/later.md", " ".join(invalid.issues))
+
+    def test_release_transition_accepts_direct_candidate_commit_ref(self):
+        # FIX-730: the conversion commit writes the frozen candidate SHA into
+        # trust.candidate_commit instead of deriving it from the adding commit.
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td); self.init_repo(root)
+            releases=root/"releases"; releases.mkdir()
+            manifest=releases/"0.66.0.json"
+            candidate={"schema_version":1,"version":"0.66.0","lifecycle_state":"candidate","provenance":"native",
+                       "artifacts":self.artifacts(),"trust":{"candidate_commit":{"derivation":"git_commit_adding_path"}},
+                       "events":[],"effective_state":{"lifecycle_state":"candidate","withdrawn":False,"amendments":[]}}
+            write_manifest(manifest,candidate)
+            git(root,"add","."); git(root,"commit","-m","candidate")
+            candidate_commit=git(root,"rev-parse","HEAD")
+            candidate_result=validate_release_ledger(RepositoryContext(root),manifests_dir=releases,
+                                                     verify_remote=False)
+            self.assertEqual(candidate_result.state,"PASS",candidate_result.issues)
+
+            event={"id":"release-0.66.0","type":"candidate_to_released",
+                   "recorded_at":"2026-07-11T12:00:00Z","claims":{"candidate_parent":candidate_commit}}
+            event["integrity"]=event_integrity(event)
+            released=json.loads(json.dumps(candidate))
+            released["lifecycle_state"]="released"
+            released["events"]=[event]
+            released["effective_state"]["lifecycle_state"]="released"
+            released["trust"]["candidate_commit"]=candidate_commit
+            write_manifest(manifest,released)
+            git(root,"add","."); git(root,"commit","-m","release")
+            release_commit=git(root,"rev-parse","HEAD")
+            result=validate_release_ledger(RepositoryContext(root),manifests_dir=releases,verify_remote=False)
+            self.assertEqual(result.state,"PASS",result.issues)
+            facts=result.facts["manifests"][0]
+            self.assertEqual(facts["candidate_commit"],candidate_commit)
+            self.assertEqual(facts["release_commit"],release_commit)
+
+    def test_release_transition_rejects_mismatched_direct_candidate_commit_ref(self):
+        for scenario in ("wrong_declared_commit","intermediate_parent"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as td:
+                root=Path(td); base_commit=self.init_repo(root)
+                releases=root/"releases"; releases.mkdir()
+                manifest=releases/"0.66.0.json"
+                candidate={"schema_version":1,"version":"0.66.0","lifecycle_state":"candidate","provenance":"native",
+                           "artifacts":self.artifacts(),"trust":{"candidate_commit":{"derivation":"git_commit_adding_path"}},
+                           "events":[],"effective_state":{"lifecycle_state":"candidate","withdrawn":False,"amendments":[]}}
+                write_manifest(manifest,candidate)
+                git(root,"add","."); git(root,"commit","-m","candidate")
+                candidate_commit=git(root,"rev-parse","HEAD")
+                event={"id":"release-0.66.0","type":"candidate_to_released",
+                       "recorded_at":"2026-07-11T12:00:00Z","claims":{"candidate_parent":candidate_commit}}
+                event["integrity"]=event_integrity(event)
+                released=json.loads(json.dumps(candidate))
+                released["lifecycle_state"]="released"
+                released["events"]=[event]
+                released["effective_state"]["lifecycle_state"]="released"
+                released["trust"]["candidate_commit"]=(
+                    base_commit if scenario=="wrong_declared_commit" else candidate_commit)
+                if scenario=="intermediate_parent":
+                    (root/"intermediate").write_text("x",encoding="utf-8")
+                    git(root,"add","."); git(root,"commit","-m","intermediate")
+                write_manifest(manifest,released)
+                git(root,"add","."); git(root,"commit","-m","release")
+                result=validate_release_ledger(RepositoryContext(root),manifests_dir=releases,verify_remote=False)
+                self.assertEqual(result.state,"FAIL",result.as_dict())
+                self.assertIn("release transition parent must equal the committed candidate commit",
+                              " ".join(result.issues))
 
     def test_invalid_artifact_paths_fail_before_git_or_filesystem_lookup(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1186,6 +1304,40 @@ class ReleaseDecisionProjectionTests(unittest.TestCase):
         cold.write_text(self.line, encoding="utf-8")
         return cold
 
+    def _rewrite_projection(self, text):
+        self.md.write_text(text, encoding="utf-8")
+        store = self.repository.build_store_from_document(
+            self.repository.classify_md_document(text))
+        self.store.write_text(json.dumps(store), encoding="utf-8")
+        self.repository.project_store_to_markdown(
+            self.gov, reason="duplicate identity fixture")
+        # Review R18 N-3: the negative resolver assertions below must be
+        # self-proving — pin that the rewritten projection itself verifies as
+        # fresh, so they cannot pass merely because the projection is broken.
+        projection, _markdown = read_release_decision_projection(self.gov)
+        self.assertEqual("fresh", projection["status"], projection)
+
+    def test_resolver_rejects_a_contradictory_duplicate_identity(self):
+        # G-12 (addendum supplement 9): identity = decision id + version +
+        # commit; one approving row plus a contradictory row under the same
+        # identity must refuse (DEC-639/DEC-640/P11).  Counting only the
+        # approving rows would let it through.
+        self._activate(authorized=True)
+        self.assertTrue(self._authorized())
+        twin = {**self.authorization, "action": "rejected"}
+        twin_line = "HISTORICAL_TAG_AUTHORIZATION_JSON: " + json.dumps(twin)
+        self._rewrite_projection(self.line + twin_line + "\n")
+        self.assertFalse(self._authorized())
+
+    def test_resolver_rejects_two_identical_rows_under_one_identity(self):
+        # G-12: the identity row count must be exactly one — two identical
+        # approving rows are ambiguous as well.  (The hot/cold collision in
+        # test_markdown_authority_accepts_existing_cold_mapping pins the same
+        # count under Markdown authority.)
+        self._activate(authorized=True)
+        self._rewrite_projection(self.line + self.line)
+        self.assertFalse(self._authorized())
+
     def test_resolver_rejects_authority_epoch_change_during_cold_read(self):
         cold = self._cold_authorization()
         original = Path.read_text
@@ -1409,15 +1561,20 @@ class ReleaseDecisionProjectionTests(unittest.TestCase):
                     "--project-root", str(root), "check-release", "--skip-execution-gates", "--json",
                 ]) or 0)
         """)
+        # FIX-709 (design 6.1 / 9.1 rewrite 3; DEC-639, DEC-640): the
+        # whole-ledger decision projection is C-class — every status is
+        # disclosed in details/report_only and none moves the exit code.  A
+        # run without --version has no "this release" decision row to judge,
+        # so only the status is asserted here.
         cases = {
-            "unchanged": (0, "fresh"),
-            "freeze": (1, "frozen"),
-            "drift": (1, "stale"),
-            "checkpoint": (1, "changed"),
-            "repair": (1, "stale"),
-            "authority_lost": (1, "corrupt"),
+            "unchanged": "fresh",
+            "freeze": "frozen",
+            "drift": "stale",
+            "checkpoint": "changed",
+            "repair": "stale",
+            "authority_lost": "corrupt",
         }
-        for scenario, (code, status) in cases.items():
+        for scenario, status in cases.items():
             with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as directory:
                 shutil.copytree(self.gov, Path(directory) / ".governance")
                 completed = subprocess.run(
@@ -1426,10 +1583,20 @@ class ReleaseDecisionProjectionTests(unittest.TestCase):
                     capture_output=True, encoding="utf-8", timeout=45,
                 )
                 payload = json.loads(completed.stdout)
-                self.assertEqual(completed.returncode, code, payload)
-                self.assertEqual(payload["pass"], code == 0, payload)
+                self.assertEqual(completed.returncode, 0, payload)
+                self.assertTrue(payload["pass"], payload)
                 projection = payload["details"]["decision_projection"]
                 self.assertEqual(projection["status"], status)
+                if status != "fresh":
+                    # Report-only: the issue is disclosed in the new
+                    # report_only list, never merged into issues (the exit
+                    # code and ``pass`` above prove the verdict ignores it).
+                    self.assertTrue(
+                        any(issue.startswith("decision projection: ")
+                            for issue in payload["report_only"]), payload)
+                    self.assertFalse(
+                        any(issue.startswith("decision projection: ")
+                            for issue in payload["issues"]), payload)
                 if scenario == "checkpoint":
                     self.assertEqual(projection["initial"]["md_digest"], projection["recheck"]["md_digest"])
                     self.assertNotEqual(
@@ -1439,24 +1606,57 @@ class ReleaseDecisionProjectionTests(unittest.TestCase):
                     self.assertFalse(projection["initial"]["pass"])
                     self.assertTrue(projection["recheck"]["pass"])
 
-    def test_public_release_gate_reports_projection_failure_without_tag_authorization(self):
-        def check_release():
+    def test_public_release_gate_keeps_the_whole_ledger_projection_report_only(self):
+        import textwrap
+
+        self._activate(authorized=True)
+        (self.gov / "plan-tracker.md").write_text("# Tracker\n", encoding="utf-8")
+        script = textwrap.dedent("""
+            from pathlib import Path
+            import sys
+            from unittest.mock import patch
+
+            sys.path.insert(0, sys.argv[1])
+            root, mode = Path(sys.argv[2]), sys.argv[3]
+            import decision_repository as repository
+            import loop_workflow
+            import verify_workflow
+
+            if mode == "stale":
+                (root / ".governance" / repository.MD_FILE_NAME).write_text(
+                    "# Stale projection\\n", encoding="utf-8")
+            with patch.object(loop_workflow, "release_issues", return_value=[]):
+                sys.exit(verify_workflow.main([
+                    "--project-root", str(root), "check-release",
+                    "--skip-execution-gates", "--json",
+                ]) or 0)
+        """)
+
+        def check_release(mode):
             result = subprocess.run(
-                [sys.executable, "-I", "-X", "utf8", str(INFRA / "verify_workflow.py"),
-                 "--project-root", str(self.root), "check-release", "--skip-execution-gates", "--json"],
+                [sys.executable, "-I", "-X", "utf8", "-c", script,
+                 str(INFRA), str(self.root), mode],
                 capture_output=True, encoding="utf-8", timeout=45,
             )
             return result, json.loads(result.stdout)
 
-        self._activate(authorized=True)
-        _, fresh = check_release()
+        _, fresh = check_release("fresh")
         self.assertEqual(fresh["details"]["decision_projection"]["status"], "fresh")
-        self.md.write_text("# Stale projection\n", encoding="utf-8")
-        result, stale = check_release()
-        self.assertEqual(result.returncode, 1)
-        self.assertFalse(stale["pass"])
+        result, stale = check_release("stale")
+        # FIX-709 (design 6.1 / 9.1 rewrite 4; DEC-639, DEC-640): a stale
+        # whole-ledger projection is report-only (exit 0).  Only the release
+        # decision row for THIS version can FAIL, and this run carries no
+        # --version, so the row check is not applicable (asserted below).
+        self.assertEqual(result.returncode, 0, stale)
+        self.assertTrue(stale["pass"], stale)
         self.assertEqual(stale["details"]["decision_projection"]["status"], "stale")
-        self.assertTrue(any(issue.startswith("decision projection: ") for issue in stale["issues"]))
+        self.assertTrue(any(issue.startswith("decision projection: ")
+                            for issue in stale["report_only"]))
+        self.assertFalse(any(issue.startswith("decision projection: ")
+                             for issue in stale["issues"]))
+        row = stale["details"]["decision_projection"]["release_decision_row"]
+        self.assertEqual(row["status"], "not_applicable")
+        self.assertEqual(row["issues"], [])
 
 
 class QualityProbeTests(unittest.TestCase):

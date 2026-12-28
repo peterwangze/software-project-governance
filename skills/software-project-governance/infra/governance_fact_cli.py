@@ -192,7 +192,7 @@ def cmd_check_sequential_ids(args, *, check_sequential_ids):
 
     print()
     print("=== Sequential ID Check ===")
-    _, failed = _sequential_report(result, standalone=True)
+    _, failed, _, _ = _sequential_report(result, standalone=True)
     print()
     if failed:
         sys.exit(1)
@@ -310,6 +310,10 @@ def cmd_check_user_impact(args, *, check_user_impact):
     print()
     print("=== User Impact Check ===")
     print(f"  Impact analysis entries: {len(result['entries'])}")
+    print(f"  Latest-wins superseded (entries only): "
+          f"{result.get('latest_wins_superseded', 0)}")
+    print(f"  Latest carriers synthesized (outside entries): "
+          f"{result.get('latest_carrier_synthesized', 0)}")
     exempted = result.get("historical_exempted", [])
     print(f"  Historical exempted (FIX-371/DEC-227 ✅-terminal + FIX-390 writer-committed, skipped): {len(exempted)}")
     for row in exempted:

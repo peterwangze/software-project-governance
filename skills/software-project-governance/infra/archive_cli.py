@@ -97,7 +97,26 @@ def _build_archive_arg_parser():
     )
 
     # verify
-    subparsers.add_parser("verify", help="Verify archive integrity")
+    verify_p = subparsers.add_parser(
+        "verify",
+        help="Verify archive integrity; optionally record the G9 archive "
+             "evidence row the formal release gate reads (design 12.2 ①)",
+    )
+    verify_p.add_argument(
+        "--record-evidence", action="store_true",
+        help="After a PASSING verify, append the 治理数据归档 evidence row "
+             "(G9 by default) that release_issues' archive stop point reads. "
+             "A failing verify writes nothing and keeps its exit code.",
+    )
+    verify_p.add_argument(
+        "--task", dest="record_task", metavar="TASK",
+        help="Release task id owning the evidence row (required with "
+             "--record-evidence)",
+    )
+    verify_p.add_argument(
+        "--gate", dest="record_gate", default="G9",
+        help="Gate recorded on the evidence row (default: G9)",
+    )
 
     # rollback
     subparsers.add_parser("rollback", help="Rollback the most recent migration")
@@ -340,6 +359,44 @@ def _cli_cmd_rebuild_index(args, impl):
         sys.exit(1)
 
 
+def _record_archive_evidence(args, impl):
+    """Design 12.2 ①: a passing verify may write the G9 archive evidence row.
+
+    Called only after ``verify_archive_integrity`` returned pass; a failing
+    verify never reaches here and keeps its exit code.  The row is written
+    with the existing ``evidence-append`` writer (no new command, no new
+    evidence category) so the release stop point reads the same ledger.
+    """
+    from pathlib import Path
+
+    task = getattr(args, "record_task", None)
+    if not task:
+        print("archive: --record-evidence requires --task <release task>",
+              file=sys.stderr)
+        sys.exit(2)
+    from governance_store import StoreError, evidence_append
+
+    root = Path(impl["ROOT"])
+    try:
+        payload = evidence_append(
+            task_id=task, evd_type="治理数据归档",
+            description=(
+                "目标对齐：归档完整性校验通过后记录本版发布证据行，"
+                "供正式发布门 release_issues 的归档替代停点读取；"
+                "DEC-629 的归档、索引与完整性要求须在合入前留痕。"),
+            basis=("事实依据：archive verify 实测 Pass=True；"
+                   "归档索引 .governance/archive/index.md 由同次校验确认"),
+            artifacts="archive/index.md", actor="archive-verify",
+            gate=getattr(args, "record_gate", None) or "G9",
+            conclusion="✅ 通过",
+            refs=["repo_file:.governance/archive/index.md"],
+            governance_dir=root / ".governance", repo_root=root)
+    except (StoreError, OSError, ValueError) as exc:
+        print(f"archive: evidence row not written: {exc}", file=sys.stderr)
+        sys.exit(2)
+    print(f"  Evidence row: {payload.get('row_id')}")
+
+
 def _cli_cmd_verify(args, impl):
     """FIX-417 (moved verbatim from main): the verify subcommand."""
     result = impl["verify_archive_integrity"]()
@@ -352,6 +409,8 @@ def _cli_cmd_verify(args, impl):
             print(f"    - {issue}")
     if not result["pass"]:
         sys.exit(1)
+    if getattr(args, "record_evidence", False):
+        _record_archive_evidence(args, impl)
 
 
 def _cli_cmd_rollback(args, impl):

@@ -27,7 +27,9 @@ Coverage (ADR-014 §8.4 + the FEAT-007 task's required cases):
     fuse_trip events are appended after the CAS write.
   - **Dependency blocking**: a unit with an unpassed dependency → denied; all
     passed → admitted (WIP permitting).
-  - **WIP budget**: under budget → admitted; at/over budget → denied.
+  - **WIP line**: under the line → admitted; over the default line → admitted
+    with a disclosure (``over_default_budget``); a project override or an
+    explicit caller budget at/over its limit → denied.
   - **Restart consistency (state==log → OK; state ahead → phase_recovery;
     log ahead → recovery_conflict fail-close)**.
   - **State-first/event-second crash gap**: a crash between the state write
@@ -1283,7 +1285,9 @@ class DependencyBlockTests(unittest.TestCase):
 
 
 class WIPBudgetTests(unittest.TestCase):
-    """Under budget → admitted; at/over budget → denied."""
+    """Under the line → admitted; over the default line → admitted with a
+    disclosure; a project override or an explicit caller budget at/over its
+    limit → denied."""
 
     def _active_units(self, n, tier="setup", *, started=True):
         """Registered units or actual occupants in the given tier (setup budget = 1)."""
@@ -1318,27 +1322,55 @@ class WIPBudgetTests(unittest.TestCase):
         self.assertEqual(events, [result.event])
         self.assertEqual(events[0]["event_type"], "wip_admit")
 
-    def test_at_budget_denied(self):
+    def test_at_budget_denied_under_a_project_override(self):
+        # FIX-708 R7S (DEC-639, DEC-640, P11): the default line now only
+        # discloses, so the denial-event write/read coverage moves to a
+        # project override, which still limits admission.
         tmpdir = tempfile.mkdtemp(prefix="elog_wip_")
-        # setup budget = 1; one active unit already → at budget.
-        runtime_path = _write_payload(tmpdir, self._active_units(1, tier="setup"))
+        # setup budget = 1; one active unit already → at the project line.
+        runtime_path = _write_payload(Path(tmpdir) / ".governance",
+                                      self._active_units(1, tier="setup"))
+        (runtime_path.parent / "loop-wip-budget.json").write_text(
+            json.dumps({"schema_version": 1, "budgets": {"setup": 1},
+                        "history": []}), encoding="utf-8")
         lp = _log_path(tmpdir)
         result = admit.check_wip_budget("setup", runtime_file=runtime_path,
                                         log_path=lp, unit_id="new")
         self.assertFalse(result.admitted)
-        self.assertEqual(result.budget, 1)
+        self.assertEqual((result.budget, result.budget_source), (1, "project"))
         self.assertEqual(result.active_count, 1)
         events = elog.read_events(log_path=lp)
         self.assertEqual(events[-1]["event_type"], "wip_deny")
 
-    def test_over_budget_denied(self):
+    def test_over_budget_denied_under_a_project_override(self):
+        # FIX-708 R7S (DEC-639, DEC-640, P11): inner project budget = 5;
+        # six active units → over the project line, still denied.
         tmpdir = tempfile.mkdtemp(prefix="elog_wip_")
-        # inner budget = 5; six active units → over.
-        runtime_path = _write_payload(tmpdir, self._active_units(6, tier="inner"))
+        runtime_path = _write_payload(Path(tmpdir) / ".governance",
+                                      self._active_units(6, tier="inner"))
+        (runtime_path.parent / "loop-wip-budget.json").write_text(
+            json.dumps({"schema_version": 1, "budgets": {"inner": 5},
+                        "history": []}), encoding="utf-8")
         result = admit.check_wip_budget("inner", runtime_file=runtime_path)
         self.assertFalse(result.admitted)
-        self.assertEqual(result.active_count, 6)
-        self.assertEqual(result.budget, 5)
+        self.assertEqual((result.active_count, result.budget,
+                          result.budget_source), (6, 5, "project"))
+
+    def test_default_line_at_budget_admits_and_reads_back_a_disclosure(self):
+        # FIX-708 R7S (DEC-639, DEC-640, P11): the default line writes and
+        # reads back a wip_admit event with over_default_budget=True.
+        tmpdir = tempfile.mkdtemp(prefix="elog_wip_")
+        runtime_path = _write_payload(Path(tmpdir) / ".governance",
+                                      self._active_units(1, tier="setup"))
+        lp = _log_path(tmpdir)
+        result = admit.check_wip_budget("setup", runtime_file=runtime_path,
+                                        log_path=lp, unit_id="new")
+        self.assertTrue(result.admitted)
+        self.assertEqual(result.budget_source, "default")
+        self.assertIs(result.event["payload"]["over_default_budget"], True)
+        events = elog.read_events(log_path=lp)
+        self.assertEqual(events[-1], result.event)
+        self.assertEqual(events[-1]["event_type"], "wip_admit")
 
     def test_count_self_excludes_evaluated_unit(self):
         """count_self=True excludes the unit being re-evaluated."""

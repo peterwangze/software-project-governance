@@ -867,7 +867,14 @@ ERROR_DISPOSITIONS: Tuple[str, ...] = (
 #: (arch round-2 §1 — return observed state, caller re-judges);
 #: ``operation_id_conflict`` = same id, different payload; ``lock_contention``
 #: = short-term store lock busy (retryable); ``manual_intervention`` = needs
-#: a human (credential failure, projection-repair state).
+#: a human (credential failure, projection-repair state); FIX-688 adds
+#: ``path_switch_required`` / ``goal_parked`` = the old path ended / the goal
+#: is parked (conflict) and ``tree_tail_pending`` = the DSH tree tail has not
+#: settled yet (retryable); FIX-688 adapters also disclose
+#: ``GOAL_ARTIFACT_TOO_LARGE`` / ``GOAL_ROUND_LIMIT_EXTENSION_CAP`` /
+#: ``TREE_BUDGET_STOP_FAILED`` when the adapter recovery cache/round-limit
+#: cap/stop handoff needs a human, and ``GOAL_RECOVERY_API_UNAVAILABLE``
+#: when the host lacks ``resume``/``edit`` and cannot auto-recover.
 ERROR_CODE_DISPOSITIONS = MappingProxyType({
     "schema_violation": "validation",
     "cross_record_violation": "validation",
@@ -877,6 +884,13 @@ ERROR_CODE_DISPOSITIONS = MappingProxyType({
     "operation_id_conflict": "conflict",
     "lock_contention": "retryable",
     "manual_intervention": "manual",
+    "path_switch_required": "conflict",
+    "goal_parked": "conflict",
+    "tree_tail_pending": "retryable",
+    "goal_artifact_too_large": "manual",
+    "goal_round_limit_extension_cap": "manual",
+    "tree_budget_stop_failed": "manual",
+    "goal_recovery_api_unavailable": "manual",
 })
 
 #: The success result code (outside the error enum — an error code class

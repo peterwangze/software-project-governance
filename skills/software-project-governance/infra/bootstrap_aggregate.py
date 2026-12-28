@@ -564,6 +564,7 @@ def _project_product_scope(plan_path, plan_text, units, builder):
 def _build_payload(
     host_root, envelope, budget_ms, profile, started, *,
     include_session_closure=True, include_wip=False, include_pending_questions=False,
+    include_review_pins=True,
 ):
     caps = PROFILE_CAPS[profile]
     payload = {
@@ -591,6 +592,13 @@ def _build_payload(
         from governance_readers import loop_state, project_name
         builder.check_budget("loops")
         loops = loop_state(host_root, latest_learning_only=True, include_wip=include_wip)
+        if include_review_pins:
+            try:
+                from review_record import review_pin_inventory_summary
+                loops["review_pins"] = review_pin_inventory_summary(host_root)
+            except Exception as exc:  # inventory failure is a disclosure, never a bootstrap failure
+                loops["review_pins"] = {"complete": False,
+                                        "reason": f"review pin inventory unavailable: {exc}"}
         payload["loops"] = loops
         from task_row_mutations import reconcile_tasks
 
@@ -904,13 +912,35 @@ def _enforce_projection_budget(payload, limit=MAX_JSON_BYTES):
         return payload
 
     loops = payload.get("loops") or {}
+    disclosures = loops.get("disclosures") or []
+    if any(isinstance(item, dict) and item.get("items") for item in disclosures):
+        for item in disclosures:
+            if isinstance(item, dict) and item.get("items"):
+                item["items"] = []
+                item["items_truncated"] = True
+        disclose("loops.disclosures items dropped; run review-pins --status for details")
+    if not over():
+        return payload
+
+    pins = loops.get("review_pins")
+    if isinstance(pins, dict) and any(
+            key in pins for key in ("unprotected_records", "missing_records")):
+        for key in ("unprotected_records", "missing_records"):
+            pins.pop(key, None)
+        disclose("loops.review_pins record lists dropped; run review-pins --status for details")
+    if not over():
+        return payload
+
     units = loops.get("units") or []
     if units:
         if len(loops.get("issues", [])) > 1:
             loops["issues"] = loops["issues"][:1]
             disclose("first evidence issue shown; check the affected unit with loop status --unit <id> --json")
         original_count = len(units)
-        loops["omitted_units"] = original_count
+        # Review R11 N-6: add to the omitted count an active release scope
+        # already set (units outside the closure) instead of overwriting it,
+        # so a budget trim never hides those units from the disclosure.
+        loops["omitted_units"] = (loops.get("omitted_units") or 0) + original_count
         loops["units"] = []
         disclose("work unit text and lists shortened; use loop status --unit <id> --json for the selected unit")
         for unit in sorted(units, key=_unit_recovery_order):
@@ -1043,6 +1073,20 @@ def format_loop_lines(loops, *, limit=None):
             evidence, " | " + " | ".join(details) if details else ""))
     if loops.get("message"):
         lines.append(loops["message"])
+    for disclosure in loops.get("disclosures") or []:
+        if isinstance(disclosure, dict) and disclosure.get("count"):
+            lines.append("pruned review pins: %s closed historical receipt(s) disclosed; "
+                         "run review-pins --status for details" % disclosure["count"])
+    pins = loops.get("review_pins")
+    if isinstance(pins, dict):
+        pin_line = ("review pins: tree_pins %s present %s protected %s unprotected %s "
+                    "missing %s complete: %s" % (
+                        pins.get("tree_pins"), pins.get("present"), pins.get("protected"),
+                        pins.get("unprotected"), pins.get("missing"),
+                        str(bool(pins.get("complete"))).lower()))
+        if pins.get("reason"):
+            pin_line += " | reason: " + brief(pins["reason"], 160)
+        lines.append(pin_line)
     for issue in (loops.get("issues") or [])[:3]:
         lines.append("  evidence issue: " + brief(issue, 240) + " | check the affected unit with loop status --unit <id> --json")
     if len(loops.get("issues") or []) > 3:
@@ -1079,6 +1123,12 @@ def format_text(payload):
     if payload.get("materials_if_needed"):
         lines.append("materials if needed: " + payload["materials_if_needed"])
     lines.extend(format_loop_lines(loops, limit=6))
+    # Review R11 N-7: the --format text face discloses the same scope the
+    # JSON face carries (the loops-level message is the detailed one,
+    # including an empty-closure reason).
+    scope_message = loops.get("scope_message") or payload.get("scope_message")
+    if scope_message:
+        lines.append("scope: %s" % scope_message)
     if tasks:
         lines.append("tasks: total %s completed %s unblocked %s blocked %s "
         "(P0 pending %s)"
@@ -1170,6 +1220,21 @@ def build_arg_parser():
     return parser
 
 
+def _scope_release_view(payload, version, host_root):
+    """Limit ``loops.units`` to one release's closure (design 6.6).
+
+    Only the internal ``--release-scope`` path reaches here; the daily path
+    never calls it, so its payload is byte-identical.
+    """
+    import release_scope
+    payload["loops"] = release_scope.scope_units_view(
+        payload.get("loops") or {}, version,
+        governance_dir=Path(host_root) / ".governance")
+    payload["release_scope"] = version
+    payload["scope_message"] = f"scoped to release {version}"
+    return payload
+
+
 def cmd_governance_bootstrap(args):
     """CLI entry wired into verify_workflow.py's dispatch table."""
     try:
@@ -1206,7 +1271,23 @@ def cmd_governance_bootstrap(args):
         Path(envelope["host_project_root"]), envelope, budget_ms, profile, started,
         include_session_closure=not status_fast_path, include_wip=status_fast_path,
         include_pending_questions=report_format == "json" and not status_fast_path,
+        # 设计 4.4 输出口与 DEC-653：status --json 快速路径保持与 loop status --json 相等，
+        # loops.review_pins 只随完整 governance-bootstrap 输出。
+        include_review_pins=not status_fast_path,
     )
+
+    # FIX-709 (design 6.6): the internal --release-scope option limits the
+    # STATUS view's loops.units to this release's work-unit closure and
+    # discloses it.  Every other face is untouched (the daily path passes no
+    # option and is byte-identical).  Review R11 N-6: scope BEFORE the 8KB
+    # clamp — trimming the unscoped view first would drop units before the
+    # closure is built, then report a closure that was never empty.
+    release_scope_version = getattr(args, "release_scope", None)
+    if release_scope_version:
+        _scope_release_view(
+            payload, release_scope_version,
+            Path(envelope["host_project_root"]))
+
     payload = _enforce_projection_budget(payload)
 
     if report_format == "json":

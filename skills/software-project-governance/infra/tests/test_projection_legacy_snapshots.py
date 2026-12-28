@@ -152,7 +152,7 @@ class LegacySnapshotDeclarationTests(_ProjectionFixtureCase):
         result = check_legacy_snapshots(self.root)
         self.assertTrue(result["pass"], result["issues"])
         self.assertEqual(result["issues"], [])
-        self.assertEqual(result["checked"], 10)
+        self.assertEqual(result["checked"], 9)
         self.assertEqual(result["converged"], [])
         self.assertEqual(result["missing"], [])
         by_path = {item["path"]: item for item in result["declared"]}
@@ -276,7 +276,7 @@ class LegacySnapshotDeclarationTests(_ProjectionFixtureCase):
     def test_check_projections_reports_the_legacy_face(self):
         facts = check_projections(self.root).as_dict()
         self.assertIn("legacy_snapshot_check", facts)
-        self.assertEqual(facts["declared_legacy_snapshots"], 10)
+        self.assertEqual(facts["declared_legacy_snapshots"], 9)
 
     # ── falsifiability: the three failure modes ─────────────────────────
     def _fixture(self, entries, files):

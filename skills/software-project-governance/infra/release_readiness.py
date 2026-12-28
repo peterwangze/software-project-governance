@@ -49,7 +49,8 @@ def admission(details, issues, version, provenance_rows):
 
 
 def security_descriptors(details, issues, host_root, plugin_root):
-    from checks.sd_integrity import release_face_paths, scan_sd_readability
+    from checks.sd_integrity import (
+        local_hook_state_paths, release_face_paths, scan_sd_readability)
     _sd_face = release_face_paths(host_root, plugin_root)
     _sd_face_error = _sd_face.get("error")
     if _sd_face_error:
@@ -59,7 +60,21 @@ def security_descriptors(details, issues, host_root, plugin_root):
         sd_scan["pass"] = False
     sd_issues = [f"{path} unreadable — remediate: {cmd}"
                  for path, cmd in zip(sd_scan["unreadable"], sd_scan["remediation"])]
-    details["sd_integrity"] = {**sd_scan, "face_error": _sd_face_error, "issues": sd_issues}
+    # FIX-709 (design 6.2): hooks are this worktree's LOCAL state, not release
+    # content — disclosed here, never appended to issues.  Review R11 N-13:
+    # an unresolvable hook state gets its own key so consumers can tell
+    # "no hooks" from "could not resolve" without parsing a string.
+    local_hooks = []
+    local_hook_error = None
+    try:
+        local_hooks = [str(path) for path in local_hook_state_paths(host_root)]
+    except (OSError, ValueError) as exc:  # disclosure must not break the gate
+        local_hook_error = str(exc)
+    details["sd_integrity"] = {
+        **sd_scan, "face_error": _sd_face_error, "issues": sd_issues,
+        "local_hook_state": local_hooks,
+        "local_hook_state_error": local_hook_error,
+    }
     issues.extend(f"sd integrity: {issue}" for issue in sd_issues)
 
 
@@ -102,14 +117,18 @@ def cross_references(details, issues, cross_ref_result):
     issues.extend(cross_ref_issues)
 
 
-def archive_integrity(details, issues, archive_result):
+def archive_integrity(details, report_only, archive_result):
+    # FIX-709 (design 6.1): archive integrity is a C-class face — disclosed,
+    # never merged into the release verdict. `pass` here is the face's own
+    # reading; the gate's verdict does not consult it.
     archive_issues = archive_result.get("issues", [])
     details["archive_integrity"] = {
         "pass": not archive_issues,
         "issues": archive_issues,
         "pending_archive_tasks": archive_result.get("pending_archive_tasks", 0),
+        "report_only": True,
     }
-    issues.extend(f"archive integrity: {issue}" for issue in archive_issues)
+    report_only.extend(f"archive integrity: {issue}" for issue in archive_issues)
 
 
 def release_docs(details, issues, version, release_docs_issues):
@@ -124,9 +143,18 @@ def release_docs(details, issues, version, release_docs_issues):
 def release_delivery(details, issues, current_host_root, release_unit, version, lineage_mode, require_delivery_evidence):
     # Release certification belongs to the candidate/version being shipped.
     if lineage_mode == "candidate":
-        from loop_workflow import release_issues
-        scoped_issues = release_issues(current_host_root(), release_unit, version)
-        details["release_loop"] = {"pass": not scoped_issues, "unit": release_unit, "issues": scoped_issues}
+        from loop_workflow import (release_archive_stop_disclosure,
+                                   release_issues)
+        root = current_host_root()
+        scoped_issues = release_issues(root, release_unit, version)
+        details["release_loop"] = {
+            "pass": not scoped_issues, "unit": release_unit,
+            "issues": scoped_issues,
+            # Review R14 must-fix 1: an inapplicable archive stop is disclosed
+            # here (and by the text renderer), never silently skipped.
+            "archive_stop_disclosures": release_archive_stop_disclosure(
+                root, release_unit, version),
+        }
         issues.extend(scoped_issues)
 
     # Delivery acceptance also applies when broader execution gates are disabled.
@@ -150,20 +178,37 @@ def release_blockers(details, issues, version, blocker_issues):
 
 
 def execution_gates(details, issues, required, results):
-    failures = [result["issue"] for result in results if result.get("issue")]
+    failures = []
+    for result in results:
+        failure = result.get("issue")
+        if not failure:
+            continue
+        if result.get("outcome") == "no_conclusion":
+            # FIX-709 (design 5): an environment failure is still a release
+            # failure, but it is labelled "no conclusion" with a rerun hint
+            # instead of masquerading as a content finding.
+            failures.append(
+                "no conclusion — environment; rerun after excluding it: "
+                + failure)
+        else:
+            failures.append(failure)
     issues.extend(f"execution gate: {failure}" for failure in failures)
     details["execution_gates"] = {
         "pass": not failures, "issues": failures, "required": required, "results": results,
     }
 
 
-def project_ci(details, issues, ci):
+def project_ci(details, report_only, ci):
+    # FIX-709 (design 6.7): project CI evidence is disclosed, never judged —
+    # CI state belongs to the project's own pipeline, not to this release
+    # verdict.
     ci_issues = [item["reason"] for item in ci["violations"]]
     details["project_ci_evidence"] = {
         **ci, "pass": not ci_issues, "issues": ci_issues,
         "skipped": ci["verdict"] == "no-verdict", "skip_reason": ci["reason"],
+        "report_only": True,
     }
-    issues.extend(f"project CI: {issue}" for issue in ci_issues)
+    report_only.extend(f"project CI: {issue}" for issue in ci_issues)
 
 
 def dsh_upgrade(details, issues, plugin_release, run_execution_gates, lineage_mode, run_regression):
@@ -188,6 +233,10 @@ def dsh_upgrade(details, issues, plugin_release, run_execution_gates, lineage_mo
         dsh_regression_results = dsh_regression["results"]
         dsh_regression_issues = dsh_regression["issues"]
         dsh_regression_isolation = dsh_regression.get("isolation")
+        if dsh_regression.get("skip_reason"):
+            # FIX-709 (design 6.3): NOT_RUN is disclosed as a skip, like
+            # Check 28u — never a release failure.
+            dsh_regression_skipped_reason = dsh_regression["skip_reason"]
         issues.extend(f"dsh upgrade regression: {issue}"
                       for issue in dsh_regression_issues)
     details["dsh_upgrade_regression"] = {

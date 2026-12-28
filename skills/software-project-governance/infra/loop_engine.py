@@ -10,9 +10,11 @@ Two additive slices live in this module:
     behavior, does NOT modify gate judgment, and does NOT auto-fire any
     back-edge.
   - **FX-189 (0.65.0 slice 2)** — stateless round derivation + fuse
-    generalization + loop_state activation. Adds four functions on top of the
+    generalization + loop_state activation. Adds three functions on top of the
     FX-188 loader: :func:`derive_round` (SACRED pure function), :func:`fuse_decision`,
-    :func:`escalation_payload`, and :func:`activate_loop_state`.
+    and :func:`activate_loop_state`. A fuse trip only reports ``escalate``; the
+    callers block the unit and recover by registering a path switch plus
+    ``loop resume`` (FIX-690: no F-02 escalation sheet is built here).
   - **FX-193 (0.65.0 slice 6)** — plan-tracker rollup view. Adds
     :func:`rollup_loop_state`, a PURE READ that produces a per-flow-unit
     loop_state decomposition (resolving RISK-037 criterion 2: the
@@ -67,14 +69,14 @@ Usage:
     g6 = get_loop_gate_semantics("G6")
 
     # FX-189 additions:
-    from loop_engine import derive_round, fuse_decision, escalation_payload, activate_loop_state
+    from loop_engine import derive_round, fuse_decision, activate_loop_state
 
     current_round = derive_round("game.chapter.03", "inner", evidence_text)  # pure
     verdict = fuse_decision("game.chapter.03", "inner", evidence_text)
     if verdict["decision"] == "escalate":
-        payload = escalation_payload(
-            "game.chapter.03", "inner", verdict["current_round"], "BLOCKED", verdict["max_rounds"]
-        )
+        # FIX-690: block the unit, register the path switch, then loop resume.
+        # No F-02 question sheet is built here.
+        ...
 
     # FEAT-044 additions (0.88.0 E3):
     from loop_engine import (
@@ -95,8 +97,6 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-
-import question_shapes
 
 # ─── Fixed anchors ─────────────────────────────────────────────
 # PLUGIN_HOME is derived from __file__ ONLY to locate the plugin's own
@@ -233,7 +233,7 @@ def get_fuse(fuse_id, plugin_home=None):
 # FX-189 — 0.65.0 slice 2: stateless round derivation + fuse generalization
 # + loop_state activation.
 #
-# The four functions below build on the FX-188 loader. They are PURE with
+# The three functions below build on the FX-188 loader. They are PURE with
 # respect to module state: no module-level mutable counter, no accumulating
 # cache. derive_round in particular is the SACRED pure function (ADR §8.2
 # "parallel-safe by construction"); its purity is load-bearing and proven by
@@ -369,25 +369,6 @@ def fuse_decision(flow_unit_id, tier, evidence_log, plugin_home=None):
         "max_rounds": max_rounds,
         "remaining": remaining,
     }
-
-
-def escalation_payload(flow_unit_id, tier, current_round, last_result, max_rounds, display_name=""):
-    """Build the F-02 question sheet when a loop fuse trips.
-
-    The sheet is fixed shape F-02 of the question register (behavior protocol
-    M7.4 §4.6): two questions built by ``question_shapes.build_sheet``, the same
-    builder ``question-batch`` uses for F-02. The unit id, tier, round, last
-    result and max rounds travel in ``refs`` only; the first question names the
-    unit by ``display_name`` and says 「这项工作」 when it is empty. There is NO
-    "reluctant APPROVED at round N+1" 5th path (C5 preserved): once a fuse trips,
-    the loop does NOT grant itself one more automatic pass — the human must
-    choose how to proceed.
-    """
-    return question_shapes.build_sheet(
-        "F-02", display_name=display_name or "",
-        refs={"flow_unit_id": flow_unit_id, "tier": tier, "round": current_round,
-              "last_result": last_result, "max_rounds": max_rounds},
-    )
 
 
 def activate_loop_state(
@@ -527,8 +508,9 @@ def activate_loop_state(
 # LOAD-BEARING SEMANTIC ALIGNMENT (FEAT-063, version-plan-0.88.0 E2): a
 # heartbeat — and any budget breach — is a REPORT, never a stop proof. Nothing
 # here terminates, kills, or withdraws an execution body; the
-# interrupt/escalate decision stays with the Coordinator/scheduler (and with
-# the tier fuse's human-arbitration path, PP-Fuse-Escalate). FEAT-044 is the
+# interrupt/escalate decision stays with the Coordinator/scheduler; the tier
+# fuse no longer pauses for a human — FIX-690 registers a path switch and
+# resumes the unit (no user question). FEAT-044 is the
 # reporting half; FEAT-063's takeover/fencing consumes the same reports.
 # ═══════════════════════════════════════════════════════════════════════════
 
@@ -864,8 +846,9 @@ def interrupt_recovery_payload(unit_id, tier, *, reason, idle_rounds=None,
           - ``expected_response_shape``: the three-part return the Coordinator
             verifies.
           - ``escalation_note``: interrupt loops are BOUNDED — a recovery turn
-            that is itself idle for the threshold escalates via the tier fuse
-            path (PP-Fuse-Escalate), it is not interrupted again forever.
+            that is itself idle for the threshold goes through the tier fuse's
+            path-switch exit (PP-Fuse-Escalate, retired as a human pause point)
+            and loop resume; it is not interrupted again forever.
           - ``stop_proof``: always False (FEAT-063 alignment).
           - ``productized_from``: the empirical provenance (FIX-357/359).
     """
@@ -901,8 +884,9 @@ def interrupt_recovery_payload(unit_id, tier, *, reason, idle_rounds=None,
         },
         "escalation_note": (
             "Interrupt loops are bounded: if the recovery turn is itself idle "
-            "for the tier's heartbeat threshold again, escalate via the tier "
-            "fuse path (PP-Fuse-Escalate) instead of interrupting forever."
+            "for the tier's heartbeat threshold again, go through the tier "
+            "fuse's path switch (PP-Fuse-Escalate; no user question) and "
+            "loop resume instead of interrupting forever."
         ),
         "stop_proof": False,
         "productized_from": (

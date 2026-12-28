@@ -3,10 +3,85 @@
 import hashlib
 import json
 import re
+from contextvars import ContextVar
 from pathlib import Path
 
 from governance_readers import read_health_snapshot
 from loop_workflow import _payload, _review_receipt, runtime_path
+
+
+_RECEIPT_CONTEXT = ContextVar("receipt_purpose_context", default=None)
+
+
+class _ReceiptContext:
+    """One historical verification context and its per-context disclosures."""
+
+    def __init__(self, purpose):
+        self.purpose = purpose
+        self.disclosures = []
+        self._seen = set()
+
+    def add(self, item):
+        key = (item.get("unit"), item.get("review"), item.get("tree"))
+        if key not in self._seen:
+            self._seen.add(key)
+            self.disclosures.append(item)
+
+
+class _ReceiptPurpose:
+    def __init__(self, purpose):
+        self.purpose = "history" if purpose == "history" else "authorize"
+        self._token = None
+        self._context = None
+
+    def __enter__(self):
+        current = _RECEIPT_CONTEXT.get()
+        if self.purpose == "history" and current is not None and current.purpose == "history":
+            context = current
+        else:
+            context = _ReceiptContext(self.purpose)
+        self._token = _RECEIPT_CONTEXT.set(context)
+        self._context = context
+        return context
+
+    def __exit__(self, *exc_info):
+        _RECEIPT_CONTEXT.reset(self._token)
+        return False
+
+
+def receipt_purpose(purpose="history"):
+    """FIX-715 read-only verification context (``history`` or strict)."""
+    return _ReceiptPurpose(purpose)
+
+
+def resolve_receipt_purpose(purpose=None):
+    """Explicit purpose wins; otherwise the active context; else authorize."""
+    if purpose is not None:
+        return "history" if purpose == "history" else "authorize"
+    context = _RECEIPT_CONTEXT.get()
+    return context.purpose if context is not None else "authorize"
+
+
+def current_receipt_context():
+    return _RECEIPT_CONTEXT.get()
+
+
+def merge_receipt_disclosures(items, target=None):
+    """Merge accepted disclosure items into the context and an optional list."""
+    if not items:
+        return
+    context = _RECEIPT_CONTEXT.get()
+    if context is not None:
+        for item in items:
+            context.add(item)
+    if target is not None:
+        seen = {(entry.get("unit"), entry.get("review"), entry.get("tree"))
+                for entry in target if isinstance(entry, dict)}
+        for item in items:
+            key = (item.get("unit"), item.get("review"), item.get("tree"))
+            if key not in seen:
+                seen.add(key)
+                target.append(item)
 
 
 def command_observation_passes(observation):
@@ -286,17 +361,21 @@ def health_receipt_scan(root, fallback):
     return read_health_snapshot(_new_health_receipt_scan, Path(root), inactive=fallback)
 
 
-def verify_attempt(root, unit, item, attempt, *, ledger=None, review_objects=None, published_scan=None):
+def verify_attempt(root, unit, item, attempt, *, ledger=None, review_objects=None, published_scan=None,
+                   purpose=None, disclosures=None):
     """Verify the frozen receipt bound to this gate, unit and attempt."""
+    effective_purpose = resolve_receipt_purpose(purpose)
     ref = item["evidence_ref"]
     binding = None
+    pending = []
     if ref.startswith("review-"):
         review_id = review_id_from_ref(ref)
         if not review_id:
             raise ValueError("invalid review receipt name")
         name, binding, receipt = _review_receipt(root, unit, item["gate"], review_id,
                                                 published=True, ledger=ledger, review_objects=review_objects,
-                                                published_scan=published_scan)
+                                                published_scan=published_scan, purpose=effective_purpose,
+                                                disclosures=pending)
         if name != ref or (binding.get("iteration"), binding.get("attempt")) != (item["iteration"], attempt):
             raise ValueError("review belongs to another attempt")
         result = receipt["verdict"]
@@ -304,10 +383,11 @@ def verify_attempt(root, unit, item, attempt, *, ledger=None, review_objects=Non
         result = _observation_result(root, unit, item, attempt)
     if result != item["result"]:
         raise ValueError("gate result differs from its evidence")
+    merge_receipt_disclosures(pending, disclosures)
     return binding
 
 
-def receipt_issues(root):
+def receipt_issues(root, disclosures=None):
     """Check each receipt in its own historical attempt, without executing host operations."""
     try:
         units = _payload(runtime_path(root))["flow_units"]
@@ -319,17 +399,21 @@ def receipt_issues(root):
     ledger = None
     published_scan = PublishedReceiptScan(
         item["evidence_ref"] for unit in units for item in unit.get("gate_history", []))
-    for unit in units:
-        history = unit.get("gate_history", [])
-        if unit["runtime_status"] == "completed" and (not history or history[-1]["decision"] != "exit"):
-            issues.append(f"{unit['flow_unit_id']}: missing completion receipt")
-        for attempt, item in enumerate(history):
-            try:
-                if ledger is None and str(item.get("evidence_ref")).startswith("review-"):
-                    ledger = LedgerWriter(runtime_path(root).parent)
-                verify_attempt(root, unit, item, attempt, ledger=ledger, published_scan=published_scan)
-            except (AttributeError, KeyError, TypeError, OSError, UnicodeError, ValueError) as exc:
-                issues.append(f"{unit['flow_unit_id']} {item.get('gate')} #{attempt}: {exc}")
+    with receipt_purpose("history") as context:
+        for unit in units:
+            history = unit.get("gate_history", [])
+            if unit["runtime_status"] == "completed" and (not history or history[-1]["decision"] != "exit"):
+                issues.append(f"{unit['flow_unit_id']}: missing completion receipt")
+            for attempt, item in enumerate(history):
+                try:
+                    if ledger is None and str(item.get("evidence_ref")).startswith("review-"):
+                        ledger = LedgerWriter(runtime_path(root).parent)
+                    verify_attempt(root, unit, item, attempt, ledger=ledger,
+                                   published_scan=published_scan, disclosures=disclosures)
+                except (AttributeError, KeyError, TypeError, OSError, UnicodeError, ValueError) as exc:
+                    issues.append(f"{unit['flow_unit_id']} {item.get('gate')} #{attempt}: {exc}")
+    if disclosures is not None:
+        merge_receipt_disclosures(context.disclosures, disclosures)
     return issues
 
 
@@ -338,26 +422,27 @@ def require_task_exit(root, task):
     from loop_revalidation import exit_issue, owner_for
     from loop_workflow import _unfinished
 
-    path = runtime_path(root)
-    state = _payload(path)
-    units = [unit for unit in state["flow_units"] if unit["task_id"] == task]
-    if not units:
-        raise ValueError(f"{task}: no registered work unit owns this ticket; "
-                         f"use loop start --unit {task} --tier inner --goal <goal> --acceptance <criterion> "
-                         "to register its goal and acceptance")
-    if not any(unit["runtime_status"] == "completed" for unit in units):
-        raise ValueError(f"{task}: no work unit has a certified exit")
-    for unit in units:
-        history = unit.get("gate_history", [])
-        if unit["runtime_status"] == "dormant" and not history:
-            # Unmet admission dependencies can keep an unused unit dormant.
-            # Its children still have to be accounted for before closing the ticket.
-            unit = {**unit, "dependencies": []}
-        else:
-            if unit["runtime_status"] != "completed" or not history or history[-1]["decision"] != "exit":
-                raise ValueError(f"{task}: work unit {unit['flow_unit_id']} has no certified exit")
-            verify_attempt(root, unit, history[-1], len(history) - 1)
-            if issue := exit_issue(root, unit, owner_for(state, unit)):
-                raise ValueError(f"{task}: {issue}")
-        if waiting := _unfinished(root, state, unit, children=True):
-            raise ValueError(f"{task}: unresolved work units {', '.join(waiting)}")
+    with receipt_purpose("history"):
+        path = runtime_path(root)
+        state = _payload(path)
+        units = [unit for unit in state["flow_units"] if unit["task_id"] == task]
+        if not units:
+            raise ValueError(f"{task}: no registered work unit owns this ticket; "
+                             f"use loop start --unit {task} --tier inner --goal <goal> --acceptance <criterion> "
+                             "to register its goal and acceptance")
+        if not any(unit["runtime_status"] == "completed" for unit in units):
+            raise ValueError(f"{task}: no work unit has a certified exit")
+        for unit in units:
+            history = unit.get("gate_history", [])
+            if unit["runtime_status"] == "dormant" and not history:
+                # Unmet admission dependencies can keep an unused unit dormant.
+                # Its children still have to be accounted for before closing the ticket.
+                unit = {**unit, "dependencies": []}
+            else:
+                if unit["runtime_status"] != "completed" or not history or history[-1]["decision"] != "exit":
+                    raise ValueError(f"{task}: work unit {unit['flow_unit_id']} has no certified exit")
+                verify_attempt(root, unit, history[-1], len(history) - 1)
+                if issue := exit_issue(root, unit, owner_for(state, unit)):
+                    raise ValueError(f"{task}: {issue}")
+            if waiting := _unfinished(root, state, unit, children=True):
+                raise ValueError(f"{task}: unresolved work units {', '.join(waiting)}")

@@ -862,6 +862,20 @@ class ReleaseLocksUpgradeTests(_WorkspaceFixture):
         (self.root / "fixture").mkdir(exist_ok=True)
         (self.root / "fixture" / "a.md").write_text(
             "payload\n", encoding="utf-8")
+        # 依据（原则 P11、DEC-639、DEC-640）：FIX-709 起过期的代理锁不再
+        # 阻断、取锁入口可接管，互斥只对仍然有效的锁成立；本类夹具
+        # _LOCKS_SEED 写死的 locked_at 2026-09-20T10:00:00（TTL 14400s）
+        # 早已过期（夹具那组日期不改，别的用例靠它表示「已过期」）。
+        # 被拒的这一枪之前，把 fixture/a.md 上的锁刷新为一把仍然有效的锁：
+        # 锁定时间取运行时当前时间，存活期沿用夹具的 14400s。
+        from datetime import datetime
+
+        locks = self.locks_json()
+        locks["file_locks"]["fixture/a.md"]["locked_at"] = (
+            datetime.now().replace(microsecond=0).isoformat())
+        (self.gov / "agent-locks.json").write_text(
+            json.dumps(locks, ensure_ascii=False, indent=4) + "\n",
+            encoding="utf-8")
         # 释放前：第二个任务对同文件的 acquire 必须被拒绝（互斥不放松）
         refused = self._acquire_cli(self.SUCCESSOR_TASK, "fixture/a.md")
         self.assertEqual(refused.returncode, 2,
@@ -879,6 +893,39 @@ class ReleaseLocksUpgradeTests(_WorkspaceFixture):
         self.assertEqual(
             locks["file_locks"]["fixture/a.md"]["locked_by"],
             self.SUCCESSOR_TASK)
+
+    def test_expired_fixture_lock_is_taken_over_and_disclosed(self):
+        """FIX-709（DEC-639、DEC-640，原则 P11）对照：同一夹具下原持有
+        任务的锁已过期（夹具 locked_at 2026-09-20、TTL 14400s）时，后继
+        任务取锁成功（退出码 0），回执带 ``reclaimed_expired_lock`` 披露，
+        原持有者的 active_tasks 条目保留（M7.6a）——钉住新规则在这个入口
+        上的行为，与 FIX-709 自己的取锁用例互为对照。"""
+        (self.root / "fixture").mkdir(exist_ok=True)
+        (self.root / "fixture" / "a.md").write_text(
+            "payload\n", encoding="utf-8")
+        seeded = self.locks_json()
+        self.assertEqual(seeded["file_locks"]["fixture/a.md"]["locked_at"],
+                         "2026-09-20T10:00:00")
+        self.assertEqual(seeded["file_locks"]["fixture/a.md"]["locked_by"],
+                         TASK)
+        done = self._acquire_cli(self.SUCCESSOR_TASK, "fixture/a.md")
+        self.assertEqual(done.returncode, 0, done.stdout + done.stderr)
+        receipt = json.loads(done.stdout)
+        self.assertFalse(receipt.get("error"), receipt)
+        warnings = receipt.get("warnings") or []
+        self.assertEqual(len(warnings), 1, receipt)
+        self.assertTrue(warnings[0].startswith("reclaimed_expired_lock:"),
+                        warnings)
+        self.assertIn(TASK, warnings[0])
+        self.assertIn(self.SUCCESSOR_TASK, warnings[0])
+        self.assertIn("reclaimed_expired_lock:", done.stderr)
+        locks = self.locks_json()
+        self.assertEqual(
+            locks["file_locks"]["fixture/a.md"]["locked_by"],
+            self.SUCCESSOR_TASK)
+        # 原持有者的活动任务条目保留（披露即说明要它自行 locks-release）
+        self.assertIn(TASK, locks["active_tasks"])
+        self.assertIn(self.SUCCESSOR_TASK, locks["active_tasks"])
 
     # ── 6: a successor's fresh lock survives the old task's gate/retry ──
 

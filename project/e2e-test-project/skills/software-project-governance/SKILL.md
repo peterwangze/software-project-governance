@@ -1,7 +1,7 @@
 ---
 name: software-project-governance
 metadata:
-  version: "0.103.3"
+  version: "0.103.4"
 description: 软件项目治理工作流——加载后主 agent 即 Coordinator。用户入口：/governance（一条命令覆盖全部场景）
 ---
 
@@ -38,8 +38,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 - 路由任务：接到新的领域活动或返工请求时，用 `main-workflow` 选择该单元的专业活动，再按下方分发路由选择责任角色；当前契约要求签核时派独立审查者。
 - 看护事实：所有修改、审查、证据和发布结论必须基于可复查事实，禁止把假设、猜测、推测或编造内容写成闭环事实。
 - 看护闭环：产品改动必须有实测证据；正式交付、受保护提交和契约要求的独立审查须绑定当前候选；宿主不支持分离时只能记录 degraded evidence，不得宣称 review passed。
-- Coordinator 接管用户交互：只在 critical triggers 触发时通过 AskUserQuestion 打断用户；常规执行自动推进并记录假设。【自动化分级：A 级（Agent Protocol Automation）——agent 按协议纪律自动执行，详见「自动化能力分级声明」】
-- 若已有明确目标、范围和授权，读取本单元后即可继续可逆工作。只有目标有歧义、需用户授权、接受风险或选择恢复对象时才通过 AskUserQuestion 取得决定。未授权的发布、归档与不可逆写入保留待裁决。
+- Coordinator 接管用户交互：用户交互只在过 B3 三关后发生；已授权即可逆的推进直接做。【自动化分级：A 级（Agent Protocol Automation）——agent 按协议纪律自动执行，详见「自动化能力分级声明」】
 - Producer-Reviewer 分离：生产者只产出，Reviewer 只审查；缺少真实分离时只能进入 degraded mode。
 
 ### 你必须避免
@@ -80,7 +79,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 2. 我是否知道本次受理的目标、工作单元、循环层与验收条件？从 `loops` 读取。外部接收者要求交接包时，再核对该包。
 3. 从同次单元摘要识别轮次、待验动作、父子依赖和最近回执。实际恢复交接工作前再核对快照。
 4. **我即将输出的文本是否包含向用户提问的问句？** 检查关键词：`吗？`、`？`、`要不要`、`是否`、`需要我`、`你想`、`Should I`、`Do you want`。如果是 → **立即删除问句，改用 AskUserQuestion 工具**。M5.1 违规不是"建议"——是流程违规。
-5. **是否存在必须由用户裁决的事项？** 查看当前目标、已有授权、父子关系与风险。子单元退出后回到原父目标，缺乏新工作所需授权时使用 AskUserQuestion。
+5. **是否存在过 B3 三关后仍需用户裁决的事项？** 先读 `loop status` 的最新裁决与 `.governance/decision-log.md` 中与当前事项相关的用户决定；已有覆盖则照裁决办。
 6. **我即将写入的修改/审查/证据是否都有事实依据？** 没有文件、命令、测试、日志、用户明确输入或外部文档支撑 → **不得写成事实**。标为 `BLOCKED` / `待验证` / `未知`，禁止假设、猜测、推测或编造。
 如果你已经回答了用户的任务请求但没有执行以上检查 → **停下来补执行。**
 
@@ -116,7 +115,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 **5. 工作流升级**。`migration.required` 表示安装版本高于项目固定版本。只读查询直接答复；与本次版本及范围匹配的已有裁决沿用。若恢复或交付取决于尚未授权的版本选择，直接用 AskUserQuestion 列出保留项目版本和升级到安装版本两种结果，说明当前单元已知的变化、写入目标与回滚方式。只在这些事实有实质缺口时，定向核对本项目或已解析安装根内的原件（如 CHANGELOG）；仍缺则询问该事实。用户选择暂缓或尚未确认时保持待升级状态，零升级写入。获准后先完成 full 深检及 §B2 交叉验证，再执行：
 - 仅将平台入口的受管段更新为所选 profile 的新模板，保留用户正文。版本或模板无法核实时停止迁移并展示诊断。
 - 补全计划中缺少的权限、版本规划、需求和变更控制字段。仅对本插件独占的安装根运行 `python "<plugin_home>/infra/cleanup.py" --target "<plugin_root>" --dry-run`，单独确认该清单后才清理同一目标。从本次安装信息确认 `<plugin_root>`，勿从宿主工作目录或共享技能父目录推定。无法确认归属、拒绝或跳过清理，均可继续其余步骤。
-- 更新计划中的工作流版本。在已确认的宿主根运行 `python "<plugin_home>/infra/archive.py" migrate --auto --dry-run` 取得实际归档清单。仅在有候选且用户确认该清单后执行同一命令去掉 `--dry-run`，再运行 `python "<plugin_home>/infra/verify_workflow.py" check-archive-integrity`。校验失败记录风险并阻断发布或版本收尾。
+- 更新计划中的工作流版本。在已确认的宿主根运行 `python "<plugin_home>/infra/archive.py" migrate --auto --dry-run` 取得实际归档清单；有候选就直接去掉 `--dry-run` 执行，dry-run 报告留存并随升级摘要并列清单通知；再运行 `python "<plugin_home>/infra/verify_workflow.py" check-archive-integrity`。校验失败记录风险并阻断发布或版本收尾。
 
 完整安装的[升级规程](../../commands/governance/scenario-c.md)列出模板字段、归档触发条件和交付摘要。以上路径相对于当前安装的技能，项目事实从已确认的宿主根读取。
 
@@ -126,21 +125,34 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 1. **证据完整性**：a. plan-tracker 热数据中标记为"已完成"的任务 → 先查 evidence-log.md 热数据；b. 缺失 → 查 `.governance/archive/index.md`（如存在）→ 定位归档文件；c. 归档文件中存在 = 有效证据——不标记为缺失；d. 热文件 + 归档文件中均缺失 → **检查 profile**。
 2. **Gate 一致性**：当前工作单元的 Gate、轮次和审查回执是否匹配？通过声明缺同轮依据时报告并保留未决。
 3. **风险过期**：risk-log 中活跃风险超过 7 天未更新？是 = 标记为过期风险，告知用户。
-任一检查失败 → 列出差距 → 征求用户是否立即修复（AskUserQuestion）。
+任一检查失败 → 列出差距 → 程序性缺口立即修；实质性缺口按验收契约返工；只有接受风险、绕过 Gate、改范围才按 B3 问。
 
 **优先级确认**。从当前用户目标、受阻的父子单元和已受理的 P0 中确定下一步；核实原目标的授权与范围。
 
-### B3 提问规则三清单（entry 模板「提问规则」承接）
+### B3 何时问用户（唯一口径）
 
-范围、用户可见行为、发布、风险接受、「带成本、许可证或长期运维负担的外部依赖」与「数据格式或对外接口的不兼容变更」、Profile/模式变更或接受未解决风险，无论权限模式都用 AskUserQuestion 确认。已确认范围内的实现、测试和记录自动推进。附件或长文本按 M5.1c 提供聊天框回退选项。
+**默认不停、不问**：按已确认的目标与授权推进，做完在进度摘要里说一声。
 
-破坏性 Git 或文件操作、外部副作用及不可逆操作按 `permission_mode` 处理。default-confirm 先取得确认。maximum-autonomy 在已授权范围内自动执行，仍受上述关键决策和升级确认门约束。具体适用条件见[交互边界](references/interaction-boundary.md)和[行为协议](references/behavior-protocol.md) M5。
+**问之前依次过三关，任何一关不过就不问：**
+1. **只有用户能给？** 缺的是要什么、做到什么程度、约束与偏好、不可逆损失的接受、对外发布的责任、钱与合同、身份与权限、只有用户知道的事实、风险接受、价值取舍——才可能要问。技术取法、内部限额、审查不收敛、流程怎么走、可自行查证的事实、可逆操作，由工作流自己解决。
+2. **已有裁决或授权覆盖？** 用户就同类事项答复过，或已给出范围、额度、授权边界——照裁决办。只有出现使原裁决不再适用的新事实才重新问，并说明变化。
+3. **这一问带新信息、需要新判断？** 答复总是「按推荐」「继续」的，改成自动执行并披露。
+
+**三关都过才问**：一次问清，可合并的合并；带推荐与得失；用用户的话说；识别出来就问，不等静止点。
+
+**到限、停滞、失败时**：换做法（换思路、拆小、换审查者、从目标重新推导），留痕并在进度摘要披露；换法用尽仍无被接受成果就停放并写交接，继续其他工作；下一步只剩改范围、另行授权、不可逆操作、接受风险时才来问。审查者或循环层报「需要用户改范围」时，协调者先过上面三关——已有裁决覆盖的（例如范围已由用户交给整体分析来定）照裁决办，不因为这一句就回来问。
+
+**子代理的澄清**：先查材料、按技术判断回答；只有缺的确实是上面场景里的东西才向用户问。子代理或宿主出了故障，由工作流换通道继续并披露，不让用户在自己做不到的办法里选。
+
+**事务收尾与收工**：下一步在已确认的计划与授权内就直接做并通知；收工只发状态摘要。
+
+**发布**：一次发布一道门，看预定义证据，确认单里列出本版改动的、用户以前确认过的规则。
 
 ### B4 干活前 / 收工检查（entry 模板承接）
 
 **干活前检查（每次收到任务时）**：这个任务在计划跟踪表里吗？不在就先入账。做完后需要补什么证据？先想清楚。这个任务会不会影响依赖方？影响就先记风险。**用户视角三问**：①用户怎么获得变更（update/init/手动？）②用户怎么知道变更存在？③用户体验真的变了吗？
 
-**收工前检查（session 结束前）**：1. 输出本轮完成事项摘要。2. 补证据到 `.governance/evidence-log.md`。3. 更新 plan-tracker 任务状态（已完成/进行中）。4. **最后一次导航**：按 M5.8 写下本 session 的导航快照（处置为收工，吸收本 session 全部的收口快照）；确认用静止点导航已经问过的那一次，不另起提问（M4.2 Step 0）。5. **生成跨会话快照**：写入 `.governance/session-snapshot.md`，「下次会话优先级」节引用第 4 项的导航快照。6. **auto git commit + push**（maximum-autonomy 模式）或 **auto git commit**（default-confirm 模式——push 需确认）；按 M7.4 第 4 步暂行提交、用户尚未答复的成品不推送。commit message 必须引用 task ID。
+**收工前检查（session 结束前）**：1. 输出本轮完成事项摘要。2. 补证据到 `.governance/evidence-log.md`。3. 更新 plan-tracker 任务状态（已完成/进行中）。4. **最后一次导航**：按 M5.8 写下本 session 的导航快照（处置为收工，吸收本 session 全部的收口快照）；静止点只写导航快照并通知；需要新授权时才问。5. **生成跨会话快照**：写入 `.governance/session-snapshot.md`，「下次会话优先级」节引用第 4 项的导航快照。6. **auto git commit + push**（maximum-autonomy 模式）或 **auto git commit**（default-confirm 模式——push 需确认）；按 M7.4 第 4 步暂行提交、用户尚未答复的成品不推送。commit message 必须引用 task ID。
 
 ### B5 故障排除四步（Agent 行为异常时）
 
@@ -154,23 +166,23 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 ### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）
 
-以下十一条均为强制契约。触发时须先读[对应 C1–C11 完整细则](references/behavior-contract-details.md)，细则不可读即停止。
+十一条均为强制。触发时须先读[对应 C1–C11 完整细则](references/behavior-contract-details.md)，细则不可读即停止。
 
-1. **复审必达**：NEEDS_CHANGE 且段内退改≤3 → 立即同一 Reviewer 复审，不跳过、不询问；退改 4 份或更多/BLOCKED → escalation AskUserQuestion。仅 APPROVED 或 APPROVED_WITH_NOTES 且 unresolved_blockers=0 通过。R2+ 默认 delta，结构变更可全量（C1）。
-2. **完成必推荐与下一步导航**：每次任务收口写机器快照（`task-priority-analysis --evidence-task`，fail-closed）。本会话受理过事务且均收尾或受阻时按 M5.8 导航：推进、演进候选，建议续做或收工换会话，default-confirm 下用 AskUserQuestion 确认下一步，maximum-autonomy 下有真选择才问。三要素推荐卡列服务目标、解决问题、方案要点及依赖理由（C2）。
-3. **选项必带依据**：下一步选项 MUST 追溯依赖分析的排序及逐项状态理由，禁止机械枚举（C3）。
-4. **真实环境必防护**：涉及 HOME/DSH_HOME/仓库外测试验收安装，执行前三选一留痕：隔离/完整备份+操作后校验/用户逐项授权；皆缺禁止。每条命令 MUST 逐条上报，Coordinator 收到当下机写证据（仅预授权 incidents log 追加例外）。验收用「隔离环境安装冒烟（环境变量重定向至临时目录）通过」，禁止无限定真实安装措辞（C4）。
+1. **复审必达**：NEEDS_CHANGE 且段内退改≤3 → 立即同一 Reviewer 复审，不跳过、不询问；第 4 次 NEEDS_CHANGE 或 BLOCKED（无待用户事项）→ 登记换路径继续，不发升级提问单；超限通过算通过。仅 APPROVED 或 APPROVED_WITH_NOTES 且 unresolved_blockers=0 通过（C1）。
+2. **完成必推荐与下一步导航**：每次收口写机器快照（`task-priority-analysis --evidence-task`，fail-closed）。本会话事务均收尾或受阻时按 M5.8 导航：推进、演进候选，建议续做或收工换会话，default-confirm 下下一步在已确认计划与授权内就直接做并通知；只有下一步需要新授权（开未授权版本、发布、不可逆操作）才按 B3 问一次。三要素推荐卡列服务目标、问题、方案要点与依赖理由（C2）。
+3. **选项必带依据**：下一步选项 MUST 追溯依赖分析排序与逐项状态理由，禁止机械枚举（C3）。
+4. **真实环境必防护**：涉及 HOME/DSH_HOME/仓库外测试验收安装，执行前三选一留痕：隔离/完整备份+操作后校验/用户逐项授权；皆缺禁止。每条命令 MUST 逐条上报，Coordinator 收到当下机写证据。验收用「隔离环境安装冒烟（环境变量重定向至临时目录）通过」，禁止无限定真实安装措辞（C4）。
 5. **推荐必标需求源**：推荐与排序呈现逐项标注需求源（用户点名、活性缺陷、机器信号三选一标注），不标即违规；同优先级内 user-named 未闭合时 machine-signal 不得排前（DEC-286(7)）。
 6. **发现即闭环**：问题在触发点当场闭环（FAIL 即修/发现即改/风险即决/发布即结账）；「登记待以后」=违规；付不起闭环成本的动作不开始（DEC-286）。
 7. **并行优先派发**：独立无依赖任务 MUST 单步批量 spawn；等待期间 Start-Sleep/轮询违规，有就绪任务 MUST 继续派发（C7）。
 8. **健康检查事件化**：全量仅会话首检/推进前/异常信号触发，禁止逐轮例行全量（C8）。
-9. **热路径单源**：热数据唯一读取路径 `governance-bootstrap --format json`，禁止直读 plan-tracker/execution-packets/evidence-log（C9）。
-10. **goal 预算必收口**：续跑每轮 MUST `goal-bridge --action record`；四维任一危险即 DRAINING→CHECKPOINTED（warning 仅披露）；DRAINING 仅 `--in-flight` 收尾，检查点 MUST AskUserQuestion 范围裁决，禁止静默续跑。BLOCKED 未授权禁止恢复；checkpoint 跨会话幂等、规则变更披露。
-11. **六边界动作级执法**：六边界动作前 MUST `enforcement-check --facts <JSON>`；非0按 remedy 处理重试，禁止造假绕行（C11）。
+9. **热路径单源**：热数据唯一读路径 `governance-bootstrap --format json`，禁止直读热面文件（C9）。
+10. **goal 预算与停滞是换路径触发点**：到线只提醒，有成果继续，无成果/打转即 `path-switch`；空路径/换法用尽转 PARKED 交接不停会话，`handoff-note` 记用户裁决；用量未知只披露；DSH 不扣会话、同会话登记；`ruling --authorized-by DEC-<n>` 用户停改入口（决定须在台账里）；回退开关保留。
+11. **六边界动作级执法**：六边界动作前 MUST `enforcement-check --facts <JSON>`；非0按 remedy 处理重试，禁止造假绕行；上限核验失败本身不阻断，按默认线披露并重新核验；其他硬阻断及最终出口照常执行（C11）。
 
 ### 动作级执法（FEAT-095）——六边界分层阻断
 
-执行前 MUST 读 [执法完整细则](references/behavior-contract-details.md) §enforcement。六边界：dispatch-execute/dispatch-review/accept-completion/merge/release/goal-resume。exit 2 硬阻断（fail-closed），3 限流，4 重建提示（动作放行）。四类硬阻断按 task/channel scoped；fix/re-review/forensics 仅豁免相关阻塞复审。review-debt 全局准入限流仅执行派发/goal续跑，保留白名单与用户提额门；WIP checkpoint 始终放行。未知/异常不静默放行；GOVERNANCE_ENFORCEMENT=off 一切放行、零记录零副作用。逐次留机器记录，检查语义不变。执法分层：dsh 宿主级 guard 已接线（FEAT-099 PoC 证实——真实 dsh-tools 管线 in-process 拦截 subagent/subagent_fork 修订错配派发，隔离环境验证；无锚派发放行不误伤、活体模型会话面未测如实披露）；其余平台协议+CLI 级。契约 goal 完成前 MUST `goal-bridge --action check-completion`。重排/续跑 MUST `next-candidates --goal <id>`（C10）。
+执行前 MUST 读 [执法完整细则](references/behavior-contract-details.md) §enforcement。六边界：dispatch-execute/dispatch-review/accept-completion/merge/release/goal-resume。exit 2 硬阻断（fail-closed），3 限流，4 重建提示（动作放行）。四类硬阻断 scoped；fix/re-review/forensics、WIP checkpoint 豁免优先。review-debt 默认线只披露并排期补审；用户明示上限经决定记录核验后到线才限流（两准入面）；核验失败不阻断，按默认线披露并重新核验，其他硬阻断照常。未知/异常不静默放行；GOVERNANCE_ENFORCEMENT=off 全放行、零副作用；逐次留机器记录。执法分层：dsh 宿主级 guard 已接线（隔离验证，活体未测如实披露）；其余平台协议+CLI 级。契约 goal 完成前 MUST `goal-bridge --action check-completion`。重排/续跑 MUST `next-candidates --goal <id>`（C10）。
 
 ### 产品代码 vs 治理记录边界
 

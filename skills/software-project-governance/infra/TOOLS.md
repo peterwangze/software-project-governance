@@ -59,6 +59,8 @@
 | TOOL-056 | 行为灰度开关 / legacy 回退通道 | 模块 + CLI 面（只读） | `infra/behavior_profile.py` + `infra/verify_workflow.py governance-bootstrap` 的 `behavior` 面 | 0.84.0 切片 A 行为变更回退通道（FEAT-040/AUDIT-154 切片 A-9）：`GOVERNANCE_LEGACY_BEHAVIOR=1` 或 plan-tracker `behavior_profile: legacy` → 只回退性能/编排行为（快路径/首次交互前置/≤8 字段视图/Scenario 按需）；**安全语义不回退**（升级确认门/异常不隐藏/fail-closed/真实环境防护/复审必达）——边界为机检契约（`revert_contract_issues`）非注释 | 全部阶段 | 是 |
 | TOOL-057 | Governance Write Guard（直写路径守卫 + 行族对账 + 违规持久状态机 + 分族 BLOCK 姿态） | CLI check（5 面） | `infra/verify_workflow.py governance-write-guard`（`check_governance_write_shapes`；状态机实体 `infra/write_guard_state.py`） | Coordinator 直写 `.governance/` 后一次性复跑：面 1 plan-tracker 任务行形状（M1 签名）/面 2 evidence-log 机器行族列数+ID（DEC-168）/面 3 agent-locks schema（Check 26）/面 4 execution-packets 结构（Check 18c）/面 5 **受管行族对账**（FEAT-057：EVD/DEC/REVIEW 行 + 任务状态列 + `*.ops.jsonl` receipt 台账的行级变更凭 `机器写入：governance-store` 标记、task_row_update `〔op-…〕` 锚、receipt `operation_id` 对账——无机器凭证 → 响亮披露 `unattributed row change — use governance_store/task_row_update`；分族 BLOCK 机制已交付未激活——FEAT-064，出厂默认全 WARN 字节恒等）。首跑建立 `.governance/.write-guard-state.json` 状态基线（amnesty——存量行不追溯，零 WARN）；状态文件为守卫自身工件非修复（治理记录零写入零改写语义不变）；对账基线仅在 CLI 路径落盘，probe 调用（contract-matrix/测试）零写入。**FEAT-060（0.88.0 B1）**：CLI 路径检测的违规额外持久化进 `.governance/.write-guard-violations.json` 违规状态机（12 规范字段 + 六规则 + 消费权台账 + ops 可恢复消费事务；消费权闭集 = guard CLI，hook 经 CLI 消费；健康宿主零足迹）。**FEAT-064（0.88.0 D1）**：分族 BLOCK 激活机制 + break-glass 恢复通道（详见工具详情 TOOL-057 节；真实翻转时点由 Coordinator 裁定） | 全部阶段（每次直写后） | 是 |
 | TOOL-057a | 证据更正入口（`evidence-append --corrects`，FIX-665 / DEC-558） | CLI 选项（非新子命令） | `infra/verify_workflow.py evidence-append --corrects EVD-<编号>` + `infra/plan_impact.py` 读侧认定 | 补正主账里已有的缺字段失败行：目标须为同任务 10 列热账行、被检查 17 选中且当前 FAIL；更正行自身须 PASS/WARN；读侧显示 `[CORRECTED]` 或 `target-not-FAIL`/`target-not-judged`/`target-not-selected`/`target-ambiguous` WARN | 全部阶段（账本补正） | 是 |
+| TOOL-058 | 审查到限换路径接口（goal-bridge 路径线 / evidence-append 任务线，FIX-690） | CLI 选项 + 状态读数 | `infra/verify_workflow.py goal-bridge --action record --gate <Gx>`、`goal-bridge --action path-switch`（目标线 `--line-key <task>:<gate>` / 整目标 `--goal <goal-id>`）、`evidence-append --type 换路径 --path-*`、`goal-bridge --action status` 的 `line_review.reconcile` | 审查到限（T2/T4）、循环层熔断、线停放后带新信息再登记时 | 全部阶段（审查闭环） | 是 |
+| TOOL-059 | 审查快照树钉子库存与补齐（FIX-715） | CLI check（只读库存 + 保护引用） | `infra/verify_workflow.py review-pins --status／--protect` + `infra/review_record.py`（`review_pin_inventory`、`protect_review_pins`、`cmd_review_pins`）+ `infra/workflow_guard_bindings.py` | 审查记录的 `snapshot_tree` 钉子核对与补齐：按 `.governance/review-*.md`（含 `.pre-*.md`）的 `snapshot_tree` 钉子核对库存，给对象在而未受保护的树建保护引用 `refs/governance/review-trees/tree-<完整树号>`；只在完整克隆或部分克隆且 `git --no-lazy-fetch` 能力具备时查询对象 | 开发/测试/维护 | 是 |
 
 ## 工具详情
 
@@ -149,9 +151,9 @@
 ### TOOL-010：治理归档工具
 
 - **文件**：`infra/archive.py`
-- **子命令**：`migrate --auto [--dry-run]`
+- **子命令**：`migrate --auto [--dry-run]`；`verify [--record-evidence --task <发布任务> --gate G9]`
 - **输入**：`.governance/plan-tracker.md`、`.governance/evidence-log.md`、`.governance/archive/index.md`
-- **输出**：归档迁移摘要、归档后的 task/evidence 文件、索引更新
+- **输出**：归档迁移摘要、归档后的 task/evidence 文件、索引更新；`verify --record-evidence` 在完整性 PASS 后用 `evidence-append` 的同一写入器落一条 `治理数据归档` 证据行（默认 G9），供正式发布门的归档替代停点读取；PASS 前失败不写、退出码不变
 - **触发条件**：插件升级归档迁移、版本发布后持续归档、plan-tracker 膨胀到阈值时
 - **依赖**：`verify_workflow.py check-archive-integrity`
 - **被以下子工作流使用**：版本发布（release）、维护（maintenance）
@@ -534,25 +536,27 @@
 - `governance-bootstrap [--budget-ms N] [--format json|text] [--profile lite|standard|strict]` 在项目根只读运行。`governance-bootstrap/3` 返回 `resolve`、当前 `loops`、任务、风险、近期决策、建议和延期项。未初始化、数据损坏和已有阻塞分别呈现。详情用 `loop status [--unit <id>] [--json]` 核对。
 - `loop start --unit <id> --intent "<用户原话>" --goal "<目标>" --acceptance "<复验操作>" --tier <setup|inner|middle|outer>` 建立工作单元。已受理的工作沿用立项依据，DSH 已绑定的目标沿原生契约继续。首次立项显式指定 `--tier setup --gate G1`，子项用 `--parent`，发布用 `--release-version`。
 - `loop learn --unit <id> --id <记录ID> --kind decision --observation "<实测结果>" --action "<选定的做法>" --validation "<如何复验>" --evidence <项目相对路径>` 保留本轮取舍，再按原验收操作检验成品。交付反馈可用同一命令加 `--kind opportunity` 记录建议和成功条件。选定后用 `loop start --unit <新单元> --tier <层级> --after <已完成单元> --from-learning <机会ID>` 开始后继工作。
-- 可重放的局部修复可在 `loop start` 同时提供 `--check-command`（参数数组）和 `--expect-output`。`loop verify --unit <id>` 从项目根执行操作，要求退出码为零、完整 UTF-8 标准输出与预期相符。LF 与 CRLF 等价，末尾可有一个换行；其余空格和额外内容参与比较。复杂检查可用项目断言命令验证结果，将日志发往标准错误，仅将预期结果写到标准输出。
+- 可重放的局部修复可在 `loop start` 同时提供 `--check-command`（参数数组）和 `--expect-output`。`loop verify --unit <id> [--timeout <秒>]` 从项目根执行操作，要求退出码为零、完整 UTF-8 标准输出与预期相符。LF 与 CRLF 等价，末尾可有一个换行；其余空格和额外内容参与比较。复杂检查可用项目断言命令验证结果，将日志发往标准错误，仅将预期结果写到标准输出。显式 `--timeout` 值没有上限；未传时兜底 1800 秒（只在不传时生效）；超过 120 秒只在观察记录与进度摘要披露「仍在运行、已用时 X」，不判失败；到兜底值或给定值才判超时。
 - 操作者用 `loop step --unit <id> --phase act|observe|reflect` 记录当前尝试。独立审查者用 `review-record` 登记工件和裁决。待用户决定时，`review-record --result BLOCKED --awaiting-user` 保留本次匹配的未清复审义务。使用 `loop gate --unit <id> --gate <Gx> --review <review-id>` 消费对应回执，得到允许的动作或返工原因。参见 [运行协议](../core/lifecycle.md)。
+- `loop budget` 读取或调整项目各层级的在制品（WIP）预算，输出 JSON。不带参数时只读，返回 `path`、各层级 `budgets`（`effective_budget` 与 `budget_source`，后者取 `default` 或 `project`）、`diagnostics` 和变更 `history`。用重复的 `--set <tier>=<count>`（层级为 setup|inner|middle|outer，数量为非负整数）设置项目覆盖，用重复的 `--reset <tier>` 恢复默认；这两类改动必须同时给出非空的 `--actor` 与 `--reason`，成功时另返回 `changed: true` 与 `receipt`（`change_id`、`at`、`actor`、`reason`、`changes`），没有实际变化时返回 `changed: false`。准入语义：预算来源为默认线时，到达或超出预算只披露并放行；项目覆盖或调用方显式传入的预算仍按限额拒绝（FIX-708 R7；DEC-638、DEC-639、DEC-640、P11）。
 - 超过 bootstrap 的时间预算会保留 `deferred` 项。`resolve.resolved_root_ok` 为假时先处理根路径诊断。
 
 #### question-batch 提问单
 
-`governance-bootstrap --format json` 汇总待裁决事项。`check-governance --scope full` 中的 Check 43 检查冻结题面、复核、等待时限、暂行假设和决定回指。
+`governance-bootstrap --format json` 汇总待裁决事项。`check-governance --scope full` 中的 Check 43 检查冻结题面、等待时限、暂行假设和决定回指。
 
 以项目为根运行 `verify_workflow.py --project-root <项目> question-batch <动作>`。输出为 JSON；成功退出 0，拒绝退出 2。提问单草稿是 UTF-8 JSON，用 `--sheet <文件>` 指定，省略或传 `-` 时读标准输入。相对文件路径从项目根解析。
 
 | 动作 | 操作与回读 |
 |---|---|
-| `check`、`new` | 检查草稿，或登记并冻结题面。专名可用重复的 `--allow-term` 明确放行。登记返回事项编号及带专名说明的复核用题面。 |
-| `ask --id Q-0001` | 核对冻结题面与逐问复核，返回主持人可发出的题面及归属。重复 `--id` 合并一次提问。用户明确要求重问时加 `--user-requested`。 |
-| `record review --id Q-0001 --review 复核.md --conclusion 1=通过` | 每个需复核的问题提供一份结论。临时事项须逐问通过。固定形状和静止点确认沿各自的免复核条件。 |
-| `revise --id Q-0001 --sheet 修改.json` | 重新冻结题面，重开复核轮。新增专名随本次改写冻结。 |
+| `check`、`new` | 检查草稿，或登记并冻结题面。专名可用重复的 `--allow-term` 明确放行。登记返回事项编号及带专名说明的题面。 |
+| `ask --id Q-0001` | 核对冻结题面，返回主持人可发出的题面及归属。重复 `--id` 合并一次提问。用户明确要求重问时加 `--user-requested`。 |
+| `revise --id Q-0001 --sheet 修改.json` | 重新冻结题面；改写后仍走同一套机检。新增专名随本次改写冻结。 |
 | `record answered --id Q-0001 --raw-reply-file 原文.txt --answers 逐问.json` | 保存宿主原文与逐问结果。逐问文件以问号为键，值为选项、自填内容或 null。一次问出多个事项用 `record batch --records 事项结果.json --raw-reply-file 原文.txt`，每项含 id、result 及对应答案。 |
 | `record provisional --id Q-0001` | 需同时给出 `--assumption`、`--basis`、`--reversibility`、`--validation`、`--rollback` 五个字段，可选带一个关联决定或证据编号。其他处置见 `record --help`。 |
 | `list --json` | 按首次登记时间列出事项、阻断标记及超出等待时间仍无结果的标记。用 `--state` 筛选。 |
+
+所有提问单同一套机检（结构、说明、推荐项、术语、`why_user`、维持现状降披露），在 `new`/`revise` 时执行；逐问复核已取消（DEC-640）。
 
 ### TOOL-055：注入面体积预算门禁（FEAT-039 / AUDIT-154 切片 A-8）
 
@@ -612,6 +616,19 @@
 
 
 
+### TOOL-058：审查到限换路径接口（goal-bridge 路径线 / evidence-append 任务线，FIX-690）
+
+- **目标线登记**（仅在目标桥可用时：本任务绑定了运行中的目标工件且目标桥开着；审查线到限且不管有无标记都走目标线；桥关闭、无可用目标工件、或审查线未到限走任务级）：`goal-bridge --action path-switch --goal <goal-id> --line-key <task>:<gate> --path-id <path-id> --switch-type <menu-id> --idea "<idea>" --unresolved-findings "<unresolved finding>" --stagnation-evidence "trigger_id=<trigger-id> trigger_review=<REVIEW-{task}-R{n}>"`。`--unresolved-findings` 必填；换法类型取 `goal-bridge --action thresholds --text` 的 `switch_menu`；线级记录写 `line_paths[<line_key>][]`、`line_pending`/`line_parked`。有标记且与到限轮一致时 `trigger_id` 与 `trigger_review` 用 `line_pending` 的真实值；确实无标记时省略 `trigger_id=`，只带实际到限轮的回执，由目标桥按账本核实；标记指向旧的一轮（过期）时同样只带到限轮回执、省略 `trigger_id=`，不要求先查状态，也不要填旧标记的触发号——登记入口会自己按账本重算并刷新标记、写入触发号。
+- **整目标登记**（预算或停滞触发，不带线号与触发轮）：`goal-bridge --action path-switch --goal <goal-id> --path-id <path-id> --switch-type <menu-id> --idea "<idea>" --unresolved-findings "<unresolved finding>" --stagnation-evidence "trigger_id=<trigger-id>"`。`switch_pending` 时触发号取 `pending_switch.trigger_id`；`PARKED` 时取 `handoff.trigger_id`，并在 `--stagnation-evidence` 中写明新的 `DEC-<n>` 或 `EVD-<n>`。
+- **任务级登记**：`evidence-append --type 换路径 --task <task-id> --description "<change note; 目标对齐：<at least 30 chars>>" --basis "<fact basis>" --artifacts <artifacts> --path-trigger-id <trigger-id> --path-trigger-review <REVIEW-{task}-R{n}> --path-switch-type <menu-id> --path-unresolved-findings "<unresolved finding>" --path-line record_only`。`--task`、`--description`、`--basis`、`--artifacts` 四项是 `evidence-append` 的基础必填字段（`--description` 内的 `目标对齐：` 后不少于 30 字；`--description` 带「用户影响：」段落时该段落须过登记入口的同一校验），`--actor` 有默认值 `governance-store`（具名操作者另行指定），五个 `--path-*` 参数在 `--type 换路径` 时全部必填，走与目标线同一个校验函数；机器标记写在事实依据格的机器尾。任务级线没有机器签发的触发号：`--path-trigger-id` 的形状为 `[A-Za-z0-9][A-Za-z0-9._:-]*`，可直接用该审查线最近一轮的审查回执编号（如 `REVIEW-{task}-R{n}`，满足形状要求；循环层熔断同样用它）。
+- **审查记录里的窗口事实**：机器记录中的 `- path_window:` 行是非授权性的历史展示事实，只在重放摘要中返回；登记时的窗口与检查 30 的窗口都从原始事件重新计算，不消费该行，授权依据仍是报告摘要、快照树与提交、绑定对象及权威账本事件链。该行没有与正式结论同等的防篡改能力（形状合法但数值被改无法检出），读取方不得把它当作授权依据；缺失、损坏或重复行按各自的读取诊断处理。
+- **停放行**：`--type 换路径-停放` 不能直接登记——停放行由写入器在计数用尽（连续 3 次换法无被接受成果或菜单用尽）时随同一笔写入产生；解停用 `--type 换路径` 带新的 `DEC-<n>` 或 `EVD-<n>`。
+- **记录用量**：`goal-bridge --action record` 新增 `--gate <Gx>`，与 `--task` 一起算线号（`<task>:<gate>`）；带 `--gate` 而不带 `--task` 时拒绝（`schema_violation`）。
+- **状态读数**：`goal-bridge --action status` 的文本面逐条输出 `line_pending=`/`line_parked=`、`unattributed_reason=<原因>`、`line_stale=<line_key> expected=<应有的触发审查编号> marker=<标记里的触发审查编号>` 与 `disclosure=<披露>`；数据面 `line_review.reconcile` 给出逐线的过期核对、应有的触发审查编号、触发号与标记里的触发审查编号。
+- **字段取值契约（FIX-717，第 11 轮 schema 化）**：目标工件的共享扫描器、主加载器（`_load_artifact`）、状态读取（`_status_from_artifact`）与写入前最终门禁（`_save`/`_validate_goal_artifact_for_write`）共用声明式 schema（`goal_bridge._GOAL_ARTIFACT_SCHEMA`）递归校验每个被代码读取到叶子的字段；叶子种类含 string、nullable string、non-negative integer（排除 bool）、finite number（排除 bool/NaN/Infinity，转换防 OverflowError）、boolean、enum，容器含 object（未列键允许，必填项由 schema/特殊规则表达）、map、array、nullable wrapper。schema 之外仅保留明确特殊规则并附理由：普通 vs 原生绑定 `revision`（普通历史工件允许非负整数或显式 null，负整数在所有入口、状态面与 `_goal_revision_value` 一致拒绝；绑定工件必须存在非负整数且不能 null/缺失）、`current_path_id` 缺省取首个路径记录 `path_id` 否则 `path-1`、`line_pending` 显式 null/非对象标记保留消费者兼容语义（显式 null 视为空集合，非对象标记按未验证处理而非加载致命失败）、绑定工件额外必填字段与路径状态严格规则（`_validate_path_state`：非空 `current_path_id` 与非空 `paths`，每条路径与线路径的 `path_id` 与合法 `switch_type`，`switch_pending`/`parked` 与对应对象一致，线级集合形状及 `line_pending` 非空 `trigger_id`、`line_parked.handoff`、非负 `line_switch_index`）。路径记录字段实际可空：`trigger_id`、`trigger_reason`、`ended_at`、`ended_reason`、`reopened_at` 为 nullable string（`trigger_review`、`recorded_at`、`started_at` 为 string）；线路径记录仅 `trigger_reason` 可空，`trigger_id`/`trigger_review` 非空。所有非法形状按文件+字段位置结构化失败（无 traceback），不渲染正常状态、不改写原件；合法历史缺省仍可读。共享扫描器只校验 `task_ref` 为字符串且等于目标任务号的工件；`task_ref` 非字符串的无关文件按不能绑定任何任务跳过，仅在 `unreadable` 记文件级诊断，不改变扫描状态、不使其他任务失败。`budget_config`、`budget_consumption`、`scope_ruling` 当前与历史的 `new_limits` 数值经共享 safe finite 校验，布尔/字符串/数组/超大整数不得绕过或触发崩溃；`progress_watermark.usage` 显式 null 合法并按未测量处理（披露 `USER_LIMIT_UNMEASURED`、增量 0），与消费边界一致。规范化只保留一份实现（`_normalize_path_state`，只读视图用副本，写入在副本上原地补默认值），在填充模板前捕获原始字段存在性，显式 `empty_segment_path_ids: []` 与缺省不同，不重建当前身份。所有持锁变更入口经公共助手完成“加载并校验→在副本上修改→最终对象再校验→从副本投影状态→保存”，`_save` 写入前再次校验并覆盖 DSH 适配器的直接保存；写入前最终门禁对绑定工件复用与加载边界同一实现的跨字段校验（`_bound_artifact_problem`：绑定身份、`native_dsh`/`direct_work`/`tree_stop`/`path_state` 等），不存在可写入加载会拒绝的绑定工件。DSH 直接保存受 `_save` 门禁约束，但不是统一入口的“先投影后保存”流程：原生 `tree-stop` 后 `tree_stop.status=PENDING` 且未结算时，新修订号的 `admit` 在首次保存前返回 `HOLD TREE_SETTLE_REQUIRED`（不记录、不保存）；须先 `tree-settle` 到 `SETTLED`/`INCOMPLETE` 再 `admit` 写入 `resumed_revision`。其适配器编辑（`adapter_round_limit_edit`）在加载边界和请求入口先完成完整输入与历史字段预校验，随后执行业务记录保存与追加编辑保存两段（第二段仅幂等追加已预校验记录，不因输入失败；两段之间仍可能因磁盘 I/O 等非输入因素失败）。恢复时间比较按事件日期本地规则解释 naive 值（`astimezone()` 无参数）；naive 历史值不携带原生产地时区，跨宿主读取不能宣称恢复原始绝对时刻，DST 回拨重叠/前拨缺口在不能证明先后时失败关闭。持锁变更入口的字段异常统一返回结构化 `schema_violation`，不冒出 traceback。
+- **被以下子工作流使用**：全部阶段（审查闭环、循环层熔断恢复）
+
+
 ### TOOL-044：ArchGuard Duplicate Code check
 
 - **文件**：`infra/verify_workflow.py`（`check_duplicate_code`）
@@ -644,6 +661,16 @@
 - **依赖**：`core/architecture-health.json`
 - **边界**：0.58.0 line-based proxy（AST 圈复杂度留 0.59.0+）；advisory-only。
 - **被以下子工作流使用**：架构（architecture）、维护（maintenance）
+
+### TOOL-059：审查快照树钉子库存与补齐（FIX-715）
+
+- **文件**：`infra/review_record.py`（`review_pin_inventory`、`protect_review_pins`、`cmd_review_pins`）+ `infra/workflow_guard_bindings.py`
+- **子命令**：`review-pins --status [--format json|text]`（只读库存；读得出退出 0，读不出退出 2）；`review-pins --protect`（给对象在、未受保护的树建 `refs/governance/review-trees/tree-<完整树号>` 只创建引用；库存读不出或无法证明不联网退出 2，仍有未保护/失败退出 1，其余 0）
+- **输入**：`.governance/review-*.md`（含 `.pre-*.md`）的 `snapshot_tree` 钉子、`refs/governance/review-trees/` 保护引用、git 对象库
+- **输出**：`records / tree_pins / distinct_trees / present / protected / unprotected / missing / unresolved / symbolic_refs / complete / reason / unprotected_records / missing_records`；补齐另给 `created / kept / failed / remaining_unprotected`
+- **边界**：新增库存查询只在确认的完整克隆，或部分克隆且 `git --no-lazy-fetch` 能力具备（实际带开关）时执行；其余情形不发出对象查询并披露 `complete: false`，不把未查询对象伪计为缺失。`review-record` 登记时自动为本次绑定树建保护引用，失败仅披露 `pin_protection.result = "unavailable"`，不是登记失败。
+- **审查信任结论**：`CLEAN`（全部钉子复验通过）、`PRUNED`（git 可用而钉住的快照树对象已不在对象库，记录/报告/其余钉子复验通过，被审快照本身无法复验）、`CONFLICT`（钉子不一致或类型错误）、`UNKNOWN`（当前无法完整复验，优先级高于 `PRUNED`）、`UNPINNED`（旧式无钉子记录）。已闭合单元的历史回读只披露 `PRUNED`；提交授权、当前发布候选与门操作仍拒绝。
+- **被以下子工作流使用**：开发（development）、测试（testing）、维护（maintenance）
 
 ## 工具与子工作流的关系矩阵
 
@@ -694,6 +721,8 @@
 | Optional Quality Tool Probe | | | | | | ● | ● | | ● | | ● |
 | 行为灰度开关（legacy 回退通道） | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | Governance Write Guard（直写守卫+行族对账） | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| 审查到限换路径接口（goal-bridge 路径线 / evidence-append 任务线） | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| 审查快照树钉子库存与补齐（FIX-715） | | | | | | ● | ● | | | | ● |
 
 > ● 主要使用者  ○ 可选用
 

@@ -24,7 +24,14 @@
     "revision_conflict": "conflict",
     "operation_id_conflict": "conflict",
     "lock_contention": "retryable",
-    "manual_intervention": "manual"
+    "manual_intervention": "manual",
+    "path_switch_required": "conflict",
+    "goal_parked": "conflict",
+    "tree_tail_pending": "retryable",
+    "goal_artifact_too_large": "manual",
+    "goal_round_limit_extension_cap": "manual",
+    "tree_budget_stop_failed": "manual",
+    "goal_recovery_api_unavailable": "manual"
   },
   "code_grounding": {
     "schema_violation": "写前完整验证 (arch round-2 §5: 先算候选结果再校验 schema)",
@@ -34,7 +41,14 @@
     "revision_conflict": "CAS expected_revision mismatch (arch round-2 §1)",
     "operation_id_conflict": "同 ID 不同输入拒绝 (arch round-2 §1)",
     "lock_contention": "短时存储写入锁 busy (arch round-2 §1 — retryable)",
-    "manual_intervention": "需介入 (arch round-2 §5 DoD item 5; 凭据修复/投影重建/恢复裁决)"
+    "manual_intervention": "需介入 (arch round-2 §5 DoD item 5; 凭据修复/投影重建/恢复裁决)",
+    "path_switch_required": "FIX-688 当前路径已结束、旧路径 record 被拒；按换思路菜单登记 path-switch (design v9 §2.2)",
+    "goal_parked": "FIX-688 连续空路径或本段换法类型用尽，目标停放（PARKED）并写交接 (design v9 §2.3)",
+    "tree_tail_pending": "FIX-688 DSH 树尾部尚未结算；宿主自动 tree-settle 后重试登记 path-switch (design v9 §2.2 校验 5)",
+    "goal_artifact_too_large": "FIX-688 适配器恢复缓存超过 8 MiB，无法读取；需人工处理 (design v9a §6 P2-1)",
+    "goal_round_limit_extension_cap": "FIX-688 自动轮数上限提升已达 6 次上限，停止重试并披露 (design v9a §6 P2-1)",
+    "tree_budget_stop_failed": "FIX-688 树预算 pause/cancel 失败，目标转安全回退并人工处理 (design v9a §1.2)",
+    "goal_recovery_api_unavailable": "FIX-688 宿主缺 resume/edit 接口，适配器不自动恢复也不抛错；需人工处理 (design v9a §1.4)"
   },
   "closed_enum_rule": "unknown codes fail closed — extend ERROR_CODE_DISPOSITIONS deliberately, never emit ad-hoc codes"
 }

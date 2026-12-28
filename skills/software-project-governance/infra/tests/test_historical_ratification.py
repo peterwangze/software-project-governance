@@ -172,7 +172,16 @@ class HistoricalRatificationTests(unittest.TestCase):
                 ))
 
     def _record_provisional(self, unit, **link):
-        sheet = build_sheet("F-01", refs={"unit": unit})
+        sheet = build_sheet(
+            "F-01",
+            refs={"unit": unit},
+            why_user={
+                "1": {
+                    "criterion": "what",
+                    "consequence": "这一问会影响您最终看到的交付结果。",
+                }
+            },
+        )
         rc, result = question_batch(self.root, "new", sheet=sheet)
         self.assertEqual(rc, 0, result)
         qid = result["item"]["id"]

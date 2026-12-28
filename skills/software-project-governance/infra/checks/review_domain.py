@@ -33,7 +33,9 @@ from contextlib import contextmanager
 from functools import lru_cache
 from datetime import date, timedelta
 
-from review_record import _BLOCKER_MARK_PATTERN
+from review_record import (
+    LINE_MARKER_FIELDS, RECORD_ONLY_LINE_KIND, _BLOCKER_MARK_PATTERN,
+)
 # FIX-669 (REL-113 B4): PRODUCT_CODE_PATTERNS has exactly ONE definition —
 # plan_impact.py — consumed by this module, checks/evidence_domain.py and
 # workflow_context_bindings.py. The pre-fix module-level list literal here
@@ -43,12 +45,13 @@ from plan_impact import PRODUCT_CODE_PATTERNS
 
 
 def _review_fuse_module():
-    """FIX-657: the review-segment fuse module (M7.4 step 4.6「轮次计数与归
-    属」), imported on first use — Check 30 only runs in full checks, so the
-    module stays out of the cold-start import face (architect ruling R1 E).
-    ``sys.modules`` keeps the identity stable, so the tests'
-    ``mock.patch.object(review_fuse, ...)`` lands on the same object this
-    module reads; the bare fallback keeps direct-script contexts working."""
+    """FIX-690: the review-segment counting module (segment counts + the
+    per-line path window + the V6 view), imported on first use — Check 30
+    only runs in full checks, so the module stays out of the cold-start
+    import face (architect ruling R1 E).  ``sys.modules`` keeps the identity
+    stable, so the tests' ``mock.patch.object(review_fuse, ...)`` lands on
+    the same object this module reads; the bare fallback keeps direct-script
+    contexts working."""
     try:
         from checks import review_fuse as module
     except ImportError:  # pragma: no cover - direct-script contexts
@@ -251,6 +254,135 @@ class ReviewSources:
 _sources = ReviewSources()
 
 
+# FIX-709 G6 (DEC-639, DEC-640, P11) + G-10: the three entry files are
+# normative sources, not record locations — every line in them is scanned,
+# for all four record shapes. Only docs/ and .governance/ are record-class
+# locations for the table shape.
+_RECORD_SHAPE_ENTRY_FILES = ("AGENTS.md", "CLAUDE.md", ".governance/CLAUDE.md")
+
+
+def _record_shape_flags(lines, rel_path):
+    """FIX-709 G6 one-pass classifier: ``flags[i]`` is True when line ``i``
+    (0-based) is RECORD text.
+
+    Design: redo-gates.r2.md section 8 plus addendum 1 supplement 7
+    (DEC-639, DEC-640, P11, G-10). Records quote past questions and option
+    menus inside tables, blockquotes, fenced code blocks and HTML comments;
+    those rows are evidence, not agent runtime instructions. The literal M5
+    arms consume this mask so a record can stay in docs/ and
+    ``M5_RECORD_DOC_DIRS`` stays unchanged (the FIX-703 workaround).
+
+    Shapes (recognized only outside the three entry files below):
+      - blockquote line (first non-space character ``>``, nesting included);
+      - HTML comment: a line-start ``<!--`` whose ``-->`` closes on the same
+        line with only whitespace after it, or a line-start ``<!--`` with a
+        later line containing ``-->`` (opener through closer). The closing
+        line is a record only when nothing but whitespace follows the first
+        ``-->``: Markdown ends the comment there and trailing prose is
+        rendered as visible text, so that whole line, comment part
+        included, stays ordinary and is scanned — the same rule as for the
+        opener (may over-report, never under-report). An unterminated
+        line-start comment is ordinary text; a mid-line ``<!--``, and a
+        same-line comment followed by prose, are literal text and never
+        span lines or change the context (fail-closed, same direction as an
+        unterminated fence);
+      - a fenced code block (``` / ~~~) — opener, body and closer — only
+        when its closer exists. An unterminated fence is ordinary text: a
+        missing close must not exempt the rest of the document
+        (fail-closed, same direction as the pre-fix scan);
+      - table row (first non-space character ``|``) under docs/ or
+        .governance/. Entry files are excluded above, so their tables are
+        scanned too (G-10: they are normative sources).
+
+    Contexts do not bleed: markers inside a fenced block are literal text
+    (a stray ``<!--`` there must not exempt later prose) and fence markers
+    inside an HTML comment are literal too.
+    """
+    flags = [False] * len(lines)
+    normalized = str(rel_path).replace("\\", "/")
+    if normalized in _RECORD_SHAPE_ENTRY_FILES:
+        # G-10: no shape is exempt in an entry file.
+        return flags
+    record_location = (normalized.startswith("docs/")
+                       or normalized.startswith(".governance/"))
+    in_comment = False
+    fence = None  # (char, run) while inside a CLOSED fence
+    for position, line in enumerate(lines):
+        stripped = line.strip()
+        if fence is not None:
+            flags[position] = True
+            char, run = fence
+            if len(stripped) >= max(3, run) and set(stripped) == {char}:
+                fence = None
+            continue
+        if in_comment:
+            if "-->" not in line:
+                flags[position] = True
+                continue
+            # Closing line (FIX-709 G6N): Markdown ends the comment at the
+            # first ``-->``, and whatever follows it on this line is
+            # rendered as visible text. The line is a record only when
+            # nothing but whitespace follows the close; trailing prose
+            # keeps the whole line ordinary — comment part included — so
+            # it is scanned, the same as for the opener (conservative: it
+            # may over-report, never under-report).
+            in_comment = False
+            if not line.split("-->", 1)[1].strip():
+                flags[position] = True
+            continue
+        if line.lstrip().startswith(">"):
+            flags[position] = True
+            continue
+        if stripped.startswith("```") or stripped.startswith("~~~"):
+            char = stripped[0]
+            run = len(stripped) - len(stripped.lstrip(char))
+            closer = None
+            for later in range(position + 1, len(lines)):
+                candidate = lines[later].strip()
+                if len(candidate) >= max(3, run) and set(candidate) == {char}:
+                    closer = later
+                    break
+            if closer is not None:
+                fence = (char, run)
+                flags[position] = True
+                continue
+            # Unterminated fence: ordinary text (fail-closed); keep scanning
+            # this line for shape markers below.
+        if line.lstrip().startswith("<!--"):
+            rest = line[line.find("<!--") + 4:]
+            if "-->" in rest:
+                # A line-start comment that closes on the same line is a
+                # record only when nothing but whitespace follows the close;
+                # trailing prose keeps the whole line ordinary (conservative).
+                if not rest.split("-->", 1)[1].strip():
+                    flags[position] = True
+                continue
+            # Multi-line comments open only from the line start, and only
+            # when a later ``-->`` exists (a missing close must not exempt
+            # the rest of the document).
+            if any("-->" in later for later in lines[position + 1:]):
+                flags[position] = True
+                in_comment = True
+            continue
+        # A mid-line ``<!--`` is literal text: it never spans lines and
+        # never changes the context; the line stays ordinary prose.
+        if record_location and line.lstrip().startswith("|"):
+            flags[position] = True
+    return flags
+
+
+def _is_record_shape_line(lines, index, rel_path):
+    """FIX-709 G6 single-line view of :func:`_record_shape_flags`.
+
+    This exists for single-line callers and tests only; the production scan
+    arms compute the mask once per file (the per-line form is quadratic)
+    and read it directly.
+    """
+    if index < 0 or index >= len(lines):
+        return False
+    return _record_shape_flags(lines, rel_path)[index]
+
+
 def check_m5_compliance():
     """Check M5 AskUserQuestion compliance -- static anti-pattern detection (enhanced).
 
@@ -268,6 +400,16 @@ def check_m5_compliance():
 
     This CANNOT detect runtime M5 violations (actual inline questions in conversation).
     It catches the ROOT CAUSE: source files that teach or allow agents to use inline text.
+
+    FIX-709 G6 (DEC-639, DEC-640, P11) + G-10: the two literal arms skip
+    record shapes (the ``_is_record_shape_line`` rule, computed once per
+    file via ``_record_shape_flags``) — a docs/ table row, blockquote,
+    closed fenced block or closed line-start HTML comment that RECORDS a
+    past question is evidence, not a teaching surface. The record detector
+    is a line-role judgment, not a content exemption: the three entry files
+    (AGENTS.md, CLAUDE.md, .governance/CLAUDE.md) exempt no shape and keep
+    every line scanned, the same words in prose still BLOCK, and so does
+    the content-based self-check arm below.
     """
     ROOT = _sources.product_root()
     _is_plugin_path = _sources.is_plugin_path
@@ -323,12 +465,19 @@ def check_m5_compliance():
         except Exception:
             continue
         rel_path = str(md_file.relative_to(ROOT)).replace("\\", "/")
+        lines = content.splitlines()
+        record_shape = _record_shape_flags(lines, rel_path)
 
-        for i, line in enumerate(content.splitlines(), 1):
+        for i, line in enumerate(lines, 1):
             line_stripped = line.strip()
             if not line_stripped:
                 continue
             if "AskUserQuestion" in line:
+                continue
+            # FIX-709 G6: recorded question text (table rows under docs/,
+            # blockquotes, fenced code, HTML comments) is evidence, not an
+            # inline-question instruction. Both CN and EN arms share it.
+            if record_shape[i - 1]:
                 continue
 
             for kw in inline_patterns_cn:
@@ -381,7 +530,13 @@ def check_m5_compliance():
         has_askuserquestion = "AskUserQuestion" in content
 
         if has_option_list and has_choice_context and not has_askuserquestion:
-            for i, line in enumerate(content.splitlines(), 1):
+            lines = content.splitlines()
+            record_shape = _record_shape_flags(lines, rel_path)
+            for i, line in enumerate(lines, 1):
+                # FIX-709 G6: the same record-shape rule as the inline
+                # arms — a recorded option menu is not a runtime menu.
+                if record_shape[i - 1]:
+                    continue
                 if option_list_re.search(line) and any(
                     kw in line for kw in ("选择", "choose", "select", "选项")
                 ):
@@ -441,7 +596,13 @@ def check_m5_compliance():
             "fix": "Create interaction-boundary.md with AskUserQuestion binding rules"
         })
 
-    # Each installed entry resolves the shared pre-output rule.
+    # Check 4: bootstrap template + SKILL.md resolve the shared pre-output
+    # guard. FIX-709 G6: this arm is NOT a literal-text judgment — it reads
+    # the canonical sources (commands/governance-init.md templates and the
+    # SKILL.md B0 heading) for the presence of the rule, and CanonicalSourceError
+    # is fail-closed. It is therefore not part of the "literal matching
+    # false-positive" list the record-shape rule addresses, and no record
+    # exemption applies here: a missing/unreadable content rule still BLOCKs.
     skill_path = skills_dir / "SKILL.md"
     if bootstrap_template.is_file() and skill_path.is_file():
         from sync_entry_projection import CanonicalSourceError, extract_canonical_templates
@@ -2689,6 +2850,34 @@ def _chain_fuse_segments(chain_rounds):
     return segments
 
 
+_SOURCE_FORMAT_RANK = {"machine": 2, "machine_format": 2, "historical": 1}
+
+
+def _merge_review_observation(existing, raw_id, conclusion, parsed_date,
+                              source_format, terminal_conclusions):
+    """Merge a duplicate observation into a round/line summary (FIX-686).
+
+    Shared by the task-global ``rounds`` table and the per-line
+    ``marked_lines`` view: keep the most-terminal conclusion (terminal
+    outranks non-terminal), the latest evidence date, and the
+    highest-provenance source format.
+    """
+    if existing is None:
+        return {"id": raw_id, "conclusion": conclusion,
+                "date": parsed_date, "source_format": source_format}
+    if _SOURCE_FORMAT_RANK.get(source_format, 0) > _SOURCE_FORMAT_RANK.get(
+            existing.get("source_format") or "unknown", 0):
+        existing["source_format"] = source_format
+    if parsed_date is not None and (
+            existing.get("date") is None or parsed_date > existing["date"]):
+        existing["date"] = parsed_date
+    if (existing.get("conclusion") not in terminal_conclusions
+            and conclusion in terminal_conclusions):
+        existing["id"] = raw_id
+        existing["conclusion"] = conclusion
+    return existing
+
+
 def _build_review_sequence(review_entries, legacy_files=None):
     """Build per-task_id ordered review sequences from raw entry dicts.
 
@@ -2731,6 +2920,11 @@ def _build_review_sequence(review_entries, legacy_files=None):
     task-global judgment exactly. V3 (the only chain-sensitive rule)
     consumes this view; every other rule keeps reading the task-global
     ``rounds`` table, so the composite key changes nothing else.
+
+    FIX-686: entries carrying ``line_kind="record_only"`` and a non-empty
+    ``line_reviewer_slug`` additionally build ``marked_lines[SLUG][round]``
+    with the same most-terminal/latest-date merge (consumed by the Check 30
+    per-line V6 branch when a task has at least two marked lines).
     """
     _parse_iso_date = _sources.parse_date
     sequences = {}
@@ -2747,6 +2941,11 @@ def _build_review_sequence(review_entries, legacy_files=None):
             if parsed is not None:
                 parsed_date = parsed
         source_format = str(entry.get("source_format") or "unknown")
+        line_slug = None
+        if entry.get("line_kind") == RECORD_ONLY_LINE_KIND:
+            raw_line_slug = entry.get("line_reviewer_slug")
+            if isinstance(raw_line_slug, str) and raw_line_slug.strip():
+                line_slug = raw_line_slug.strip().upper()
         if "registered_round" in entry:
             task_id, round_n = task_ref, entry["registered_round"]
         else:
@@ -2796,38 +2995,25 @@ def _build_review_sequence(review_entries, legacy_files=None):
         if chain_round > chain_seq["max_round"]:
             chain_seq["max_round"] = chain_round
         if round_n in seq["rounds"]:
-            # Duplicate round — keep the most-terminal conclusion.
-            existing = seq["rounds"][round_n]["conclusion"]
-            seq["rounds"][round_n]["blocker_evidence"] = (
+            # Duplicate round — keep the most-terminal conclusion; merge rank
+            # (machine/machine_format > historical > unknown, FIX-291) and the
+            # LATEST date (FIX-233 R1 P1-1) are shared with marked_lines.
+            existing_round = seq["rounds"][round_n]
+            existing = existing_round["conclusion"]
+            existing_round["blocker_evidence"] = (
                 _merge_unresolved_blocker_evidence(
-                    seq["rounds"][round_n].get("blocker_evidence"),
+                    existing_round.get("blocker_evidence"),
                     blocker_evidence,
                 )
             )
-            # FIX-291: merge rank — machine/machine_format > historical >
-            # unknown (a current-format duplicate breaks the historical shape).
-            rank = {"machine": 2, "machine_format": 2, "historical": 1}
-            current = seq["rounds"][round_n].get("source_format") or "unknown"
-            if rank.get(source_format, 0) > rank.get(current, 0):
-                seq["rounds"][round_n]["source_format"] = source_format
-            # FIX-233 R1 (P1-1): retain the round's evidence date — the LATEST
-            # date observed for the round (fail-closed: a post-normalization
-            # date must never be masked by an older duplicate entry).
-            if parsed_date is not None:
-                cur_date = seq["rounds"][round_n].get("date")
-                if cur_date is None or parsed_date > cur_date:
-                    seq["rounds"][round_n]["date"] = parsed_date
-            if existing not in _REVIEW_TERMINAL_CONCLUSIONS and conclusion in _REVIEW_TERMINAL_CONCLUSIONS:
-                seq["rounds"][round_n] = {"id": raw_id, "conclusion": conclusion,
-                                          "blocker_evidence": seq["rounds"][round_n]["blocker_evidence"],
-                                          "round_explicit": bool(_REVIEW_ID_RE.match(raw_id)
-                                                                 and _REVIEW_ID_RE.match(raw_id).group(2)),
-                                          "date": seq["rounds"][round_n].get("date"),
-                                          "source_format": seq["rounds"][round_n].get("source_format"),
-                                          "chain": seq["rounds"][round_n].get(
-                                              "chain", _CANONICAL_REVIEW_CHAIN),
-                                          "chain_round": seq["rounds"][round_n].get(
-                                              "chain_round", round_n)}
+            _merge_review_observation(
+                existing_round, raw_id, conclusion, parsed_date,
+                source_format, _REVIEW_TERMINAL_CONCLUSIONS)
+            if (existing not in _REVIEW_TERMINAL_CONCLUSIONS
+                    and conclusion in _REVIEW_TERMINAL_CONCLUSIONS):
+                m = _REVIEW_ID_RE.match(raw_id)
+                existing_round["round_explicit"] = bool(
+                    m and m.group(2) is not None)
         else:
             m = _REVIEW_ID_RE.match(raw_id)
             round_explicit = bool(m and m.group(2) is not None)
@@ -2839,6 +3025,12 @@ def _build_review_sequence(review_entries, legacy_files=None):
                                       "chain": chain_key,
                                       "chain_round": chain_round}
         seq["max_round"] = max(seq["max_round"], round_n)
+        if line_slug is not None:
+            line_rounds = (seq.setdefault("marked_lines", {})
+                           .setdefault(line_slug, {}))
+            line_rounds[round_n] = _merge_review_observation(
+                line_rounds.get(round_n), raw_id, conclusion, parsed_date,
+                source_format, _REVIEW_TERMINAL_CONCLUSIONS)
         # Track naming migration + earliest evidence date for the V2 historical
         # exemption (FIX-174 R1 P0-2). A round-0 entry is "bare" when its id
         # carried no explicit -R{n} suffix (the pre-FIX-173 convention).
@@ -2934,21 +3126,1004 @@ def _group_fuse_entries(entries):
     return grouped
 
 
-def _run_review_fuse(entries_by_task, records):
-    """FIX-657: evaluate the review-segment fuse face (checks/review_fuse).
+def _run_review_fuse(entries_by_task):
+    """FIX-690: evaluate the review-segment counting face (checks/review_fuse).
 
     The limit comes from the registry ``review_segment_fuse.max_rework_rounds``
-    (fallback 3 with a warning, P9); ``loop_fuses`` is never consulted.
+    (fallback 3 with a warning, P9); ``loop_fuses`` is never consulted.  The
+    escalation judgment (V3/V3E) is retired — the face supplies only the
+    segment counts and the V6 view.  The view now INCLUDES the at-limit
+    round (the old V3 no longer reports it), so a line whose best-effort
+    trigger hook left no marker is still seen by V6; V6 stands down only
+    when a valid path exit exists.
     """
     _review_fuse = _review_fuse_module()
     limit, reg_warns = _review_fuse.load_segment_fuse_limit()
-    fuse = _review_fuse.evaluate_fuse(entries_by_task, records,
-                                      max_rounds=limit)
+    fuse = _review_fuse.evaluate_fuse(entries_by_task, max_rounds=limit)
     for text in reg_warns:
         fuse.warnings.append({
             "rule": "CFG", "task_id": "",
             "reason": "[WARN] " + text})
     return fuse
+
+
+# ── FIX-690 §3.9 — Check 30 V7: the review-limit path face ─────────────────
+#
+# V7a-V7d replace the retired V3/V3E escalation judgment.  After a limit
+# round (the M+1th NEEDS_CHANGE of its path window, or a BLOCKED round
+# without ``awaiting_user``) the workflow records ITS OWN exit — the next
+# review, a valid line path record, or a parked line with a handoff.  It
+# never asks the user; every message names the record the workflow has to
+# add.  Inputs: the goal-bridge line state (``line_paths`` /
+# ``line_path_history`` / ``line_pending`` / ``line_parked``), the
+# task-level ``换路径`` / ``换路径-停放`` evidence rows, and the review
+# ledger.  Rounds are attributed by K1's single rule through
+# ``review_fuse.line_path_window`` / ``line_review_rounds``.  No goal
+# artifact and no task-level row means no review line: V7 stays silent
+# (design §3.9).  No failure condition is time-based.
+
+_PATH_SWITCH_MARKER = "path-switch evidence:"
+_PATH_EVD_TYPES = ("换路径", "换路径-停放")
+_DEC_EVD_TOKEN_RE = re.compile(r"\b(?:DEC|EVD)-\d+\b")
+_V7_ADVICE = ("不问用户，出路由工作流自己补记录（登记路径记录或按线停放并"
+              "写交接）")
+
+
+def _goal_bridge_module():
+    """FIX-690 K2 reads the goal bridge, never writes it."""
+    import goal_bridge as module
+    return module
+
+
+def _validate_line_path_state(path_state):
+    """N-6: the V7 face's read-side shape check.
+
+    A ``path_state`` that is not an object, a line collection that is not a
+    mapping, a marker that is not an object or a non-integer
+    ``line_switch_index`` value cannot be judged — the artifact is reported
+    as unreadable (ERROR, no conclusion) instead of being silently treated
+    as "no lines" or raising out of the check.
+    """
+    if not isinstance(path_state, dict):
+        raise ValueError("path_state is not an object")
+    for key in ("line_paths", "line_path_history", "line_pending",
+                "line_parked", "line_switch_index"):
+        value = path_state.get(key)
+        if value is not None and not isinstance(value, dict):
+            raise ValueError("invalid {0} collection".format(key))
+    for line_key, records in (path_state.get("line_paths") or {}).items():
+        if not isinstance(line_key, str) or not isinstance(records, list):
+            raise ValueError("invalid line_paths entry")
+        for record in records:
+            if not isinstance(record, dict):
+                raise ValueError("invalid line path record")
+    for key in ("line_pending", "line_parked",
+                "line_path_history"):
+        for line_key, entry in (path_state.get(key) or {}).items():
+            if not isinstance(line_key, str):
+                raise ValueError("invalid {0} key".format(key))
+            if key == "line_path_history":
+                if not isinstance(entry, list) \
+                        or any(not isinstance(item, dict) for item in entry):
+                    raise ValueError("invalid line_path_history entry")
+            elif not isinstance(entry, dict):
+                raise ValueError("invalid {0} marker".format(key))
+    for line_key, value in (path_state.get("line_switch_index") or {}).items():
+        if not isinstance(line_key, str) or type(value) is not int or value < 0:
+            raise ValueError("invalid line switch index")
+
+
+def _goal_line_artifacts(state_dir):
+    """Read every ``goal-bridge/*.json`` artifact; unreadable ones too.
+
+    Each unreadable entry is ``(path, exc, task_ref)``: ``task_ref`` is the
+    artifact's task when the JSON object parsed and named one, otherwise
+    ``""``.  A path-state validation failure keeps the attribution already
+    read from the object (MG1-F2) so scope can filter out-of-scope damage.
+    """
+    base = Path(state_dir)
+    artifacts, unreadable = [], []
+    if not base.is_dir():
+        return artifacts, unreadable
+    for path in sorted(base.glob("*.json")):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            unreadable.append((path, exc, ""))
+            continue
+        if not isinstance(data, dict):
+            unreadable.append((path, "not a JSON object", ""))
+            continue
+        raw_ref = data.get("task_ref")
+        task_ref = raw_ref.strip() if isinstance(raw_ref, str) else ""
+        path_state = data.get("path_state")
+        if path_state is None:
+            path_state = {}
+        try:
+            _validate_line_path_state(path_state)
+        except ValueError as exc:
+            unreadable.append((path, exc, task_ref))
+            continue
+        data["path_state"] = path_state
+        artifacts.append((path, data))
+    return artifacts, unreadable
+
+
+def _row_marker_text(row):
+    """The two cells a task-level marker may live in (K5 口径（1）).
+
+    K5 writes the machine segment at the END of the evidence row's 事实依据
+    (basis) cell; the design §3.8 text names the description cell.  Both
+    are read, basis first (the real writer wins), description second (the
+    compatibility position).
+    """
+    return (str(row.get("basis") or ""), str(row.get("description") or ""))
+
+
+def _row_text(row):
+    """Both marker-bearing cells of one task-level row, joined."""
+    return " ".join(_row_marker_text(row))
+
+
+def _task_level_path_rows(governance_dir):
+    """Task-level ``换路径`` / ``换路径-停放`` evidence rows, by task.
+
+    Ten-column evidence rows: id | task | type | description | basis |
+    artifacts | actor | date | gate | conclusion.  Both the description and
+    the basis cell are kept: K5 writes the machine marker at the end of the
+    basis cell, the design's older position is the description cell — V7
+    reads basis first, then description (must fix 3 / K5 口径（1）).  The hot
+    log carries the live task-level line; an archived line is outside the
+    current window (the archive-wide guard reader is K5's scope).
+    """
+    path = Path(governance_dir) / "evidence-log.md"
+    rows = {}
+    if not path.is_file():
+        return rows, None
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return rows, "evidence-log.md unreadable: {0}".format(exc)
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line.startswith("| EVD-"):
+            continue
+        cells = [cell.strip() for cell in line.strip("|").split("|")]
+        if len(cells) < 8 or cells[2] not in _PATH_EVD_TYPES:
+            continue
+        row = {"id": cells[0], "task": cells[1], "type": cells[2],
+               "description": cells[3],
+               "basis": cells[4] if len(cells) > 4 else "",
+               "date": cells[7]}
+        if cells[2] == "换路径":
+            # ``line=goal=<goal_id>`` rows belong to a goal line (read from
+            # the artifact); only ``line=record_only`` rows are the
+            # task-level line (design §3.8).  A row with no marker stays in
+            # the task-level set so V7b can report the missing marker.
+            fields, _problems = _parse_switch_marker(*_row_marker_text(row))
+            if fields is not None and str(fields.get("line") or "").startswith(
+                    "goal="):
+                continue
+        rows.setdefault(cells[1], []).append(row)
+    return rows, None
+
+
+def _all_task_level_path_tasks(governance_dir):
+    """Tasks that carry any task-level path row (cold archive included)."""
+    from governance_archive_data import GovernanceDataSource
+    try:
+        data = GovernanceDataSource(Path(governance_dir)).get_all_family_rows(
+            "EVD")
+    except (OSError, ValueError, UnicodeError):
+        return set()
+    tasks = set()
+    for item in data or ():
+        line = item.get("line") or ""
+        cells = [cell.strip() for cell in line.strip().strip("|").split("|")]
+        if len(cells) < 3 or cells[2] not in _PATH_EVD_TYPES:
+            continue
+        if cells[2] == "换路径":
+            try:
+                from goal_bridge import parse_path_switch_marker
+                marker = parse_path_switch_marker(line)
+            except ImportError:
+                marker = None
+            if marker is not None and str(
+                    marker.get("line") or "").startswith("goal="):
+                continue
+        if cells[1]:
+            tasks.add(cells[1])
+    return tasks
+
+
+def _parse_switch_marker(*texts):
+    """Parse one task-level row's ``path-switch evidence:`` marker tail.
+
+    ``texts`` are searched in order (basis first, description second) —
+    one marker per row is expected; the first occurrence wins.  KI1 item 4
+    (K5 review M-1): the field segment is parsed by the ONE parser the
+    writer also uses, ``goal_bridge.parse_path_switch_marker``; its regex
+    stops at K5's 「（机器写入：」 tail and keeps a semicolon inside
+    ``unresolved_findings`` intact.  The local semicolon splitter and its
+    machine-tail constant are gone.  When the bridge is not importable the
+    row cannot prove a valid marker (fail-closed: same "missing marker"
+    problem as a row without one).
+    """
+    for text in texts:
+        if _PATH_SWITCH_MARKER in str(text or ""):
+            break
+    else:
+        return None, ["missing machine marker (path-switch evidence: ...)"]
+    try:
+        from goal_bridge import parse_path_switch_marker as shared
+    except ImportError:  # pre-K5 bridge: no second parser to fall back to
+        shared = None
+    fields = shared(text) if shared is not None else None
+    if fields is None:
+        return None, ["missing machine marker (path-switch evidence: ...)"]
+    problems = []
+    for key in ("trigger_id", "trigger_review", "switch_type", "line",
+                "unresolved_findings"):
+        if not fields.get(key):
+            problems.append("marker field {0} missing".format(key))
+    if fields.get("line") not in (None, "", "record_only") \
+            and not str(fields.get("line")).startswith("goal="):
+        problems.append("marker line must be record_only or goal=<goal_id>")
+    return fields, problems
+
+
+def _iso_day(value):
+    text = str(value or "").strip()[:10]
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text)
+    except ValueError:
+        return None
+
+
+def _review_timestamp(value):
+    """Parse a ledger or artifact timestamp into an aware UTC datetime.
+
+    The authority ledger writes timezone-aware ISO timestamps;
+    ``goal_bridge`` writes local wall-clock time without an offset.  A naive
+    value is therefore read as local time, never as UTC.
+    """
+    from datetime import datetime, timezone
+    text = str(value or "").strip().replace("Z", "+00:00")
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=datetime.now().astimezone().tzinfo)
+    return parsed.astimezone(timezone.utc)
+
+
+def _path_record_historical(record):
+    """Design §2.1: records before the effective day are disclose-only.
+
+    ``PATH_RECORD_EFFECTIVE_DATE is None`` (the pre-freeze value) makes
+    every existing record historical — V7b never fails on missing fields
+    before the release day is filled in.
+    """
+    effective = _review_fuse_module().PATH_RECORD_EFFECTIVE_DATE
+    if effective is None:
+        return True
+    if not isinstance(record, dict):
+        return False
+    day = _iso_day(record.get("recorded_at"))
+    return day is not None and day < effective
+
+
+def _line_path_record_problems(governance_dir, task, gate, record,
+                               earlier_records):
+    """V7b field problems for one current line path record ([] = valid)."""
+    gb = _goal_bridge_module()
+    problems = []
+    if not str(record.get("trigger_id") or "").strip():
+        problems.append("trigger_id missing")
+    trigger_review = str(record.get("trigger_review") or "").strip()
+    parsed = gb._review_round_number(trigger_review)
+    if not trigger_review:
+        problems.append("trigger_review missing")
+    else:
+        try:
+            window = _review_fuse_module().line_path_window(
+                task, gate, governance_dir=governance_dir,
+                line_paths=list(earlier_records),
+                before_round=(parsed + 1) if parsed is not None else None)
+        except (OSError, ValueError) as exc:
+            return ["review ledger unreadable: {0}".format(exc)]
+        if not window.get("ok"):
+            return ["review ledger no conclusion: {0}".format(
+                window.get("detail", ""))]
+        limit = window.get("latest_limit") or {}
+        limit_round = limit.get("round")
+        # N-4: match the id OR the round number — K1's entry
+        # (``_verify_line_limit_round``) accepts either, so a reviewer-
+        # suffixed receipt id (``REVIEW-T-R3-REVIEWER-B``) is the same
+        # limit round as the marker's ``REVIEW-T-R3``.
+        if parsed is None or not (
+                str(limit.get("review_id") or "") == trigger_review
+                or (type(limit_round) is int and limit_round == parsed)):
+            problems.append(
+                "trigger_review {0!r} does not name this line's limit round"
+                .format(trigger_review))
+    switch_type = str(record.get("switch_type") or "").strip()
+    if switch_type not in [item["id"] for item in gb.SWITCH_MENU]:
+        problems.append("switch_type {0!r} is not in the switch menu"
+                        .format(switch_type))
+    idea = str(record.get("idea") or "").strip()
+    if not idea:
+        problems.append("idea missing")
+    _text, unresolved_problem = gb._validate_unresolved_findings(
+        record.get("unresolved_findings"), idea)
+    if unresolved_problem:
+        problems.append(unresolved_problem)
+    if idea:
+        normalized = gb._normalized_idea(idea)
+        if any(gb._normalized_idea(item.get("idea")) == normalized
+               for item in earlier_records if isinstance(item, dict)):
+            problems.append("idea repeats an already tried path on this line")
+    return problems
+
+
+def _first_review_after(governance_dir, task, gate, trigger_review):
+    """V7c: did a review round follow the declared switch? (ok, detail)."""
+    gb = _goal_bridge_module()
+    parsed = gb._review_round_number(trigger_review)
+    if parsed is None:
+        return False, "trigger_review unparseable"
+    try:
+        window = _review_fuse_module().line_path_window(
+            task, gate, governance_dir=governance_dir,
+            line_paths=[{"trigger_review": trigger_review}])
+    except (OSError, ValueError) as exc:
+        return False, "review ledger unreadable: {0}".format(exc)
+    if not window.get("ok"):
+        return False, "review ledger no conclusion: {0}".format(
+            window.get("detail", ""))
+    return any(item["round"] > parsed
+               for item in window.get("events") or []), ""
+
+
+def _v7_error(task, line, detail):
+    return {
+        "rule": "V7", "task_id": task,
+        "reason": "[ERROR] {0} [line {1}] {2} — 没有结论（no conclusion）；"
+                  "修复后重跑 Check 30".format(task, line or "-", detail)}
+
+
+def _v7a_violation(task, line, limit):
+    return {
+        "rule": "V7", "task_id": task,
+        "reason": "[FAIL] {0} [line {1}] 到限轮 {2} 之后没有下一轮审查、没有"
+                  "有效的路径记录、该线也未停放交接。{3}".format(
+                      task, line, (limit or {}).get("review_id") or "-",
+                      _V7_ADVICE)}
+
+
+def _v7b_violation(task, line, record, problems):
+    return {
+        "rule": "V7", "task_id": task,
+        "reason": "[FAIL] {0} [line {1}] 路径记录 {2} 字段非法：{3}。不问"
+                  "用户，出路由工作流自己补记录（补字段后重登）".format(
+                      task, line, record.get("path_id") or "-",
+                      "；".join(problems))}
+
+
+def _v7c_violation(task, line, record):
+    return {
+        "rule": "V7", "task_id": task,
+        "reason": "[FAIL] {0} [line {1}] 路径记录 {2} 声明换法"
+                  "（trigger_review={3}）但新路径第一轮审查未送出。不问用户，"
+                  "出路由工作流自己补记录（补送第一轮审查）".format(
+                      task, line, record.get("path_id") or "-",
+                      record.get("trigger_review") or "-")}
+
+
+def _v7d_count_violation(task, line, counter, used):
+    return {
+        "rule": "V7", "task_id": task,
+        "reason": "[FAIL] {0} [line {1}] 已连续 {2} 次换路径（已用类型："
+                  "{3}）而没有 APPROVED/APPROVED_WITH_NOTES 成果，也没有"
+                  "该线的停放记录与交接。不问用户，出路由工作流自己补记录"
+                  "（按线停放并写交接）".format(
+                      task, line, counter,
+                      "、".join(used) or "-")}
+
+
+def _v7d_new_info_violation(task, line, detail):
+    return {
+        "rule": "V7", "task_id": task,
+        "reason": "[FAIL] {0} [line {1}] 停放后再登记没有新的 DEC/EVD：{2}。"
+                  "不问用户，出路由工作流自己补记录（带新信息再登记）".format(
+                      task, line, detail)}
+
+
+def _v7d_between_violation(task, line, rounds):
+    return {
+        "rule": "V7", "task_id": task,
+        "reason": "[FAIL] {0} [line {1}] 该线停放之后、再登记之前出现了审查"
+                  "轮（{2}）—— 审查轮绕开了停放守卫。不问用户，出路由工作流"
+                  "自己补记录（核对停放与再登记的顺序）".format(
+                      task, line,
+                      ", ".join("R{0}".format(item["round"])
+                                for item in rounds))}
+
+
+def _verify_new_information(governance_dir, token):
+    """V7d: a new DEC/EVD cited by a re-registration must be real."""
+    if token.startswith("DEC-"):
+        try:
+            from enforcement import _archive_limit_matches, _hot_limit_matches
+            hot = _hot_limit_matches(Path(governance_dir), token, 10.0)
+            archived, _disclosures = _archive_limit_matches(
+                Path(governance_dir), token)
+        except Exception as exc:  # noqa: BLE001 — fail closed, report why
+            return False, "decision ledger unreadable: {0}".format(exc)
+        rows = list(hot) + list(archived)
+        if len(rows) != 1:
+            return False, ("expected exactly one decision row {0}; found {1}"
+                           .format(token, len(rows)))
+        if not _review_fuse_module()._decider_is_user(rows[0]):
+            return False, ("decision {0} is not a user decision (the decider "
+                           "must start with 用户)").format(token)
+        return True, ""
+    if token.startswith("EVD-"):
+        path = Path(governance_dir) / "evidence-log.md"
+        if not path.is_file():
+            return False, "evidence-log.md missing"
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return False, "evidence-log.md unreadable: {0}".format(exc)
+        for raw in text.splitlines():
+            line = raw.strip()
+            if not line.startswith("|"):
+                continue
+            cells = [cell.strip() for cell in line.strip("|").split("|")]
+            if cells and cells[0] == token:
+                return True, ""
+        return False, ("evidence row {0} not found in the hot evidence log"
+                       .format(token))
+    return False, "not a DEC/EVD id"
+
+
+def _judge_line_reentry(governance_dir, task, gate, artifact, line_paths,
+                        history, violations):
+    """V7d: a parked line's re-registration must carry NEW information and
+    no review round may sit between the park and the re-registration."""
+    line_key = "{0}:{1}".format(task, gate)
+    entries = artifact.get("transition_history")
+    if not isinstance(entries, list):
+        return
+    park_positions = [
+        index for index, entry in enumerate(entries)
+        if isinstance(entry, dict) and entry.get("trigger") == "line_review_parked"
+        and entry.get("line_key") == line_key]
+    for park_at in park_positions:
+        park = entries[park_at]
+        switch_at = next(
+            (index for index in range(park_at + 1, len(entries))
+             if isinstance(entries[index], dict)
+             and entries[index].get("trigger") == "line_path_switch"
+             and entries[index].get("line_key") == line_key), None)
+        if switch_at is None:
+            # Still parked (no re-registration yet): any review round after
+            # the park bypassed the parked-line guard.
+            _judge_rounds_after_park(governance_dir, task, gate, line_key,
+                                     park, None, violations)
+            continue
+        _judge_one_reentry(governance_dir, task, gate, line_key, park,
+                           entries[switch_at], line_paths, history,
+                           violations)
+
+
+def _judge_rounds_after_park(governance_dir, task, gate, line_key, park,
+                             switch, violations):
+    park_ts = _review_timestamp(park.get("at"))
+    switch_ts = _review_timestamp(switch.get("at")) if switch else None
+    if park_ts is None:
+        return
+    try:
+        rounds = _review_fuse_module().line_review_rounds(
+            task, gate, governance_dir=governance_dir)
+    except (OSError, ValueError) as exc:
+        violations.append(_v7_error(
+            task, line_key, "review ledger unreadable: {0}".format(exc)))
+        return
+    between = [item for item in rounds
+               if (lambda stamp: stamp is not None and park_ts < stamp
+                   and (switch_ts is None or stamp < switch_ts))(
+                       _review_timestamp(item.get("timestamp")))]
+    if between:
+        violations.append(_v7d_between_violation(task, line_key, between))
+
+
+def _judge_one_reentry(governance_dir, task, gate, line_key, park, switch,
+                       line_paths, history, violations):
+    token = str(switch.get("trigger_id") or "")
+    record = next((item for item in line_paths
+                   if str(item.get("trigger_id") or "") == token), None)
+    if record is None:
+        return  # the record was archived by a later pass; nothing to judge
+    earlier = history + [item for item in line_paths if item is not record]
+    earlier_ids = set(_DEC_EVD_TOKEN_RE.findall(" ".join(
+        str(item.get("stagnation_evidence") or "") for item in earlier)))
+    candidates = [candidate for candidate in _DEC_EVD_TOKEN_RE.findall(
+        str(record.get("stagnation_evidence") or ""))
+        if candidate not in earlier_ids]
+    if not candidates:
+        violations.append(_v7d_new_info_violation(
+            task, line_key,
+            "该次再登记的停滞证据没有引用任何既有 DEC/EVD 之外的新编号"))
+    else:
+        failures = []
+        for candidate in candidates:
+            ok, detail = _verify_new_information(governance_dir, candidate)
+            if ok:
+                break
+            failures.append("{0}: {1}".format(candidate, detail))
+        else:
+            violations.append(_v7d_new_info_violation(
+                task, line_key, "；".join(failures)))
+    _judge_rounds_after_park(governance_dir, task, gate, line_key, park,
+                             switch, violations)
+
+
+def _judge_goal_line(governance_dir, task, gate, artifact, violations,
+                     disclosures, *, judge_empty=False):
+    """V7a-V7d for one goal-bridge line.
+
+    Returns True when the line already records a V6 exit (a *valid* current
+    path record or a parking handoff — N-7); False for a marker-only line or
+    an unverifiable one.  ``judge_empty`` covers a line discovered from the
+    ledger rather than from an artifact key (K2R must fix 2): it has no
+    records or markers yet, but V7a must still judge its limit rounds.
+    """
+    rf = _review_fuse_module()
+    gb = _goal_bridge_module()
+    path_state = artifact.get("path_state")
+    if not isinstance(path_state, dict):
+        return False
+    line_key = "{0}:{1}".format(task, gate)
+    line_paths = [item for item in
+                  (path_state.get("line_paths") or {}).get(line_key) or []
+                  if isinstance(item, dict)]
+    history = [item for item in
+               (path_state.get("line_path_history") or {}).get(line_key) or []
+               if isinstance(item, dict)]
+    parked = (path_state.get("line_parked") or {}).get(line_key)
+    has_park = isinstance(parked, dict) and isinstance(
+        parked.get("handoff"), dict) and bool(parked.get("handoff"))
+    has_pending = bool((path_state.get("line_pending") or {}).get(line_key))
+    if not line_paths and not has_park and not has_pending and not judge_empty:
+        return False
+    try:
+        window = rf.line_path_window(task, gate,
+                                     governance_dir=governance_dir,
+                                     line_paths=line_paths)
+    except (OSError, ValueError) as exc:
+        violations.append(_v7_error(
+            task, line_key, "review ledger unreadable: {0}".format(exc)))
+        return False
+    if not window.get("ok"):
+        violations.append(_v7_error(
+            task, line_key, "review ledger no conclusion: {0}".format(
+                window.get("detail", ""))))
+        return False
+    valid_records = []
+    for index, record in enumerate(line_paths):
+        earlier = history + line_paths[:index]
+        if _path_record_historical(record):
+            disclosures.append({
+                "task": task, "line": line_key,
+                "category": "path_record_history",
+                "receipts": [str(record.get("path_id") or "")],
+                "level": "ADVISORY", "note": (
+                    "path record predates PATH_RECORD_EFFECTIVE_DATE — "
+                    "historical segment, not judged"),
+                "decision": "", "non_user_decisions": [], "sheets": []})
+            valid_records.append(record)
+            continue
+        problems = _line_path_record_problems(governance_dir, task, gate,
+                                              record, earlier)
+        if problems:
+            violations.append(_v7b_violation(task, line_key, record, problems))
+            continue
+        sent, detail = _first_review_after(
+            governance_dir, task, gate,
+            str(record.get("trigger_review") or ""))
+        if detail:
+            violations.append(_v7_error(task, line_key, detail))
+            continue
+        if not sent:
+            violations.append(_v7c_violation(task, line_key, record))
+            continue
+        valid_records.append(record)
+    limit = window.get("latest_limit")
+    if limit is not None and not has_park:
+        # N-5: a record that answers this limit moves the window start past
+        # the limit, so it can never appear as ``answered`` here — the
+        # follow-up review arm is the only live one and is kept.
+        later_review = any(
+            item["round"] > limit["round"]
+            for item in window.get("events") or [])
+        if not later_review:
+            violations.append(_v7a_violation(task, line_key, limit))
+    index = int((path_state.get("line_switch_index") or {}).get(line_key, 0) or 0)
+    counter = max(index, len(line_paths))
+    used = [str(record.get("switch_type") or "") for record in line_paths
+            if record.get("switch_type")]
+    menu = {item["id"] for item in gb.SWITCH_MENU}
+    exhausted = counter >= gb.LINE_PARK_AFTER_SWITCHES \
+        or (bool(used) and set(used) >= menu)
+    # K2R must fix 1: three accepted switches are legal — the bridge parks
+    # only when the line reaches a limit again (or the next registration is
+    # refused).  Demand a parking record only in the at-limit state: a
+    # latest limit round in the window, or a pending marker.
+    at_limit = limit is not None or has_pending
+    if exhausted and not has_park and at_limit:
+        violations.append(_v7d_count_violation(task, line_key, counter, used))
+    _judge_line_reentry(governance_dir, task, gate, artifact, line_paths,
+                        history, violations)
+    return bool(valid_records or has_park)
+
+
+def _judge_task_level_line(governance_dir, task, rows, violations,
+                           disclosures):
+    """V7a-V7d for one task-level line (evidence rows, no goal artifact).
+
+    The marker carries no ``idea`` (design §3.8), so the idea-dedupe arm is
+    line-level only; every other V7b field is checked here too.
+    """
+    rf = _review_fuse_module()
+    gb = _goal_bridge_module()
+    switch_rows = [row for row in rows if row["type"] == "换路径"]
+    # FIX-717 4.1 / C4: the shared verifier decides which rows are accepted
+    # boundaries; V7 keeps its own raw-row audit and reports the rejected
+    # trigger rounds with the shared reasons.
+    try:
+        accepted, rejected = gb.verified_task_line_path_records(
+            governance_dir, task, rows=None, max_rounds=None,
+            before_round=None)
+    except (OSError, ValueError) as exc:
+        violations.append(_v7_error(
+            task, "-", "review path window no conclusion: {0}".format(exc)))
+        return False
+    shared_events = gb.task_line_events(governance_dir, task)
+    if not shared_events.get("ok"):
+        violations.append(_v7_error(
+            task, "-", str(shared_events.get("reason")
+                           or "task line no conclusion")))
+        return False
+    parked = bool(shared_events.get("parked_row"))
+    rejected_by_id = {item["evd_id"]: item for item in rejected}
+    hot_ids = {row["id"] for row in rows}
+    for item in rejected:
+        if item.get("category") != "trigger":
+            continue
+        if item.get("evd_id") not in hot_ids:
+            continue
+        if item.get("task_part_mismatch"):
+            violations.append({
+                "rule": "V7", "task_id": task,
+                "reason": "[FAIL] {0} [line -] 任务级路径行 {1} 的触发轮任务"
+                          "部分不同：{2}（本任务 {0}）。不问用户，出路由工作"
+                          "流自己补记录（补字段后重登）".format(
+                              task, item["evd_id"],
+                              item.get("trigger_review") or "-")})
+        else:
+            violations.append({
+                "rule": "V7", "task_id": task,
+                "reason": "[FAIL] {0} [line -] 任务级路径行 {1} 的触发轮没有"
+                          "通过核验：{2}。不问用户，出路由工作流自己补记录"
+                          "（补字段后重登）".format(
+                              task, item["evd_id"],
+                              item.get("reason") or "")})
+    # K2R3 must fix 1: a parking row after a path is that path's recorded
+    # exit.  K5 writes the parking row in the same write as the third
+    # consecutive path, and the line's guard then refuses EVERY new round —
+    # so V7c cannot demand a first review for paths that precede a parking
+    # row.  A path registered after the park (new information) has no later
+    # parking row and stays judged.
+    park_after = set()
+    seen_park = False
+    for row in reversed(rows):
+        if seen_park:
+            park_after.add(row["id"])
+        if row["type"] == "换路径-停放":
+            seen_park = True
+    parsed_rows = [(row, _parse_switch_marker(*_row_marker_text(row)))
+                   for row in switch_rows]
+    window_rows = [{"trigger_review": item["trigger_review"]}
+                   for item in accepted
+                   if item.get("kind") == "boundary"]
+    try:
+        window = rf.line_path_window(task, "", governance_dir=governance_dir,
+                                     line_paths=window_rows)
+    except (OSError, ValueError) as exc:
+        violations.append(_v7_error(
+            task, "-", "review ledger unreadable: {0}".format(exc)))
+        return False
+    if not window.get("ok"):
+        violations.append(_v7_error(
+            task, "-", "review ledger no conclusion: {0}".format(
+                window.get("detail", ""))))
+        return False
+    menu = {item["id"] for item in gb.SWITCH_MENU}
+    valid_rows = []
+    for index, (row, (fields, problems)) in enumerate(parsed_rows):
+        if _path_record_historical({"recorded_at": row["date"]}):
+            disclosures.append({
+                "task": task, "line": "-",
+                "category": "path_record_history",
+                "receipts": [row["id"]],
+                "level": "ADVISORY", "note": (
+                    "path record predates PATH_RECORD_EFFECTIVE_DATE — "
+                    "historical segment, not judged"),
+                "decision": "", "non_user_decisions": [], "sheets": []})
+            if fields is not None:
+                valid_rows.append(fields)
+            continue
+        shared_field = rejected_by_id.get(row["id"])
+        if shared_field and shared_field.get("category") == "field":
+            reasons = list(problems or [])
+            if fields is not None:
+                switch_type = str(fields.get("switch_type") or "")
+                if switch_type not in menu:
+                    menu_problem = (
+                        "switch_type {0!r} is not in the switch menu"
+                        .format(switch_type))
+                    if menu_problem not in reasons:
+                        reasons.append(menu_problem)
+                _text, unresolved_problem = gb._validate_unresolved_findings(
+                    fields.get("unresolved_findings"), "")
+                if unresolved_problem and unresolved_problem not in reasons:
+                    reasons.append(unresolved_problem)
+            reason = str(shared_field.get("reason") or "")
+            if reason and reason not in reasons:
+                reasons.append(reason)
+            violations.append({
+                "rule": "V7", "task_id": task,
+                "reason": "[FAIL] {0} [line -] 任务级路径行 {1} 字段非法：{2}。"
+                          "不问用户，出路由工作流自己补记录（补字段后重登）"
+                          .format(task, row["id"], "；".join(reasons))})
+            continue
+        if problems:
+            violations.append({
+                "rule": "V7", "task_id": task,
+                "reason": "[FAIL] {0} [line -] 任务级路径行 {1} 字段非法：{2}。"
+                          "不问用户，出路由工作流自己补记录（补字段后重登）"
+                          .format(task, row["id"], "；".join(problems))})
+            continue
+        trigger_review = str(fields.get("trigger_review") or "")
+        row_problems = []
+        switch_type = str(fields.get("switch_type") or "")
+        if switch_type not in menu:
+            row_problems.append("switch_type {0!r} is not in the switch menu"
+                                .format(switch_type))
+        _text, unresolved_problem = gb._validate_unresolved_findings(
+            fields.get("unresolved_findings"), "")
+        if unresolved_problem:
+            row_problems.append(unresolved_problem)
+        if row_problems:
+            violations.append({
+                "rule": "V7", "task_id": task,
+                "reason": "[FAIL] {0} [line -] 任务级路径行 {1} 字段非法：{2}。"
+                          "不问用户，出路由工作流自己补记录（补字段后重登）"
+                          .format(task, row["id"], "；".join(row_problems))})
+            continue
+        rejected_item = rejected_by_id.get(row["id"])
+        if rejected_item and rejected_item.get("category") == "trigger":
+            continue
+        if row["id"] in park_after:
+            # K2R3 must fix 1: the parking row is the recorded exit, and the
+            # guard refuses the denied first review; V7b above and the V7d
+            # count below stay live.
+            valid_rows.append(fields)
+            continue
+        sent, detail = _first_review_after(governance_dir, task, "",
+                                           trigger_review)
+        if detail:
+            violations.append(_v7_error(task, "-", detail))
+            continue
+        if not sent:
+            violations.append({
+                "rule": "V7", "task_id": task,
+                "reason": "[FAIL] {0} [line -] 任务级路径行 {1} 声明换法"
+                          "（trigger_review={2}）但新路径第一轮审查未送出。"
+                          "不问用户，出路由工作流自己补记录（补送第一轮审查）"
+                          .format(task, row["id"], trigger_review or "-")})
+            continue
+        valid_rows.append(fields)
+    limit = window.get("latest_limit")
+    if limit is not None and not parked:
+        # N-5 (same dead-branch reasoning as the goal line): a row that
+        # answers this limit moves the window start past the limit, so the
+        # follow-up review arm is the only live one.
+        later_review = any(item["round"] > limit["round"]
+                           for item in window.get("events") or [])
+        if not later_review:
+            violations.append(_v7a_violation(task, "-", limit))
+    # V7d counting: consecutive switches since the task's last pass.
+    try:
+        full = rf.line_path_window(task, "", governance_dir=governance_dir,
+                                   line_paths=[])
+    except (OSError, ValueError) as exc:
+        violations.append(_v7_error(
+            task, "-", "review ledger unreadable: {0}".format(exc)))
+        return False
+    if not full.get("ok"):
+        violations.append(_v7_error(
+            task, "-", "review ledger no conclusion: {0}".format(
+                full.get("detail", ""))))
+        return False
+    last_pass = max((item["round"] for item in full.get("events") or []
+                     if item["verdict"] in ("APPROVED",
+                                            "APPROVED_WITH_NOTES")),
+                    default=None)
+    counted = []
+    for item in valid_rows:
+        parsed = gb._review_round_number(
+            str(item.get("trigger_review") or ""))
+        if last_pass is None or (parsed is not None and parsed > last_pass):
+            counted.append(item)
+    used = [str(item.get("switch_type") or "") for item in counted]
+    exhausted = len(counted) >= gb.LINE_PARK_AFTER_SWITCHES \
+        or (bool(used) and set(used) >= menu)
+    # K2R must fix 1: the parking is written by the bridge only when the
+    # line reaches a limit again (or the next registration is refused) —
+    # three accepted switches alone are a legal state.  Require the window
+    # to carry a latest limit round before V7d demands a parking record.
+    if exhausted and not parked and window.get("latest_limit") is not None:
+        violations.append(_v7d_count_violation(task, "-", len(counted), used))
+    # V7d re-entry: a switch row after a parked row must carry new info.
+    park_seen = False
+    earlier_text = []
+    for row in rows:
+        if row["type"] == "换路径-停放":
+            park_seen = True
+            earlier_text.append(_row_text(row))
+            continue
+        if not park_seen:
+            earlier_text.append(_row_text(row))
+            continue
+        problems = _parse_switch_marker(*_row_marker_text(row))[1]
+        if problems:
+            earlier_text.append(_row_text(row))
+            continue
+        known = set(_DEC_EVD_TOKEN_RE.findall(" ".join(earlier_text)))
+        candidates = [candidate for candidate in _DEC_EVD_TOKEN_RE.findall(
+            _row_text(row)) if candidate not in known]
+        if not candidates:
+            violations.append(_v7d_new_info_violation(
+                task, "-",
+                "该次再登记的换路径行没有引用任何既有 DEC/EVD 之外的新编号"))
+        else:
+            failures = []
+            for candidate in candidates:
+                ok, detail = _verify_new_information(governance_dir, candidate)
+                if ok:
+                    break
+                failures.append("{0}: {1}".format(candidate, detail))
+            else:
+                violations.append(_v7d_new_info_violation(
+                    task, "-", "；".join(failures)))
+        earlier_text.append(_row_text(row))
+        park_seen = False
+    return bool(valid_rows or parked or accepted)
+
+
+def _review_limit_path_face(governance_dir, *, task_ids=None):
+    """Check 30's V7 face: (violations, disclosures, path_or_park_tasks).
+
+    ``task_ids`` is the post-filter scope (the release gate's task set; K2
+    does not add that filter — on this revision every scanned task is
+    judged).  A task with a goal artifact is judged on its goal lines; a
+    task without one is judged on its task-level evidence line (design
+    §3.8: the two stores stay separate).  An unreadable artifact reports
+    ERROR「没有结论」 — never "no violation" (N-26); an unreadable entry
+    with a reliable out-of-scope attribution is excluded by ``task_ids``
+    (MG1-F2), while unattributed/unparseable entries always report ERROR.
+
+    K2R must fix 2: the judged line set is the artifact's line keys UNION
+    the ledger-attributed lines (``goal_bridge.line_review_coverage``) —
+    the limit hook is best-effort, so a line with no marker must still be
+    judged.  A non-RUNNING artifact is skipped (the hook does not write
+    markers there; coordinator ruling on the K2 review).
+    """
+    governance_dir = Path(governance_dir)
+    violations, disclosures, suppressed = [], [], set()
+    artifacts, unreadable = _goal_line_artifacts(
+        governance_dir / "goal-bridge")
+    for path, exc, task_ref in unreadable:
+        if task_ids is not None and task_ref and task_ref not in task_ids:
+            continue  # MG1-F2: attributable out-of-scope damage is excluded
+        violations.append({
+            "rule": "V7", "task_id": "",
+            "reason": "[ERROR] goal-bridge artifact {0} unreadable ({1}) — "
+                      "没有结论（no conclusion）；修复或移除该工件后重跑 "
+                      "Check 30".format(path, exc)})
+    gb = _goal_bridge_module()
+    artifact_tasks = set()
+    for _path, artifact in artifacts:
+        task_ref = str(artifact.get("task_ref") or "").strip()
+        if task_ids is not None and task_ref not in task_ids:
+            continue
+        if str(artifact.get("state") or "") != "RUNNING":
+            # The limit hook only writes markers for RUNNING goals (design
+            # §1.2 step 5); the coordinator ruled a non-RUNNING goal is not
+            # judged by V7.
+            continue
+        path_state = artifact.get("path_state")
+        if not isinstance(path_state, dict):
+            continue
+        artifact_keys = set()
+        for key in ("line_paths", "line_pending", "line_parked"):
+            value = path_state.get(key)
+            if isinstance(value, dict):
+                artifact_keys.update(str(item) for item in value)
+        coverage_lines = set()
+        if task_ref:
+            coverage = gb.line_review_coverage(governance_dir, task_ref)
+            if coverage.get("available"):
+                artifact_tasks.add(task_ref)
+                coverage_lines = {str(item) for item in coverage.get("lines") or []}
+            else:
+                violations.append(_v7_error(
+                    task_ref, "-", "review ledger no conclusion: {0}".format(
+                        coverage.get("reason", ""))))
+        for line_key in sorted(artifact_keys | coverage_lines):
+            task, _sep, gate = line_key.partition(":")
+            if not task or not gate or task != task_ref:
+                continue  # K-04: a foreign line key is not this goal's line
+            artifact_tasks.add(task_ref)
+            if _judge_goal_line(governance_dir, task, gate, artifact,
+                                violations, disclosures,
+                                judge_empty=line_key not in artifact_keys):
+                suppressed.add(task)
+    rows, error = _task_level_path_rows(governance_dir)
+    if error is not None:
+        violations.append({
+            "rule": "V7", "task_id": "",
+            "reason": "[ERROR] {0} — 没有结论（no conclusion）；修复后重跑 "
+                      "Check 30".format(error)})
+    else:
+        all_tasks = set(rows) | _all_task_level_path_tasks(governance_dir)
+        for task in sorted(all_tasks):
+            if task_ids is not None and task not in task_ids:
+                continue
+            if task in artifact_tasks:
+                continue
+            if _judge_task_level_line(governance_dir, task, rows.get(task, []),
+                                      violations, disclosures):
+                suppressed.add(task)
+    return violations, disclosures, suppressed
+
+
+def _prefix_tree_pin_matches_text(text, record):
+    """FIX-715: the prefix record's tree field must match the ledger tree.
+
+    Ledger has a tree: exactly one well-formed field whose raw value is
+    literally the ledger tree. Ledger and record both have no tree: the
+    existing no-tree compatibility shape. Ledger has no tree but the record
+    carries any snapshot_tree field: inconsistent (no existing legal shape).
+    """
+    if not isinstance(text, str):
+        return False
+    values = [line[len("- snapshot_tree:"):] for line in text.splitlines()
+              if line.startswith("- snapshot_tree:")]
+    tree = record.get("tree")
+    if tree is None or tree == "":
+        return not values
+    if not isinstance(tree, str):
+        return False
+    return len(values) == 1 and values[0] == " " + tree
 
 
 def _verified_gate_sequence(governance_dir, task, entries, missing):
@@ -2959,12 +4134,13 @@ def _verified_gate_sequence(governance_dir, task, entries, missing):
     but no observation can supply an endpoint or stand in for an attempt.
     """
     from checks.loop_receipts import (PublishedReceiptScan, checked_review_ledger,
-                                      health_receipt_scan, verify_attempt)
+                                      health_receipt_scan, receipt_purpose, verify_attempt)
     from governance_readers import read_health_snapshot
     from loop_engine import load_loop_registry
     from loop_event_log import _forward_gate_options
     from loop_revalidation import exit_issue, owner_for
     from loop_workflow import _payload, _unfinished, runtime_path
+    from review_record import closed_history_pruned
 
     if (not entries or any("registered_round" not in entry for entry in entries)
             or _sources.plan_path() != governance_dir / "plan-tracker.md"
@@ -2972,83 +4148,97 @@ def _verified_gate_sequence(governance_dir, task, entries, missing):
         return None
     root = governance_dir.parent
     try:
-        state = read_health_snapshot(_payload, runtime_path(root))
-        units = [u for u in state["flow_units"] if u["task_id"] == task]
-        if len(units) != 1 or units[0]["runtime_status"] != "completed":
-            return None
-        unit = units[0]
-        uid, history = unit["flow_unit_id"], unit["gate_history"]
-        loop = unit["loop_state"]
-        if (len(history) < 2 or unit.get("blockers") or unit.get("recheck")
-                or loop.get("return_to") or loop["loop_count"] != 0
-                or loop["active_loop_tier"] != unit["entry_tier"]
-                or unit["gate_state"]["evidence_refs"] != [history[-1]["evidence_ref"]]):
-            return None
-        registry, issues = load_loop_registry()
-        if issues:
-            return None
-        ledger = checked_review_ledger(root)
-        if any(o["task_id"] == task for o in ledger.state["open_recheck_obligations"]):
-            return None
-        # Match the complete ledger in transaction order. Reject ambiguous
-        # identities, hidden/superseded records and unconsumed gate reviews.
-        records = [r for r in ledger.state["reviews"] if r.get("task_id") == task]
-        by_id = {e["id"]: e for e in entries}
-        if (len(records) != len(entries) or len(records) < len(history)
-                or len(by_id) != len(entries) or set(by_id) != {r["review_id"] for r in records}):
-            return None
-        scan = health_receipt_scan(root, PublishedReceiptScan(e["filename"] for e in entries))
-        prefix, attempts = records[:-len(history)], records[-len(history):]
-        objects = scan.objects_for(root, ledger)
-        if objects is None:
-            return None
-        for record in prefix:
-            entry = by_id[record["review_id"]]
-            observed = record.get("observed_loop") or {}
-            if (record.get("loop_binding") or observed.get("unit") != uid
-                    or type(observed.get("attempt")) is not int or observed["attempt"] != 0
-                    or record["round"] >= attempts[0]["round"]
-                    or record["verdict"] not in (*_REVIEW_APPROVAL_CONCLUSIONS, "NEEDS_CHANGE")
-                    or objects.verify(governance_dir / entry["filename"], root)["verdict"] != "CLEAN"):
+        with receipt_purpose("history"):
+            state = read_health_snapshot(_payload, runtime_path(root))
+            units = [u for u in state["flow_units"] if u["task_id"] == task]
+            if len(units) != 1 or units[0]["runtime_status"] != "completed":
                 return None
-            if record["verdict"] == "APPROVED_WITH_NOTES":
-                facts = entry["blocker_evidence"]
-                if not ((facts["status"] == "valid" and facts["value"] == 0)
-                        or _blocker_evidence_provably_zero(facts)):
+            unit = units[0]
+            uid, history = unit["flow_unit_id"], unit["gate_history"]
+            loop = unit["loop_state"]
+            if (len(history) < 2 or unit.get("blockers") or unit.get("recheck")
+                    or loop.get("return_to") or loop["loop_count"] != 0
+                    or loop["active_loop_tier"] != unit["entry_tier"]
+                    or unit["gate_state"]["evidence_refs"] != [history[-1]["evidence_ref"]]):
+                return None
+            registry, issues = load_loop_registry()
+            if issues:
+                return None
+            ledger = checked_review_ledger(root)
+            if any(o["task_id"] == task for o in ledger.state["open_recheck_obligations"]):
+                return None
+            # Match the complete ledger in transaction order. Reject ambiguous
+            # identities, hidden/superseded records and unconsumed gate reviews.
+            records = [r for r in ledger.state["reviews"] if r.get("task_id") == task]
+            by_id = {e["id"]: e for e in entries}
+            if (len(records) != len(entries) or len(records) < len(history)
+                    or len(by_id) != len(entries) or set(by_id) != {r["review_id"] for r in records}):
+                return None
+            scan = health_receipt_scan(root, PublishedReceiptScan(e["filename"] for e in entries))
+            prefix, attempts = records[:-len(history)], records[-len(history):]
+            objects = scan.objects_for(root, ledger)
+            if objects is None:
+                return None
+            for record in prefix:
+                entry = by_id[record["review_id"]]
+                observed = record.get("observed_loop") or {}
+                if (record.get("loop_binding") or observed.get("unit") != uid
+                        or type(observed.get("attempt")) is not int or observed["attempt"] != 0
+                        or record["round"] >= attempts[0]["round"]
+                        or record["verdict"] not in (*_REVIEW_APPROVAL_CONCLUSIONS, "NEEDS_CHANGE")):
                     return None
+                record_path = governance_dir / entry["filename"]
+                try:
+                    record_text = record_path.read_text(encoding="utf-8")
+                except (OSError, UnicodeDecodeError):
+                    return None
+                if not _prefix_tree_pin_matches_text(record_text, record):
+                    return None
+                trust = objects.verify_record(record_path, root, current_worktree=False,
+                                              record_text=record_text)
+                if trust["verdict"] == "PRUNED":
+                    if not closed_history_pruned(trust, unit):
+                        return None
+                elif trust["verdict"] != "CLEAN":
+                    return None
+                if record["verdict"] == "APPROVED_WITH_NOTES":
+                    facts = entry["blocker_evidence"]
+                    if not ((facts["status"] == "valid" and facts["value"] == 0)
+                            or _blocker_evidence_provably_zero(facts)):
+                        return None
 
-        transitions = []
-        unexplained = set(missing)
-        expected = {(unit["entry_tier"], unit["entry_gate"])}
-        for index, (item, record) in enumerate(zip(history, attempts)):
-            tier, gate = item["tier"], item["gate"]
-            entry = by_id[record["review_id"]]
-            rnd = record["round"]
-            last = index == len(history) - 1
-            if ((tier, gate) not in expected or item["iteration"] != 0 or record.get("observed_loop")
-                    or item["decision"] != ("exit" if last else "advance")
-                    or item["result"] not in _REVIEW_APPROVAL_CONCLUSIONS
-                    or item["actor"] != record["reviewer"] or item["evidence_ref"] != entry["filename"]
-                    or (entry.get("unit"), entry.get("gate"), entry["registered_round"],
-                        entry["conclusion"]) != (uid, gate, rnd, item["result"])):
-                return None
-            binding = verify_attempt(root, unit, item, index, ledger=ledger, published_scan=scan)
-            if not binding or type(binding["attempt"]) is not int or type(binding["iteration"]) is not int:
-                return None
-            expected = _forward_gate_options(registry, tier, gate, unit)
-            if len(expected) != (0 if last else 1):
-                return None
-            if index:
-                prior_gate, prior = history[index - 1]["gate"], attempts[index - 1]["round"]
-                if gate == prior_gate or rnd <= prior:
+            transitions = []
+            unexplained = set(missing)
+            expected = {(unit["entry_tier"], unit["entry_gate"])}
+            for index, (item, record) in enumerate(zip(history, attempts)):
+                tier, gate = item["tier"], item["gate"]
+                entry = by_id[record["review_id"]]
+                rnd = record["round"]
+                last = index == len(history) - 1
+                if ((tier, gate) not in expected or item["iteration"] != 0 or record.get("observed_loop")
+                        or item["decision"] != ("exit" if last else "advance")
+                        or item["result"] not in _REVIEW_APPROVAL_CONCLUSIONS
+                        or item["actor"] != record["reviewer"] or item["evidence_ref"] != entry["filename"]
+                        or (entry.get("unit"), entry.get("gate"), entry["registered_round"],
+                            entry["conclusion"]) != (uid, gate, rnd, item["result"])):
                     return None
-                if rnd > prior + 1:
-                    unexplained.difference_update(range(prior + 1, rnd))
-                    transitions.append(f"{prior_gate} R{prior} → {gate} R{rnd}")
-        if (unexplained or not transitions or exit_issue(root, unit, owner_for(state, unit))
-                or _unfinished(root, state, unit, children=True, published_scan=scan)):
-            return None
-        return f"verified consecutive gate approvals on completed unit {uid} ({', '.join(transitions)})"
+                binding = verify_attempt(root, unit, item, index, ledger=ledger, published_scan=scan)
+                if not binding or type(binding["attempt"]) is not int or type(binding["iteration"]) is not int:
+                    return None
+                expected = _forward_gate_options(registry, tier, gate, unit)
+                if len(expected) != (0 if last else 1):
+                    return None
+                if index:
+                    prior_gate, prior = history[index - 1]["gate"], attempts[index - 1]["round"]
+                    if gate == prior_gate or rnd <= prior:
+                        return None
+                    if rnd > prior + 1:
+                        unexplained.difference_update(range(prior + 1, rnd))
+                        transitions.append(f"{prior_gate} R{prior} → {gate} R{rnd}")
+            if (unexplained or not transitions or exit_issue(root, unit, owner_for(state, unit))
+                    or _unfinished(root, state, unit, children=True, published_scan=scan)):
+                return None
+            return f"verified consecutive gate approvals on completed unit {uid} ({', '.join(transitions)})"
     except (AttributeError, IndexError, KeyError, OSError, RuntimeError, TypeError, ValueError):
         # Incomplete, unreadable or contradictory originals never excuse V2.
         return None
@@ -3057,18 +4247,24 @@ def _verified_gate_sequence(governance_dir, task, entries, missing):
 @_task_type_scope()
 def check_review_closure(review_sequence=None, plan_tracker_completed=None,
                          routing_table=None, legacy_files=None,
-                         escalation_records=None):
+                         escalation_records=None, scope_task_ids=None,
+                         limit_face_dir=None):
     """FIX-174 (DEC-094): Check 30 — review closure state-machine validation.
 
     Implements behavior-protocol.md M7.4 step 4.6 (C1-C7) + DEC-090 degraded
     fuse. Validates V1-V4 over an explicit review_sequence (fixture path) or,
     when called with no args, scans the live evidence-log + plan-tracker.
 
-    FIX-657 (DEC-541 item 3, DEC-545..DEC-551): the review-segment fuse face
-    (M7.4 step 4.6「轮次计数与归属」) runs on every path via
-    ``checks/review_fuse.py`` — per-segment rework counting, escalation /
-    user-acceptance record checks, stock disclosures (row 13) and the
-    segment-count V6 gate. The old chain-reset V3 block is replaced by it.
+    FIX-690 (DEC-592 item 1「不问了，自动换做法并告诉我」): the escalation
+    face (V3/V3E, recovery records, the accepted-degraded chain) is retired.
+    What runs instead:
+      * ``checks/review_fuse.py`` counts NEEDS_CHANGE per review segment and
+        supplies the segment-count V6 view; an over-limit pass is a pass;
+      * V7a-V7d (``_review_limit_path_face``) judge the review-limit path
+        records — after a limit round the workflow records its own exit (the
+        next review, a valid path record, or a parked line with a handoff),
+        it never asks the user.  V1's BLOCKED arm defers to V7a; V6 stands
+        down when a valid path record or a parking handoff exists.
 
     Args (fixture path — preferred for AUDIT-128 tests):
       review_sequence: list of dicts {"id", "task_ref", "conclusion", ...}
@@ -3079,10 +4275,17 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
         type is exempt (—) V1 NEEDS_CHANGE terminal is allowed.
       legacy_files: optional list of {"file","task_ref"} dicts for pre-R{n}
         review-{id}-v*.md files. Tagged UNKNOWN/WARN, no round inference.
-      escalation_records: explicit fixture for the fuse face
-        {"questions", "decisions", "units", "events", "resolution_files",
-        "unreadable", "roots_differ"}; when absent, the fixture path reads
-        no live originals at all (addendum-2 §3.2).
+      escalation_records: accepted for backward-compatible fixture callers;
+        the escalation glossaries it fed are retired with V3/V3E, so the
+        fixture path no longer reads it (and reads no live originals).
+      limit_face_dir: fixture path only — the ``.governance`` directory the
+        V7 face reads (``goal-bridge/`` artifacts, ``evidence-log.md``,
+        decision/ledger originals).  ``None`` skips V7 entirely on the
+        fixture path (test isolation); the live path always uses the host
+        governance directory.
+      scope_task_ids: optional set of task ids the release gate retained for
+        this version — narrows the scan only, never a rule (FIX-709);
+        ``None`` judges every task (daily health check).
 
     Returns dict: {verdict, reason, violations, warnings, disclosures,
     stats, tasks_checked}
@@ -3101,27 +4304,34 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
     if review_sequence is not None:
         sequences = _build_review_sequence(review_sequence,
                                            legacy_files=legacy_files)
+        if scope_task_ids is not None:
+            # FIX-709: release gate narrows the SCAN, never a rule.
+            sequences = {task_id: sequence
+                         for task_id, sequence in sequences.items()
+                         if task_id in scope_task_ids}
         completed = set((plan_tracker_completed or {}).keys())
         # Fixture path: the completed set is the caller's explicit parameter —
         # never widened with live archive data (test isolation).
         closed = completed
-        _review_fuse = _review_fuse_module()
-        _fuse = _run_review_fuse(_group_fuse_entries(review_sequence),
-                                 _review_fuse._Records(
-                                     fixture=escalation_records or {}))
+        _fuse = _run_review_fuse(_group_fuse_entries(review_sequence))
+        _limit_face_dir = Path(limit_face_dir) if limit_face_dir else None
     else:
         # Live scan: gather REVIEW-{id}[-R{n}] evidence rows + review-*.md files.
         sequences, completed, raw_entries, roots_differ = \
             _collect_live_review_sequences_full()
+        if scope_task_ids is not None:
+            # FIX-709: narrow both the V1/V4 sequences and the raw entries
+            # BEFORE the fuse face groups them; completed/closed stay full
+            # (they only explain the retained tasks' historical shape).
+            sequences = {task_id: sequence
+                         for task_id, sequence in sequences.items()
+                         if task_id in scope_task_ids}
+            raw_entries = [entry for entry in raw_entries
+                           if str(entry.get("task_ref") or "") in scope_task_ids]
         _governance_dir = _sources.governance_dir()
-        _review_fuse = _review_fuse_module()
         live_reviews = _group_fuse_entries(raw_entries)
-        _fuse = _run_review_fuse(
-            live_reviews,
-            _review_fuse._Records(
-                governance_dir=_governance_dir,
-                project_root=_governance_dir.parent,
-                roots_differ=roots_differ))
+        _fuse = _run_review_fuse(live_reviews)
+        _limit_face_dir = _governance_dir
         # FIX-355: the TERMINAL-STATE EXEMPTION gate set — the live tracker's
         # completed rows PLUS the archive Task index's closed rows. Archival is
         # itself closure evidence, so an archived task keeps its terminal state
@@ -3176,30 +4386,56 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
             # direction as _live_completed_task_ids).
             closed = completed
 
+    _scoped_limit_result = None
     if not sequences:
-        result["verdict"] = "no-verdict"
-        result["reason"] = (
-            "no review evidence found — Check 30 has nothing to validate"
-        )
-        return result
+        if scope_task_ids is not None and _limit_face_dir is not None:
+            # MG1-F1: "ordinary sequences empty" does not imply "the
+            # independent V7 face has no judgeable evidence".  Run the face
+            # once for the scoped task set and keep its violations,
+            # disclosures and suppression set if it has content; otherwise
+            # the no-verdict convention below stays unchanged.
+            _scoped_limit_result = _review_limit_path_face(
+                _limit_face_dir, task_ids=scope_task_ids)
+        if _scoped_limit_result is None or not (
+                _scoped_limit_result[0] or _scoped_limit_result[1]):
+            result["verdict"] = "no-verdict"
+            result["reason"] = (
+                "no review evidence found — Check 30 has nothing to validate"
+            )
+            return result
 
     if routing_table is None:
         routing_table = _parse_routing_post_review_table()
 
-    # FIX-657: attach the review-segment fuse face. Global outputs (V3U
-    # 「无法核对」) ride before the loop; per-task violations gate the task out
-    # of V1/V4/V5 exactly as the old chain-reset V3 violation did; warnings,
-    # disclosures (row 13) and stats ride along on every path.
-    result["violations"].extend(
-        v for v in _fuse.violations if not v.get("task_id"))
+    # FIX-690: attach the segment-count face (stats + V6 view) and the V7
+    # review-limit path face.  The retired V3/V3E escalation outputs stay
+    # empty lists; V7 is computed once, AFTER the release-gate's task filter.
+    # With ``scope_task_ids`` set, the face judges only the tasks retained in
+    # this version (``task_ids`` narrows its scan, never its rules); with
+    # ``scope_task_ids`` None (the daily health check) it judges every task
+    # it finds.  When the filtered ordinary sequences were empty but the
+    # scoped face had judgeable content, its single result is carried here
+    # (MG1-F1) instead of the earlier no-verdict return.
     result["warnings"].extend(_fuse.warnings)
-    result["disclosures"] = _fuse.disclosures
+    result["disclosures"] = list(_fuse.disclosures)
     result["stats"] = _fuse.stats
-    _fuse_task_violations = {}
-    for _fv in _fuse.violations:
-        if _fv.get("task_id"):
-            _fuse_task_violations.setdefault(_fv["task_id"], []).append(_fv)
+    _path_or_park_tasks = set()
+    _limit_violations, _limit_disclosures = [], []
+    if _scoped_limit_result is not None:
+        _limit_violations, _limit_disclosures, _path_or_park_tasks = \
+            _scoped_limit_result
+    elif _limit_face_dir is not None:
+        _limit_violations, _limit_disclosures, _path_or_park_tasks = \
+            _review_limit_path_face(_limit_face_dir, task_ids=scope_task_ids)
+    if _scoped_limit_result is not None or _limit_face_dir is not None:
+        result["violations"].extend(_limit_violations)
+        result["disclosures"].extend(_limit_disclosures)
 
+    _marked_line_limit = (
+        _review_fuse_module().load_segment_fuse_limit()[0]
+        if any(len(seq.get("marked_lines") or {}) >= 2
+               for seq in sequences.values())
+        else None)
     for task_id, seq in sorted(sequences.items()):
         result["tasks_checked"] += 1
         for issue in seq.get("identity_issues", ()):
@@ -3330,16 +4566,9 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
 
         terminal = rounds[max_round]["conclusion"]
 
-        # FIX-657: the review-segment fuse face (checks/review_fuse.py,
-        # M7.4 step 4.6「轮次计数与归属」rows 1-13) replaces the old
-        # chain-reset V3 block: per-segment rework counting with escalation /
-        # user-acceptance record checks (C3/C5, N-1..N-12), late-escalation
-        # warnings, pre-limit BLOCKED hints, stock disclosures (row 13) and
-        # the escalation-record gate on over-limit passes. A task with fuse
-        # violations skips V1/V4/V5 exactly as the old V3 violation did.
-        if _fuse_task_violations.get(task_id):
-            result["violations"].extend(_fuse_task_violations[task_id])
-            continue
+        # FIX-690: the segment-count face no longer gates a task out of
+        # V1/V4/V5 — the escalation violations it used to carry (V3/V3E)
+        # are retired.  A reached limit is judged by V7 (computed above).
 
         # V1: terminal state legality. The highest round's conclusion must be
         # an approved state or BLOCKED, UNLESS the task type is routing-exempt (—).
@@ -3369,9 +4598,61 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
         # duration-only in this fixture/duration path (no git context → no
         # false positives). Rows without a date are not judged (V6d: no
         # false positive on an unknown date).
+        _marked_lines = seq.get("marked_lines") or {}
+        _per_line_v6 = len(_marked_lines) >= 2
+        _marked_latest_nc_rounds = {
+            max(line_rounds) for line_rounds in _marked_lines.values()
+            if line_rounds
+            and line_rounds[max(line_rounds)].get("conclusion") == "NEEDS_CHANGE"}
+        if _per_line_v6 and not is_exempt:
+            revisit_window = _review_revisit_window_hours()
+            if revisit_window is not None:
+                for _line_slug in sorted(_marked_lines):
+                    _line_rounds = _marked_lines[_line_slug]
+                    if not _line_rounds:
+                        continue
+                    _line_round = max(_line_rounds)
+                    _line_latest = _line_rounds[_line_round]
+                    _line_conclusion = _line_latest.get("conclusion")
+                    _line_date = _line_latest.get("date")
+                    if _line_conclusion != "NEEDS_CHANGE":
+                        continue
+                    if (_line_date is None
+                            or _line_date < FIX174_NORMALIZATION_DATE):
+                        continue
+                    _segment_nc = 0
+                    for _r in sorted(_line_rounds):
+                        _conclusion = _line_rounds[_r].get("conclusion")
+                        if _conclusion in _REVIEW_TERMINAL_CONCLUSIONS:
+                            _segment_nc = 0
+                        elif _conclusion == "NEEDS_CHANGE":
+                            _segment_nc += 1
+                    if _segment_nc > _marked_line_limit:
+                        continue
+                    _line_deadline = _line_date + timedelta(hours=revisit_window)
+                    if date.today() > _line_deadline:
+                        result["violations"].append({
+                            "rule": "V6",
+                            "task_id": task_id,
+                            "reason": (
+                                f"line {_line_slug} R{_line_round}=NEEDS_CHANGE "
+                                f"not revisited within {revisit_window}h window "
+                                f"(terminal {_line_date}, deadline "
+                                f"{_line_deadline}) — expected R{_line_round+1} "
+                                f"(复审必达, next_round=REVIEW-{task_id}-R{_line_round+1})"
+                            ),
+                        })
+        _suppress_task_v6 = bool(
+            _per_line_v6 and _marked_lines
+            and max_round in _marked_latest_nc_rounds)
+        # FIX-690 §3.9: a valid path record or a parking handoff already
+        # records the exit — V6 stands down (the missing exit is V7's
+        # subject, and V7a/V7c name what to add).
+        _v6_path_exit = task_id in _path_or_park_tasks
         _v6_info = _fuse.v6_view.get(task_id)
         if (terminal == "NEEDS_CHANGE" and not pre_normalization
-                and _v6_info is not None and not is_exempt):
+                and _v6_info is not None and not is_exempt
+                and not _suppress_task_v6 and not _v6_path_exit):
             revisit_window = _review_revisit_window_hours()
             terminal_date = rounds[max_round].get("date")
             if terminal_date is not None and revisit_window is not None:
@@ -3389,6 +4670,9 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
                         ),
                     })
         if terminal == "BLOCKED":
+            # FIX-690 §3.9: BLOCKED is no longer a violation by itself — the
+            # at-limit three-way judgment is V7a (above).  The historical
+            # pre-normalization disclosure stays.
             if pre_normalization:
                 result["warnings"].append({
                     "rule": "V1",
@@ -3398,13 +4682,6 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
                               f"pre-FIX-174 normalization escalation closure "
                               f"({ev_date}); downgraded",
                 })
-                continue
-            result["violations"].append({
-                "rule": "V1",
-                "task_id": task_id,
-                "reason": f"R{max_round}=BLOCKED closes the chain for escalation "
-                          "but is not an approval",
-            })
             continue
         if terminal not in _REVIEW_TERMINAL_CONCLUSIONS and not is_exempt:
             # NEEDS_CHANGE (or other) is not a legitimate terminal state.
@@ -3818,9 +5095,9 @@ def _collect_live_review_sequences_full():
     completed set stays the LIVE plan-tracker terminal set — the archive Task
     index is merged separately, in ``check_review_closure``, and only into the
     terminal-state EXEMPTION gate (``closed``, FIX-355); the V1 breach arm
-    keeps consuming this live-only set. ``raw_entries`` feeds the FIX-657
-    fuse face; ``roots_differ`` is the B1 same-origin rule (GOVERNANCE_DIR's
-    parent must resolve to EVIDENCE_PATH's grandparent).
+    keeps consuming this live-only set. ``raw_entries`` feeds the FIX-690
+    segment-counting face; ``roots_differ`` is the B1 same-origin rule
+    (GOVERNANCE_DIR's parent must resolve to EVIDENCE_PATH's grandparent).
     """
     GOVERNANCE_DIR = _sources.governance_dir()
     SAMPLE_PATH = _sources.plan_path()
@@ -4023,6 +5300,9 @@ def _collect_live_review_sequences_full():
                 _entry["unit"] = str(_binding["unit"])
         if _payload.get("awaiting_user"):
             _entry["awaiting_user"] = True
+        for _line_field in LINE_MARKER_FIELDS:
+            if _line_field in _payload:
+                _entry[_line_field] = _payload[_line_field]
         if isinstance(_event, dict) and _event.get("timestamp"):
             _entry["ledger_ts"] = _event["timestamp"]
         review_entries.append(_entry)
@@ -4999,11 +6279,13 @@ def _is_m5_record_doc_path(rel_path):
 def check_m5_compliance_with_record_scope():
     """FIX-295 / AUDIT-149 N6: Check 10 gate entry with record-doc scope.
 
-    Thin wrapper over the UNCHANGED base ``check_m5_compliance()`` (FIX-294
-    wrapper pattern): pass 1 runs the base scan byte-for-byte; issues whose
-    ``file`` is under an M5_RECORD_DOC_DIRS directory (record-class text —
-    release/review documents and delivered design docs; see the module
-    comment above) are moved to
+    Thin wrapper over the base ``check_m5_compliance()`` (FIX-294 wrapper
+    pattern): pass 1 runs that scan unchanged — since FIX-709 G6 the base
+    itself skips record shapes in docs/ (table rows, blockquotes, closed
+    fenced blocks, closed line-start HTML comments; never in the three
+    entry files) — and issues whose ``file`` is under an M5_RECORD_DOC_DIRS
+    directory (record-class text — release/review documents and delivered
+    design docs; see the module comment above) are moved to
     ``record_scope_exempted`` (disclosed, never counted); every other issue
     — entry files, non-whitelisted docs/ subtrees, and all M5 structural
     checks — passes through untouched.

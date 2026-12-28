@@ -34,6 +34,7 @@ __all__ = [
     "GUARD_MAPPED_PASSED",
     "INDEX_REPLACE_ATTEMPTS",
     "StatusProductFrontiers",
+    "TECHNICAL_LINKAGE_REMEDY",
     "acceptance_successors",
     "activate_recheck",
     "adopt",
@@ -64,9 +65,17 @@ ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}\Z")
 #: FIX-679: an admission without a designated person records this string, never
 #: null. Historical units have no key and read the same value.
 AUTHORITY_UNSPECIFIED = "未指定"
+#: FIX-694: the technical-linkage exit shared by the authority refusal and the help texts.
+TECHNICAL_LINKAGE_REMEDY = (
+    "技术联动无需用户授权，也不改根契约：由协调者用 decision-append 把技术决定记为决定记录，"
+    "经独立复核；任务行在下一次状态迁移时用 task-row-update --refs governance_id:<决定号> 引用它，"
+    "没有待迁移时决定记录本身即为留痕；在进度摘要披露。技术联动可补充取证入口或证据路径，"
+    "不改单元的固定验收命令；固定验收命令的变更按 core/lifecycle.md:45 另建获授权单元；"
+    "不手工改行，不写自由文本约束字段。")
 AUTHORITY_UNSPECIFIED_MESSAGE = (
     "this unit was admitted without a designated authority; record the user's decision and "
-    "re-intake with --authority <name>, or revise only counterevidence under the original acceptance")
+    "re-intake with --authority <name>, or revise only counterevidence under the original acceptance. "
+    + TECHNICAL_LINKAGE_REMEDY)
 
 
 def authority_unspecified(value):
@@ -82,11 +91,12 @@ def authority_value(value):
 
 
 def authority_exit_remedy(unit_id):
-    """The two exits shared by the revision refusal and the existing-contract remedy."""
+    """The three exits shared by the revision refusal and the existing-contract remedy."""
     return ('Record the user\'s decision and re-intake with a designated authority: '
             'loop start --unit <new> --authority <person> --acceptance "<acceptance>"; '
             'otherwise revise only counterevidence under the original acceptance: '
-            f'loop revise --unit {unit_id} --evidence <revision-file>.')
+            f'loop revise --unit {unit_id} --evidence <revision-file>. '
+            + TECHNICAL_LINKAGE_REMEDY)
 
 
 def criteria_ok(value):

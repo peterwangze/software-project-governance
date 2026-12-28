@@ -3,10 +3,12 @@
 import hashlib
 import json
 import os
-import subprocess
 import re
+import subprocess
+import time
 from contextlib import contextmanager
 from copy import deepcopy
+from datetime import date, datetime, timezone
 from pathlib import Path
 
 import loop_admission
@@ -18,10 +20,13 @@ from checks.flow_unit_runtime_v2 import missing_runtime_issue, validate_native_l
 from loop_gate_processor import _map_result, process_gate_result
 
 
+from governance_store import is_task_id
+
 UNIT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,159}\Z")
-TASK_ID = re.compile(r"[A-Z]+-\d+\Z")
 REVIEW_ID = re.compile(r"REVIEW-([A-Za-z0-9][A-Za-z0-9_.-]*)-R(\d+)(?:-([A-Z0-9-]+))?\Z")
 TIERS = ("setup", "inner", "middle", "outer")
+_VERIFY_DEFAULT_TIMEOUT_SECONDS = 1800
+_VERIFY_LONG_RUNNING_DISCLOSURE_SECONDS = 120
 _OPEN_UNIT_STATUSES = ("active", "dormant")
 #: What the record-only road is, said where a review refuses to bind a gate
 #: (REL-108 S6 row 1: the remedy must not read like "the review is bound now").
@@ -196,7 +201,7 @@ def _dependency_waits(unit, units, successors, child_ids, verify_receipt, verify
 
 def _triage_intake(root, task):
     """Read the immutable intake belonging to this task, when it has one."""
-    if not TASK_ID.fullmatch(task):
+    if not is_task_id(task):
         return {}
     from change_triage import DEMAND_SOURCES, TRIAGE_SCHEMA_VERSION
     from delivery_acceptance import _json_object, _project_path, _regular_stat
@@ -252,7 +257,7 @@ def _intake_intent(task, intake, explicit, delivery_goal, goal, enclosing, previ
 def _check_archived_task(root, path, unit_id, task, *, shared, after, goal, acceptance, state=None,
                          defer_intake_error=False):
     """Return True only when the formal writer needs to reread a disputed intake under its locks."""
-    if not TASK_ID.fullmatch(task) or not os.path.lexists(path.parent / "archive"):
+    if not is_task_id(task) or not os.path.lexists(path.parent / "archive"):
         return
     if state is None:
         state = _payload(path)
@@ -420,7 +425,7 @@ def _original_unit_intake(root, uid, task, intake):
             raise ValueError(f"expected intake directory: {directory}")
         for record_path in sorted(directory.glob("*.json")):
             owner = record_path.stem
-            if not TASK_ID.fullmatch(owner):
+            if not is_task_id(owner):
                 continue
             if owner == task:
                 record = intake
@@ -478,7 +483,7 @@ def _prepare_direct_start(root, state, options):
             raise ValueError(f"{uid}: original intake belongs to {record['task_id']}")
         # The caller's current contract and the independently saved original must both describe this unit.
         _prepare_start(root, state, record, **_formal_start_options(record["task_id"], record["loop_intake"]))
-    if not existing and TASK_ID.fullmatch(task) and not os.path.lexists(directory / (task + ".json")):
+    if not existing and is_task_id(task) and not os.path.lexists(directory / (task + ".json")):
         _require_intake_row(gov, task, None)
     return _prepare_start(root, state, intake, **options)
 
@@ -739,6 +744,277 @@ def _commit_start_locked(path, candidate, unit):
         loop_event_log.append_event(event, log_path=path.with_name("loop-event-log.jsonl"))
 
 
+_ARCHIVE_REF_ITEM = re.compile(
+    r"refs\[(?P<kind>[^:\]]+):(?P<value>[^=\]]+)(?:=(?P<state>[^\]]*))?\]")
+_ARCHIVE_CONCLUSION_FAILURES = (
+    "fail", "失败", "不通过", "未通过", "blocked", "rejected", "拒绝", "❌")
+
+#: The archive evidence stop point applies only to release units STARTED on or
+#: after this date (addendum G-11).  Filled at candidate freeze with the
+#: release date as a plain ``datetime.date`` — never a string or a
+#: ``datetime`` — the same day the K-chain constant
+#: ``PATH_RECORD_EFFECTIVE_DATE`` records (``infra/checks/review_fuse.py``,
+#: ``date(2026, 12, 28)``: this release's day, re-pinned at the candidate
+#: re-freeze (C4, the night of 2026-12-27) from C3's value, 12-27, the
+#: earliest possible release day then, because C3 was not released).  The
+#: date MUST EQUAL the actual release day: a release unit started by the older
+#: procedure on or after the effective date cannot have the archive evidence
+#: row this stop demands, so a date set too early would JUDGE it as missing
+#: evidence instead of disclosing the stop as not applicable.  If the release
+#: day changes, the two constants move together — to the actual release day —
+#: and the readings and the review binding are re-taken on the changed tree
+#: before the release.  A release unit started BEFORE this date is NOT
+#: APPLICABLE to the stop and the callers disclose that (a historical unit
+#: that completed under an older procedure must not be blocked by an evidence
+#: row it could not have written); while the date was unset (pre-freeze)
+#: every unit was not applicable and disclosed the same way.  The disclosures
+#: degrade a mis-typed value to an INFO line instead of aborting (review R17
+#: N-2); ``test_effective_date_constant_is_empty_or_a_date`` pins the type.
+ARCHIVE_EVIDENCE_EFFECTIVE_DATE = date(2026, 12, 28)
+
+
+def _release_unit_started_on(root, unit_id):
+    """The unit's start date from the loop event log (earliest event), or None.
+
+    The runtime ledger itself carries no per-unit timestamp, so the structured
+    loop event log is the reliable source; the existing tolerant reader
+    (``loop_event_log.read_events``, which never raises) supplies the unit's
+    events.  A missing/unreadable log or no event for the unit returns None
+    and the stop becomes not applicable (disclosed by the callers, never a
+    silent pass).
+
+    A timestamp without an offset is read as UTC: the product writer emits
+    ``…Z``, so a naive stamp comes from another writer and comparing it with
+    an aware one would raise TypeError (review R17 N-1).  A comparison that
+    still raises TypeError skips that row instead of aborting the release
+    gate or the daily check.  The returned date is the UTC date (review R19
+    N-2).
+    """
+    if not isinstance(unit_id, str) or not unit_id:
+        return None
+    log_path = Path(root) / ".governance" / "loop-event-log.jsonl"
+    earliest = None
+    for event in loop_event_log.read_events(log_path=log_path, unit_id=unit_id):
+        stamp = event.get("timestamp")
+        if not isinstance(stamp, str) or not stamp:
+            continue
+        try:
+            moment = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=timezone.utc)
+        try:
+            if earliest is None or moment < earliest:
+                earliest = moment
+        except TypeError:
+            continue
+    # Review R19 N-2: the start date is the UTC date — a timestamp's own
+    # offset must not shift the day around the effective date.
+    return (earliest.astimezone(timezone.utc).date()
+            if earliest is not None else None)
+
+
+def archive_stop_applicability(root, unit):
+    """Read-only applicability of the archive evidence stop point.
+
+    Returns ``(True, "")`` when :func:`_archive_evidence_issue` must judge the
+    unit, or ``(False, reason)`` when it must not — with the reason callers
+    disclose (review R14 must-fix 1: a skipped release step is never silent).
+    The four not-applicable cases are:
+
+      * the project keeps no ``.governance/archive`` directory (DEC-639: a
+        step the project never uses is not an unconditional blocker);
+      * the effective date is not filled in yet (pre-freeze — addendum G-11);
+      * the unit's start time cannot be read from the loop event log (missing
+        or unreadable log, no event for the unit, unparseable timestamp);
+      * the unit started before the effective date (a historical unit cannot
+        have the row).
+    """
+    governance_dir = Path(root) / ".governance"
+    if not (governance_dir / "archive").is_dir():
+        return False, "the project keeps no .governance/archive directory"
+    if ARCHIVE_EVIDENCE_EFFECTIVE_DATE is None:
+        return False, ("the archive stop's effective date is not set yet "
+                       "(filled at candidate freeze)")
+    unit_id = unit.get("flow_unit_id")
+    started = _release_unit_started_on(root, unit_id)
+    if started is None:
+        return False, (f"the release unit {unit_id} has no readable start "
+                       "time in the loop event log")
+    if started < ARCHIVE_EVIDENCE_EFFECTIVE_DATE:
+        return False, (f"the release unit {unit_id} started on "
+                       f"{started.isoformat()}, before the archive stop's "
+                       f"effective date {ARCHIVE_EVIDENCE_EFFECTIVE_DATE.isoformat()}")
+    return True, ""
+
+
+def _release_closure_ids(state, unit):
+    """The release unit plus its transitive dependencies and children.
+
+    Design 6.5 closure of the release unit: dependencies and child units are
+    followed to a fixed point.  This is NARROWER than
+    ``_dependency_waits(..., children=True)``: that traversal also follows
+    acceptance successors (``acceptance_successors``) and the
+    ``continues_scope`` / ``continues_contract`` branches.  The gap is the
+    known issue recorded in addendum supplement 6 (the release closure does
+    not include acceptance successors); the closure criterion itself is not
+    changed here (review R14 N-4).
+    """
+    units = {item["flow_unit_id"]: item for item in state["flow_units"]}
+    children = {}
+    for item in units.values():
+        children.setdefault(item.get("parent_unit_id"), []).append(
+            item["flow_unit_id"])
+    pending = list(unit["dependencies"])
+    pending.extend(children.get(unit["flow_unit_id"], ()))
+    closure = {unit["flow_unit_id"]}
+    while pending:
+        uid = pending.pop()
+        if uid in closure or uid not in units:
+            continue
+        closure.add(uid)
+        pending.extend(units[uid]["dependencies"])
+        pending.extend(children.get(uid, ()))
+    return closure
+
+
+def _archive_evidence_ref(root, cell, archive_index):
+    """Whether the row's typed refs resolve to the archive index (design 6.4)."""
+    for match in _ARCHIVE_REF_ITEM.finditer(cell or ""):
+        if match.group("kind").strip() != "repo_file":
+            continue
+        state = (match.group("state") or "").strip()
+        if state and state != "resolvable":
+            continue
+        value = match.group("value").strip().replace("\\", "/")
+        try:
+            candidate = (Path(root) / value).resolve()
+        except (OSError, ValueError):
+            continue
+        if candidate == archive_index and candidate.is_file():
+            return True
+    return False
+
+
+def _archive_evidence_issue(root, unit, version):
+    """Design 6.4 stop point: one qualifying G9 archive evidence row.
+
+    DEC-629's "archive, verify its index, pass the strict check before
+    merging" used to rest on the archive-integrity face; that face is
+    report-only now, so the formal release gate reads the evidence row the
+    archive step wrote.  The row reader is the existing family reader
+    (``archive_indexing.iter_evidence_family_rows``: hot ledger, then the
+    archive volumes), never a private file walk or text split (review R14
+    N-5).  A row must be written by one of the two commands named in the
+    remedy: a hand-written row carries no writer marker, declares no layout,
+    and does not satisfy the stop (review R17 N-5).  Applicability (no
+    archive directory / pre-freeze / no readable start / historical unit) is
+    decided once by :func:`archive_stop_applicability` and disclosed by the
+    callers, never silently skipped (review R14 must-fix 1).
+    """
+    applicable, _reason = archive_stop_applicability(root, unit)
+    if not applicable:
+        return None
+    from archive_indexing import (evidence_archive_files,
+                                  iter_evidence_family_rows)
+    from checks.evidence_domain import parse_evidence_writer_marker
+    from governance_readers import split_governance_table_row
+
+    task_id = unit.get("task_id")
+    remedy = (
+        'archive verify --record-evidence --task {task} --gate G9（或 '
+        'evidence-append --task {task} --type 治理数据归档 --gate G9 '
+        '--conclusion <通过> --artifacts archive/index.md '
+        '--refs "repo_file:.governance/archive/index.md"）；该行必须由这两个命令'
+        '之一写入（带写入器标记），手写行不满足停点').format(task=task_id)
+    governance_dir = Path(root) / ".governance"
+    try:
+        archives = list(evidence_archive_files(
+            governance_dir / "archive" / "evidence"))
+        rows = list(iter_evidence_family_rows(
+            governance_dir / "evidence-log.md", archives, "| EVD-"))
+    except (OSError, UnicodeError) as exc:
+        return (f"archive evidence row could not be read ({exc}) — rerun "
+                "after repairing the ledger")
+    archive_index = (governance_dir / "archive" / "index.md").resolve()
+    failures = []
+    for row in rows:
+        parts = [part.strip()
+                 for part in split_governance_table_row(row["line"])]
+        if len(parts) < 11 or parts[2] != task_id:
+            continue
+        if parse_evidence_writer_marker(parts[5]) is None:
+            # A row without the writer marker declares no layout of its own;
+            # the canonical writer always carries it (the previous header-
+            # based reader skipped the same rows when no header declared the
+            # type column).
+            continue
+        reasons = []
+        if "归档" not in parts[3]:
+            reasons.append(f"证据类型 {parts[3]!r} 不含「归档」")
+        gate = parts[9]
+        if gate.upper() != "G9":
+            reasons.append(f"关联 Gate 是 {gate or '<空>'}，不是 G9")
+        conclusion = parts[10]
+        if (not conclusion
+                or any(token in conclusion.casefold()
+                       for token in _ARCHIVE_CONCLUSION_FAILURES)):
+            reasons.append(f"结论 {conclusion or '<空>'} 是失败/空")
+        if not _archive_evidence_ref(root, parts[6], archive_index):
+            reasons.append("原件位置/证据位置没有可解析到 "
+                           ".governance/archive/index.md 的 refs[]")
+        if not reasons:
+            return None
+        failures.append("；".join(reasons))
+    if failures:
+        return (f"{version}: archive evidence row(s) for {task_id} do not "
+                f"qualify — " + " / ".join(failures) + f"；补救：{remedy}")
+    return (f"{version}: missing archive evidence row for task {task_id} — "
+            "need 对应任务 ID、证据类型含「归档」、关联 Gate=G9、结论非失败、"
+            f"refs 可解析到 .governance/archive/index.md；补救：{remedy}")
+
+
+def release_archive_stop_disclosure(root, unit_id, version):
+    """Read-only disclosure of release units whose archive stop is not applicable.
+
+    Review R14 must-fix 1: the stop point must never be skipped invisibly.
+    ``release_issues`` keeps its return shape; the release readiness face and
+    governance check 37 call this to print one ``[INFO]`` line per unit.  The
+    predicate is the same :func:`archive_stop_applicability` the stop uses.
+    """
+    from governance_readers import read_health_snapshot
+
+    try:
+        state = read_health_snapshot(_payload, runtime_path(root))
+    except (OSError, ValueError):
+        return []
+    units = [unit for unit in state["flow_units"]
+             if unit["gate_state"]["gate_id"] == "G9"
+             and unit.get("release_version") == version and version
+             and (not unit_id or unit["flow_unit_id"] == unit_id)]
+    notes = []
+    for unit in units:
+        try:
+            applicable, reason = archive_stop_applicability(root, unit)
+        except (ValueError, OSError, TypeError, KeyError) as exc:
+            # The same capture ``release_issues`` uses (review R17 N-1/N-2):
+            # a mis-typed effective date or a corrupt start-time row degrades
+            # to a disclosure, never aborts the release check or check 37.
+            # Review R19 N-1: this is NOT "not applicable" — the gate fails
+            # on the same condition, so it gets its own prefix.
+            notes.append(
+                f"archive stop applicability unreadable: "
+                f"{unit['flow_unit_id']} ({version}) — the effective date or "
+                f"start time could not be read ({exc})")
+            continue
+        if not applicable:
+            notes.append(
+                f"archive stop not applicable: {unit['flow_unit_id']} "
+                f"({version}) — {reason}")
+    return notes
+
+
 def release_issues(root, unit_id, version):
     from checks.loop_receipts import PublishedReceiptScan
     from governance_readers import read_health_snapshot
@@ -754,8 +1030,14 @@ def release_issues(root, unit_id, version):
         unit = units[0]
         if unit["runtime_status"] != "completed" or unit["gate_state"]["status"] != "passed" or not unit["gate_state"]["evidence_refs"]:
             return [f"{unit['flow_unit_id']}: release review for {version} is pending"]
-        scan = PublishedReceiptScan(u["gate_history"][-1]["evidence_ref"] for u in state["flow_units"]
-                                    if u["runtime_status"] == "completed" and u.get("gate_history"))
+        # FIX-709 (design 6.5): the published-receipt scan covers the release
+        # unit's own closure only — another version's completed unit must not
+        # put its review objects into this release's scan.
+        closure = _release_closure_ids(state, unit)
+        scan = PublishedReceiptScan(
+            u["gate_history"][-1]["evidence_ref"] for u in state["flow_units"]
+            if u["flow_unit_id"] in closure
+            and u["runtime_status"] == "completed" and u.get("gate_history"))
         if waiting := _unfinished(root, state, unit, children=True, published_scan=scan):
             return [f"unresolved release work: {', '.join(waiting)}"]
         if issue := loop_revalidation.exit_issue(root, unit, loop_revalidation.owner_for(state, unit)):
@@ -772,12 +1054,18 @@ def release_issues(root, unit_id, version):
         if receipt["verdict"] not in ("APPROVED", "APPROVED_WITH_NOTES"):
             return ["release review did not approve this version"]
         validate_release_recheck_review(root, unit, "G9", binding, receipt, consumed_ref=ref)
+        # FIX-709 (design 6.4): the archive stop point — DEC-629's archive +
+        # index verification must be recorded before this release may pass.
+        if issue := _archive_evidence_issue(root, unit, version):
+            return [issue]
         return []
     except (ValueError, OSError, TypeError, KeyError) as exc:
         return [str(exc)]
 
 
 def add_arguments(parser):
+    from loop_alignment import TECHNICAL_LINKAGE_REMEDY
+
     actions = parser.add_subparsers(dest="action", required=True)
     new = actions.add_parser("start", help="Open one goal and its acceptance condition")
     new.add_argument("--unit", required=True, help="Stable ID of the work unit to open or replay")
@@ -785,7 +1073,8 @@ def add_arguments(parser):
     new.add_argument("--intent", help="Exact original user request that this unit serves")
     new.add_argument("--authority", help="Project-designated person authorized to revise the root intent "
                                          "(授权人可未指定；未指定时不能改验收标准 — without one, only counterevidence "
-                                         "under the original acceptance can be revised)")
+                                         "under the original acceptance can be revised. "
+                                         + TECHNICAL_LINKAGE_REMEDY + ")")
     new.add_argument("--adopt-legacy", help="Reference an older unit while opening a separate newly confirmed root")
     new.add_argument("--intent-source", help="Project-relative original response confirming the newly adopted intent")
     new.add_argument("--acceptance", help="Defaults to registered task acceptance")
@@ -820,7 +1109,8 @@ def add_arguments(parser):
         help="Import scoped counterevidence or a recorded authorization",
         description="Import scoped counterevidence or a recorded authorization. "
                     "授权人可未指定；未指定时不能改验收标准 — a unit admitted without a designated "
-                    "authority can only import counterevidence under its original acceptance.")
+                    "authority can only import counterevidence under its original acceptance. "
+                    + TECHNICAL_LINKAGE_REMEDY)
     revision.add_argument("--unit", required=True, help="Work unit whose contract is being revised")
     revision.add_argument("--evidence", required=True)
     revision.add_argument("--decision", help="Registered decision approving the exact revision evidence digest")
@@ -832,11 +1122,22 @@ def add_arguments(parser):
     reopen.add_argument("--unit", required=True, help="Blocked work unit to resume")
     reopen.add_argument("--evidence", required=True, help="Project-relative resolution evidence file")
     reopen.add_argument("--actor", required=True, help="Person or executor recording the resolution")
-    verify = actions.add_parser("verify", help="Run the predeclared acceptance check from the project root")
+    verify = actions.add_parser(
+        "verify",
+        help=(f"Run the predeclared acceptance check from the project root; "
+              f"over {_VERIFY_LONG_RUNNING_DISCLOSURE_SECONDS}s only discloses, "
+              f"fallback timeout {_VERIFY_DEFAULT_TIMEOUT_SECONDS}s"))
     verify.add_argument("--unit", required=True, help="Work unit whose declared command is to be verified")
+    verify.add_argument(
+        "--timeout", type=int, default=None, metavar="SECONDS",
+        help=(f"Explicit timeout in seconds (no upper bound); the "
+              f"{_VERIFY_DEFAULT_TIMEOUT_SECONDS}-second fallback applies only when omitted"))
     accept = actions.add_parser("accept", help="Apply the independent product receipt to an ordinary delivery")
     accept.add_argument("--unit", required=True, help="Delivery work unit whose receipt is to be applied")
     read = actions.add_parser("status", help="Resume from current results and evidence")
+    read.add_argument("--release-scope", default=None, metavar="X.Y.Z",
+                      help="Internal (FIX-709): limit units to this release's "
+                           "work-unit closure and disclose 'scoped to release <version>'")
     budget = actions.add_parser("budget", help="Read or change this project's WIP budgets and history")
     budget.add_argument("--set", dest="budget_settings", action="append", default=[],
                         metavar="TIER=COUNT", help="Set a non-negative budget for one tier; repeat per tier")
@@ -914,7 +1215,7 @@ def _run(root, args):
         remedy = task_lock_remedy(unit.get("task_id"), registered_lock_tasks(root))
         return dict(unit, note="task_locks_not_held", remedy=remedy) if remedy else unit
     if args.action == "verify":
-        return verify_command(root, args.unit)
+        return verify_command(root, args.unit, timeout_seconds=args.timeout)
     if args.action == "accept":
         return accept_delivery(root, args.unit, ordinary_only=True)
     if args.action == "step":
@@ -924,10 +1225,22 @@ def _run(root, args):
     from governance_readers import loop_state
     from task_row_mutations import status_task_row_hints
     report = loop_state(root, include_wip=True)
+    # FIX-709 (design 6.6): the internal --release-scope option limits the
+    # status view to this release's work-unit closure and discloses it.
+    release_version = getattr(args, "release_scope", None)
+    if release_version:
+        import release_scope
+        report = release_scope.scope_units_view(
+            report, release_version,
+            governance_dir=Path(root) / ".governance")
     if args.unit:
         for unit in report["units"]:
             if unit["flow_unit_id"] == args.unit:
-                return status_task_row_hints(root, unit, report["units"])
+                result = status_task_row_hints(root, unit, report["units"])
+                if release_version:
+                    result = {**result,
+                              "scope_message": report["scope_message"]}
+                return result
         if report.get("message"):
             raise ValueError(report["message"])
         raise _unknown_unit(args.unit)
@@ -1214,12 +1527,13 @@ def review_binding(root, task, unit_id=None, gate=None, *, allowed_gates=None, p
 
 
 def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None, review_objects=None,
-                    published_scan=None, expected_delta_base=None):
+                    published_scan=None, expected_delta_base=None, purpose="authorize", disclosures=None):
     """Match the machine record to its committed review transaction and pinned report."""
     from checks.loop_receipts import checked_review_ledger, formal_review, health_receipt_scan
-    from review_record import verify_review_trust
+    from review_record import closed_history_pruned, verify_review_trust, _path_window_field_lines
     if not REVIEW_ID.fullmatch(review_id):
         raise ValueError("expected a recorded review id")
+    effective_purpose = "history" if purpose == "history" else "authorize"
     trust_scan = health_receipt_scan(root, published_scan if published else None)
     writer = ledger if ledger is not None else checked_review_ledger(root)
     name, text, receipt = formal_review(root, unit, gate, review_id, ledger=writer, scan=published_scan)
@@ -1229,8 +1543,12 @@ def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None
     fields = dict(field_lines)
     for key in ("unit", "gate", "task", "round", "report", "report_sha256", "snapshot_commit", "snapshot_worktree",
                 "snapshot_tree", "reviewer", "iteration", "attempt", "date", "scope", "outcome_check",
-                "release_reviewer", "release_version"):
-        if sum(name == key for name, value in field_lines) > 1:
+                "release_reviewer", "release_version", "path_window"):
+        if key == "path_window":
+            count = len(_path_window_field_lines(text))
+        else:
+            count = sum(name == key for name, value in field_lines)
+        if count > 1:
             raise ValueError(f"duplicate review receipt field {key}")
     verdicts = re.findall(r"^\*\*审查结论\*\*: \*\*([A-Z_]+)\*\*$", text, re.MULTILINE)
     if len(verdicts) != 1:
@@ -1279,14 +1597,24 @@ def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None
             raise ValueError("review snapshot file bindings disagree with ledger")
     if trust_scan is not None:
         review_objects = trust_scan.objects_for(root, writer)
-    if review_objects is not None and trust_scan is not None and trust_scan is not published_scan:
-        trust = review_objects.verify_record(review, root, current_worktree=not published, record_text=text)
-    elif published and review_objects is not None:
-        trust = review_objects.verify(review, root)
+    if review_objects is not None:
+        trust = review_objects.verify_record(review, root, current_worktree=not published,
+                                              record_text=text)
     else:
-        trust = verify_review_trust(review, repo_root=root, current_worktree=not published)
+        trust = verify_review_trust(review, repo_root=root, current_worktree=not published,
+                                    record_text=text)
     if trust["verdict"] != "CLEAN":
-        raise ValueError(f"review evidence {trust['verdict']}: {trust['reason']}")
+        if (trust["verdict"] == "PRUNED" and effective_purpose == "history"
+                and closed_history_pruned(trust, unit)):
+            item = {"unit": unit["flow_unit_id"], "review": review_id,
+                    "tree": fields.get("snapshot_tree") or receipt.get("tree")}
+            if disclosures is not None:
+                disclosures.append(item)
+            else:
+                from checks.loop_receipts import merge_receipt_disclosures
+                merge_receipt_disclosures([item])
+        else:
+            raise ValueError(f"review evidence {trust['verdict']}: {trust['reason']}")
     return name, binding, receipt
 
 
@@ -1658,9 +1986,14 @@ def _verify_inputs(root, state, unit):
             "proof": loop_revalidation.snapshot(root, unit, loop_revalidation.owner_for(state, unit))}
 
 
-def verify_command(root, unit_id):
+def verify_command(root, unit_id, timeout_seconds=None):
     from checks.loop_receipts import command_observation_passes
 
+    if timeout_seconds is not None and (type(timeout_seconds) is not int or timeout_seconds <= 0):
+        raise ValueError("verify timeout must be a positive integer number of seconds")
+    effective_timeout = (_VERIFY_DEFAULT_TIMEOUT_SECONDS
+                         if timeout_seconds is None else timeout_seconds)
+    timeout_source = "fallback" if timeout_seconds is None else "cli"
     path = runtime_path(root)
     actor = "acceptance-command"
     if not path.exists():
@@ -1672,8 +2005,12 @@ def verify_command(root, unit_id):
     # Independent units may run after this real admission while the external check executes.
     command = inputs["command"]
     with _after_acceptance_start(receipt):
+        started_at = time.monotonic()
+        timed_out = False
         try:
-            run = subprocess.run(command, cwd=root, shell=False, capture_output=True, timeout=120)
+            run = subprocess.run(command, cwd=root, shell=False, capture_output=True,
+                                 timeout=effective_timeout)
+            elapsed = time.monotonic() - started_at
             observation = {"command": command, "returncode": run.returncode,
                            "stderr": run.stderr.decode("utf-8", errors="replace")}
             try:
@@ -1681,7 +2018,24 @@ def verify_command(root, unit_id):
             except UnicodeDecodeError as exc:
                 observation["error"] = f"stdout is not valid UTF-8: {exc}"
         except (OSError, subprocess.TimeoutExpired) as exc:
+            elapsed = time.monotonic() - started_at
+            timed_out = isinstance(exc, subprocess.TimeoutExpired)
             observation = {"command": command, "error": str(exc)}
+        observation["elapsed_seconds"] = round(elapsed, 3)
+        observation["timed_out"] = timed_out
+        observation["timeout_seconds"] = effective_timeout
+        observation["timeout_source"] = timeout_source
+        # KI1 item 7: the disclosure threshold is "more than N seconds", so
+        # the number rounds DOWN and reads 「N 秒以上」 — round() is
+        # half-to-even and printed 120 for 120.0<elapsed<120.5.
+        if elapsed > _VERIFY_LONG_RUNNING_DISCLOSURE_SECONDS:
+            observation["disclosure"] = (
+                f"仍在运行、已用时 {int(elapsed)} 秒以上")
+        if timed_out:
+            limit = (f"兜底值 {effective_timeout} 秒" if timeout_source == "fallback"
+                     else f"命令行 --timeout {effective_timeout} 秒")
+            observation["disclosure"] = (
+                f"到时未见结果，已用时 {int(elapsed)} 秒以上；超时判定使用{limit}")
         observation["expected_output"] = inputs["expected_output"]
         with loop_event_log._cross_process_lock(path):
             with loop_paro_engine._commit_lock(path):
@@ -1697,7 +2051,14 @@ def verify_command(root, unit_id):
                     observation["outcome_check"] = inputs["proof"]
                 name = _observation(path, unit, observation)
             result = "APPROVED" if command_observation_passes(observation) else "NEEDS_CHANGE"
-            return _apply_receipt(path, unit, result, name, actor, acceptance=True)
+            receipt = _apply_receipt(path, unit, result, name, actor, acceptance=True)
+            receipt["elapsed_seconds"] = observation["elapsed_seconds"]
+            receipt["timed_out"] = observation["timed_out"]
+            receipt["timeout_seconds"] = observation["timeout_seconds"]
+            receipt["timeout_source"] = observation["timeout_source"]
+            if "disclosure" in observation:
+                receipt["disclosure"] = observation["disclosure"]
+            return receipt
 
 
 def _delivery_inputs(root, state, unit, ordinary_only):

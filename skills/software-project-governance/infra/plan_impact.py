@@ -67,25 +67,26 @@ def parse_impact_analysis_entries_with_exemptions(*, evidence_path, current_rele
     hot_task_ids = current_release_task_ids() | set(hot_task_statuses)
 
     for line in content.split("\n"):
-        line = line.strip()
-        if not line.startswith("| EVD-"):
+        # FIX-689 §2.1: one row predicate / splitter / task fanout shared
+        # with the hook's carrier selection.
+        parsed = parse_evidence_row(
+            line, split_row=split_governance_table_row,
+            expand_task_ids=expand_task_ids)
+        if parsed is None:
             continue
-        parts = [p.strip() for p in split_governance_table_row(line)]
-        if len(parts) < 8:
-            continue
-        evd_id = parts[1]
-        task_id = parts[2]
+        evd_id = parsed["evd_id"]
+        task_id = parsed["task_cell"]
         # FIX-368: LIVE evidence-log column layout is
         # parts[3]=type, parts[4]=description, parts[5]=fact basis,
         # parts[6]=file location (10 data cells -> 12 split parts incl. the
         # leading/trailing empties). The pre-fix parts[4]/parts[5] read was a
         # +1 offset that matched 目标对齐/用户影响 against the fact-basis
         # column — the EVD-1118 false-FAIL root cause in Check 16/17.
-        evd_type = parts[3] if len(parts) > 3 else ""
-        description = parts[4] if len(parts) > 4 else ""
-        file_location = parts[6] if len(parts) > 6 else ""
+        evd_type = parsed["evd_type"]
+        description = parsed["description"]
+        file_location = parsed["file_location"]
 
-        covered_ids = expand_task_ids(task_id) if task_id and re.search(r"[A-Z]+-\d+", task_id) else set()
+        covered_ids = parsed["task_ids"]
         if requires_impact_evidence(task_id, evd_type, file_location, active=bool(covered_ids & hot_task_ids)):
             hot_covered = covered_ids & hot_task_ids
             target_ids = sorted(hot_covered) if hot_covered else [task_id]
@@ -111,9 +112,9 @@ def parse_impact_analysis_entries_with_exemptions(*, evidence_path, current_rele
                     # --basis channel). Surfaced so the Check 18/18b strict
                     # judgment reads the structured column instead of only
                     # the description narrative.
-                    "fact_basis": parts[5] if len(parts) > 5 else "",
+                    "fact_basis": parsed["fact_basis"],
                     "file_location": file_location,
-                    "raw_line": line,
+                    "raw_line": parsed["raw_line"],
                 })
     return entries, historical_exempted
 
@@ -220,14 +221,344 @@ USER_VISIBLE_PATTERNS = [
 
 _EVIDENCE_NUMBER_RE = re.compile(r"^EVD-(\d+)$")
 
+# FIX-689: guidewords are matched LONGEST FIRST (v4 §2.2).  A value starting
+# with one of these words enters the reason channel; every other value is a
+# path candidate.  "不需要" must win over "无", "无需" over "无", and "暂无"
+# over "暂不"/"没有".
+MIGRATION_GUIDE_GUIDEWORDS = (
+    "不需要", "不涉及", "暂无", "无需", "暂不", "没有", "无",
+)
 
-def judge_user_impact_row(description, file_location, product_root):
+# Placeholder reasons (v3 §3.2, expanded by the P2 note): a reason whose
+# punctuation/bracket/whitespace-normalized form is in this table is WEAK.
+MIGRATION_REASON_PLACEHOLDERS = (
+    "附说明", "见上", "同上", "同前", "如上", "暂无", "略", "无", "待补",
+    "不适用", "TBD", "TODO", "N/A", "理由",
+)
+
+# Characters removed before judging reason quality: brackets, whitespace and
+# the punctuation set named by the design (v3 §3.2).
+_MIGRATION_REASON_STRIP_RE = re.compile(
+    r"[，,。.；;：:、！!？?—\-_/\\（）()\[\]【】{}《》〈〉\s]")
+
+_MIGRATION_SUBFIELD_NEXT_RE = re.compile(
+    r"(?:[,，;；]\s*)?(?:获得|感知|体验变化|迁移指南)\s*="
+    r"|目标对齐[:：]|范围[:：]|依赖[:：]|架构影响[:：]")
+
+# v3 §3.3 / v4 §1.3: full-check rule 6 resolves migration paths against the
+# HOST project root (the project whose .governance is being checked).  The
+# default label is used by direct callers (the writer's --corrects self-check);
+# delivery_check_bindings passes its own label.
+_DEFAULT_MIGRATION_ROOT_LABEL = "当前宿主项目根"
+
+
+def normalize_migration_reason(text):
+    """Return the quality-comparison form of a reason text (FIX-689)."""
+    return _MIGRATION_REASON_STRIP_RE.sub("", text or "")
+
+
+# FIX-689 R0 P3-3: the placeholder comparison is case-insensitive, so
+# ``n/a``/``tbd``/``todo`` cannot pass as a two-character reason.
+_NORMALIZED_PLACEHOLDER_REASONS = frozenset(
+    normalize_migration_reason(value).upper()
+    for value in MIGRATION_REASON_PLACEHOLDERS)
+
+
+def migration_reason_quality(text):
+    """True when a reason carries at least two meaningful characters.
+
+    The normalized form must not be a placeholder (v3 §3.2).  ``N/A`` and
+    ``NA`` normalize to the same token; ASCII case never matters (P3-3).
+    """
+    normalized = normalize_migration_reason(text)
+    return (len(normalized) >= 2
+            and normalized.upper() not in _NORMALIZED_PLACEHOLDER_REASONS)
+
+
+def _migration_guideword(value):
+    stripped = (value or "").strip()
+    for word in MIGRATION_GUIDE_GUIDEWORDS:
+        if stripped.startswith(word):
+            return word
+    return None
+
+
+def _matching_bracket_end(text):
+    """Index of the bracket closing the first opening bracket, or None.
+
+    Full-width and half-width brackets close each other (v4 §2.1 #4).
+    """
+    if not text or text[0] not in ("（", "("):
+        return None
+    depth = 0
+    for index, char in enumerate(text):
+        if char in ("（", "("):
+            depth += 1
+        elif char in ("）", ")"):
+            depth -= 1
+            if depth == 0:
+                return index
+    return None
+
+
+def extract_migration_value(passage):
+    """Extract the complete ``迁移指南=`` value from a 用户影响 passage.
+
+    FIX-689: the shared parser stops at the first full-width comma, which
+    truncated ``不需要（存量账本不迁移、不改写历史事件）``.  Guideword values
+    take everything up to the next known sub-field / passage end; a following
+    parenthesis is matched by depth (mixed bracket widths included); an
+    unclosed parenthesis keeps the rest of the value (v3 §3.1, v4 §2.1).
+    Non-guideword values keep the shared parser's value (v4a §3.1).
+    """
+    if not passage:
+        return ""
+    match = re.search(r"迁移指南\s*=\s*", passage)
+    if match is None:
+        return ""
+    raw = passage[match.end():]
+    stop = _MIGRATION_SUBFIELD_NEXT_RE.search(raw)
+    if stop is not None:
+        raw = raw[:stop.start()]
+    raw = raw.strip()
+    guideword = _migration_guideword(raw)
+    if guideword:
+        after = raw[len(guideword):].lstrip()
+        if after.startswith(("（", "(")):
+            # Find the opening bracket in the raw slice (it may follow
+            # whitespace) and cut at its matching close when one exists.
+            open_index = raw.index(after[0])
+            close_index = _matching_bracket_end(raw[open_index:])
+            if close_index is not None:
+                raw = raw[:open_index + close_index + 1]
+        value = raw
+    else:
+        from governance_store import parse_user_impact_subscores
+        value = parse_user_impact_subscores(passage).get("迁移指南=", "")
+        if not value:
+            value = raw
+    return value.strip().rstrip("。.，,；;、 ")
+
+
+def migration_guide_decision(value, *, path_exists, missing_context):
+    """Judge one ``迁移指南=`` value (rules 5/6 only).
+
+    ``path_exists`` receives the raw value and returns a boolean.
+    ``missing_context`` is a string or a callable returning the complete
+    PATH_MISSING message (each caller names its actual lookup locations).
+
+    Returns {channel, guideword, status, code, message, normalized_reason}.
+    """
+    cleaned = (value or "").strip().rstrip("。.，,；;、 ")
+    guideword = _migration_guideword(cleaned)
+    if guideword is None:
+        if path_exists(cleaned):
+            return {"channel": "path", "guideword": None, "status": "PASS",
+                    "code": "PATH_OK", "message": "", "normalized_reason": ""}
+        message = missing_context(cleaned) if callable(missing_context) \
+            else missing_context
+        return {"channel": "path", "guideword": None, "status": "BLOCKING",
+                "code": "PATH_MISSING", "message": message,
+                "normalized_reason": ""}
+
+    after = cleaned[len(guideword):].lstrip()
+    if after.startswith(("（", "(")):
+        close_index = _matching_bracket_end(after)
+        reason = after[1:] if close_index is None else after[1:close_index]
+    else:
+        reason = after
+    reason = re.sub(r"^[，,。.；;：:、！!？?—\-_/\s]+", "", reason).strip()
+    normalized = normalize_migration_reason(reason)
+    if not normalized:
+        return {
+            "channel": "reason", "guideword": guideword, "status": "BLOCKING",
+            "code": "REASON_BARE",
+            "message": ("迁移指南=不需要 必须写明理由；仅写「不需要」不算迁移说明。"
+                        "推荐写法：不需要（具体理由）"),
+            "normalized_reason": "",
+        }
+    if not migration_reason_quality(reason):
+        return {
+            "channel": "reason", "guideword": guideword, "status": "BLOCKING",
+            "code": "REASON_WEAK",
+            "message": ("迁移指南 的理由不足（去掉括号、空白与标点后至少 2 个字，"
+                        "且不能是「附说明」「见上」「同上」「略」「无」「待补」"
+                        "「N/A」等占位）。推荐写法：不需要（具体理由）"),
+            "normalized_reason": normalized,
+        }
+    return {"channel": "reason", "guideword": guideword, "status": "PASS",
+            "code": "REASON_OK", "message": "",
+            "normalized_reason": normalized}
+
+
+def evaluate_migration_guide(description, *, path_exists, missing_context):
+    """Rule 5/6-only verdict for one row's 用户影响 passage (hook surface).
+
+    Rules 1–4 stay full-check-only (v3 §2.4): a row missing a non-migration
+    sub-field is not a hook block.
+    """
+    from governance_store import _USER_IMPACT_PASSAGE_RE, parse_user_impact_subscores
+
+    match = _USER_IMPACT_PASSAGE_RE.search(description or "")
+    if match is None or not match.group(1).strip():
+        return {"exp_change": "", "migration": "", "channel": None,
+                "guideword": None, "status": "PASS", "code": "NO_CARRIER",
+                "message": "", "normalized_reason": ""}
+    passage = match.group(1)
+    exp_change = parse_user_impact_subscores(passage).get("体验变化=", "")
+    if not exp_change.startswith("是"):
+        return {"exp_change": exp_change, "migration": "", "channel": None,
+                "guideword": None, "status": "PASS", "code": "NOT_BREAKING",
+                "message": "", "normalized_reason": ""}
+    migration = extract_migration_value(passage)
+    if not migration:
+        # FIX-689 R0 P2-4(a) / v3 §6: a breaking carrier with an EMPTY
+        # migration field is a block, not an allow (v2 §3.4 mapped the ABSENT
+        # case to the REASON_BARE box).  Letting it pass would also let a
+        # later incomplete carrier wash out an earlier block.
+        return {"exp_change": exp_change, "migration": "", "channel": None,
+                "guideword": None, "status": "BLOCKING", "code": "REASON_BARE",
+                "message": ("迁移指南 为空：体验变化=是 时必须写明迁移说明。"
+                            "推荐写法：不需要（具体理由）或 项目内相对路径"),
+                "normalized_reason": ""}
+    decision = migration_guide_decision(
+        migration, path_exists=path_exists, missing_context=missing_context)
+    decision["exp_change"] = exp_change
+    decision["migration"] = migration
+    return decision
+
+
+def parse_evidence_row(line, *, split_row, expand_task_ids):
+    """Parse one evidence-table row into the shared carrier/entry shape.
+
+    FIX-689 §2.1: ONE row predicate (``| EVD-`` after strip), ONE splitter
+    (the same ``_split_governance_table_row`` entries use) and ONE task
+    fanout (``expand_task_ids``).  The hook and the full check consume this
+    function, so a carrier can never be parsed differently from an entry.
+    """
+    stripped = (line or "").strip()
+    if not stripped.startswith("| EVD-"):
+        return None
+    parts = [part.strip() for part in split_row(stripped)]
+    if len(parts) < 8:
+        return None
+    task_cell = parts[2]
+    task_ids = set()
+    if task_cell and re.search(r"[A-Z]+-\d+", task_cell):
+        task_ids = set(expand_task_ids(task_cell))
+    return {
+        "evd_id": parts[1],
+        "task_cell": task_cell,
+        "task_ids": task_ids,
+        "evd_type": parts[3] if len(parts) > 3 else "",
+        "description": parts[4] if len(parts) > 4 else "",
+        "fact_basis": parts[5] if len(parts) > 5 else "",
+        "file_location": parts[6] if len(parts) > 6 else "",
+        "raw_line": stripped,
+    }
+
+
+def _has_user_impact(description):
+    from governance_store import _USER_IMPACT_PASSAGE_RE
+    match = _USER_IMPACT_PASSAGE_RE.search(description or "")
+    return bool(match is not None and match.group(1).strip())
+
+
+def scan_user_impact_rows(evidence_path, *, task_ids, excluded_pairs=(),
+                          split_row=None, expand_task_ids=None):
+    """Scan the ledger ONCE for a task's carriers and correction rows.
+
+    FIX-689 R0 P2-4(b): the hook needs both surfaces from one read.
+    Correction rows never compete for the latest carrier (v3 §2.2), but the
+    hook judges each one intrinsically (v3 §2.1/§2.4/§6); the full check
+    resolves their relations in :func:`resolve_evidence_corrections`.
+
+    Returns ``(carriers, correction_rows)``:
+      - ``carriers``: ``{task_id: entry-shaped dict}`` — the latest physical
+        non-correction row carrying a non-empty 用户影响 passage, per task;
+        ``(evd_id, task_id)`` pairs in ``excluded_pairs`` are skipped;
+      - ``correction_rows``: parsed rows whose ``fact_basis`` carries a
+        format-correct ``corrects=`` marker and whose task cell fans out to
+        at least one requested task, in physical order.
+    """
+    from pathlib import Path
+    from checks.evidence_domain import parse_evidence_correction_target
+
+    if split_row is None:
+        from plan_task_selection import _split_governance_table_row as split_row
+    if expand_task_ids is None:
+        from governance_archive_data import expand_task_ids as expand_task_ids
+
+    carriers = {}
+    correction_rows = []
+    wanted = set(task_ids)
+    if not wanted or evidence_path is None:
+        return carriers, correction_rows
+    path = Path(evidence_path)
+    if not path.is_file():
+        return carriers, correction_rows
+    excluded = {(row.get("evd_id"), row.get("task_id"))
+                for row in (excluded_pairs or ())}
+    for line in path.read_text(encoding="utf-8").split("\n"):
+        parsed = parse_evidence_row(
+            line, split_row=split_row, expand_task_ids=expand_task_ids)
+        if parsed is None:
+            continue
+        task_hits = parsed["task_ids"] & wanted
+        if not task_hits:
+            continue
+        if parse_evidence_correction_target(parsed["fact_basis"]) is not None:
+            correction_rows.append(parsed)
+            continue
+        if not _has_user_impact(parsed["description"]):
+            continue
+        for task_id in task_hits:
+            if (parsed["evd_id"], task_id) in excluded:
+                continue
+            carriers[task_id] = {
+                "evd_id": parsed["evd_id"],
+                "task_id": task_id,
+                "description": parsed["description"],
+                "fact_basis": parsed["fact_basis"],
+                "file_location": parsed["file_location"],
+                "raw_line": parsed["raw_line"],
+            }
+    return carriers, correction_rows
+
+
+def latest_user_impact_carriers(evidence_path, *, task_ids, excluded_pairs=(),
+                                split_row=None, expand_task_ids=None):
+    """Return the latest field-carrying, non-correction row per task.
+
+    v3 §2.2/2.3: the latest physical row wins (append order), correction rows
+    never compete, and ``(evd_id, task_id)`` pairs in ``excluded_pairs``
+    (historical exemptions) are skipped.  ``task_ids`` bounds the synthesis
+    scope to tasks the entry parser actually selected.
+
+    Returns ``(carriers, carrier_evd_ids)``: ``{task_id: entry-shaped dict}``
+    and ``{task_id: evd_id}``.
+    """
+    carriers, _ = scan_user_impact_rows(
+        evidence_path, task_ids=task_ids, excluded_pairs=excluded_pairs,
+        split_row=split_row, expand_task_ids=expand_task_ids)
+    return carriers, {task_id: carrier["evd_id"]
+                      for task_id, carrier in carriers.items()}
+
+
+def judge_user_impact_row(description, file_location, product_root, *,
+                          migration_root=None,
+                          migration_root_label=_DEFAULT_MIGRATION_ROOT_LABEL):
     """Judge ONE row against Check 17 rules 1–6 (intrinsic verdict).
 
     Extracted (FIX-665) so the writer's ``--corrects`` self-check and target
     check consume the READ side's decision by identity: a correction row the
     writer accepts must pass this exact function. "Intrinsic" means no
     latest-wins filtering — the caller owns the judged-entry selection.
+
+    FIX-689: rules 5/6 consume :func:`migration_guide_decision`; rule 6
+    resolves paths against ``migration_root`` (default: ``product_root`` so
+    the writer and external callers keep their pre-fix behaviour), while
+    rules 1–4 keep reading ``product_root``/description only.
     """
     # FIX-406 F-2 predicate unification: the closed vocabulary is defined
     # ONCE in the writer domain (governance_store.VALID_OBTAIN_VALUES —
@@ -255,9 +586,16 @@ def judge_user_impact_row(description, file_location, product_root):
     perceive = values.get("感知=", "")
     exp_change = values.get("体验变化=", "")
     migration = values.get("迁移指南=", "")
+    if has_field:
+        # FIX-689: the migration value needs the parenthesis-aware extractor
+        # (the shared parser truncates at the first full-width comma).
+        migration = extract_migration_value(user_impact_text) or migration
 
     status = "PASS"
     issues = []
+    code = None
+    channel = None
+    normalized_reason = ""
 
     if not has_field:
         status = "FAIL"
@@ -300,20 +638,25 @@ def judge_user_impact_row(description, file_location, product_root):
                         status = "WARN"
                     break
 
-        # Breaking change: 体验变化=是 + 迁移指南=不需要
-        if exp_change == "是" and migration == "不需要":
-            status = "BLOCKING"
-            issues.append("体验变化=是（Breaking Change）但 迁移指南=不需要")
-
-        # Breaking change: migration guide path validity
-        if exp_change == "是" and migration and migration not in ("不需要", ""):
-            # migration could be a relative file path from repo root
-            migration_path = product_root / migration.lstrip("/")
-            if not migration_path.is_file():
+        # FIX-689: rules 5/6 are the migration-guide decision.  They only
+        # run on a structurally complete passage — a row missing a
+        # non-migration sub-field stays FAIL (v3 §2.4), never upgraded to
+        # BLOCKING by a bare 不需要.
+        if not missing_subs and exp_change.startswith("是"):
+            root = migration_root if migration_root is not None else product_root
+            decision = migration_guide_decision(
+                migration,
+                path_exists=lambda value: (root / value.lstrip("/")).is_file(),
+                missing_context=lambda value: (
+                    f"迁移指南路径不存在（按{migration_root_label}解析，"
+                    f"不在独立工作目录中查找）: {value}；"
+                    f"实际基准目录: {root}。也可改写为 不需要（理由）"))
+            channel = decision["channel"]
+            normalized_reason = decision["normalized_reason"]
+            code = decision["code"]
+            if decision["status"] == "BLOCKING":
                 status = "BLOCKING"
-                issues.append(
-                    f"体验变化=是（Breaking Change）但迁移指南路径不存在: {migration}"
-                )
+                issues.append(decision["message"])
 
     return {
         "has_field": has_field,
@@ -323,6 +666,9 @@ def judge_user_impact_row(description, file_location, product_root):
         "migration": migration,
         "status": status,
         "issues": issues,
+        "code": code,
+        "channel": channel,
+        "normalized_reason": normalized_reason,
     }
 
 
@@ -347,7 +693,8 @@ def _correction_issue(corrector, target, reason):
     return {"corrector": corrector, "target": target, "reason": reason}
 
 
-def resolve_evidence_corrections(entries, product_root):
+def resolve_evidence_corrections(entries, product_root, *, migration_root=None,
+                                 migration_root_label=_DEFAULT_MIGRATION_ROOT_LABEL):
     """Resolve explicit correction relations over ALL parsed entries.
 
     Returns ``(valid, issues)``:
@@ -362,6 +709,8 @@ def resolve_evidence_corrections(entries, product_root):
     C5 is the corrector's INTRINSIC verdict (rules 1–6, no latest-wins): a
     correction row that itself fails can never validate a target, even when
     the row is later disclosed as CORRECTED by another correction.
+    FIX-689: the corrector's rule 6 follows ``migration_root`` exactly like
+    every other judged row.
     """
     from checks.evidence_domain import parse_evidence_correction_target
 
@@ -403,7 +752,9 @@ def resolve_evidence_corrections(entries, product_root):
                 corrector_id, target_id, "not-earlier"))
             continue
         verdict = judge_user_impact_row(
-            entry["description"], entry["file_location"], product_root)
+            entry["description"], entry["file_location"], product_root,
+            migration_root=migration_root,
+            migration_root_label=migration_root_label)
         if verdict["status"] not in ("PASS", "WARN"):
             issues.append(_correction_issue(
                 corrector_id, target_id, f"corrector-{verdict['status']}"))
@@ -413,7 +764,10 @@ def resolve_evidence_corrections(entries, product_root):
     return valid, issues
 
 
-def check_user_impact(*, product_root, parse_impact_analysis_entries_with_exemptions):
+def check_user_impact(*, product_root, parse_impact_analysis_entries_with_exemptions,
+                      evidence_path=None, split_governance_table_row=None,
+                      expand_task_ids=None, migration_root=None,
+                      migration_root_label=_DEFAULT_MIGRATION_ROOT_LABEL):
     """SYSGAP-024: Check that all impact analysis entries have user impact analysis.
 
     Checks:
@@ -423,6 +777,17 @@ def check_user_impact(*, product_root, parse_impact_analysis_entries_with_exempt
     4. Contradiction: 体验变化=否 but diff involves user-visible files (WARN)
     5. Breaking change: 体验变化=是 but 迁移指南=不需要 (BLOCKING)
     6. Breaking change: migration guide path does not exist (BLOCKING — if path provided)
+
+    FIX-689 read rule (v3 §2.2/2.3, v4 §1.4): when ``evidence_path`` is
+    supplied, the judged row per task is the LATEST physical row carrying a
+    non-empty 用户影响: passage (append order), correction rows excluded.
+    Only tasks the entry parser selected are synthesized for — completed /
+    non-hot tasks never resurrect historical red rows, and
+    ``historical_exempted`` ``(evd_id, task_id)`` pairs are skipped.  A
+    synthesized carrier is entry-shaped and disclosed via
+    ``latest_carrier_synthesized``; ``latest_wins_superseded`` counts only
+    field-carrying ENTRIES displaced by the selected carrier (fieldless rows
+    are never superseded — FIX-410 P1-1).
 
     FIX-665 / DEC-558 explicit corrections (``corrects=EVD-<n>`` in the fact
     basis cell):
@@ -435,15 +800,21 @@ def check_user_impact(*, product_root, parse_impact_analysis_entries_with_exempt
         relation is disclosed as ``target-not-FAIL`` in ``correction_issues``;
       - ``corrected`` / ``correction_issues`` appear only when non-empty.
 
-    Returns dict with 'entries', 'blocking', 'pass' and 'historical_exempted'
-    (FIX-371 ledger: terminal-complete hot-tracker rows exempted from the
-    entry set — ✅ prefix, and writer-committed cells since FIX-390;
-    disclosed, never silent).
+    Rule 6 resolves paths against ``migration_root`` (default
+    ``product_root`` for direct callers); the delivery binding passes the
+    host project root (v3 §3.3, v4 §1.3).
+
+    Returns dict with 'entries', 'blocking', 'pass', 'historical_exempted',
+    'latest_wins_superseded', 'latest_carrier_synthesized' and
+    'latest_carrier_evd'.
     """
     result = {
         "entries": [],
         "blocking": [],
         "historical_exempted": [],
+        "latest_wins_superseded": 0,
+        "latest_carrier_synthesized": 0,
+        "latest_carrier_evd": {},
         "pass": True,
     }
 
@@ -454,52 +825,101 @@ def check_user_impact(*, product_root, parse_impact_analysis_entries_with_exempt
     if not entries:
         return result
 
-    # FIX-410 read-side latest-wins: per task, ONLY the latest
-    # field-carrying (用户影响:) row is judged — a compliant correction
-    # row supersedes older malformed rows of the same task (live RCA:
-    # EVD-1252 kept Check 17 FAILing forever although a compliant
-    # correction row was in place; the write side already prevents NEW
-    # bad rows — the intake mirror — but the read side refused to
-    # recognize corrections). Superseded rows stay in the log as
-    # append-only history and are disclosed via a counter, never silent.
-    # A task with NO field-carrying row keeps the original per-entry
-    # logic (missing-field FAIL stands — fail-closed).
-    #
-    # FIX-665 F1: a row carrying a format-correct corrects= marker is NOT
-    # part of the field-carrying competition at all (it neither supersedes
-    # nor is superseded) but is ALWAYS judged. Letting a correction row
-    # into this index would push a WARN/BLOCKING/malformed field target out
-    # of the judged set — a read-side weakening closed by DEC-558.
-    _field_re = re.compile(r'用户影响[:：]\s*(.+?)')
-    _correction_flags = [_is_correction_entry(entry) for entry in entries]
-    _latest_field_index = {}
-    for _index, _entry in enumerate(entries):
-        if _correction_flags[_index]:
-            continue
-        if _field_re.search(_entry["description"]):
-            _latest_field_index[_entry["task_id"]] = _index
     _judged_entries = []
     _superseded = 0
-    for _index, _entry in enumerate(entries):
-        if _correction_flags[_index]:
-            _judged_entries.append(_entry)
-            continue
-        _latest = _latest_field_index.get(_entry["task_id"])
-        # P1-1 (FIX-410 R0 review): supersede applies ONLY to field-carrying
-        # rows — a LATER fieldless row keeps its original per-row judgment
-        # (missing field -> FAIL); the earlier combination seam let such a
-        # row be superseded away, swallowing the rule-1 missing-field FAIL.
-        if (_latest is None or _index == _latest
-                or not _field_re.search(_entry["description"])):
-            _judged_entries.append(_entry)
-        else:
-            _superseded += 1
-    result["latest_wins_superseded"] = _superseded
+    if evidence_path is not None:
+        # FIX-689 read rule: the carrier set is built from the ORIGINAL rows
+        # for exactly the tasks the entry parser selected.  A carrier already
+        # present in entries is the selected entry itself; a carrier outside
+        # entries (review/audit rows, which requires_impact_evidence filters
+        # out) is synthesized into the same shape.
+        _entry_keys = {(entry["evd_id"], entry["task_id"])
+                       for entry in entries}
+        _entry_task_ids = {entry["task_id"] for entry in entries}
+        _carriers, _carrier_ids = latest_user_impact_carriers(
+            evidence_path, task_ids=_entry_task_ids,
+            excluded_pairs=historical_exempted,
+            split_row=split_governance_table_row,
+            expand_task_ids=expand_task_ids)
+        _synthesized = [carrier for task_id, carrier in _carriers.items()
+                        if (carrier["evd_id"], task_id) not in _entry_keys]
+        _correction_flags = [_is_correction_entry(entry) for entry in entries]
+        for _index, _entry in enumerate(entries):
+            if _correction_flags[_index]:
+                _judged_entries.append(_entry)
+                continue
+            _selected = _carrier_ids.get(_entry["task_id"])
+            _has_field = _has_user_impact(_entry["description"])
+            _carrier = _carriers.get(_entry["task_id"])
+            # Duplicate EVD numbers: the entry's physical row must be the
+            # selected carrier row, not merely carry the same id.
+            if (_entry.get("raw_line") and _carrier is not None):
+                _is_selected_row = _entry["raw_line"] == _carrier["raw_line"]
+            elif _carrier is not None:
+                _is_selected_row = (_entry["description"]
+                                    == _carrier["description"])
+            else:
+                _is_selected_row = True
+            # P1-1 (FIX-410 R0 review): supersede applies ONLY to
+            # field-carrying rows displaced by the selected carrier.
+            if (_has_field and _selected is not None and not _is_selected_row):
+                _superseded += 1
+            else:
+                _judged_entries.append(_entry)
+        _judged_entries.extend(_synthesized)
+        result["latest_wins_superseded"] = _superseded
+        result["latest_carrier_synthesized"] = len(_synthesized)
+        result["latest_carrier_evd"] = dict(_carrier_ids)
+    else:
+        # Backward-compatible behaviour for callers that only inject the
+        # entry parser (test_archive.py:6304 and direct engine calls): the
+        # pre-FIX-689 latest-wins over entries stands.
+        #
+        # FIX-410 read-side latest-wins: per task, ONLY the latest
+        # field-carrying (用户影响:) row is judged — a compliant correction
+        # row supersedes older malformed rows of the same task (live RCA:
+        # EVD-1252 kept Check 17 FAILing forever although a compliant
+        # correction row was in place; the write side already prevents NEW
+        # bad rows — the intake mirror — but the read side refused to
+        # recognize corrections). Superseded rows stay in the log as
+        # append-only history and are disclosed via a counter, never silent.
+        # A task with NO field-carrying row keeps the original per-entry
+        # logic (missing-field FAIL stands — fail-closed).
+        #
+        # FIX-665 F1: a row carrying a format-correct corrects= marker is NOT
+        # part of the field-carrying competition at all (it neither supersedes
+        # nor is superseded) but is ALWAYS judged. Letting a correction row
+        # into this index would push a WARN/BLOCKING/malformed field target out
+        # of the judged set — a read-side weakening closed by DEC-558.
+        _field_re = re.compile(r'用户影响[:：]\s*(.+?)')
+        _correction_flags = [_is_correction_entry(entry) for entry in entries]
+        _latest_field_index = {}
+        for _index, _entry in enumerate(entries):
+            if _correction_flags[_index]:
+                continue
+            if _field_re.search(_entry["description"]):
+                _latest_field_index[_entry["task_id"]] = _index
+        for _index, _entry in enumerate(entries):
+            if _correction_flags[_index]:
+                _judged_entries.append(_entry)
+                continue
+            _latest = _latest_field_index.get(_entry["task_id"])
+            # P1-1 (FIX-410 R0 review): supersede applies ONLY to field-carrying
+            # rows — a LATER fieldless row keeps its original per-row judgment
+            # (missing field -> FAIL); the earlier combination seam let such a
+            # row be superseded away, swallowing the rule-1 missing-field FAIL.
+            if (_latest is None or _index == _latest
+                    or not _field_re.search(_entry["description"])):
+                _judged_entries.append(_entry)
+            else:
+                _superseded += 1
+        result["latest_wins_superseded"] = _superseded
 
     # Corrections are resolved over ALL parsed entries (the relation is a
     # property of the ledger, not of the latest-wins window).
     _valid, correction_issues = resolve_evidence_corrections(
-        entries, product_root)
+        entries, product_root, migration_root=migration_root,
+        migration_root_label=migration_root_label)
     # Distinguish "target row is exempted (completed task)" from "target row
     # does not exist at all"; both stay harmless (no suppression).
     _exempted_ids = {row.get("evd_id") for row in historical_exempted}
@@ -513,7 +933,9 @@ def check_user_impact(*, product_root, parse_impact_analysis_entries_with_exempt
     for entry in _judged_entries:
         key = (entry["evd_id"], entry["task_id"])
         verdict = judge_user_impact_row(
-            entry["description"], entry["file_location"], product_root)
+            entry["description"], entry["file_location"], product_root,
+            migration_root=migration_root,
+            migration_root_label=migration_root_label)
         status = verdict["status"]
         issues = verdict["issues"]
         _judged_status[key] = status

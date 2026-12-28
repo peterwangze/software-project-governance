@@ -10,7 +10,6 @@ Run:
     python -m pytest skills/software-project-governance/infra/tests/test_review_record.py -v
 """
 
-import copy
 import hashlib
 import io
 import os
@@ -62,6 +61,35 @@ def _prepare_review_repository(root):
     return subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
 
 
+def _git_query_counts(capture, output):
+    """Classify exact Git calls across the capture/output execution boundaries."""
+    counts = {"config": 0, "batch": 0, "tree": 0, "commit": 0, "head": 0, "other": []}
+    for call in capture.call_args_list:
+        args = call.args[1:]
+        if args and args[0] == "config":
+            counts["config"] += 1
+        elif args and args[0] == "cat-file" and call.kwargs.get("input_bytes"):
+            lines = call.kwargs["input_bytes"].decode("ascii", errors="replace").splitlines()
+            if len(lines) > 1:
+                counts["batch"] += 1
+            elif len(lines) == 1:
+                counts["tree"] += 1
+            else:
+                counts["other"].append(("capture", *args))
+        else:
+            counts["other"].append(("capture", *args))
+    for call in output.call_args_list:
+        args = call.args[1:]
+        if args and args[0] == "config":
+            counts["config"] += 1
+        elif args and args[0] == "rev-parse" and any(
+                isinstance(arg, str) and arg.endswith("^{commit}") for arg in args[1:]):
+            counts["commit"] += 1
+        elif args and args[0] == "rev-parse" and "HEAD" in args[1:]:
+            counts["head"] += 1
+        else:
+            counts["other"].append(("output", *args))
+    return counts
 
 
 class PublishedObjectVerificationTests(unittest.TestCase):
@@ -415,7 +443,7 @@ class PublishedObjectVerificationTests(unittest.TestCase):
             ("Git unavailable", self.commit, self.tree, self.pinned, "UNKNOWN"),
             ("report changed", self.commit, self.tree, "0"*64, "CONFLICT"),
             ("commit used as tree", self.commit, self.commit, self.pinned, "CONFLICT"),
-            ("missing tree", self.commit, "f"*40, self.pinned, "UNKNOWN"),
+            ("missing tree", self.commit, "f"*40, self.pinned, "PRUNED"),
             ("legacy unpinned", None, None, None, "UNPINNED"),
         ]:
             with self.subTest(name=name):
@@ -443,12 +471,17 @@ class PublishedObjectVerificationTests(unittest.TestCase):
                 task_id=task, round_n=0, result="APPROVED", report_path=path.name,
                 bind_tree=self.tree, reviewer="independent QA", root=self.root, require_loop=True)
             self.assertNotIn("error", result)
-        with mock.patch.object(review_record, "_git_output", wraps=review_record._git_output) as git:
+        with mock.patch.object(review_record, "_git_capture", wraps=review_record._git_capture) as git, \
+                mock.patch.object(review_record, "_git_output", wraps=review_record._git_output) as output:
             valid = governance_readers.loop_state(self.root)
         self.assertEqual(valid["state"], "ready", valid.get("issues"))
-        self.assertEqual([call.args[1] for call in git.call_args_list], ["cat-file"])
-        self.assertEqual(set(git.call_args.kwargs["input_bytes"].decode().splitlines()),
-                         {self.tree, self.commit + "^{commit}"})
+        counts = _git_query_counts(git, output)
+        self.assertEqual(counts, {"config": 3, "batch": 1, "tree": 0, "commit": 0,
+                                  "head": 0, "other": []})
+        cat_calls = [call for call in git.call_args_list if call.args[1] == "cat-file"]
+        self.assertEqual(len(cat_calls), 1)
+        self.assertEqual(cat_calls[0].kwargs["input_bytes"].decode().splitlines(),
+                         [self.commit + "^{commit}", self.tree])
         reports[0].write_bytes(b"changed after publication")
         second = governance_readers.loop_state(self.root)
         self.assertEqual(second["state"], "invalid")
@@ -473,18 +506,57 @@ class PublishedObjectVerificationTests(unittest.TestCase):
         pins = self.record_pins(tag, self.tree, self.pinned)
         self.assert_face(review_record.PublishedReviewObjects(self.root, pins), "CONFLICT")
         pins = self.record_pins(self.commit, self.tree, self.pinned)
-        with mock.patch.object(review_record, "_git_output", return_value="truncated"):
+        individual = review_record._git_capture
+
+        def truncated(root, *args, **kwargs):
+            if args and args[0] == "cat-file" and kwargs.get("input_bytes") and \
+                    kwargs["input_bytes"].count(b"\n") > 1:
+                return {"returncode": 0, "stdout": b"truncated\n", "stderr": b""}
+            return individual(root, *args, **kwargs)
+
+        with mock.patch.object(review_record, "_git_capture", side_effect=truncated) as capture, \
+                mock.patch.object(review_record, "_git_output", wraps=review_record._git_output) as output:
             objects = review_record.PublishedReviewObjects(self.root, pins)
-        self.assert_face(objects, "CLEAN")
+            face = objects.verify(self.record, self.root)
+        self.assertEqual(face["verdict"], "CLEAN")
+        self.assertEqual(_git_query_counts(capture, output),
+                         {"config": 3, "batch": 1, "tree": 1, "commit": 1,
+                          "head": 0, "other": []})
+        batch_calls = [call for call in capture.call_args_list
+                       if call.args[1] == "cat-file" and call.kwargs.get("input_bytes")
+                       and call.kwargs["input_bytes"].count(b"\n") > 1]
+        self.assertEqual(len(batch_calls), 1)
+        self.assertEqual(batch_calls[0].kwargs["input_bytes"].decode().splitlines(),
+                         [self.commit + "^{commit}", self.tree])
+        tree_calls = [call for call in capture.call_args_list
+                      if call.args[1] == "cat-file" and call.kwargs.get("input_bytes")
+                      and call.kwargs["input_bytes"].count(b"\n") == 1]
+        self.assertEqual(len(tree_calls), 1)
+        self.assertEqual(tree_calls[0].kwargs["input_bytes"].decode().splitlines(), [self.tree])
+        commit_calls = [call for call in output.call_args_list
+                        if call.args[1] == "rev-parse"
+                        and any(isinstance(arg, str) and arg.endswith("^{commit}")
+                                for arg in call.args[2:])]
+        self.assertEqual(len(commit_calls), 1)
+        self.assertEqual(commit_calls[0].args[-1], self.commit + "^{commit}")
+        self.assertFalse([call for call in output.call_args_list
+                          if call.args[1] == "rev-parse" and "HEAD" in call.args[2:]])
+        self.assertEqual(face, review_record.verify_review_trust(
+            self.record, self.root, current_worktree=False))
 
     def test_bulk_read_is_scoped_to_its_repo_and_untracked_bindings_remain_live(self):
         pins = self.record_pins(self.commit, self.tree, self.pinned)
-        with mock.patch.object(review_record, "_git_output", wraps=review_record._git_output) as git:
+        with mock.patch.object(review_record, "_git_capture", wraps=review_record._git_capture) as git, \
+                mock.patch.object(review_record, "_git_output", wraps=review_record._git_output) as output:
             objects = review_record.PublishedReviewObjects(self.root, pins * 3)
             self.assertEqual(objects.verify(self.record, self.root)["verdict"], "CLEAN")
-            self.assertEqual(git.call_count, 1)
-            self.assertEqual(set(git.call_args.kwargs["input_bytes"].decode().splitlines()),
-                             {self.commit + "^{commit}", self.tree})
+        self.assertEqual(_git_query_counts(git, output),
+                         {"config": 3, "batch": 1, "tree": 0, "commit": 0,
+                          "head": 0, "other": []})
+        cat_calls = [call for call in git.call_args_list if call.args[1] == "cat-file"]
+        self.assertEqual(len(cat_calls), 1)
+        self.assertEqual(cat_calls[0].kwargs["input_bytes"].decode().splitlines(),
+                         [self.commit + "^{commit}", self.tree])
         with tempfile.TemporaryDirectory() as other:
             root = Path(other)
             (root / "report.md").write_bytes(self.report.read_bytes())
@@ -807,21 +879,13 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
         self.assertIn("next_round", content)
 
     def test_check30_live_scan_passes_on_machine_row(self):
-        # FIX-657: the fixture row is a legal single-round machine pass —
-        # judgment table row 1 (legal, zero output) on EVERY date side, so
-        # the fuse face stays silent and this test keeps its intent (a clean
-        # machine row passes Check 30). The effective date is pinned to the
-        # past anyway so the judged path runs deterministically and the test
-        # never depends on where the real "today" sits relative to the
-        # effective-date constant.
-        from datetime import date as _date
-        from checks import review_fuse as _review_fuse
+        # FIX-690 K2: the fixture row is a legal single-round machine pass;
+        # the retired escalation face emits nothing, so a clean machine row
+        # still passes Check 30.  (The old FIX-657 effective-date pin is
+        # gone with V3/V3E — DEC-592 item (1), P11.)
         self._write()
         gov = self.root / ".governance"
-        with mock.patch.object(_review_fuse,
-                               "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
-                               _date(2026, 1, 1)), \
-             mock.patch.object(vw, "SAMPLE_PATH", gov / "plan-tracker.md"), \
+        with mock.patch.object(vw, "SAMPLE_PATH", gov / "plan-tracker.md"), \
              mock.patch.object(vw, "EVIDENCE_PATH", gov / "evidence-log.md"), \
              mock.patch.object(vw, "GOVERNANCE_DIR", gov):
             result = vw.check_review_closure()
@@ -834,12 +898,9 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
         self.assertFalse((self.root / ".governance" / "review-FIX-236-R0.md").exists())
 
     def test_round_continuity_r0_then_r1_passes_check30(self):
-        # FIX-657: see test_check30_live_scan_passes_on_machine_row — the
-        # effective date is pinned to the past so the judged path runs
-        # deterministically (the R0→R1 chain itself is row-1/row-2 legal
-        # closure with zero fuse output on every date side).
-        from datetime import date as _date
-        from checks import review_fuse as _review_fuse
+        # FIX-690 K2: see test_check30_live_scan_passes_on_machine_row — the
+        # R0→R1 chain is a legal closure and the retired escalation face no
+        # longer needs an effective-date pin.
         self._write(result="NEEDS_CHANGE")
         self._write(task_id="FIX-236", round_n=1, result="APPROVED")
         gov = self.root / ".governance"
@@ -850,10 +911,7 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
             "| P1 | FIX-236 | review-record fixture | — | 0.73.0 | ✅ 完成 |\n",
             encoding="utf-8",
         )
-        with mock.patch.object(_review_fuse,
-                               "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
-                               _date(2026, 1, 1)), \
-             mock.patch.object(vw, "SAMPLE_PATH", gov / "plan-tracker.md"), \
+        with mock.patch.object(vw, "SAMPLE_PATH", gov / "plan-tracker.md"), \
              mock.patch.object(vw, "EVIDENCE_PATH", gov / "evidence-log.md"), \
              mock.patch.object(vw, "GOVERNANCE_DIR", gov):
             result = vw.check_review_closure()
@@ -1056,60 +1114,10 @@ class ReviewLineGovernanceTests(unittest.TestCase):
         kwargs.update(overrides)
         return review_record.write_review_record(**kwargs)
 
-    def _write_questions(self, sheets):
-        from question_batch import _fingerprint
-        from question_shapes import FIXED_SHAPES
-        items = []
-        for extra in sheets:
-            questions = copy.deepcopy(FIXED_SHAPES["F-02"]["questions"])
-            items.append({
-                "id": extra.get("id", "Q-0001"),
-                "source": "fixed",
-                "shape": "F-02",
-                "questions": questions,
-                "refs": {
-                    "task": self.TASK,
-                    "trigger_review": extra.get("trigger", "REVIEW-FIX-664-R0"),
-                    "gate": extra.get("gate", "G6"),
-                },
-                "registered_at": extra.get("registered_at",
-                                           self.DAY + "T08:30:00+00:00"),
-                "blocking": True,
-                "allowed_terms": [],
-                "question_sha256": _fingerprint(questions),
-                "state": "answered",
-                "review_round": 1,
-                "review": None,
-                "unanswered_count": 0,
-                "conflict_count": 0,
-                "last_asked_at": extra.get("last_asked_at",
-                                           self.DAY + "T08:31:00+00:00"),
-                "awaiting_result": False,
-                "last_result": "answered",
-                "answers": extra.get(
-                    "answers",
-                    {"1": "按降级收下、不再返工", "2": "接受降级"}),
-                "history": [{
-                    "at": extra.get("answered_at",
-                                    self.DAY + "T08:32:00+00:00"),
-                    "result": "answered", "raw_reply": "已答复"}],
-                "raw_reply": "已答复",
-            })
-        (self.root / ".governance" / "pending-questions.json").write_text(
-            json.dumps({"schema": "pending-questions/1", "items": items},
-                       ensure_ascii=False),
-            encoding="utf-8")
-
-    def _write_decisions(self, rows):
-        header = (
-            "| 编号 | 日期 | 主题 | 背景 | 决策内容 | 备选方案 | 选择原因 | "
-            "影响范围 | 决策人 | 关联任务 | 后续动作 |\n"
-            "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
-        body = "".join(
-            "| {0} | {1} | {2} | {3} | 事实依据 |\n".format(*row)
-            for row in rows)
-        (self.root / ".governance" / "decision-log.md").write_text(
-            "# 当前项目决策记录\n\n" + header + body, encoding="utf-8")
+    # FIX-690 K2 / K-07: the F-02 pending-question fixture helpers
+    # (``_write_questions`` and ``_write_decisions``) are DELETED with the
+    # accepted-degraded chain they fed.  This file no longer constructs an
+    # F-02 sheet; F-02 is being retired by K4 (no new registration/ask).
 
     def _append_gate_event(self, round_n, verdict="APPROVED", gate="G6", *,
                            task_id=None, unit=None):
@@ -1140,123 +1148,14 @@ class ReviewLineGovernanceTests(unittest.TestCase):
         return [event for event in LedgerWriter(self.root / ".governance").events
                 if event.get("kind") == "review_recorded"]
 
-    # ── rule 1: C5 accepted-degraded line isolation ────────────────────────
-    def test_accepted_degraded_line_rejects_every_new_conclusion(self):
-        first = self._register("APPROVED", round_n=0)
-        self.assertNotIn("error", first, first)
-        self._write_questions([{}])
-        self._write_decisions([
-            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。")])
-        for round_n, result in enumerate(
-                ("APPROVED", "NEEDS_CHANGE", "BLOCKED"), 1):
-            with self.subTest(result=result):
-                refused = self._register(result, round_n=round_n)
-                self.assertEqual(refused.get("code"), "degraded_line_closed",
-                                 refused)
-                self.assertIn("accepted degraded delivery", refused["error"])
-                self.assertIn("DEC-900", refused["error"])
-                self.assertIn("Q-0001", refused["error"])
-                self.assertIn(f"REVIEW-{self.TASK}-R{round_n}",
-                              refused["error"])
-        self.assertEqual(
-            [event["payload"]["review_id"] for event in self._review_events()],
-            [f"REVIEW-{self.TASK}-R0"])
-        # N-12: supervisor terminal facts are not review rounds — they stay
-        # recordable on a closed line.
-        for round_n, result in ((4, "ABORTED"), (5, "UNKNOWN")):
-            with self.subTest(result=result):
-                allowed = self._register(result, round_n=round_n,
-                                         abort_reason="supervisor terminal")
-                self.assertNotIn("error", allowed, allowed)
-
-    def test_c5_rejects_gate_review_registrations_as_well(self):
-        import loop_workflow
-        self._register("APPROVED", round_n=0)
-        self._write_questions([{}])
-        self._write_decisions([
-            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。")])
-        binding = {"unit": self.TASK, "gate": "G6",
-                   "iteration": 0, "attempt": 1}
-        for round_n, result in enumerate(
-                ("APPROVED", "NEEDS_CHANGE", "BLOCKED"), 1):
-            with self.subTest(result=result):
-                report = self._report(result, round_n)
-                with mock.patch.object(loop_workflow, "review_binding",
-                                       return_value=binding):
-                    refused = review_record.write_review_record(
-                        root=self.root, task_id=self.TASK, round_n=round_n,
-                        result=result, report_path=report,
-                        reviewer="Code Reviewer", unit_id=self.TASK,
-                        gate_id="G6", require_loop=True)
-                self.assertEqual(refused.get("code"), "degraded_line_closed",
-                                 refused)
-
-    def test_reopen_decision_allows_one_round_then_closes_again(self):
-        self._register("APPROVED", round_n=0)
-        self._write_questions([{}])
-        self._write_decisions([
-            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。"),
-            ("DEC-901", self.DAY, "用户",
-             "重开审查线：按 Q-0001 重开 REVIEW-FIX-664-R1。"),
-        ])
-        with redirect_stderr(io.StringIO()):
-            reopened = self._register("APPROVED", round_n=1)
-        self.assertNotIn("error", reopened, reopened)
-        self.assertEqual(reopened["line_reopen"], "DEC-901")
-        self.assertEqual(reopened["line"]["gate"], "G6")
-        self.assertIn(
-            "line_reopen=DEC-901",
-            (self.root / ".governance/evidence-log.md").read_text(
-                encoding="utf-8"))
-        refused = self._register("APPROVED", round_n=2)
-        self.assertEqual(refused.get("code"), "degraded_line_closed", refused)
-
-    def test_reopen_decision_naming_another_round_does_not_reopen(self):
-        self._register("APPROVED", round_n=0)
-        self._write_questions([{}])
-        self._write_decisions([
-            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。"),
-            ("DEC-901", self.DAY, "用户",
-             "重开审查线：Q-0001；REVIEW-FIX-664-R1 REVIEW-FIX-664-R2。"),
-        ])
-        refused = self._register("APPROVED", round_n=1)
-        self.assertEqual(refused.get("code"), "degraded_line_closed", refused)
-
-    def test_accepted_degraded_closure_rejects_the_same_line_on_another_unit(self):
-        self._register("APPROVED", round_n=0)
-        from loop_workflow import start
-        start(self.root, unit_id="unit-b", task=self.TASK, tier="inner",
-              goal="Second unit on the same line",
-              acceptance="The same line stays closed")
-        self._write_questions([{}])
-        self._write_decisions([
-            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。")])
-        for round_n, result in enumerate(
-                ("APPROVED", "NEEDS_CHANGE", "BLOCKED"), 1):
-            with self.subTest(result=result):
-                refused = self._register(
-                    result, round_n=round_n, unit_id="unit-b")
-                self.assertEqual(refused.get("code"), "degraded_line_closed",
-                                 refused)
-
-    def test_unreadable_originals_on_a_machine_line_fail_closed(self):
-        self._register("APPROVED", round_n=0)
-        gov = self.root / ".governance"
-        (gov / "pending-questions.json").write_text("{not json", encoding="utf-8")
-        refused = self._register("APPROVED", round_n=1)
-        self.assertEqual(refused.get("code"), "degraded_line_unverified",
-                         refused)
-        self.assertIn("cannot verify whether this line was closed",
-                      refused["error"])
-        self.assertIn("pending-questions.json", refused["error"])
-
-        self._write_questions([{}])
-        (gov / ".decision-store-state.json").write_text(
-            "{bad json", encoding="utf-8")
-        refused = self._register("APPROVED", round_n=2)
-        self.assertEqual(refused.get("code"), "degraded_line_unverified",
-                         refused)
-        self.assertIn("decision snapshot", refused["error"])
+    # ── rule 1: C5 accepted-degraded line isolation — DELETED (FIX-690 K2) ──
+    # Six cases removed with the accepted-degraded chain: the C5 closure, the
+    # reopen decision, the cross-unit closure and the unreadable-originals
+    # fail-closed arms all tested behavior that no longer exists
+    # (DEC-592 item (1)「不问了，自动换做法并告诉我」, DEC-638, DEC-640, P11;
+    # design redo-k2.r5 §4「降级接受链」).  A further round on a line is now
+    # judged by the path window / Check 30 V7, not by a reopen decision.
+    # The deleted case names are listed in the K2 implementation receipt.
 
     # ── rule 2: segment boundary guidance ──────────────────────────────────
     def test_boundary_r3_without_earlier_rework_has_no_guidance(self):
@@ -1274,7 +1173,7 @@ class ReviewLineGovernanceTests(unittest.TestCase):
         self.assertIn("- next_round: REVIEW-FIX-664-R4", review_text)
         self.assertNotIn("next_round_guidance", review_text)
 
-    def test_boundary_r5_fourth_rework_reports_the_fuse_already_reached(self):
+    def test_boundary_r5_fourth_rework_reports_the_path_limit_reached(self):
         for round_n, verdict in enumerate(
                 ("NEEDS_CHANGE", "NEEDS_CHANGE", "NEEDS_CHANGE",
                  "ABORTED", "UNKNOWN")):
@@ -1284,9 +1183,13 @@ class ReviewLineGovernanceTests(unittest.TestCase):
             summary = self._register("NEEDS_CHANGE", round_n=5)
         self.assertNotIn("error", summary, summary)
         self.assertEqual(summary["next_round"], "REVIEW-FIX-664-R6")
-        self.assertIn("fuse is already reached",
-                      summary["next_round_guidance"])
+        # FIX-690 K1 (design 1.2 step 3 / 2.2, DEC-592 (1)): the fourth
+        # NEEDS_CHANGE no longer asks for an F-02 escalation — it registers
+        # a path-switch; no goal artifact here, so the bridge discloses
+        # ``no_goal`` (the task-level evidence line is out of scope for K1).
+        self.assertIn("path-switch", summary["next_round_guidance"])
         self.assertIn("review-record: FUSE GUIDANCE:", stderr.getvalue())
+        self.assertEqual("no_goal", summary["bridge_trigger"]["result"])
 
     def test_boundary_r6_third_rework_is_the_last_permitted_round(self):
         for round_n, verdict in enumerate(
@@ -1299,6 +1202,667 @@ class ReviewLineGovernanceTests(unittest.TestCase):
         self.assertEqual(summary["next_round"], "REVIEW-FIX-664-R7")
         self.assertIn("last permitted rework round",
                       summary["next_round_guidance"])
+
+    def test_limit_guidance_carries_the_full_line_key_and_command(self):
+        """FIX-690 MK6R N1 (DEC-592 (1), DEC-638, P11).
+
+        The receipt guidance is the FINAL output (``next_round_guidance`` and
+        stderr), not a source string: the line key is the full
+        ``<task>:<gate>`` and the command carries every goal-bridge
+        parameter. It is then substituted and run through the REAL bridge —
+        the limit round's own receipt fills the trigger fields.
+        """
+        import shlex
+        self._write_goal_artifact()
+        for round_n, verdict in enumerate(
+                ("NEEDS_CHANGE", "NEEDS_CHANGE", "NEEDS_CHANGE",
+                 "ABORTED", "UNKNOWN")):
+            self._append_gate_event(round_n, verdict=verdict)
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            summary = self._register("NEEDS_CHANGE", round_n=5)
+        self.assertNotIn("error", summary, summary)
+        guidance = summary["next_round_guidance"]
+        for fragment in ("--goal bridge-goal", "--line-key FIX-664:G6",
+                         "--path-id", "--switch-type", "--idea",
+                         "--unresolved-findings", "--stagnation-evidence",
+                         "trigger_review=REVIEW-FIX-664-R5"):
+            self.assertIn(fragment, guidance)
+        self.assertIn(guidance, stderr.getvalue())
+        self.assertIn("goal-bridge --action path-switch", stderr.getvalue())
+
+        artifact = json.loads((self.root / ".governance" / "goal-bridge" /
+                               "bridge-goal.json").read_text(encoding="utf-8"))
+        marker = artifact["path_state"]["line_pending"]["FIX-664:G6"]
+        self.assertEqual("REVIEW-FIX-664-R5", marker["trigger_review"])
+        start = guidance.index("goal-bridge --action path-switch")
+        end = guidance.index("; do not stop", start)
+        substitutions = {
+            "<path-id>": "limit-path-1",
+            "<menu-id>": "narrow-step",
+            "<idea>": "Narrow the failing step",
+            "<unresolved finding>": "The reviewed step is still failing",
+            "<trigger-id>": marker["trigger_id"],
+        }
+        argv = []
+        for token in shlex.split(guidance[start:end]):
+            for key, value in substitutions.items():
+                token = token.replace(key, value)
+            argv.append(token)
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8",
+             str(_INFRA_DIR / "verify_workflow.py"),
+             "--project-root", str(self.root), *argv],
+            cwd=self.root, capture_output=True, encoding="utf-8")
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        registered = json.loads(proc.stdout)
+        self.assertFalse(registered.get("error"), registered)
+        artifact = json.loads((self.root / ".governance" / "goal-bridge" /
+                               "bridge-goal.json").read_text(encoding="utf-8"))
+        self.assertTrue(artifact["path_state"]["line_paths"]["FIX-664:G6"])
+
+    def test_limit_guidance_points_to_the_task_line_without_a_goal(self):
+        """FIX-690 MK6R N1: no goal artifact means no goal line — the
+        guidance names the task-level exit (M1's canonical command) instead
+        of a command the bridge would refuse."""
+        for round_n, verdict in enumerate(
+                ("NEEDS_CHANGE", "NEEDS_CHANGE", "NEEDS_CHANGE",
+                 "ABORTED", "UNKNOWN")):
+            self._append_gate_event(round_n, verdict=verdict)
+        with redirect_stderr(io.StringIO()):
+            summary = self._register("NEEDS_CHANGE", round_n=5)
+        self.assertNotIn("error", summary, summary)
+        guidance = summary["next_round_guidance"]
+        self.assertIn("evidence-append --type 换路径 --task FIX-664", guidance)
+        for fragment in ('--description "<change note; 目标对齐：',
+                         '--basis "<fact basis>"', "--artifacts <artifacts>",
+                         "--path-trigger-id <trigger-id>",
+                         "--path-switch-type <menu-id>",
+                         "--path-unresolved-findings",
+                         "--path-line record_only",
+                         "--path-trigger-review REVIEW-FIX-664-R5"):
+            self.assertIn(fragment, guidance)
+        self.assertNotIn("goal-bridge --action path-switch", guidance)
+
+    def _run_goal_command(self, guidance):
+        """Run the printed goal-line command through the REAL bridge."""
+        import shlex
+        start = guidance.index("goal-bridge --action path-switch")
+        end = guidance.index("; do not stop", start)
+        substitutions = {
+            "<path-id>": "limit-path-1",
+            "<menu-id>": "narrow-step",
+            "<idea>": "Narrow the failing step",
+            "<unresolved finding>": "The reviewed step is still failing",
+        }
+        argv = []
+        for token in shlex.split(guidance[start:end]):
+            for key, value in substitutions.items():
+                token = token.replace(key, value)
+            argv.append(token)
+        return subprocess.run(
+            [sys.executable, "-X", "utf8",
+             str(_INFRA_DIR / "verify_workflow.py"),
+             "--project-root", str(self.root), *argv],
+            cwd=self.root, capture_output=True, encoding="utf-8")
+
+    def _marker(self):
+        artifact = json.loads((self.root / ".governance" / "goal-bridge" /
+                               "bridge-goal.json").read_text(encoding="utf-8"))
+        return artifact["path_state"]["line_pending"]["FIX-664:G6"]
+
+    def test_pre_limit_warning_does_not_bind_this_rounds_receipt(self):
+        """MK6R-M1: the warning branch (one more NEEDS_CHANGE reaches the
+        limit) must not print a command bound to THIS round's receipt; the
+        next, actual limit round prints its own command and it works."""
+        self._write_goal_artifact()
+        for round_n in (0, 1):
+            self._append_gate_event(round_n, verdict="NEEDS_CHANGE")
+        with redirect_stderr(io.StringIO()):
+            warning = self._register("NEEDS_CHANGE", round_n=2)
+        guidance = warning["next_round_guidance"]
+        self.assertIn("last permitted rework round", guidance)
+        self.assertNotIn("the limit is reached", guidance)
+        self.assertNotIn("trigger_review=REVIEW-FIX-664-R2", guidance)
+        self.assertNotIn("--stagnation-evidence", guidance)
+        with redirect_stderr(io.StringIO()):
+            limit = self._register("NEEDS_CHANGE", round_n=3)
+        guidance = limit["next_round_guidance"]
+        self.assertIn("the limit is reached", guidance)
+        self.assertIn("trigger_review=REVIEW-FIX-664-R3", guidance)
+        marker = self._marker()
+        self.assertIn("trigger_id=" + marker["trigger_id"], guidance)
+        proc = self._run_goal_command(guidance)
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+
+    def test_blocked_guidance_uses_the_real_bridge_marker(self):
+        """MK6R-M2: a BLOCKED round without --awaiting-user triggers the
+        bridge hook, which establishes a managed marker; the guidance must
+        carry its real trigger id (an invented shape-valid id is refused)."""
+        self._write_goal_artifact()
+        with redirect_stderr(io.StringIO()):
+            summary = self._register("BLOCKED", round_n=0)
+        guidance = summary["next_round_guidance"]
+        marker = self._marker()
+        self.assertIn("trigger_id=" + marker["trigger_id"], guidance)
+        self.assertIn("trigger_review=REVIEW-FIX-664-R0", guidance)
+        self.assertNotIn("no managed marker", guidance)
+        wrong = guidance.replace("trigger_id=" + marker["trigger_id"],
+                                 "trigger_id=deadbeef0000")
+        refused = self._run_goal_command(wrong)
+        self.assertEqual(2, refused.returncode)
+        self.assertIn("must contain trigger_id=" + marker["trigger_id"],
+                      refused.stdout + refused.stderr)
+        proc = self._run_goal_command(guidance)
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+
+    def test_blocked_without_a_marker_uses_the_no_marker_path(self):
+        """MK6R-M2/M3: when the hook establishes no marker but a goal line is
+        usable, the guidance keeps the goal line and drops trigger_id; the
+        bridge verifies the limit round from the ledger instead."""
+        self._write_goal_artifact()
+        with mock.patch("goal_bridge.note_review_segment_limit",
+                        return_value={"result": "disclosed",
+                                      "error": "fixture hook failure"}):
+            with redirect_stderr(io.StringIO()):
+                summary = self._register("BLOCKED", round_n=0)
+        guidance = summary["next_round_guidance"]
+        self.assertIn("no managed marker", guidance)
+        self.assertIn("trigger_review=REVIEW-FIX-664-R0", guidance)
+        evidence = guidance.split("--stagnation-evidence")[1].split(
+            "; do not stop")[0]
+        self.assertNotIn("trigger_id=", evidence)
+        proc = self._run_goal_command(guidance)
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+
+    def test_hook_failure_with_an_existing_marker_does_not_claim_none(self):
+        """FIX-690 MK6R5 (DEC-651, addendum-2 §4, KI3): a disclosed hook is
+        not proof that the line has no marker — but a persisted marker that
+        still points to an OLDER round is no longer a dead end. The guidance
+        prints THIS limit round's receipt without a trigger id; the
+        path-switch entry recomputes the marker from the ledger, refreshes
+        it and writes the trigger id itself, so the first registration
+        succeeds (no status query first, no pre-known id).
+
+        P11 basis: this test used to pin "re-read/sync instead of printing a
+        trigger-less command" — that encoded the pre-DEC-651 rule (a marker
+        refreshed by the entry required the caller's post-recompute id).
+        DEC-651 / addendum-2 §3.1 replaced that rule and KI3 implemented it
+        in the bridge entry; the assertion is rewritten to the new chain
+        instead of preserving an expectation the design no longer holds.
+        """
+        self._write_goal_artifact()
+        with redirect_stderr(io.StringIO()):
+            first = self._register("BLOCKED", round_n=0)
+        marker = self._marker()
+        self.assertIn(marker["trigger_id"], first["next_round_guidance"])
+        with mock.patch("goal_bridge.note_review_segment_limit",
+                        return_value={"result": "disclosed",
+                                      "error": "fixture lock busy"}):
+            with redirect_stderr(io.StringIO()):
+                summary = self._register("BLOCKED", round_n=1)
+        self.assertNotIn("error", summary, summary)
+        # A hook failure is a disclosure, not a rollback: the ledger event
+        # and the review file of this round are committed.
+        self.assertIn("REVIEW-FIX-664-R1", [
+            (event.get("payload") or {}).get("review_id")
+            for event in self._review_events()])
+        self.assertTrue((self.root / ".governance" /
+                         "review-FIX-664-R1.md").is_file())
+        guidance = summary["next_round_guidance"]
+        self.assertNotIn("no managed marker", guidance)
+        # DEC-651: no read-only status query first, never the stale id, and
+        # an executable command bound to THIS limit round's receipt only.
+        self.assertNotIn("goal-bridge --action status", guidance)
+        self.assertNotIn(marker["trigger_id"], guidance)
+        self.assertIn("goal-bridge --action path-switch", guidance)
+        self.assertIn("--line-key FIX-664:G6", guidance)
+        evidence = guidance.split("--stagnation-evidence")[1].split(
+            "; do not stop")[0]
+        self.assertIn("trigger_review=REVIEW-FIX-664-R1", evidence)
+        self.assertNotIn("trigger_id=", evidence)
+        self.assertIn("recomputes", guidance)
+        self.assertIn("refresh", guidance)
+        # The printed command must work on the FIRST run: the entry itself
+        # refreshes the stale marker and writes the trigger id.
+        proc = self._run_goal_command(guidance)
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        artifact = json.loads((self.root / ".governance" / "goal-bridge" /
+                               "bridge-goal.json").read_text(encoding="utf-8"))
+        records = artifact["path_state"]["line_paths"]["FIX-664:G6"]
+        self.assertEqual(1, len(records))
+        self.assertEqual("REVIEW-FIX-664-R1", records[0]["trigger_review"])
+        self.assertTrue(records[0]["trigger_id"])
+        self.assertNotIn("FIX-664:G6", artifact["path_state"]["line_pending"])
+
+    def test_hook_reconcile_no_conclusion_discloses_instead_of_registering(self):
+        """MK6-M1 (R42): the real hook returns its old pending marker when
+        its ledger recompute has NO CONCLUSION — the returned marker is not
+        verified as the current limit round. The ledger event and review
+        file still complete; the guidance discloses the failure and the
+        read-only status query, prints no immediate registration command and
+        does not route to the task-level line. Once the read is restored,
+        R1 registers through the existing path-switch entry.
+
+        Only the read the recompute depends on is replaced; the real
+        ``note_review_segment_limit`` / ``_review_limit_trigger`` runs."""
+        self._write_goal_artifact()
+        with redirect_stderr(io.StringIO()):
+            self._register("BLOCKED", round_n=0)
+        marker = self._marker()
+        self.assertEqual("REVIEW-FIX-664-R0", marker["trigger_review"])
+        with mock.patch("goal_bridge._review_line_events",
+                        side_effect=ValueError(
+                            "review ledger unreadable: fixture")):
+            with redirect_stderr(io.StringIO()):
+                summary = self._register("BLOCKED", round_n=1)
+        self.assertNotIn("error", summary, summary)
+        self.assertIn("REVIEW-FIX-664-R1", [
+            (event.get("payload") or {}).get("review_id")
+            for event in self._review_events()])
+        self.assertTrue((self.root / ".governance" /
+                         "review-FIX-664-R1.md").is_file())
+        # The hook really returned already_pending with the old R0 marker
+        # and reconcile.result == no_conclusion (MK6R6-N1: pin the returned
+        # round and id to the marker read after round 0, so this case cannot
+        # pass by a hook face that returned no fields at all).
+        self.assertEqual("already_pending", summary["bridge_trigger"]["result"])
+        self.assertEqual("no_conclusion",
+                         summary["bridge_trigger"]["reconcile"]["result"])
+        self.assertEqual(marker["trigger_review"],
+                         summary["bridge_trigger"]["trigger_review"])
+        self.assertEqual(marker["trigger_id"],
+                         summary["bridge_trigger"]["trigger_id"])
+        guidance = summary["next_round_guidance"]
+        self.assertIn("NO CONCLUSION", guidance)
+        self.assertIn("review ledger unreadable: fixture", guidance)
+        self.assertIn("goal-bridge --action status --goal bridge-goal",
+                      guidance)
+        self.assertNotIn("goal-bridge --action path-switch", guidance)
+        self.assertNotIn("evidence-append --type 换路径", guidance)
+        self.assertNotIn("register the path switch now", guidance.lower())
+        self.assertNotIn("REVIEW-FIX-664-R0", guidance)
+        self.assertNotIn(marker["trigger_id"], guidance)
+        # Read restored: R1 registers on the first try through the existing
+        # entry (the entry recomputes and refreshes the stale marker).
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8",
+             str(_INFRA_DIR / "verify_workflow.py"),
+             "--project-root", str(self.root),
+             "goal-bridge", "--action", "path-switch",
+             "--goal", "bridge-goal", "--line-key", "FIX-664:G6",
+             "--path-id", "recovered-path", "--switch-type", "narrow-step",
+             "--idea", "Recover after the ledger read is restored",
+             "--unresolved-findings",
+             "The reviewed step is still failing",
+             "--stagnation-evidence", "trigger_review=REVIEW-FIX-664-R1"],
+            cwd=self.root, capture_output=True, encoding="utf-8")
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        artifact = json.loads((self.root / ".governance" / "goal-bridge" /
+                               "bridge-goal.json").read_text(encoding="utf-8"))
+        records = artifact["path_state"]["line_paths"]["FIX-664:G6"]
+        self.assertEqual(1, len(records))
+        self.assertEqual("REVIEW-FIX-664-R1", records[0]["trigger_review"])
+        self.assertNotIn("FIX-664:G6", artifact["path_state"]["line_pending"])
+
+    def _write_goal_artifact_with_pending(self, pending):
+        """The base artifact plus a raw ``line_pending`` value (MK6R3-M2)."""
+        path = self._write_goal_artifact()
+        artifact = json.loads(path.read_text(encoding="utf-8"))
+        artifact["path_state"]["line_pending"] = pending
+        path.write_text(json.dumps(artifact), encoding="utf-8")
+        return path
+
+    def _assert_malformed_marker_disclosure(self, pending):
+        self._write_goal_artifact_with_pending(pending)
+        with mock.patch("goal_bridge.note_review_segment_limit",
+                        return_value={"result": "disclosed",
+                                      "error": "fixture lock busy"}):
+            with redirect_stderr(io.StringIO()):
+                summary = self._register("BLOCKED", round_n=0)
+        # No uncaught exception: the registration completes and every file
+        # face after the ledger commit is consistent with it.
+        self.assertNotIn("error", summary, summary)
+        self.assertIn("REVIEW-FIX-664-R0", [
+            (event.get("payload") or {}).get("review_id")
+            for event in self._review_events()])
+        self.assertTrue((self.root / ".governance" /
+                         "review-FIX-664-R0.md").is_file())
+        log = (self.root / ".governance" / "evidence-log.md").read_text(
+            encoding="utf-8")
+        self.assertIn("REVIEW-FIX-664-R0", log)
+        guidance = summary["next_round_guidance"]
+        self.assertIn("cannot be verified", guidance)
+        # No direct registration command it cannot verify (MK6R3-M2).
+        self.assertNotIn("goal-bridge --action path-switch", guidance)
+        self.assertNotIn("evidence-append --type 换路径", guidance)
+        self.assertNotIn("register the path switch now", guidance.lower())
+
+    def test_hook_failure_with_a_non_dict_pending_collection_discloses(self):
+        """MK6R3-M2 (FIX-690 MK6R5 item 3): the post-commit marker read must
+        not raise when ``line_pending`` itself is not a dict (e.g. a nonempty
+        int). The marker is unverifiable: disclose, never print a direct
+        command, and keep the ledger/file faces of this round intact."""
+        self._assert_malformed_marker_disclosure(7)
+
+    def test_hook_failure_with_a_non_dict_pending_entry_discloses(self):
+        """MK6R3-M2 (FIX-690 MK6R5 item 3): a ``line_pending`` entry that is
+        not a dict (e.g. a string) is the same unverifiable-marker case."""
+        self._assert_malformed_marker_disclosure({"FIX-664:G6": "stale-token"})
+
+    def test_pending_trigger_id_array_is_disclosed_not_used(self):
+        """MK6-M2 (R42): a non-string trigger id must not be stringified
+        into a machine marker — the marker is unverifiable and no direct
+        registration command is printed."""
+        self._assert_malformed_marker_disclosure({
+            "FIX-664:G6": {"trigger_id": ["invalid"],
+                           "trigger_review": "REVIEW-FIX-664-R0"}})
+
+    def test_pending_trigger_review_object_is_disclosed_not_used(self):
+        """MK6-M2 (R42): a non-string trigger round must not be read as an
+        older round (which would print a trigger-less instant command)."""
+        self._assert_malformed_marker_disclosure({
+            "FIX-664:G6": {"trigger_id": "abc123",
+                           "trigger_review": {"round": 0}}})
+
+    def test_pending_trigger_id_leading_whitespace_is_disclosed(self):
+        """MK6R6-M1 (R43): the machine trigger id is validated on the RAW
+        string — a leading space is not trimmed into a usable identity."""
+        self._assert_malformed_marker_disclosure({
+            "FIX-664:G6": {"trigger_id": " abc123",
+                           "trigger_review": "REVIEW-FIX-664-R0"}})
+
+    def test_pending_trigger_review_trailing_whitespace_is_disclosed(self):
+        """MK6R6-M1 (R43): a trailing space in the trigger round is rejected
+        on the raw string, not trimmed into a fresh marker round."""
+        self._assert_malformed_marker_disclosure({
+            "FIX-664:G6": {"trigger_id": "abc123",
+                           "trigger_review": "REVIEW-FIX-664-R0 "}})
+
+    def test_hook_pending_with_leading_whitespace_trigger_id_is_disclosed(self):
+        """MK6R6-M1 (R43): the hook-returned pending path runs the same raw
+        field validation — a leading-whitespace trigger id from the hook is
+        disclosed, never trimmed into an executable command."""
+        self._write_goal_artifact()
+        with mock.patch("goal_bridge.note_review_segment_limit",
+                        return_value={
+                            "result": "pending",
+                            "trigger_id": " abc123",
+                            "trigger_review": "REVIEW-FIX-664-R0",
+                            "reconcile": {"result": "pending"}}):
+            with redirect_stderr(io.StringIO()):
+                summary = self._register("BLOCKED", round_n=0)
+        self.assertNotIn("error", summary, summary)
+        self.assertEqual("pending", summary["bridge_trigger"]["result"])
+        guidance = summary["next_round_guidance"]
+        self.assertIn("cannot be verified", guidance)
+        self.assertNotIn("goal-bridge --action path-switch", guidance)
+        self.assertNotIn("evidence-append --type 换路径", guidance)
+        self.assertNotIn("trigger_id=abc123", guidance)
+
+    def test_multiple_goals_without_a_selection_does_not_route_to_the_task_line(self):
+        """MK6R2-M2: several usable goals + a failed selection is an UNKNOWN,
+        not "no goal line"; it must not demand an immediate task-level row."""
+        self._write_goal_artifact()
+        base = self.root / ".governance" / "goal-bridge"
+        (base / "bridge-goal-2.json").write_text(json.dumps({
+            "schema_version": 1, "goal_id": "bridge-goal-2",
+            "task_ref": self.TASK, "state": "RUNNING", "revision": 9,
+            "path_state": {"line_parked": {}, "line_paths": {},
+                           "line_pending": {}}}), encoding="utf-8")
+        for round_n, verdict in enumerate(
+                ("NEEDS_CHANGE", "NEEDS_CHANGE", "NEEDS_CHANGE",
+                 "ABORTED", "UNKNOWN")):
+            self._append_gate_event(round_n, verdict=verdict)
+        with mock.patch("goal_bridge.note_review_segment_limit",
+                        return_value={"result": "disclosed",
+                                      "error": "fixture lock busy"}):
+            with redirect_stderr(io.StringIO()):
+                summary = self._register("NEEDS_CHANGE", round_n=5)
+        guidance = summary["next_round_guidance"]
+        self.assertNotIn("evidence-append --type 换路径", guidance)
+        self.assertNotIn("goal-bridge --action path-switch", guidance)
+        self.assertNotIn("register the path switch now", guidance.lower())
+        self.assertIn("multiple RUNNING goal", guidance)
+        self.assertIn("bridge-goal-2", guidance)
+        self.assertIn("line_review.reconcile.multiple_goals.hook_goal_id",
+                      guidance)
+        queried = subprocess.run(
+            [sys.executable, "-X", "utf8",
+             str(_INFRA_DIR / "verify_workflow.py"), "--project-root",
+             str(self.root), "goal-bridge", "--action", "status",
+             "--goal", "bridge-goal-2"],
+            cwd=self.root, capture_output=True, encoding="utf-8")
+        self.assertEqual(0, queried.returncode, queried.stdout + queried.stderr)
+        # MK6-N2 (R42): query a NON-selected candidate and parse the status
+        # response — the selection field must still name the higher-revision
+        # goal (revision 9), not the queried one (revision 1).
+        non_selected = subprocess.run(
+            [sys.executable, "-X", "utf8",
+             str(_INFRA_DIR / "verify_workflow.py"), "--project-root",
+             str(self.root), "goal-bridge", "--action", "status",
+             "--goal", "bridge-goal"],
+            cwd=self.root, capture_output=True, encoding="utf-8")
+        self.assertEqual(0, non_selected.returncode,
+                         non_selected.stdout + non_selected.stderr)
+        status = json.loads(non_selected.stdout)
+        multiple = status["line_review"]["reconcile"]["multiple_goals"]
+        self.assertEqual("bridge-goal-2", multiple["hook_goal_id"])
+
+    def test_multiple_goals_use_the_bridge_selection(self):
+        """MK6R2-M2 contrast: a successful selection registers on the goal
+        line the bridge picked, never on the task-level evidence line."""
+        self._write_goal_artifact()
+        base = self.root / ".governance" / "goal-bridge"
+        (base / "bridge-goal-2.json").write_text(json.dumps({
+            "schema_version": 1, "goal_id": "bridge-goal-2",
+            "task_ref": self.TASK, "state": "RUNNING", "revision": 9,
+            "path_state": {"line_parked": {}, "line_paths": {},
+                           "line_pending": {}}}), encoding="utf-8")
+        for round_n, verdict in enumerate(
+                ("NEEDS_CHANGE", "NEEDS_CHANGE", "NEEDS_CHANGE",
+                 "ABORTED", "UNKNOWN")):
+            self._append_gate_event(round_n, verdict=verdict)
+        with redirect_stderr(io.StringIO()):
+            summary = self._register("NEEDS_CHANGE", round_n=5)
+        guidance = summary["next_round_guidance"]
+        self.assertIn("--goal bridge-goal-2", guidance)
+        self.assertIn("--line-key FIX-664:G6", guidance)
+        proc = self._run_goal_command(guidance)
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        artifact = json.loads((base / "bridge-goal-2.json").read_text(
+            encoding="utf-8"))
+        self.assertTrue(artifact["path_state"]["line_paths"]["FIX-664:G6"])
+        log = (self.root / ".governance" / "evidence-log.md").read_text(
+            encoding="utf-8")
+        self.assertNotIn("| FIX-664 | 换路径 |", log)
+
+    def test_parked_handoff_guidance_uses_the_current_handoff(self):
+        """MK6R3-N2: a parked line re-enters on the CURRENT handoff marker
+        plus new information — never on the pre-park pending marker."""
+        self._write_goal_artifact()
+        with mock.patch("goal_bridge.note_review_segment_limit",
+                        return_value={
+                            "result": "parked", "trigger_id": "park-token",
+                            "handoff": {"trigger_review": "REVIEW-FIX-664-R0"}}):
+            with redirect_stderr(io.StringIO()):
+                summary = self._register("BLOCKED", round_n=0)
+        guidance = summary["next_round_guidance"]
+        self.assertIn("PRE-PARK", guidance)
+        self.assertIn("handoff round: REVIEW-FIX-664-R0", guidance)
+        self.assertIn("DEC-<n>", guidance)
+        self.assertIn("goal-bridge --action status --goal bridge-goal", guidance)
+        self.assertNotIn("register the path switch now", guidance.lower())
+
+    def test_already_parked_without_a_handoff_round_says_so(self):
+        self._write_goal_artifact()
+        with mock.patch("goal_bridge.note_review_segment_limit",
+                        return_value={"result": "already_parked",
+                                      "trigger_id": "park-token"}):
+            with redirect_stderr(io.StringIO()):
+                summary = self._register("BLOCKED", round_n=0)
+        guidance = summary["next_round_guidance"]
+        self.assertIn("no handoff round was returned", guidance)
+        self.assertIn("PRE-PARK", guidance)
+        self.assertNotIn("register the path switch now", guidance.lower())
+
+    def test_limit_guidance_uses_the_task_line_when_the_bridge_is_disabled(self):
+        """MK6R-M3: bridge disabled + an existing goal artifact is still the
+        task-level exit (record_path_switch refuses a disabled bridge)."""
+        self._write_goal_artifact()
+        for round_n, verdict in enumerate(
+                ("NEEDS_CHANGE", "NEEDS_CHANGE", "NEEDS_CHANGE",
+                 "ABORTED", "UNKNOWN")):
+            self._append_gate_event(round_n, verdict=verdict)
+        with mock.patch.dict(os.environ, {"GOVERNANCE_GOAL_BRIDGE": "off"}):
+            with redirect_stderr(io.StringIO()):
+                summary = self._register("NEEDS_CHANGE", round_n=5)
+        guidance = summary["next_round_guidance"]
+        self.assertIn("evidence-append --type 换路径 --task FIX-664", guidance)
+        self.assertIn("goal bridge disabled", guidance)
+        self.assertNotIn("goal-bridge --action path-switch", guidance)
+
+    # ── FIX-690 K1: bridge line hooks + parked-line guard ───────────────
+    def _write_goal_artifact(self, *, line_parked=None, line_paths=None,
+                             task_ref=None, raw=None):
+        state_dir = self.root / ".governance" / "goal-bridge"
+        state_dir.mkdir(parents=True, exist_ok=True)
+        path = state_dir / "bridge-goal.json"
+        if raw is not None:
+            path.write_text(raw, encoding="utf-8")
+            return path
+        path.write_text(json.dumps({
+            "schema_version": 1, "goal_id": "bridge-goal",
+            "task_ref": task_ref or self.TASK, "state": "RUNNING",
+            "revision": 1,
+            "path_state": {"line_parked": line_parked or {},
+                           "line_paths": line_paths or {}},
+        }), encoding="utf-8")
+        return path
+
+    def test_review_limit_hook_writes_the_line_pending_for_the_task_goal(self):
+        self._write_goal_artifact()
+        for round_n in range(3):
+            self._append_gate_event(round_n, verdict="NEEDS_CHANGE")
+        with redirect_stderr(io.StringIO()):
+            summary = self._register("NEEDS_CHANGE", round_n=3)
+        self.assertNotIn("error", summary, summary)
+        self.assertEqual("pending", summary["bridge_trigger"]["result"],
+                         summary["bridge_trigger"])
+        artifact = json.loads((self.root / ".governance" / "goal-bridge" /
+                               "bridge-goal.json").read_text(encoding="utf-8"))
+        pending = artifact["path_state"]["line_pending"]["FIX-664:G6"]
+        self.assertEqual("REVIEW-FIX-664-R3", pending["trigger_review"])
+        self.assertEqual("review_segment_limit", pending["trigger_source"])
+        self.assertFalse(artifact["path_state"].get("switch_pending", False))
+        self.assertFalse(artifact["path_state"].get("parked", False))
+
+    def test_approved_with_notes_hook_calls_the_line_reconciler(self):
+        for round_n in range(3):
+            self._append_gate_event(round_n, verdict="NEEDS_CHANGE")
+        with mock.patch("goal_bridge.note_review_accepted",
+                        return_value={"result": "accepted"}) as accepted:
+            summary = self._register("APPROVED_WITH_NOTES", round_n=3)
+        self.assertNotIn("error", summary, summary)
+        self.assertEqual({"result": "accepted"}, summary["bridge_trigger"])
+        accepted.assert_called_once()
+        self.assertEqual("FIX-664", accepted.call_args.args[0])
+        self.assertEqual("G6", accepted.call_args.kwargs["gate"])
+
+    def test_bridge_hook_failure_still_registers_and_discloses(self):
+        """K1R 必改 2(b) / design 5.3 item 13 (DEC-592 (1), DEC-638).
+
+        The hook's goal_bridge import fails AFTER the ledger commit and
+        BEFORE the file faces.  The registration must still succeed and
+        disclose; nothing may escape the post-commit window.
+        """
+        import types
+        import goal_bridge as real_bridge
+        self._write_goal_artifact()
+        for round_n in range(3):
+            self._append_gate_event(round_n, verdict="NEEDS_CHANGE")
+        fake = types.SimpleNamespace(
+            line_path_records=real_bridge.line_path_records,
+            review_path_window=real_bridge.review_path_window,
+            # Deliberately no note_review_* attributes: the hook's import
+            # raises ImportError inside the post-commit window.
+        )
+        with mock.patch.dict(sys.modules, {"goal_bridge": fake}):
+            summary = self._register("NEEDS_CHANGE", round_n=3)
+        self.assertNotIn("error", summary, summary)
+        self.assertTrue(summary.get("bridge_trigger_disclosed"), summary)
+        self.assertEqual("disclosed", summary["bridge_trigger"]["result"])
+        self.assertIn("bridge_trigger", summary)
+        self.assertTrue((self.root / ".governance/review-FIX-664-R3.md")
+                        .is_file())
+        ids = [event["payload"]["review_id"] for event in self._review_events()]
+        self.assertIn("REVIEW-FIX-664-R3", ids)
+        self.assertEqual(4, len(ids))
+        self.assertIn("| REVIEW-FIX-664-R3 |",
+                      (self.root / ".governance/evidence-log.md").read_text(
+                          encoding="utf-8"))
+
+    def test_parked_line_guard_refuses_observations_and_blocked_receipts(self):
+        parked_at = "2026-12-19T08:00:00"
+        self._write_goal_artifact(line_parked={
+            "FIX-664:G6": {
+                "handoff": {"handoff_id": "h1", "trigger_id": "t1",
+                            "trigger_review": "REVIEW-FIX-664-R2",
+                            "parked_at": parked_at},
+                "parked_at": parked_at, "trigger_id": "t1",
+            }})
+        refused = self._register("APPROVED", round_n=0)
+        self.assertEqual("line_parked",
+                         (refused.get("details") or {}).get("cause_key"), refused)
+        self.assertIn("goal-bridge --action path-switch --line-key",
+                      refused["error"])
+        self.assertFalse((self.root / ".governance/review-FIX-664-R0.md")
+                         .exists())
+        self.assertEqual([], self._review_events())
+        blocked = self._register("BLOCKED", round_n=1, awaiting_user=True)
+        self.assertEqual("line_parked",
+                         (blocked.get("details") or {}).get("cause_key"), blocked)
+
+    def test_parked_line_guard_allows_no_artifact_and_refuses_unreadable(self):
+        # No goal artifact: no target line — the guard passes.
+        allowed = self._register("APPROVED", round_n=0)
+        self.assertNotIn("error", allowed, allowed)
+        # A later line-path record after parked_at re-opens the line.
+        self._write_goal_artifact(line_parked={
+            "FIX-664:G6": {
+                "handoff": {"handoff_id": "h1", "trigger_id": "t1",
+                            "parked_at": "2026-12-19T08:00:00"},
+                "parked_at": "2026-12-19T08:00:00", "trigger_id": "t1",
+            }}, line_paths={"FIX-664:G6": [
+                {"path_id": "p1", "recorded_at": "2026-12-19T09:00:00"}]})
+        reopened = self._register("NEEDS_CHANGE", round_n=1)
+        self.assertNotIn("error", reopened, reopened)
+        # An unreadable artifact cannot prove the line is open: fail closed.
+        artifact_path = self.root / ".governance" / "goal-bridge" / "bridge-goal.json"
+        artifact_path.write_text("{not json", encoding="utf-8")
+        refused = self._register("APPROVED", round_n=2)
+        self.assertEqual("command_refused", refused.get("code"), refused)
+        self.assertEqual("line_parked_unverified",
+                         (refused.get("details") or {}).get("cause_key"), refused)
+        self.assertIn("no conclusion", refused["error"])
+
+    def test_task_level_parked_row_requires_a_whole_cell_task_match(self):
+        """N-8: the task cell is compared whole — FIX-664-1 is not FIX-664."""
+        log = self.root / ".governance/evidence-log.md"
+        log.write_text(
+            "| EVD-1 | FIX-664-1 | 换路径-停放 | another task's row | "
+            "事实依据 | - | coordinator | 2026-12-19 | G6 | 已登记 |\n",
+            encoding="utf-8")
+        self.assertNotIn("error", self._register("APPROVED", round_n=0))
+        log.write_text(
+            "| EVD-2 | FIX-664 | 换路径-停放 | this task's row | "
+            "事实依据 | - | coordinator | 2026-12-19 | G6 | 已登记 |\n",
+            encoding="utf-8")
+        refused = self._register("APPROVED", round_n=1)
+        self.assertEqual("command_refused", refused.get("code"), refused)
+        self.assertEqual("line_parked",
+                         (refused.get("details") or {}).get("cause_key"),
+                         refused)
 
     # ── rule 3: record-only BLOCKED line declaration ───────────────────────
     def test_record_only_blocked_requires_a_derivable_line(self):
@@ -1376,11 +1940,12 @@ class ReviewLineGovernanceTests(unittest.TestCase):
         self.assertIn("| G6 |", (self.root / ".governance/evidence-log.md")
                       .read_text(encoding="utf-8"))
 
-    def test_existing_record_branch_precedes_the_c5_rule(self):
+    def test_existing_record_refused_before_the_line_hooks(self):
+        # FIX-690 K2: the C5 reopen rule is gone; the existing-record
+        # refusal still precedes the best-effort line hooks, and no F-02
+        # sheet fixture is involved any more (K-07: F-02 must not be
+        # constructed by this branch's tests).
         self._register("APPROVED", round_n=0)
-        self._write_questions([{}])
-        self._write_decisions([
-            ("DEC-900", self.DAY, "用户", "按提问单 Q-0001 的答复处置。")])
         before = [event["payload"]["review_id"]
                   for event in self._review_events()]
         replay = self._register("APPROVED", round_n=0)

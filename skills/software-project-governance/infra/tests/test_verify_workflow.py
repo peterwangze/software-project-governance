@@ -43,7 +43,6 @@ if str(_HERE) not in sys.path:
 import verify_workflow as vw
 import cleanup as cleanup_mod
 import archive as archive_mod
-from checks import review_fuse
 from test_projection_legacy_snapshots import isolated_projection_root
 
 
@@ -5453,6 +5452,30 @@ class ReleaseReadinessCommandTests(unittest.TestCase):
         self.assertFalse(result["pass"])
         self.assertTrue(any("dangling reference" in issue for issue in result["issues"]))
 
+    def test_FIX709_lineage_no_conclusion_is_labelled_and_still_blocks(self):
+        """Environment-caused lineage findings carry the rerun label; content
+        findings (tag missing/mismatch) keep the plain label.  Both block."""
+        cases = (
+            ({"state": "UNKNOWN", "pass": False,
+              "issues": ["remote tag lookup failed for `origin`"],
+              "issue_outcomes": ["no_conclusion"]},
+             "release lineage: no conclusion — environment; rerun after "
+             "excluding it: remote tag lookup failed"),
+            ({"state": "FAIL", "pass": False,
+              "issues": ["local tag `v0.65.3` points to deadbeef"]},
+             "release lineage: local tag `v0.65.3` points to deadbeef"),
+        )
+        for lineage, expected in cases:
+            with self.subTest(lineage=lineage["state"]):
+                patches = self._clean_release_patches() + [
+                    patch.object(vw, "check_release_lineage", return_value=lineage)]
+                stack, _mocks = self._apply_release_patches(patches)
+                with stack:
+                    result = vw.check_release_readiness()
+                self.assertFalse(result["pass"])
+                self.assertTrue(any(expected in issue for issue in result["issues"]),
+                                result["issues"])
+
     def test_check_release_readiness_runs_execution_gates_when_requested(self):
         patches = self._clean_release_patches()
         calls = []
@@ -5945,17 +5968,31 @@ class Fix442Check28uConcurrentWriteToleranceTests(unittest.TestCase):
         (adapter / "launch.py").write_text(
             "\n".join(script) + "\n", encoding="utf-8")
 
-    def test_absent_host_is_disclosed_and_release_still_requires_a_run(self):
-        for code, diagnostic, verdict in [
-                (2, "[SMOKE] Result: NOT_RUN (exit 2) HOST_PLANE_ABSENT: no host", "NOT_RUN"),
-                (2, "[SMOKE] Result: NOT_RUN (exit 2) PLANE_UNUSABLE: bad desktop", "FAIL"),
-                (1, "[SMOKE] Result: NOT_RUN (exit 2) HOST_PLANE_ABSENT: no host", "FAIL")]:
+    def test_absent_host_is_disclosed_and_other_failures_still_block(self):
+        """FIX-709 (DEC-639, DEC-640, P11, design 6.3 / acceptance reading 5):
+        a genuinely absent host plane is NOT_RUN and must be a disclosed skip
+        like Check 28u — the old assertion that it produces a release issue
+        encoded the superseded "upgrade regression always requires a run"
+        rule.  A plane that exists but is unusable, and a launcher that exits
+        1, remain content failures and still block."""
+        for code, diagnostic, verdict, blocks in [
+                (2, "[SMOKE] Result: NOT_RUN (exit 2) HOST_PLANE_ABSENT: no host", "NOT_RUN", False),
+                (2, "[SMOKE] Result: NOT_RUN (exit 2) PLANE_UNUSABLE: bad desktop", "FAIL", True),
+                (1, "[SMOKE] Result: NOT_RUN (exit 2) HOST_PLANE_ABSENT: no host", "FAIL", True)]:
             with self.subTest(diagnostic=diagnostic, code=code), _governance_temp_dir("delta-smoke-") as td:
                 self._fake_launcher(td, [diagnostic], exit_code=code)
                 result = vw.check_dsh_preset_smoke(root=td)
                 self.assertEqual(result["verdict"], verdict)
                 regression = vw.run_dsh_upgrade_regression_gates(smoke_runner=lambda **_: result)
-                self.assertTrue(regression["issues"])
+                if blocks:
+                    self.assertTrue(regression["issues"])
+                    self.assertFalse(regression["results"][0]["pass"])
+                else:
+                    self.assertEqual(regression["issues"], [])
+                    self.assertIsNone(regression["results"][0]["pass"])
+                    self.assertEqual(regression["results"][0]["skipped"],
+                                     "host plane absent")
+                    self.assertIn("host plane absent", regression["skip_reason"])
 
     def test_pass_with_attributed_concurrent_writes_is_accepted_and_disclosed(self):
         # A launcher that attributed N concurrent-session writes reports
@@ -7289,34 +7326,41 @@ class GovernanceStatusContractTests(unittest.TestCase):
         self.assertIn("../../commands/governance/scenario-c.md", source)
         scenario = governance_doc("commands/governance/scenario-c.md")
         self.assertIn("commands/governance/scenario-c.md", governance_doc(GOVERNANCE_ROUTER_DOC))
-        for guard in ("用户未响应前零写操作", "回滚方式", "check-governance --summary-only", "归档完整性失败"):
+        for guard in ("用户未响应前零写操作", "回滚方式", "check-governance --summary-only",
+                      "归档完整性失败", "可逆归档（移动＋完整性校验、留副本）自动执行",
+                      "不可恢复删除、清空仍先确认"):
             self.assertIn(guard, scenario)
+        # FIX-708 R6 (design §2 item 33; DEC-638/DEC-639/P11): reversible
+        # archive no longer asks a second time; only irreversible cleanup does.
         sequence = ("AskUserQuestion 呈现升级摘要", "用户确认后执行升级序列",
                     'cleanup.py" --target "<plugin_root>" --dry-run', "确认该清单后才执行",
-                    'archive.py" migrate --auto --dry-run', "呈现 dry-run 报告并通过 AskUserQuestion 确认",
+                    'archive.py" migrate --auto --dry-run',
                     'verify_workflow.py" check-archive-integrity')
         locations = [scenario.index(step) for step in sequence]
         self.assertEqual(locations, sorted(locations))
         for guard in ("安装版本", "零写入", "回滚方式", "full 深检", "独占", "单独确认该清单", "校验失败记录风险"):
             self.assertIn(guard, source)
-    def test_governance_update_command_ask_confirmed_no_silent_semantics(self):
-        """FEAT-035 R1 (D3): the deprecated manual governance-update command
-        must not carry the old silent-upgrade mental model ("自动检测版本变
-        化并自升级" / "自动升级失败") — its behavior description and Steps
-        5/6 follow the ask-confirm gate.  This closes the guard-net gap where
-        the live command sat outside every stale-wording anti-assertion scan."""
+    def test_governance_update_command_auto_after_dry_run_without_second_ask(self):
+        """FIX-708 R6 (design §2 item 34; DEC-639/P11): the deprecated manual
+        governance-update command performs only a reversible managed-section
+        update. It shows the dry-run plan and rollback, then executes and
+        notifies; only irreversible deletion still asks. The old per-item
+        ask-confirm gate is not the design outcome here."""
         update = (vw.ROOT / "commands" / "governance-update.md").read_text(encoding="utf-8")
         for stale in ("自动检测版本变化并自升级", "自动升级失败", "自动升级序列", "已自动升级", "自动删除"):
             self.assertNotIn(stale, update)
         for required in (
-            "AskUserQuestion",
-            "将执行的写操作清单",
+            "升级前一次确认",
+            "先 dry-run 展示写入清单",
+            "可逆的受管段更新展示后自动执行并通知",
+            "不发起 AskUserQuestion",
+            "不可恢复删除仍先确认",
             "回滚方式",
-            "用户确认前不执行任何写操作",
-            "确认后替换 bootstrap 段",
-            "确认后更新 plan-tracker 工作流版本",
+            "自动替换 bootstrap 段",
+            "自动更新 plan-tracker 工作流版本",
         ):
             self.assertIn(required, update)
+        self.assertNotIn("用户确认前不执行任何写操作", update)
 
 
 class FlowUnitRuntimeCommandTests(unittest.TestCase):
@@ -9051,6 +9095,19 @@ _FIX348_REQUIREMENTS_ROW = (
 )
 
 
+def _as_paragraph(row):
+    """Render a recorded table row as ordinary prose (FIX-709 G6).
+
+    FIX-709 makes the base scan recognise record shapes (tables under
+    docs/, blockquotes, fenced code, HTML comments) before the literal M5
+    arms. The path-whitelist tests below need the SAME vocabulary in a
+    non-record shape so that the whitelist itself — not the shape rule —
+    is what decides their outcome.
+    """
+    cells = [cell.strip() for cell in row.strip().strip("|").split("|")]
+    return "；".join(cell for cell in cells if cell)
+
+
 class Fix295Check10RecordDocScopeTests(unittest.TestCase):
     """FIX-295 (AUDIT-149 N6) + FIX-348: docs/release/**, docs/reviews/**
     and docs/requirements/** are RECORD-class text — their "(a)/(b)"
@@ -9059,10 +9116,15 @@ class Fix295Check10RecordDocScopeTests(unittest.TestCase):
     via a PATH-CLASSIFICATION whitelist
     (check_m5_compliance_with_record_scope /
     M5_RECORD_DOC_DIRS = ("docs/release", "docs/reviews", "docs/requirements"))
-    — never content heuristics. The base scan
-    (checks.review_domain.check_m5_compliance) stays byte-identical and
-    every other M5 face (inline-question instructions on entry files,
-    structural checks) keeps full coverage.
+    — a directory-COMPONENT match over those prefixes (never a bare string
+    prefix; docs/release-notes.md does not match). Since FIX-709 the base
+    scan (checks.review_domain.check_m5_compliance) itself skips record
+    shapes in docs/ (table rows, blockquotes, closed fences, closed
+    line-start HTML comments) and exempts none of them in the three entry
+    files (G-10), so the whitelist tests below feed the same vocabulary as
+    plain prose to keep the path classification under test. Every other M5
+    face (inline-question instructions on entry files, structural checks)
+    keeps full coverage.
     """
 
     def _m5_gate_root(self, root, claude_text="safe\n"):
@@ -9083,13 +9145,15 @@ class Fix295Check10RecordDocScopeTests(unittest.TestCase):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(text, encoding="utf-8")
 
-    def test_base_scan_still_flags_record_doc_option_lists(self):
-        """Architecture lock (and the red-side capture of the pre-FIX-295
-        false positive): the base scan is byte-identical — FIX-295 narrows
-        at the GATE wrapper, not by editing the base — so the two
-        live-shaped record rows still come back BLOCKING from the raw
-        check_m5_compliance(). If this ever changes, the wrapper's premise
-        changed too."""
+    def test_base_scan_skips_record_shape_but_flags_plain_paragraphs(self):
+        """FIX-709 (DEC-639, DEC-640, P11): the base scan now recognises
+        record shapes itself. The pre-fix lock here ("record-doc option
+        rows must stay BLOCKING") encoded exactly the false-positive
+        mechanism that forced FIX-703 to move a design record out of
+        docs/architecture (about three hours lost): a docs/ table row that
+        records a past question is evidence, not an agent instruction. The
+        same words as plain prose are still an instruction and still
+        BLOCK."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self._m5_gate_root(root)
@@ -9097,29 +9161,30 @@ class Fix295Check10RecordDocScopeTests(unittest.TestCase):
                         "# queue\n\n" + _FIX295_RELEASE_ROW + "\n")
             self._write(root, "docs/reviews/review-REL-074-RELEASE-R2.md",
                         "# review\n\n" + _FIX295_REVIEW_ROW + "\n")
+            self._write(root, "docs/other/plain.md",
+                        "# plain\n\n" + _as_paragraph(_FIX295_RELEASE_ROW) + "\n")
             with patch.object(vw, "ROOT", root):
                 base = vw.check_m5_compliance()
 
         blocking = [i for i in base["issues"] if i["severity"] == "BLOCKING"]
-        self.assertEqual(
-            sorted(i["file"] for i in blocking),
-            ["docs/release/queue-triage-0.78x.md",
-             "docs/reviews/review-REL-074-RELEASE-R2.md"],
-        )
-        for i in blocking:
-            self.assertEqual(i["type"], "m5_option_list_no_auq")
+        self.assertEqual([i["file"] for i in blocking], ["docs/other/plain.md"])
+        self.assertEqual({i["type"] for i in blocking},
+                         {"m5_option_list_no_auq"})
 
     def test_gate_wrapper_exempts_record_doc_issues_with_disclosure(self):
         """Green side: the gate wrapper drops BOTH live-shaped record-dir
         issues into record_scope_exempted (disclosed, not counted) and
-        reports no anti-pattern from them."""
+        reports no anti-pattern from them. FIX-709: prose (not a record
+        shape) in the same directories exercises the path whitelist; the
+        original table rows are covered by
+        test_base_scan_skips_record_shape_but_flags_plain_paragraphs."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self._m5_gate_root(root)
             self._write(root, "docs/release/queue-triage-0.78x.md",
-                        "# queue\n\n" + _FIX295_RELEASE_ROW + "\n")
+                        "# queue\n\n" + _as_paragraph(_FIX295_RELEASE_ROW) + "\n")
             self._write(root, "docs/reviews/review-REL-074-RELEASE-R2.md",
-                        "# review\n\n" + _FIX295_REVIEW_ROW + "\n")
+                        "# review\n\n" + _as_paragraph(_FIX295_REVIEW_ROW) + "\n")
             with patch.object(vw, "ROOT", root):
                 result = vw.check_m5_compliance_with_record_scope()
 
@@ -9148,13 +9213,13 @@ class Fix295Check10RecordDocScopeTests(unittest.TestCase):
             root = Path(td)
             self._m5_gate_root(root)
             self._write(root, "docs/other/spec-a.md",
-                        "# spec\n\n" + _FIX295_RELEASE_ROW + "\n")
+                        "# spec\n\n" + _as_paragraph(_FIX295_RELEASE_ROW) + "\n")
             self._write(root, "docs/release-notes.md",
-                        "# notes\n\n" + _FIX295_REVIEW_ROW + "\n")
+                        "# notes\n\n" + _as_paragraph(_FIX295_REVIEW_ROW) + "\n")
             self._write(root, "docs/requirements-notes.md",
-                        "# notes\n\n" + _FIX348_REQUIREMENTS_ROW + "\n")
+                        "# notes\n\n" + _as_paragraph(_FIX348_REQUIREMENTS_ROW) + "\n")
             self._write(root, "docs/other/requirements/x.md",
-                        "# nested\n\n" + _FIX348_REQUIREMENTS_ROW + "\n")
+                        "# nested\n\n" + _as_paragraph(_FIX348_REQUIREMENTS_ROW) + "\n")
             with patch.object(vw, "ROOT", root):
                 result = vw.check_m5_compliance_with_record_scope()
 
@@ -9171,17 +9236,19 @@ class Fix295Check10RecordDocScopeTests(unittest.TestCase):
              "docs/requirements-notes.md"])
 
     def test_gate_wrapper_exempts_requirements_design_doc_issues(self):
-        """FIX-348 green side: a delivered design doc's recorded "(a)/(b)"
-        adjudication row under docs/requirements/** moves into
+        """FIX-348 green side: a delivered design doc's "(a)/(b)"
+        adjudication wording under docs/requirements/** moves into
         record_scope_exempted (disclosed, not counted) and reports no
-        anti-pattern from it. The base scan still flags the row first —
-        the wrapper (not a base-scan edit) is what exempts it."""
+        anti-pattern from it. FIX-709: the fixture is plain prose, not a
+        table row, so the shape rule does not pre-empt the test; the base
+        scan still flags it first and the wrapper (not a base-scan edit)
+        is what exempts it."""
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
             self._m5_gate_root(root)
             self._write(
                 root, "docs/requirements/dsh-compat-design-0.81.0.md",
-                "# design\n\n" + _FIX348_REQUIREMENTS_ROW + "\n")
+                "# design\n\n" + _as_paragraph(_FIX348_REQUIREMENTS_ROW) + "\n")
             with patch.object(vw, "ROOT", root):
                 base = vw.check_m5_compliance()
                 result = vw.check_m5_compliance_with_record_scope()
@@ -11015,16 +11082,21 @@ class FIX665CorrectionEntryTests(unittest.TestCase):
         expected = {
             "pass": True,
             "latest_wins_superseded": 0,
+            "latest_carrier_synthesized": 0,
+            "latest_carrier_evd": {"TASK-001": "EVD-001",
+                                   "TASK-002": "EVD-002"},
             "blocking": [],
             "historical_exempted": [],
             "entries": [
                 {"task_id": "TASK-001", "evd_id": "EVD-001",
                  "has_field": True, "obtain": "不需要", "perceive": "无需感知",
                  "exp_change": "否", "migration": "不需要", "status": "PASS",
+                 "code": None, "channel": None, "normalized_reason": "",
                  "issues": []},
                 {"task_id": "TASK-002", "evd_id": "EVD-002",
                  "has_field": True, "obtain": "不需要", "perceive": "无需感知",
                  "exp_change": "否", "migration": "不需要", "status": "PASS",
+                 "code": None, "channel": None, "normalized_reason": "",
                  "issues": []},
             ],
         }
@@ -11114,6 +11186,9 @@ class FIX665CorrectionEntryTests(unittest.TestCase):
         section_text = section_out.getvalue()
         self.assertIn("[CORRECTED] TASK-001 (EVD-001)", section_text)
         self.assertNotIn("[PASS] TASK-001 (EVD-001)", section_text)
+        self.assertIn("Latest-wins superseded (entries only): 0", section_text)
+        self.assertIn("Latest carriers synthesized (outside entries): 0",
+                      section_text)
         cli_out = io.StringIO()
         with redirect_stdout(cli_out):
             governance_fact_cli.cmd_check_user_impact(
@@ -11121,6 +11196,9 @@ class FIX665CorrectionEntryTests(unittest.TestCase):
         cli_text = cli_out.getvalue()
         self.assertIn("[CORRECTED] TASK-001 (EVD-001)", cli_text)
         self.assertNotIn("[PASS] TASK-001 (EVD-001)", cli_text)
+        self.assertIn("Latest-wins superseded (entries only): 0", cli_text)
+        self.assertIn("Latest carriers synthesized (outside entries): 0",
+                      cli_text)
 
     # ── F21: writer output must be readable by the read side ────
 
@@ -12858,7 +12936,7 @@ class InterruptionPolicyTests(unittest.TestCase):
                 "validation": "Run check-interruption-policy with fail-on-issues to classify examples and packet fields.",
                 "rollback": "Revert the focused policy field if validation or review finds the assumption wrong.",
             },
-            "interruption_budget": "At most one user interruption per work unit unless a new critical trigger appears.",
+            "interruption_budget": "Orchestration guidance only: ask at most three questions in one batch; a question that passes the B3 three gates is never deferred because of the count.",
         }
 
     def _write_fixture(self, td, policy=None):
@@ -12947,6 +13025,36 @@ class InterruptionPolicyTests(unittest.TestCase):
         examples[0] = bad
         issues = vw._validate_interruption_policy_examples(examples)
         self.assertTrue(any("product-intent-ambiguity" in issue and "expected auto_execute" in issue for issue in issues))
+
+    def test_default_examples_cover_technical_acceptance_detail(self):
+        by_id = {example["id"]: example for example in vw.INTERRUPTION_POLICY_DEFAULT_EXAMPLES}
+        example = by_id["technical-acceptance-detail"]
+        self.assertEqual("record_assumption", example["expected_action"])
+        self.assertEqual("record_assumption", vw.classify_user_interruption(example["decision"]))
+        record = example["decision"]["assumption_record"]
+        for field in ("assumption", "basis", "reversibility", "validation", "rollback"):
+            with self.subTest(field=field):
+                self.assertGreaterEqual(len(record[field].strip()), 12)
+        self.assertEqual([], vw._validate_interruption_policy_examples(list(vw.INTERRUPTION_POLICY_DEFAULT_EXAMPLES)))
+
+    def test_default_examples_keep_product_level_acceptance_ambiguity(self):
+        by_id = {example["id"]: example for example in vw.INTERRUPTION_POLICY_DEFAULT_EXAMPLES}
+        example = by_id["acceptance-standard-ambiguity"]
+        self.assertEqual("ask_user", example["expected_action"])
+        self.assertEqual("ask_user", vw.classify_user_interruption(example["decision"]))
+
+    def test_template_splits_product_level_and_technical_acceptance(self):
+        text = vw.USER_INTERRUPTION_POLICY_TEMPLATE_PATH.read_text(encoding="utf-8")
+        self.assertIn("product-level acceptance standard or done criteria are unclear", text)
+        self.assertIn(
+            "Do not ask for acceptance commands, expected outputs, demo evidence, or "
+            "non-user-perceivable engineering thresholds; derive them and record assumptions.",
+            text,
+        )
+        self.assertIn("Derive acceptance commands, expected outputs, demo evidence", text)
+        self.assertIn("- product-level acceptance standard unclear -> `ask_user`", text)
+        self.assertIn("- technical acceptance detail missing -> `record_assumption`", text)
+        self.assertNotIn("- acceptance standard unclear -> `ask_user`", text)
 
     def test_packet_rejects_placeholder_assumption_record(self):
         with tempfile.TemporaryDirectory() as td:
@@ -16775,13 +16883,20 @@ class CheckReviewClosureTests(unittest.TestCase):
         APPROVED_WITH_NOTES is a valid terminal approval. APPROVED and BLOCKED
         remain valid terminals, while both NEEDS_CHANGE spellings remain
         non-terminal and therefore fail for completed tasks.
+
+        FIX-690 KI2 (DEC-592 item 1, design §3.9): the BLOCKED row now passes.
+        The retired V1 BLOCKED arm was replaced by V7a — the at-limit exit is
+        judged over the goal-bridge line state, and this fixture path passes
+        ``limit_face_dir=None`` (design §3.9 test isolation), so V7 is silent
+        and a BLOCKED terminal is legal. The old FAIL expectation pinned the
+        deleted escalation face.
         """
         cases = (
             ("APPROVED_WITH_NOTES", "APPROVED_WITH_NOTES", "PASS"),
             ("APPROVED", "APPROVED", "PASS"),
             ("NEEDS_CHANGE", "NEEDS_CHANGE", "FAIL"),
             ("NEEDS_CHANGES", "NEEDS_CHANGE", "FAIL"),
-            ("BLOCKED", "BLOCKED", "FAIL"),
+            ("BLOCKED", "BLOCKED", "PASS"),
             ("MALFORMED", "UNKNOWN", "FAIL"),
         )
         with tempfile.TemporaryDirectory() as td:
@@ -16928,7 +17043,16 @@ unresolved_blockers=0
         self.assertIn("V1", rules)
 
     def test_fix30_vio_fuse(self):
-        """FIX30-VIO-FUSE: R4=NEEDS_CHANGE past MAX_ROUNDS=3 + task done → FAIL (V3)."""
+        """FIX30-VIO-FUSE (rewritten FIX-690 KI2): the limit is still counted.
+
+        DEC-592 item (1) 「不问了，自动换做法并告诉我」 retires V3/V3E: an
+        over-limit chain is reported by V1 once the task is closed, and the
+        segment-count face keeps counting the 4th+ NEEDS_CHANGE round
+        (``stats.limit_hits``). The scenario (five consecutive NEEDS_CHANGE
+        rounds, task completed) is unchanged; only the retired V3 assertion
+        and the deleted ``FIX657_ESCALATION_RECORD_EFFECTIVE_DATE`` pin are
+        gone.
+        """
         seq = [
             {"id": "REVIEW-FIX-208", "conclusion": "NEEDS_CHANGE"},
             {"id": "REVIEW-FIX-208-R1", "conclusion": "NEEDS_CHANGE"},
@@ -16936,22 +17060,21 @@ unresolved_blockers=0
             {"id": "REVIEW-FIX-208-R3", "conclusion": "NEEDS_CHANGE"},
             {"id": "REVIEW-FIX-208-R4", "conclusion": "NEEDS_CHANGE"},
         ]
-        # Ruling R1 case 6: the bare rows (no task_ref — the task is derived
-        # from the receipt id) get the fixed evidence date and the fuse face
-        # is pinned pre-FIX-657-effective so the segment is judged.
+        # Dates kept from the original fixture: the segment-count face reads
+        # no effective-date gate (only path records do).
         for row in seq:
             row["date"] = "2026-11-20"
-        with mock.patch.object(
-                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
-                date(2026, 1, 1)):
-            r = vw.check_review_closure(
-                review_sequence=seq,
-                plan_tracker_completed={"FIX-208": True},
-            )
+        r = vw.check_review_closure(
+            review_sequence=seq,
+            plan_tracker_completed={"FIX-208": True},
+        )
         self.assertEqual(r["verdict"], "FAIL")
         rules = {v["rule"] for v in r["violations"]}
-        self.assertIn("V3", rules)
-        self.assertEqual(r["stats"]["skipped_judgments"], 0, r["stats"])
+        self.assertIn("V1", rules)
+        self.assertFalse({"V3", "V3E", "V3U"} & rules, r["violations"])
+        # R0..R2 are inside the m=3 segment; R3 and R4 enter at >= 3.
+        self.assertEqual(r["stats"]["limit_hits"], 2, r["stats"])
+        self.assertEqual(r["stats"]["needs_change"], 5, r["stats"])
 
     def test_fix30_compat_legacy_warns_not_fails(self):
         """FIX30-COMPAT-LEGACY: bare REVIEW + legacy v2 file → WARN (UNKNOWN), not FAIL."""
@@ -17033,9 +17156,10 @@ unresolved_blockers=0
 
     def test_fix233_v1_historical_blocked_downgrades_to_warn(self):
         """FIX-233: a BLOCKED terminal whose evidence predates the FIX-174
-        normalization date is a historical escalation-closure record (the
-        0.66.1 incident chain, e.g. FIX-197 R0 2026-07-13) that cannot be
-        rewritten → downgraded to WARN, not a permanent CI FAIL.
+        normalization date is a historical blocked closure (the 0.66.1
+        incident chain, e.g. FIX-197 R0 2026-07-13) that cannot be rewritten
+        → disclosed as a WARN. FIX-690 KI2 wording update: the escalation
+        chain is retired; this is the one surviving V1 disclosure arm.
         """
         seq = [
             {"id": "REVIEW-FIX-197", "task_ref": "FIX-197",
@@ -17053,10 +17177,17 @@ unresolved_blockers=0
         self.assertEqual(v1_warns[0]["task_id"], "FIX-197")
         self.assertIn("historical", v1_warns[0]["reason"].lower())
 
-    def test_fix233_v1_post_normalization_blocked_still_fails(self):
-        """FIX-233: a BLOCKED terminal with evidence AFTER the FIX-174
-        normalization date is a real current-rule violation → FAIL.
-        Guards against the exemption masking new BLOCKED closures.
+    def test_fix233_post_normalization_blocked_terminal_is_legal(self):
+        """FIX-233 scenario, FIX-690 KI2 current rule: a modern BLOCKED
+        terminal is legal.
+
+        DEC-592 item 1 (design §3.9) retires the V1 BLOCKED arm: a BLOCKED
+        closure is no longer a violation by itself — the at-limit exit is
+        V7a, judged over the goal-bridge line state (skipped on this fixture
+        path). The terminal-round date predicate still governs the one
+        surviving V1 disclosure arm: a MODERN terminal must not be
+        downgraded to the historical WARN. The old FAIL expectation pinned
+        the deleted arm.
         """
         seq = [
             {"id": "REVIEW-REL-065", "task_ref": "REL-065",
@@ -17066,15 +17197,21 @@ unresolved_blockers=0
             review_sequence=seq,
             plan_tracker_completed={"REL-065": True},
         )
-        self.assertEqual(r["verdict"], "FAIL")
-        v1 = [v for v in r["violations"] if v["rule"] == "V1"
-              and v["task_id"] == "REL-065"]
-        self.assertTrue(v1)
+        self.assertEqual(r["verdict"], "PASS", r["reason"])
+        self.assertEqual([v for v in r["violations"] if v["rule"] == "V1"], [])
+        self.assertEqual(
+            [w for w in r["warnings"] if w["rule"] == "V1"
+             and w["task_id"] == "REL-065"], [])
 
-    def test_fix233_v1_blocked_without_evidence_date_still_fails(self):
-        """FIX-233: the historical exemption requires a parseable evidence
-        date; a BLOCKED terminal with no date stays a V1 violation
-        (fail-closed on unknown evidence age).
+    def test_fix233_dateless_blocked_terminal_is_legal(self):
+        """FIX-233 scenario, FIX-690 KI2 current rule: a dateless BLOCKED
+        terminal is legal.
+
+        The old fail-closed-on-unknown-evidence-date rule belonged to the
+        retired V1 BLOCKED arm. A BLOCKED terminal now closes the chain; the
+        at-limit exit judgment (V7a) reads the path line, not the evidence
+        date. No V1 finding — neither a violation nor the historical WARN
+        (whose predicate needs a provably historical date).
         """
         seq = [
             {"id": "REVIEW-FIX-240", "task_ref": "FIX-240",
@@ -17084,10 +17221,11 @@ unresolved_blockers=0
             review_sequence=seq,
             plan_tracker_completed={"FIX-240": True},
         )
-        self.assertEqual(r["verdict"], "FAIL")
-        v1 = [v for v in r["violations"] if v["rule"] == "V1"
-              and v["task_id"] == "FIX-240"]
-        self.assertTrue(v1)
+        self.assertEqual(r["verdict"], "PASS", r["reason"])
+        self.assertEqual([v for v in r["violations"] if v["rule"] == "V1"], [])
+        self.assertEqual(
+            [w for w in r["warnings"] if w["rule"] == "V1"
+             and w["task_id"] == "FIX-240"], [])
 
     def test_fix233_v5_historical_prose_conclusion_downgrades_to_warn(self):
         """FIX-233: APPROVED_WITH_NOTES without a structured
@@ -17225,12 +17363,18 @@ unresolved_blockers=0
                     for v in r["violations"]),
             )
 
-    def test_fix233_v1_mixed_chain_post_normalization_terminal_still_fails(self):
-        """FIX-233 R1 (P1-1): the exemption judges the TERMINAL round's
-        evidence date, not the chain's earliest date. A chain with a
-        historical round (BLOCKED 07-13) followed by a post-normalization
-        terminal round (BLOCKED 08-02) is a current-rule violation → FAIL,
-        even though min_evidence_date is historical."""
+    def test_fix233_mixed_chain_post_normalization_blocked_terminal_is_legal(self):
+        """FIX-233 R1 (P1-1) scenario, FIX-690 KI2 current rule.
+
+        The exemption used to judge the TERMINAL round's evidence date, not
+        the chain's earliest date; a mixed chain with a historical round
+        followed by a post-normalization terminal BLOCKED was a V1 violation.
+        DEC-592 item 1 retires that arm: a BLOCKED terminal is legal, and the
+        surviving historical disclosure keeps the same terminal-round
+        predicate — the modern terminal is NOT downgraded even though
+        min_evidence_date is historical. A regression to the earliest-date
+        predicate would surface here as a V1 WARN.
+        """
         seq = [
             {"id": "REVIEW-FIX-197", "task_ref": "FIX-197",
              "conclusion": "BLOCKED", "date": "2026-07-13"},
@@ -17241,14 +17385,11 @@ unresolved_blockers=0
             review_sequence=seq,
             plan_tracker_completed={"FIX-197": True},
         )
-        self.assertEqual(r["verdict"], "FAIL")
-        v1 = [v for v in r["violations"] if v["rule"] == "V1"
-              and v["task_id"] == "FIX-197"]
-        self.assertTrue(v1)
-        self.assertFalse(
-            any(w["rule"] == "V1" and w["task_id"] == "FIX-197"
-                for w in r["warnings"]),
-        )
+        self.assertEqual(r["verdict"], "PASS", r["reason"])
+        self.assertEqual([v for v in r["violations"] if v["rule"] == "V1"], [])
+        self.assertEqual(
+            [w for w in r["warnings"] if w["rule"] == "V1"
+             and w["task_id"] == "FIX-197"], [], r["warnings"])
 
     def test_fix233_v5_mixed_chain_post_normalization_terminal_still_fails(self):
         """FIX-233 R1 (P1-1): APPROVED_WITH_NOTES prose row (07-17) followed
@@ -17672,8 +17813,10 @@ class CheckReviewClosureV6Tests(unittest.TestCase):
     V6a trigger: NEEDS_CHANGE terminal round with evidence date at/after
     FIX174_NORMALIZATION_DATE (2026-07-18) — the DEC-138 historical boundary.
     V6b fuse exemption: by the in-segment rework count (judgment table row
-    11) — past the fuse no R+1 revisit is expected (escalation is); the
-    terminal of an at-limit segment belongs to V3, not to V6.
+    11). FIX-690 (DEC-592 item 1) retires V3: the at-limit round stays in
+    the segment-count V6 view, so a stale at-limit NEEDS_CHANGE terminal is
+    reported by V6 when no path exit exists; the limit itself is counted in
+    ``stats.limit_hits`` and the at-limit exit judgment is V7a.
     V6c window: SPG_REVIEW_REVISIT_WINDOW (default 24h); no git context in
     fixture mode → duration-only (no false positives).
     V6d: rows without a 复审必达 structured marker are judged by row date +
@@ -17739,37 +17882,36 @@ class CheckReviewClosureV6Tests(unittest.TestCase):
         self.assertEqual(
             [v["rule"] for v in r["violations"] if v["rule"] == "V6"], [])
 
-    def test_v6_at_limit_nc_terminal_reports_v3_not_v6(self):
-        # R3 NEEDS_CHANGE is the 4th rework of its segment: the fuse (V3
-        # domain) owns that terminal — no R4 revisit is expected past the
-        # fuse, so no V6; the terminal itself is the V3 "fuse reached"
-        # violation. The V6b exemption is judged by the in-segment rework
-        # count on every date side (row 11), so the effective date is pinned
-        # here and the fixture day is a fixed literal.
+    def test_v6_at_limit_nc_terminal_reports_v6_not_v3(self):
+        # FIX-690 KI2 (DEC-592 item 1, design §3.9): the retired V3 no
+        # longer owns the at-limit terminal. The segment-count view KEEPS the
+        # at-limit round (K2R must fix 2), so V6 reports the stale
+        # NEEDS_CHANGE when no path exit exists; the limit itself is the
+        # segment-face count. The old assertion (V3 FAIL, no V6) pinned the
+        # deleted escalation face and its deleted effective-date constant;
+        # the data scenario (R0..R3 NEEDS_CHANGE) is unchanged.
         seq, completed = self._seq(task="FIX-801", completed=False, rounds=(
-            (0, "NEEDS_CHANGE", date(2026, 11, 20)),
-            (1, "NEEDS_CHANGE", date(2026, 11, 20)),
-            (2, "NEEDS_CHANGE", date(2026, 11, 20)),
-            (3, "NEEDS_CHANGE", date(2026, 11, 20)),
+            (0, "NEEDS_CHANGE", date.today() - timedelta(days=2)),
+            (1, "NEEDS_CHANGE", date.today() - timedelta(days=2)),
+            (2, "NEEDS_CHANGE", date.today() - timedelta(days=2)),
+            (3, "NEEDS_CHANGE", date.today() - timedelta(days=2)),
         ))
-        with mock.patch.object(
-                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
-                date(2026, 1, 1)):
-            r = vw.check_review_closure(
-                review_sequence=seq, plan_tracker_completed=completed)
+        r = vw.check_review_closure(
+            review_sequence=seq, plan_tracker_completed=completed)
         self.assertEqual(r["verdict"], "FAIL", r["reason"])
-        v3 = [v for v in r["violations"] if v["rule"] == "V3"]
-        self.assertEqual(len(v3), 1, r["violations"])
-        self.assertIn("R3 is the 4th NEEDS_CHANGE of its segment",
-                      v3[0]["reason"])
-        self.assertIn("fuse reached", v3[0]["reason"])
-        self.assertEqual(
-            [v for v in r["violations"] if v["rule"] == "V6"], [])
+        v3 = [v for v in r["violations"]
+              if v["rule"] in ("V3", "V3E", "V3U")]
+        self.assertEqual(v3, [], r["violations"])
+        v6 = [v for v in r["violations"] if v["rule"] == "V6"]
+        self.assertEqual(len(v6), 1, r["violations"])
+        self.assertIn("R3=NEEDS_CHANGE not revisited", v6[0]["reason"])
         self.assertEqual(r["stats"]["limit_hits"], 1, r["stats"])
 
     def test_v6_negative_fuse_escalation_blocked(self):
-        # R3 NEEDS_CHANGE escalated to BLOCKED (T2 fuse) → not a V6 breach.
-        # Historical (pre-FIX-174) escalation closure downgrades V1 to WARN.
+        # R3 NEEDS_CHANGE followed by BLOCKED (the line switches approach
+        # there) → not a V6 breach. Historical (pre-FIX-174) BLOCKED terminal
+        # is disclosed as a V1 WARN (FIX-690: the escalation chain is gone,
+        # the historical disclosure arm stays).
         seq, completed = self._seq(task="FIX-802", rounds=(
             (0, "NEEDS_CHANGE", date(2026, 7, 17)),
             (1, "NEEDS_CHANGE", date(2026, 7, 17)),
@@ -17832,11 +17974,13 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
     rounds 0/1/2 sit inside the fuse).
 
     The composite key is (task, chain, round) with a read-side chain
-    attribution field. ``BLOCKED`` ends a segment only when its escalation
-    chain is complete (N-5; Check 30's V3E verifies it), so rounds recorded
-    after a chain-complete BLOCKED round start a new post-escalation segment
-    (REL-080 shape: escalation happened at R3, the approved re-review must
-    not re-report the honored fuse). The write side
+    attribution field. ``BLOCKED`` ends a segment (the line must switch
+    approach there — design §2.3/§3.7; a BLOCKED without ``awaiting_user``
+    IS a limit round), so rounds recorded after a BLOCKED round start a new
+    segment (REL-080 shape: the approved re-review must not re-report the
+    honored limit). FIX-690 KI2 (DEC-592 item 1): the escalation chain
+    (V3/V3E) is retired — the segment count is exposed in ``stats`` and the
+    at-limit exit judgment is V7a; the write side
     (review-record CLI, REVIEW-{task}-R{n} rows, 9-cell row contract) is
     untouched — the chain is derived on the read side only.
     """
@@ -17891,9 +18035,18 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
         self.assertEqual(
             {w["rule"] for w in r["warnings"]}, {"V1"})
 
-    # ── 正例 2：单链 4 轮复审 NC —— 链内判定下熔断照常触发（fuse 不弱化） ──
+    # ── 正例 2：单链 4 轮复审 NC —— 链内判定下到限照常计数（限不弱化） ──
 
-    def test_single_chain_four_nc_revisits_still_fuse(self):
+    def test_single_chain_four_nc_revisits_still_hit_the_limit(self):
+        # FIX-690 KI2 (DEC-592 item 1): the chain-local segment count is not
+        # weakened — R3/R4 enter at >= 3 and are counted in
+        # ``stats.limit_hits``. What changed is the reporting face: V3/V3E
+        # are retired, so the broken terminal is V1 (task completed with a
+        # NEEDS_CHANGE terminal) and V6 (stale revisit). The old assertions
+        # ("R3"/"R4"/"no BLOCKED escalation"/"[line RELEASE]" inside a V3
+        # reason) and the deleted effective-date constant pin are gone; the
+        # data scenario (one RELEASE chain, five NEEDS_CHANGE rounds) is
+        # unchanged.
         seq = [
             self._entry(self.TASK, "REVIEW-{0}".format(self.TASK),
                         "NEEDS_CHANGE", "RELEASE", 0),
@@ -17906,24 +18059,22 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
             self._entry(self.TASK, "REVIEW-{0}-R4".format(self.TASK),
                         "NEEDS_CHANGE", "RELEASE", 4),
         ]
-        # Ruling R1 case 4: dated fixture + pre-effective pin so the segment
-        # is judged; the fuse text is the §7.4 final wording (the old "must
-        # escalate to BLOCKED" phrasing is retired per addendum-2 §9 N7).
         for row in seq:
             row["date"] = "2026-11-20"
-        with mock.patch.object(
-                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
-                date(2026, 1, 1)):
-            r = vw.check_review_closure(
-                review_sequence=seq,
-                plan_tracker_completed={self.TASK: True})
-        self.assertEqual(r["verdict"], "FAIL")
-        v3_violations, _ = self._v3_findings(r)
-        self.assertEqual(len(v3_violations), 1)
-        self.assertIn("R3", v3_violations[0]["reason"])
-        self.assertIn("R4", v3_violations[0]["reason"])
-        self.assertIn("no BLOCKED escalation", v3_violations[0]["reason"])
-        self.assertIn("[line RELEASE]", v3_violations[0]["reason"])
+        r = vw.check_review_closure(
+            review_sequence=seq,
+            plan_tracker_completed={self.TASK: True})
+        self.assertEqual(r["verdict"], "FAIL", r["reason"])
+        rules = {v["rule"] for v in r["violations"]}
+        self.assertIn("V1", rules)
+        self.assertFalse({"V3", "V3E", "V3U"} & rules, r["violations"])
+        self.assertEqual(r["stats"]["limit_hits"], 2, r["stats"])
+        self.assertEqual(r["stats"]["needs_change"], 5, r["stats"])
+        # The rounds stay attributed to the RELEASE line (the count is not a
+        # task-global max-round artifact).
+        chains = vw._build_review_sequence(seq)[self.TASK]["chains"]
+        self.assertEqual(chains["RELEASE"]["max_round"], 4)
+        self.assertNotIn("canonical", chains)
 
     # ── 负例（伪像回归）：全局键控伪像形态不再触发 V3（REL-086③ 形态） ──
 
@@ -17964,19 +18115,19 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
         self.assertEqual(v3_warnings, [])
         self.assertEqual(r["verdict"], "PASS", r["reason"])
 
-    # ── BLOCKED 升级边界：升级后重开的复审轮按新段计数（REL-080 形态） ──
+    # ── BLOCKED 分段边界：BLOCKED 之后的复审轮按新段计数（REL-080 形态） ──
 
-    def test_blocked_escalation_boundary_without_chain_reports_one_v3e(self):
-        # REL-080 shape: R0-R2 NEEDS_CHANGE → R3 BLOCKED (the T2 fuse DID
-        # fire and escalated) → post-escalation re-review R4/R5 NEEDS_CHANGE
-        # → R6 APPROVED. The recorded BLOCKED closes the segment ONLY when
-        # its escalation chain is complete (N-5; Check 30's V3E verifies the
-        # chain — ruling R1 case 3): with no F-02 sheet naming R3 the
-        # segment does not split, and exactly one V3E names R3 with the
-        # missing sheet; the segment has reported, so nothing else fires.
-        # The BLOCKED rows carry no effective-date gate (judged on every
-        # date side), so the effective date is pinned here and the fixture
-        # day is a fixed literal.
+    def test_blocked_round_ends_the_segment_without_an_escalation_record(self):
+        # REL-080 shape: R0-R2 NEEDS_CHANGE → R3 BLOCKED (the at-limit BLOCKED
+        # IS a limit round) → re-review R4/R5 NEEDS_CHANGE → R6 APPROVED.
+        # FIX-690 KI2 (DEC-592 item 1, design §2.3/§3.7): a BLOCKED round
+        # always closes the segment (the line must switch approach there) —
+        # there is no escalation record to verify any more, so the old V3E
+        # "missing F-02 sheet" finding cannot exist. The post-BLOCKED rounds
+        # are counted in a FRESH segment (they only reach 2, inside m=3), the
+        # at-limit BLOCKED is the single limit hit, and the approved terminal
+        # passes. The data scenario is unchanged; the escalation-chain
+        # expectations are gone.
         seq = [
             self._entry(self.TASK, "REVIEW-{0}".format(self.TASK),
                         "NEEDS_CHANGE"),
@@ -17995,33 +18146,24 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
         ]
         for row in seq:
             row["date"] = "2026-11-20"
-        with mock.patch.object(
-                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
-                date(2026, 1, 1)):
-            r = vw.check_review_closure(
-                review_sequence=seq,
-                plan_tracker_completed={self.TASK: True})
-        self.assertEqual(r["verdict"], "FAIL", r["reason"])
-        v3e = [v for v in r["violations"] if v["rule"] == "V3E"]
-        self.assertEqual(len(v3e), 1, r["violations"])
-        self.assertIn("R3", v3e[0]["reason"])
-        self.assertIn("F-02 sheet", v3e[0]["reason"])
-        v3_violations, v3_warnings = self._v3_findings(r)
-        self.assertEqual(v3_violations, [])
-        self.assertEqual(v3_warnings, [])
+        r = vw.check_review_closure(
+            review_sequence=seq,
+            plan_tracker_completed={self.TASK: True})
+        self.assertEqual(r["verdict"], "PASS", r["reason"])
+        self.assertEqual([v for v in r["violations"]
+                          if v["rule"] in ("V3", "V3E", "V3U")], [])
         self.assertEqual(r["stats"]["limit_hits"], 1, r["stats"])
-        self.assertEqual(r["stats"]["judged_segments"], 1, r["stats"])
-        self.assertEqual(r["stats"]["skipped_judgments"], 0, r["stats"])
         self.assertEqual(r["disclosures"], [], r["disclosures"])
 
-    def test_post_escalation_segment_blowing_fuse_still_fails(self):
-        # The escalation boundary is not an exemption: the at-limit R3
-        # BLOCKED closes nothing unless its escalation chain is COMPLETE
-        # (ruling R1 case 3, N-5 / rows 8-9). With no F-02 sheet naming R3
-        # the segment does NOT split — exactly one V3E names R3 and the
-        # missing sheet, and no V3 fires (the post-BLOCKED rounds R4..R8
-        # stay inside the un-split segment; the chain-complete counterpart
-        # lives in test_review_fuse.RulingR1RegressionTests).
+    def test_post_blocked_segment_rework_is_counted_and_terminal_still_breaks(self):
+        # The BLOCKED boundary is not an exemption: R3 BLOCKED is itself a
+        # limit round (limit_hit 1) and closes the segment; the post-BLOCKED
+        # rounds R4..R8 are counted in a fresh segment, where R7/R8 enter at
+        # >= 3 (limit_hits 2 and 3) — the line has burned the new segment
+        # too. FIX-690 KI2 (DEC-592 item 1): the old V3E/chain-complete
+        # expectation is retired; the broken terminal (NEEDS_CHANGE on a
+        # completed task) is V1, the stale revisit is V6, and no V3/V3E is
+        # emitted. The data scenario is unchanged.
         seq = [
             self._entry(self.TASK, "REVIEW-{0}".format(self.TASK),
                         "NEEDS_CHANGE"),
@@ -18042,33 +18184,27 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
             self._entry(self.TASK, "REVIEW-{0}-R8".format(self.TASK),
                         "NEEDS_CHANGE"),
         ]
-        # Ruling R1 case 3: this V3E face is judged on every date side (no
-        # effective-date gate on the BLOCKED rows); the effective date is
-        # pinned so the reading holds wherever the factory constant sits.
-        # The fixture keeps its own dates.
         for row in seq:
             row["date"] = "2026-12-11"
-        with mock.patch.object(
-                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
-                date(2026, 1, 1)):
-            r = vw.check_review_closure(
-                review_sequence=seq,
-                plan_tracker_completed={self.TASK: True})
-        self.assertEqual(r["verdict"], "FAIL")
-        v3e = [v for v in r["violations"] if v["rule"] == "V3E"]
-        self.assertEqual(len(v3e), 1, r["violations"])
-        self.assertIn("R3", v3e[0]["reason"])
-        self.assertIn("F-02 sheet", v3e[0]["reason"])
-        v3_findings = ([v for v in r["violations"] if v["rule"] == "V3"] +
-                       [w for w in r["warnings"] if w["rule"] == "V3"])
-        self.assertEqual(v3_findings, [], r)
+        r = vw.check_review_closure(
+            review_sequence=seq,
+            plan_tracker_completed={self.TASK: True})
+        self.assertEqual(r["verdict"], "FAIL", r["reason"])
+        rules = {v["rule"] for v in r["violations"]}
+        self.assertIn("V1", rules)
+        self.assertFalse({"V3", "V3E", "V3U"} & rules, r["violations"])
+        self.assertEqual(r["stats"]["limit_hits"], 3, r["stats"])
+        self.assertEqual(r["stats"]["needs_change"], 8, r["stats"])
 
     # ── C5 可见性保留：无升级证据的超 fuse APPROVED 仍 WARN（含链归属面） ──
 
-    def test_c5_marginal_pass_v3e_without_escalation(self):
-        # Ruling R1 case 2 (same shape as case 1, unbound line): the pass
-        # past the fuse with no escalation record at all is a V3E violation
-        # — a bare WARN would let an un-escalated loop pass (C5, T3).
+    def test_c5_marginal_pass_after_the_limit_counts_as_a_pass(self):
+        # FIX-690 KI2 (DEC-592 item 1, design §3.9/§3.10): an over-limit
+        # pass is an ORDINARY pass — R4 APPROVED after four NEEDS_CHANGE
+        # rounds closes the segment and passes. The retired V3E ("R4
+        # APPROVED follows 4 NEEDS_CHANGE rounds") and its deleted
+        # effective-date pin are gone; the limit is still counted in the
+        # segment face (R3 enters at 3). The data scenario is unchanged.
         seq = [
             self._entry(self.TASK, "REVIEW-{0}".format(self.TASK),
                         "NEEDS_CHANGE"),
@@ -18083,29 +18219,25 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
         ]
         for row in seq:
             row["date"] = "2026-11-20"
-        with mock.patch.object(
-                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
-                date(2026, 1, 1)):
-            r = vw.check_review_closure(
-                review_sequence=seq,
-                plan_tracker_completed={self.TASK: True})
-        self.assertEqual(r["verdict"], "FAIL")
-        v3e = [v for v in r["violations"] if v["rule"] == "V3E"]
-        self.assertEqual(len(v3e), 1, r["violations"])
-        self.assertIn("R4 APPROVED follows 4 NEEDS_CHANGE rounds",
-                      v3e[0]["reason"])
-        self.assertIn("[line unbound]", v3e[0]["reason"])
-        v3_findings = ([v for v in r["violations"] if v["rule"] == "V3"] +
-                       [w for w in r["warnings"] if w["rule"] == "V3"])
-        self.assertEqual(v3_findings, [], r)
-        self.assertEqual(r["stats"]["skipped_judgments"], 0, r["stats"])
+        r = vw.check_review_closure(
+            review_sequence=seq,
+            plan_tracker_completed={self.TASK: True})
+        self.assertEqual(r["verdict"], "PASS", r["reason"])
+        self.assertEqual(
+            [v for v in r["violations"]
+             if v["rule"] in ("V3", "V3E", "V3U")], [])
+        self.assertEqual(r["stats"]["limit_hits"], 1, r["stats"])
+        self.assertEqual(r["stats"]["needs_change"], 4, r["stats"])
 
-    def test_c5_marginal_pass_v3e_with_chain_attribution(self):
-        # Ruling R1 case 1 (judgment table row 2, addendum-2 §7.3 / addendum-3
-        # §1.2): the marginal pass past the fuse without a user acceptance
-        # record fails as V3E — the chain is named in the diagnosis
-        # (`[line RELEASE]`, N-2) so the audit sees which review line
-        # breached. The old C5 WARN face is retired.
+    def test_c5_marginal_pass_with_chain_attribution_counts_as_a_pass(self):
+        # Ruling R1 case 1 shape (the chain is named on every round): the
+        # same over-limit pass on a RELEASE line counts as a pass after
+        # FIX-690 KI2 (DEC-592 item 1). The retired V3E named the line in its
+        # diagnosis; the surviving coverage of that attribution is the
+        # segment count on the attributed line (R3 enters at 3) and the
+        # chain view. The old V3E/"[line RELEASE]" assertions and the
+        # deleted effective-date pin are gone; the data scenario is
+        # unchanged.
         seq = [
             self._entry(self.TASK, "REVIEW-{0}".format(self.TASK),
                         "NEEDS_CHANGE", "RELEASE", 0),
@@ -18120,22 +18252,16 @@ class CheckReviewClosureCompositeKeyTests(unittest.TestCase):
         ]
         for row in seq:
             row["date"] = "2026-11-20"
-        with mock.patch.object(
-                review_fuse, "FIX657_ESCALATION_RECORD_EFFECTIVE_DATE",
-                date(2026, 1, 1)):
-            r = vw.check_review_closure(
-                review_sequence=seq,
-                plan_tracker_completed={self.TASK: True})
-        self.assertEqual(r["verdict"], "FAIL")
-        v3e = [v for v in r["violations"] if v["rule"] == "V3E"]
-        self.assertEqual(len(v3e), 1, r["violations"])
-        self.assertIn("R4 APPROVED follows 4 NEEDS_CHANGE rounds",
-                      v3e[0]["reason"])
-        self.assertIn("[line RELEASE]", v3e[0]["reason"])
-        v3_findings = ([v for v in r["violations"] if v["rule"] == "V3"] +
-                       [w for w in r["warnings"] if w["rule"] == "V3"])
-        self.assertEqual(v3_findings, [], r)
-        self.assertEqual(r["stats"]["skipped_judgments"], 0, r["stats"])
+        r = vw.check_review_closure(
+            review_sequence=seq,
+            plan_tracker_completed={self.TASK: True})
+        self.assertEqual(r["verdict"], "PASS", r["reason"])
+        self.assertEqual(
+            [v for v in r["violations"]
+             if v["rule"] in ("V3", "V3E", "V3U")], [])
+        self.assertEqual(r["stats"]["limit_hits"], 1, r["stats"])
+        chains = vw._build_review_sequence(seq)[self.TASK]["chains"]
+        self.assertEqual(chains["RELEASE"]["max_round"], 4)
 
     # ── 链归属解析器（读取侧推导——写入面零改动的依据） ──
 
@@ -20815,13 +20941,18 @@ class Fix294Check36ArchiveResolutionTests(unittest.TestCase):
 
 class EvidencePanelTests(unittest.TestCase):
     def test_completeness_counts_hot_findings_and_limits_historical_detail(self):
+        """FIX-709 (P11): the unreadable task-table shape is reported as
+        ERROR, not WARN — design 3 row 1 / 4.2: a shape the parser cannot
+        read is a no-conclusion condition and must survive the B-class
+        failure-level filter.  The count is unchanged (ERROR is a failure
+        level); only the label is corrected."""
         result = {"completed_count": 14, "evidenced_count": 1,
                   "missing_evidence": ["HOT-1", "HOT-2"], "parse_warnings": ["bad table"],
                   "historical_missing_evidence": [f"OLD-{i}" for i in range(11)]}
         with redirect_stdout(io.StringIO()) as stdout:
             self.assertEqual(vw.emit_evidence_completeness(result), 3)
         panel = stdout.getvalue()
-        self.assertIn("[WARN] bad table", panel)
+        self.assertIn("[ERROR] bad table", panel)
         self.assertIn("[WARN] 2 completed task(s) without evidence:", panel)
         self.assertIn("[INFO] 11 archived completed", panel)
         self.assertIn("OLD-9", panel)
@@ -25304,7 +25435,7 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
             payload = {"raw": buffer.getvalue()}
         return code, payload
 
-    def test_goal_bridge_engine_record_checkpoint_blocked_gate(self):
+    def test_goal_bridge_engine_record_checkpoint_and_legacy_draining_gate(self):
         # ①+④ through the engine face: seed → checkpoint → the blocked
         # (scope-ruling-required) execution refuses with exit 2 and the
         # artifact stays CHECKPOINTED (未授权新增执行 = 0).
@@ -25326,6 +25457,11 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
                     authorized_by="", new_limits="", rules_version="",
                     obligations="", text=False)
                 self.assertEqual(checked[0], 0, checked[1])
+                artifact_path = gov / "goal-bridge" / "wiring-goal.json"
+                artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+                self.assertEqual("RUNNING", artifact["state"])
+                artifact["state"] = "DRAINING"
+                artifact_path.write_text(json.dumps(artifact), encoding="utf-8")
                 refused = self._run_engine(
                     action="record", goal="wiring-goal",
                     task="", rounds=11, tokens=1000, seconds=10.0,
@@ -25333,13 +25469,11 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
                     authorized_by="", new_limits="", rules_version="",
                     obligations="", text=False)
             self.assertEqual(refused[0], 2)
-            self.assertEqual(refused[1]["code"], "scope_ruling_required")
-            artifact = json.loads(
-                (gov / "goal-bridge" / "wiring-goal.json")
-                .read_text(encoding="utf-8"))
-            self.assertEqual(artifact["state"], "CHECKPOINTED")
+            self.assertEqual(refused[1]["code"], "draining_new_work_refused")
+            artifact = json.loads(artifact_path.read_text(encoding="utf-8"))
+            self.assertEqual(artifact["state"], "DRAINING")
 
-    def test_goal_bridge_engine_judge_danger_exits_2(self):
+    def test_goal_bridge_engine_judge_danger_exits_0_when_enabled(self):
         with _governance_temp_dir(prefix="feat097-jg-") as td:
             root, gov = self._make_world(td)
             with patch.object(vw, "GOVERNANCE_DIR", gov):
@@ -25348,7 +25482,7 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
                     tokens=100, seconds=10.0, cost=0.0, in_flight=False,
                     decision="", authorized_by="", new_limits="",
                     rules_version="", obligations="", text=False)
-            self.assertEqual(code, 2)  # any_danger → gate verdict exit 2
+            self.assertEqual(code, 0)  # budget lines are disclosure only
             self.assertTrue(judged["any_danger"])
 
     def test_goal_bridge_checkpoint_artifact_five_faces(self):
@@ -25375,7 +25509,7 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
             self.assertIn("ledger", artifact)
             self.assertEqual(artifact["obligations"][0]["obligation_id"],
                              "REVIEW-FEAT-097-R1")
-            self.assertGreaterEqual(artifact["revision"], 1)
+            self.assertEqual(artifact["state"], "RUNNING")
             self.assertTrue(artifact["rules_version"])
             self.assertIn("rounds", artifact["budget_consumption"])
 
@@ -25387,10 +25521,13 @@ class Feat097GoalBridgeWiringTests(unittest.TestCase):
         text = buf.getvalue()
         self.assertIn("dimension=rounds", text)
         self.assertIn("danger_ratio=", text)
+        self.assertIn("path_stagnation_rounds=3", text)
+        self.assertIn("switch_menu=narrow-step:", text)
         with redirect_stdout(io.StringIO()) as buf:
             rc = vw.main(["goal-bridge", "--action", "mapping", "--text"])
         self.assertEqual(rc, 0)
         self.assertIn("RUNNING --danger_zone--> DRAINING", buf.getvalue())
+        self.assertIn("RUNNING --path_switch--> RUNNING", buf.getvalue())
 
     def test_goal_bridge_module_shares_one_option_fact_source(self):
         # FEAT-047 P2-1 caliber (module side): the add_arguments face
@@ -25583,27 +25720,110 @@ class TestFeat095EnforcementBoundaries(unittest.TestCase):
         heavy = [{"id": "R2-T9", "severity": 5, "age_days": 25}]
         return self._facts(boundary, review_obligations=heavy, **over)
 
-    def test_enforcement_review_debt_budget_over_threshold_throttles(self):
+    def test_enforcement_review_debt_default_line_discloses_without_throttling(self):
+        # DEC-592 item (2): the default line 100 only discloses and
+        # schedules rework; over-line admission is not blocked.
         rc, payload, _ = self._run(self._debt_facts())
-        self.assertEqual(rc, self.enf.EXIT_THROTTLE)
-        self.assertEqual(payload["decision"], "THROTTLE")
-        self.assertEqual(payload["reason_code"],
-                         "review-debt-budget-exceeded")
-        self.assertGreater(payload["debt_points"],
-                           self.enf.STRATEGY["thresholds"]
-                           ["review_debt_budget"])
+        self.assertEqual(rc, self.enf.EXIT_ALLOW)
+        self.assertEqual(payload["decision"], "ALLOW")
+        self.assertIsNone(payload["reason_code"])
+        view = payload["review_debt"]
+        self.assertEqual(view["line"], 100)
+        self.assertTrue(view["over"])
+        self.assertEqual(view["limit_state"], "unset")
+        self.assertIsNone(view["user_limit"])
+        self.assertIsNone(view["source"])
+        self.assertTrue(view["disclosure"])
+        self.assertIn("R2-T9", payload["remedy"])
+        self.assertGreater(payload["debt_points"], view["line"])
 
-    def test_enforcement_allowlist_channels_not_frozen_and_goal_resume_throttled(self):
+    def test_enforcement_allowlist_channels_and_goal_resume_default_line_allow(self):
         for channel in self.enf.ALLOWLIST_CHANNELS:
             rc, payload, _ = self._run(self._debt_facts(channel=channel))
             self.assertEqual(rc, self.enf.EXIT_ALLOW, f"channel={channel}")
             self.assertEqual(payload["decision"], "ALLOW")
-        # goal 续跑 is new-work admission too — 21-round silent resume
-        # (RPG §3.6) is exactly what this throttle face covers.
+        # goal 续跑 is new-work admission too — the default line discloses
+        # there as well (DEC-592); only a verified user limit throttles.
         rc_g, payload_g, _ = self._run(self._debt_facts("goal-resume"))
-        self.assertEqual(rc_g, self.enf.EXIT_THROTTLE)
-        self.assertEqual(payload_g["reason_code"],
+        self.assertEqual(rc_g, self.enf.EXIT_ALLOW)
+        self.assertEqual(payload_g["decision"], "ALLOW")
+        self.assertTrue(payload_g["review_debt"]["over"])
+
+    # ── FIX-691 K4: CLI user-limit verification + M5.7 display ────────
+
+    def _run_with_gov(self, facts, gov):
+        record_dir = tempfile.mkdtemp(prefix="enf095-govrec-",
+                                      dir=self.record_root)
+        facts_dir = tempfile.mkdtemp(prefix="enf095-govfacts-",
+                                     dir=self.record_root)
+        facts_path = Path(facts_dir) / "facts.json"
+        facts_path.write_text(json.dumps(facts), encoding="utf-8")
+        args = argparse.Namespace(
+            facts=str(facts_path), record_dir=record_dir,
+            switch_env=None, print_strategy=False)
+        out = io.StringIO()
+        with mock.patch.dict(
+                os.environ,
+                {self.enf.ENFORCEMENT_SWITCH_ENV: ""}, clear=False):
+            with redirect_stdout(out):
+                with contextlib.redirect_stderr(io.StringIO()):
+                    rc = self.enf.cmd_enforcement_check(
+                        args, governance_dir=gov)
+        return rc, json.loads(out.getvalue())
+
+    def test_enforcement_cli_verifies_the_user_limit_decision_record(self):
+        gov = Path(tempfile.mkdtemp(prefix="enf095-gov-",
+                                    dir=self.record_root))
+        (gov / "decision-log.md").write_text(
+            "# 决策记录\n\n"
+            "| DEC-1 | 2026-12-16 | 用户 | 用户上限 50 | 依据 |\n",
+            encoding="utf-8")
+        facts = self._debt_facts()  # 125 > verified limit 50
+        facts["state"].update({
+            "review_debt_budget_user_limit": 50,
+            "review_debt_budget_source": "DEC-1"})
+        rc, payload = self._run_with_gov(facts, gov)
+        self.assertEqual(rc, self.enf.EXIT_THROTTLE)
+        self.assertEqual(payload["reason_code"],
                          "review-debt-budget-exceeded")
+        view = payload["review_debt"]
+        self.assertEqual(view["limit_state"], "set")
+        self.assertEqual(view["user_limit"], 50)
+        self.assertEqual(view["source"], "DEC-1")
+        # FIX-708 R9/R9S (design §7 user-limit row; DEC-638, DEC-639,
+        # DEC-640, P11): an unverifiable source is no longer a hard block.
+        # The action proceeds on the default disclosure line and the decision
+        # output keeps the failure receipt (unverified + reason + remedy +
+        # disclosures). The verified user limit above still throttles.
+        facts_bad = self._debt_facts()  # 125 > default line 100
+        facts_bad["state"].update({
+            "review_debt_budget_user_limit": 50,
+            "review_debt_budget_source": "DEC-99"})
+        rc_bad, payload_bad = self._run_with_gov(facts_bad, gov)
+        self.assertEqual(rc_bad, self.enf.EXIT_ALLOW)
+        self.assertEqual(payload_bad["decision"], "ALLOW")
+        self.assertEqual(payload_bad["review_debt_limit_verification"],
+                         "unverified")
+        self.assertEqual(payload_bad["review_debt_limit_reason_code"],
+                         "review-debt-limit-unverified")
+        self.assertIn("DEC-99", payload_bad["review_debt_limit_reason"])
+        self.assertIn("state.review_debt_budget_user_limit",
+                      payload_bad["review_debt_limit_remedy"])
+        self.assertEqual(payload_bad["review_debt_limit_disclosures"], [])
+        view_bad = payload_bad["review_debt"]
+        self.assertEqual(view_bad["limit_state"], "unset")
+        self.assertIsNone(view_bad["user_limit"])
+        self.assertTrue(view_bad["over"])  # 125 > default line 100
+
+    def test_enforcement_m57_review_debt_display_is_conditional(self):
+        protocol = (_INFRA_DIR.parent / "references"
+                    / "behavior-protocol.md").read_text(encoding="utf-8")
+        start = protocol.index("### M5.7 进度简报")
+        section = protocol[start:protocol.index("### M5.8", start)]
+        self.assertIn("用户上限：已设置 N（DEC-n）", section)
+        self.assertIn("审查债：N（默认线 100／用户上限 N）", section)
+        self.assertIn("未运行 `enforcement-check` 时", section)
+        self.assertIn("over_line_streak", section)
 
     def test_enforcement_accept_completion_non_admission_not_debt_throttled(self):
         # Actual verified surface (DEC-357 caliber): accept-completion is
@@ -27539,6 +27759,114 @@ class Fix668SharedUserImpactParserTests(unittest.TestCase):
         self.assertEqual(verdict["status"], "FAIL", verdict)
         self.assertIn("体验变化=", verdict["issues"][0])
         self.assertIn("迁移指南=", verdict["issues"][0])
+
+
+class FIX709EnvironmentTierTests(unittest.TestCase):
+    """FIX-709 G3 (design 5 / 6.3 / 9.2 reading 5): environment three tiers."""
+
+    @staticmethod
+    def _smoke(verdict):
+        return {
+            "verdict": verdict,
+            "reason": ("no installed DSH host plane for the isolated upgrade smoke"
+                       if verdict == "NOT_RUN"
+                       else "smoke exit 1: [FAIL] preset catalog missing"),
+            "exit_code": 2 if verdict == "NOT_RUN" else 1,
+            "details": [],
+            "isolation": {
+                "temp_home": "Z:/does-not-exist/spg-dsh-smoke-fixture",
+                "real_home_writes": 0,
+            },
+        }
+
+    def test_dsh_not_run_is_a_disclosed_skip_not_an_issue(self):
+        regression = vw.run_dsh_upgrade_regression_gates(
+            smoke_runner=lambda timeout=None, root=None: self._smoke("NOT_RUN"))
+        self.assertEqual(regression["issues"], [])
+        gate = regression["results"][0]
+        self.assertIsNone(gate["pass"])
+        self.assertEqual(gate["skipped"], "host plane absent")
+        self.assertIn("host plane absent", regression["skip_reason"])
+
+        import release_readiness
+        details, issues = {}, []
+        release_readiness.dsh_upgrade(
+            details, issues, True, True, "candidate", lambda: regression)
+        self.assertEqual(issues, [])
+        self.assertTrue(details["dsh_upgrade_regression"]["skipped"])
+        self.assertIn("host plane absent",
+                      details["dsh_upgrade_regression"]["skip_reason"])
+
+    def test_dsh_real_failure_still_blocks(self):
+        regression = vw.run_dsh_upgrade_regression_gates(
+            smoke_runner=lambda timeout=None, root=None: self._smoke("FAIL"))
+        self.assertTrue(regression["issues"])
+        gate = regression["results"][0]
+        self.assertFalse(gate["pass"])
+        self.assertIsNone(gate["skipped"])
+        self.assertIsNone(regression["skip_reason"])
+
+    def test_execution_command_environment_failure_marks_no_conclusion(self):
+        with patch.object(
+                vw.subprocess, "run",
+                side_effect=subprocess.TimeoutExpired(["unit-tests"], 1)):
+            result = vw._run_release_validation_command("unit tests", ["unit-tests"])
+        self.assertFalse(result["pass"])
+        self.assertEqual(result["outcome"], "no_conclusion")
+
+    def test_execution_gate_no_conclusion_still_fails_with_rerun_hint(self):
+        import release_readiness
+
+        details, issues = {}, []
+        release_readiness.execution_gates(details, issues, True, [{
+            "label": "unit tests", "pass": False, "exit_code": None,
+            "issue": "unit tests: command did not complete: timed out",
+            "command": "unit-tests", "outcome": "no_conclusion",
+        }])
+        self.assertFalse(details["execution_gates"]["pass"])
+        self.assertEqual(len(issues), 1)
+        self.assertTrue(issues[0].startswith(
+            "execution gate: no conclusion — environment; rerun after "
+            "excluding it:"))
+
+    def test_release_text_renders_non_dict_details_instead_of_crashing(self):
+        """Coordinator extra (pre-existing defect): `release_warnings` is a
+        list; the text renderer called `.get()` on it and raised.  Review R6
+        N-9: every other non-dict value (None, a number, a bare string) must
+        also render or be skipped — never be iterated blindly."""
+        from types import SimpleNamespace
+
+        import release_validation_cli
+
+        result = {
+            "pass": True, "issues": [],
+            "details": {
+                "release_warnings": ["admission warning"],
+                "some_none": None,
+                "some_count": 3,
+                "some_text": "a single note",
+                "agent_adapters": {"pass": True, "issues": [], "boundary": "b"},
+            },
+        }
+        args = SimpleNamespace(
+            version="0.65.3", json=False, skip_execution_gates=False,
+            lineage_mode=None, require_changelog=False, runtime_adapters=False,
+            release_commit=None, lineage_remote="origin", unit=None,
+            require_delivery_evidence=False,
+        )
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = release_validation_cli.cmd_check_release(
+                args, check_release_readiness=lambda **kwargs: result,
+                write_cli_json=lambda *a, **k: None)
+        self.assertIsNone(code)
+        text = out.getvalue()
+        self.assertIn("[WARN] release warnings — admission warning", text)
+        self.assertIn("[WARN] some count — 3", text)
+        self.assertIn("[WARN] some text — a single note", text)
+        self.assertNotIn("some none", text)
+        # A bare string is one item, not one character per line.
+        self.assertEqual(text.count("[WARN] some text —"), 1)
 
 
 if __name__ == "__main__":

@@ -19,6 +19,7 @@ The Python judgment face (enforcement.py decide()) is exercised directly for
 the parity grid.
 """
 
+import argparse
 import contextlib
 import io
 import json
@@ -29,6 +30,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 _INFRA = _REPO_ROOT / "skills" / "software-project-governance" / "infra"
@@ -110,6 +112,72 @@ class StrategyProjectionShapeTests(unittest.TestCase):
             "`enforcement-check --print-strategy` stdout (FEAT-099 D8 byte "
             "assertion); regenerate it via the python in-process writer",
         )
+
+
+# ── FIX-691 K4 — review-debt default line semantics ─────────────────────────
+
+class ReviewDebtSemanticsTests(unittest.TestCase):
+    """The projection states the DEC-592 caliber: the default line only
+    discloses; a verified user limit throttles.  The pure executor never
+    reads a self-reported limit without the CLI-verified keyword.
+    """
+
+    def _facts(self, **state_over):
+        facts = {
+            "boundary": "dispatch-execute",
+            "action": {"task_id": "T-1", "channel": "normal", "actor": "dev-1",
+                       "wip_checkpoint": False},
+            "state": {
+                "review_obligations": [
+                    {"id": "R2-T9", "severity": 5, "age_days": 25},
+                ],
+            },
+        }
+        facts["state"].update(state_over)
+        return facts
+
+    def test_projection_carries_review_debt_budget_semantics(self):
+        table = enf._strategy_public()
+        self.assertEqual(
+            table["review_debt_budget_semantics"],
+            {"default_line": "disclose_only", "user_limit": "throttle"},
+        )
+        # The 100 stays as the default disclosure line (DEC-592 caliber).
+        self.assertEqual(table["thresholds"]["review_debt_budget"], 100)
+
+    def test_default_line_over_threshold_discloses_instead_of_throttling(self):
+        payload = enf.decide(self._facts())
+        self.assertEqual(payload["decision"], "ALLOW")
+        view = payload["review_debt"]
+        self.assertTrue(view["over"])
+        self.assertEqual(view["limit_state"], "unset")
+        self.assertIsNone(view["user_limit"])
+        self.assertIsNone(view["source"])
+        self.assertTrue(view["disclosure"])
+
+    def test_direct_limit_bypass_fails_closed_with_the_field_named(self):
+        payload = enf.decide(self._facts(
+            review_debt_budget_user_limit=50,
+            review_debt_budget_source="DEC-1"))
+        self.assertEqual(payload["decision"], "HARD_BLOCK")
+        self.assertEqual(payload["reason_code"], "enforcement-fail-closed")
+        self.assertIn("state.review_debt_budget_user_limit", payload["reason"])
+        self.assertIn("state.review_debt_budget_user_limit", payload["remedy"])
+        self.assertIsNone(payload["review_debt"])
+
+    def test_verified_limit_keyword_throttles_at_the_line(self):
+        payload = enf.decide(
+            self._facts(review_debt_budget_user_limit=50,
+                        review_debt_budget_source="DEC-1"),
+            verified_user_limit=50)
+        self.assertEqual(payload["decision"], "THROTTLE")
+        view = payload["review_debt"]
+        self.assertEqual(view["limit_state"], "set")
+        self.assertEqual(view["user_limit"], 50)
+        self.assertEqual(view["source"], "DEC-1")
+        self.assertTrue(view["over"])
+        self.assertNotIn("raise", payload["remedy"])
+        self.assertNotIn("提额", payload["remedy"])
 
 
 # ── S1② JS×Python decision parity ───────────────────────────────────────────
@@ -461,6 +529,99 @@ class WiringTests(unittest.TestCase):
         self.assertEqual(out["outcome"]["code"], "enforcement-disabled")
         self.assertEqual(out["guardCalls"], 0)
         self.assertEqual(out["logs"], [])
+
+
+class UnverifiedLimitScopeTests(unittest.TestCase):
+    """FIX-690 MK6R M3: a failed user-limit verification is NOT a
+    whole-decision exception.
+
+    It only drops the verified limit to the default line with the four
+    unverified disclosure keys; the four hard blocks and the final exit run
+    as usual. Basis: DEC-592 item (1), DEC-638, DEC-640, P11 and the
+    contract item 11 / C11 details wording (the enforcement executor's
+    order at ``enforcement.py`` keeps hard blocks first).
+    """
+
+    def setUp(self):
+        temporary = tempfile.mkdtemp(prefix="mk6r-enf-")
+        self.addCleanup(shutil.rmtree, temporary, ignore_errors=True)
+        self.tmp = Path(temporary)
+        self.gov = self.tmp / "gov"          # absent -> verification fails
+        self.record_dir = self.tmp / "records"
+        self.record_dir.mkdir()
+
+    def _facts(self):
+        return {
+            "boundary": "dispatch-execute",
+            "action": {"task_id": "T-1", "channel": "normal",
+                       "actor": "dev-1", "wip_checkpoint": False},
+            "state": {
+                "review_obligations": [],
+                "unresolved_reviews": [],
+                "surface_age_days": {"gate": 0, "overview": 0, "tpa": 0,
+                                     "risk": 0},
+                "review_debt_budget_user_limit": 50,
+                "review_debt_budget_source": "DEC-404",
+            },
+        }
+
+    def _run(self, facts):
+        facts_path = self.tmp / "facts.json"
+        facts_path.write_text(json.dumps(facts, ensure_ascii=False),
+                              encoding="utf-8")
+        args = argparse.Namespace(
+            facts=str(facts_path), record_dir=str(self.record_dir),
+            switch_env=None, print_strategy=False)
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), \
+                contextlib.redirect_stderr(err):
+            rc = enf.cmd_enforcement_check(args, governance_dir=self.gov)
+        return rc, json.loads(out.getvalue())
+
+    def test_unverified_alone_is_allowed_with_the_disclosure(self):
+        rc, payload = self._run(self._facts())
+        self.assertEqual(rc, enf.EXIT_ALLOW)
+        self.assertEqual(payload["decision"], "ALLOW")
+        self.assertEqual(payload["review_debt_limit_verification"],
+                         "unverified")
+
+    def test_unverified_plus_revision_mismatch_stays_hard_blocked(self):
+        facts = self._facts()
+        facts["action"]["revision"] = 2
+        facts["state"]["expected_revision"] = {"T-1": 1}
+        rc, payload = self._run(facts)
+        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
+        self.assertEqual(payload["decision"], "HARD_BLOCK")
+        self.assertEqual(payload["reason_code"], "revision-mismatch")
+        self.assertEqual(payload["review_debt_limit_verification"],
+                         "unverified")
+
+    def test_unverified_plus_unauthorized_write_stays_hard_blocked(self):
+        facts = self._facts()
+        facts["action"]["write_paths"] = ["product/decision.py"]
+        facts["state"]["authorized_writers"] = {"dev-1": ["docs/*"]}
+        rc, payload = self._run(facts)
+        self.assertEqual(rc, enf.EXIT_HARD_BLOCK)
+        self.assertEqual(payload["decision"], "HARD_BLOCK")
+        self.assertEqual(payload["reason_code"], "unauthorized-write")
+        self.assertEqual(payload["review_debt_limit_verification"],
+                         "unverified")
+
+    def test_contract_faces_scope_the_exception(self):
+        skill = (_INFRA.parent / "SKILL.md").read_text(encoding="utf-8")
+        mirror = (_REPO_ROOT / "project" / "e2e-test-project" / "skills"
+                  / "software-project-governance" / "SKILL.md").read_text(
+                      encoding="utf-8")
+        details = (_INFRA.parent / "references"
+                   / "behavior-contract-details.md").read_text(
+                       encoding="utf-8")
+        for text in (skill, mirror):
+            self.assertIn("上限核验失败本身不阻断", text)
+            self.assertIn("其他硬阻断", text)
+            self.assertNotIn("用户上限核验失败例外——放行并披露", text)
+        self.assertIn("上限核验失败本身不阻断", details)
+        self.assertIn("其他硬阻断", details)
+        self.assertNotIn("该次决定放行并披露", details)
 
 
 if __name__ == "__main__":

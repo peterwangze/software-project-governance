@@ -149,13 +149,23 @@ class Part1VelocityJustificationTests(unittest.TestCase):
 class DogfoodRegistryTests(unittest.TestCase):
     """The REAL loop-engineering-registry.json must be Part-1 compliant."""
 
-    def test_dogfood_registry_all_5_pps_pass_part1(self):
-        """Test 9: load the REAL registry → all 5 active PPs are justified.
+    def test_dogfood_registry_active_pps_pass_part1(self):
+        """Test 9: load the REAL registry → every active PP is justified.
 
         This is the integration proof that the dogfood registry is compliant
         with ADR §9.5 part 1: every active PausePoint carries a non-empty
         velocity_cost_justification. If a future edit adds an active PP without
         justification, this test fails.
+
+        P11 adjustment (FIX-690 / DEC-638 / DEC-640): the old assertion pinned
+        "exactly 5 active PPs". PP-Fuse-Escalate (escalate a tripped review
+        fuse to the user) was retired by FIX-690 — a review line at its limit
+        registers a path switch and keeps going instead of asking the user —
+        so the registry now declares four active pause points and
+        PP-Fuse-Escalate is active=false. The cross-check pins the ACTIVE SET
+        to those four (and the retired PP to inactive) instead of a stale
+        count; it still stops the test from passing vacuously on an empty
+        registry.
         """
         self.assertTrue(
             REAL_LOOP_REGISTRY.exists(),
@@ -163,19 +173,27 @@ class DogfoodRegistryTests(unittest.TestCase):
         )
         findings = lh._check_velocity_justification(plugin_home=PLUGIN_HOME)
 
-        # Cross-check: the registry really does declare 5 active PPs (so this
-        # test is not vacuously passing on an empty registry).
+        # Cross-check: the registry really declares exactly the four active
+        # PPs (so this test is not vacuously passing on an empty registry),
+        # and PP-Fuse-Escalate is retired (not active).
         data, _issues = loop_engine.load_loop_registry(PLUGIN_HOME)
-        active_pps = [
+        active_pps = {
             pp_id for pp_id, entry in data["pause_points"].items()
             if isinstance(entry, dict) and entry.get("active", False)
-        ]
+        }
         self.assertEqual(
-            len(active_pps), 5,
-            f"expected 5 active PPs in dogfood registry, got {active_pps}",
+            active_pps,
+            {"PP-Plan-Approve", "PP-Reflect-SelfReview",
+             "PP-Release-Gate", "PP-Back-Edge-Design-Replan"},
+            f"active PPs in dogfood registry changed: {sorted(active_pps)}",
         )
+        self.assertNotIn("PP-Fuse-Escalate", active_pps)
+        fuse_entry = data["pause_points"].get("PP-Fuse-Escalate")
+        self.assertIsInstance(fuse_entry, dict)
+        self.assertFalse(fuse_entry.get("active", False),
+                         "PP-Fuse-Escalate is retired since FIX-690")
 
-        # All 5 active PPs must be justified → zero FAIL findings.
+        # Every active PP must be justified → zero FAIL findings.
         self.assertEqual(
             findings, [],
             f"dogfood registry has unjustified active PPs: {findings}",

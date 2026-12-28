@@ -804,8 +804,11 @@ class DshAdapterTests(unittest.TestCase):
         self.assertIn("取得回执后再选择下一工具", steps[0])
         for field in ("`loops.units[]`", "`acceptance`", "`root_contract`"):
             self.assertIn(field, steps[2])
-        self.assertIn("取舍未定", steps[2])
-        self.assertIn("下一工具动作即 `ask_user_question`", steps[2])
+        # FIX-708 R1 (design §1.3/§2 items 37/38; DEC-638/P11): the DSH
+        # first-action step points at SKILL.md B3 instead of copying the
+        # "two requirements / next tool action" trigger list.
+        self.assertIn("提问按主技能 B3 三关", steps[2])
+        self.assertIn("默认不停、不问", steps[2])
         self.assertIn("已有授权且方向明确，直接推进", steps[2])
         for field in ("`migration.plan_version`", "`migration.active_version`", "回退办法"):
             self.assertIn(field, steps[2])
@@ -831,7 +834,10 @@ class DshAdapterTests(unittest.TestCase):
             encoding="utf-8"
         )
         first_decision = protocol.split("### M5.5 ", 1)[1].split("\n## ", 1)[0]
-        for safeguard in ("`root_contract`", "`acceptance`", "下一工具动作即 AskUserQuestion",
+        # FIX-708 R1 (design §1.1/§2 item 5; DEC-638/P11): M5.5 step 1 now
+        # says the B3 gates decide and a qualifying item is asked as soon as
+        # identified, not "the next tool action must be AskUserQuestion".
+        for safeguard in ("`root_contract`", "`acceptance`", "不要求下一工具动作即问",
                           "仅当摘要缺当前单元或裁决依据时",
                           "已授权且方向明确则直接工作", "--scope full", "time_to_work"):
             with self.subTest(safeguard=safeguard):

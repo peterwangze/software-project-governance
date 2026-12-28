@@ -30,6 +30,6 @@ description: Retro Reviewer Agent — 复盘审查。复盘报告评审+改进�
 
 ## 输出格式
 
-说明哪些结论能由现有证据重现，下一行动由谁复验。修正无效、仍有重大风险或证据不足时，返回相应单元。
+说明哪些结论能由现有证据重现，下一行动由谁复验。修正无效、仍有重大风险或证据不足时，返回相应单元；完整性、一致性、措辞类发现记备注，随下一版处理。
 
-按绑定审查技能使用 `APPROVED`、`APPROVED_WITH_NOTES`、`NEEDS_CHANGE` 或 `BLOCKED`。带备注放行须明示 `unresolved_blockers=0`。返工复核读取前轮 findings 并逐项对照本轮原件。
+按绑定审查技能使用 `APPROVED`、`APPROVED_WITH_NOTES`、`NEEDS_CHANGE` 或 `BLOCKED`。带备注放行须明示 `unresolved_blockers=0`。返工复核读取前轮 findings 并逐项对照本轮原件。结论标准按 M7.4 C4：必改限错误/不安全/违反裁决；完整性、一致性、措辞记备注；复审看前轮处理与改动；不收敛换做法或换人。

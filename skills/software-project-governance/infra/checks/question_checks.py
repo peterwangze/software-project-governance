@@ -247,14 +247,10 @@ def _on_or_after_effective_date(day):
 
 
 def _check_asked(root, item, now, seconds, failures, warnings):
-    from question_batch import _Refusal, _review_ready, _time
+    from question_batch import _time
     from question_shapes import WAIT
 
     qid = item["id"]
-    try:
-        _review_ready(root, item)
-    except (_Refusal, OSError, RuntimeError) as exc:
-        failures.append(f"{qid} 已问但没有通过的本轮复核：{exc}")
     last_asked = item.get("last_asked_at")
     if not (last_asked and seconds is not None
             and (now - _time(last_asked)).total_seconds() > seconds):
@@ -330,7 +326,16 @@ def check_question_channel(root, *, now=None):
     except (OSError, ValueError) as exc:
         seconds = None
         warnings.append(f"无法核对无人值守等待时限：{exc}")
+    from question_shapes import RETIRED_SHAPE_NOTICE
+
     for item in items:
+        if item.get("shape_retired") and item["state"] in _ACTIVE_STATES:
+            # FIX-690 K4R / K-07: the text face names the retired shape so a
+            # live item is not silently carried as if the shape still existed.
+            warnings.append(
+                f"{item['id']} {item.get('shape_notice') or RETIRED_SHAPE_NOTICE}；"
+                "仍需要用户裁决的，请按现行固定形状重新登记"
+            )
         if item["state"] == "asked":
             _check_asked(root, item, now, seconds, failures, warnings)
         elif item["state"] == "provisional":

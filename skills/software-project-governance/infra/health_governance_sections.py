@@ -1,14 +1,30 @@
 """Full governance report sections for governance records, references, and host health."""
 
 from governance_check_cli import emit_health_issue
+import release_scope
+
+
+def _count_preconditions(check_id):
+    """Count an unreadable release task set as an explicit no-conclusion ERROR."""
+    findings = release_scope.preconditions()
+    for finding in findings:
+        emit_health_issue(check_id, "ERROR", finding)
+    return len(findings)
 
 
 def section_1_evidence_completeness(emit_evidence_completeness, check_evidence_completeness):
     issue_count = 0
+    # N-1: the scoped run discloses where its task set came from (task table
+    # vs active-version fallback) and the set sizes before any section runs.
+    _scope_line = release_scope.summary_line()
+    if _scope_line:
+        print(f"[INFO] {_scope_line}")
     print("\n┌─ Check 1: Evidence Completeness ─────────────────────┐")
-    issue_count += emit_evidence_completeness(check_evidence_completeness())
+    issue_count += _count_preconditions("1")
+    issue_count += emit_evidence_completeness(
+        release_scope.narrow("1", check_evidence_completeness()))
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("1", issue_count)
 
 
 def section_2_risk_staleness(emit_risk_staleness, check_risk_staleness):
@@ -16,7 +32,7 @@ def section_2_risk_staleness(emit_risk_staleness, check_risk_staleness):
     print("\n┌─ Check 2: Risk Staleness (>7 days) ──────────────────┐")
     issue_count += emit_risk_staleness(check_risk_staleness())
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("2", issue_count)
 
 
 def section_2b_decision_premises(check_decision_premise):
@@ -51,21 +67,35 @@ def section_2b_decision_premises(check_decision_premise):
         issue_count += 1
         emit_health_issue("2b", "WARN", f"premise face unreadable: {_premise_exc}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("2b", issue_count)
 
 
 def section_3_gate_consistency(check_gate_consistency):
     issue_count = 0
     print("\n┌─ Check 3: Gate Consistency ──────────────────────────┐")
-    gate_issues = check_gate_consistency()
+    issue_count += _count_preconditions("3")
+    gate_issues = release_scope.narrow("3", check_gate_consistency())
     if gate_issues:
         for issue in gate_issues:
             if issue["type"] == "loop_receipt":
                 issue_count += 1
-                emit_health_issue("3", "FAIL", f"{issue['detail']}")
+                if issue.get("no_conclusion"):
+                    # Design 3 row 3 / N-15; wording aligned in review R5
+                    # N-4 and widened in G2N N-5: the machine marker is
+                    # ``no_conclusion`` and the text names the possible
+                    # causes instead of hard-coding one (a future receipt
+                    # shape would make "运行台账读不了" misleading).
+                    emit_health_issue(
+                        "3", "ERROR",
+                        "no_conclusion — 回执条目无法归属到发布单元"
+                        "（运行台账读不了，或条目形态未识别）："
+                        "重跑，或先修运行台账后再运行发布门："
+                        f"{issue['detail']}")
+                else:
+                    emit_health_issue("3", "FAIL", f"{issue['detail']}")
             elif issue["type"] == "completed_tasks_missing_evidence":
                 tasks_list = issue["detail"]
-                issue_count += len(tasks_list)
+                issue_count += release_scope.fail_only("3", "WARN", len(tasks_list))
                 emit_health_issue("3", "WARN", f"Completed tasks without evidence:")
                 for tid in tasks_list:
                     print(f"│    - {tid}")
@@ -83,21 +113,22 @@ def section_3_gate_consistency(check_gate_consistency):
     else:
         print("│  [PASS] Gate status and evidence are consistent.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("3", issue_count)
 
 
 def section_4_evidence_quality(emit_evidence_quality, check_evidence_quality):
     issue_count = 0
     print("\n┌─ Check 4: Evidence Quality ─────────────────────────┐")
-    issue_count += emit_evidence_quality(check_evidence_quality())
+    issue_count += emit_evidence_quality(
+        release_scope.narrow("4", check_evidence_quality()))
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("4", issue_count)
 
 
 def section_5_protocol_compliance(check_protocol_compliance):
     issue_count = 0
     print("\n┌─ Check 5: Protocol Compliance (M8 External) ─────────┐")
-    pc_issues = check_protocol_compliance()
+    pc_issues = release_scope.narrow("5", check_protocol_compliance())
     pc_count = 0
 
     if not pc_issues.get("dri_applicable", True):
@@ -105,7 +136,8 @@ def section_5_protocol_compliance(check_protocol_compliance):
         # instead of printing an unqualified PASS.
         print(f"│  [INFO] {pc_issues['dri_reason']}")
     elif pc_issues["dri_violations"]:
-        pc_count += len(pc_issues["dri_violations"])
+        pc_count += release_scope.fail_only(
+            "5", "WARN", len(pc_issues["dri_violations"]))
         emit_health_issue("5", "WARN", f"{len(pc_issues['dri_violations'])} active task(s) with DRI violations:")
         for v in pc_issues["dri_violations"]:
             print(f"│    - {v['task_id']} ({v['status']}): {', '.join(v['violations'])}")
@@ -118,19 +150,31 @@ def section_5_protocol_compliance(check_protocol_compliance):
 
 
 
+    unattributed = pc_issues.get("unattributed") or []
     if pc_issues["evidence_format"]:
-        pc_count += len(pc_issues["evidence_format"])
+        pc_count += release_scope.fail_only(
+            "5", "WARN", len(pc_issues["evidence_format"]))
         emit_health_issue("5", "WARN", f"{len(pc_issues['evidence_format'])} evidence entry(ies) with missing required fields:")
         for v in pc_issues["evidence_format"][:10]:  # Limit output
             print(f"│    - {v}")
         if len(pc_issues["evidence_format"]) > 10:
             print(f"│    ... and {len(pc_issues['evidence_format']) - 10} more")
-    else:
+    elif not unattributed:
+        # N-2 (review R5): when every remaining finding is unattributable,
+        # "All evidence entries have required fields" would contradict the
+        # INFO lines below — the PASS sentence is printed only when nothing
+        # remains to disclose.
         print(f"│  [PASS] All evidence entries have required fields.")
+    # N-4: unattributable evidence-format rows are disclosed, never silently
+    # dropped (they are not counted under a scope).
+    for entry in unattributed[:10]:
+        print(f"│  [INFO] unattributed evidence-format entry (not counted): {entry}")
+    if len(unattributed) > 10:
+        print(f"│    ... and {len(unattributed) - 10} more unattributed")
 
     issue_count += pc_count
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("5", issue_count)
 
 
 def section_6_tier_audits(check_tier_audit_completeness):
@@ -176,7 +220,7 @@ def section_6_tier_audits(check_tier_audit_completeness):
                 print(f"│  [PASS] No completed Tiers without audit evidence.")
 
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("6", issue_count)
 
 
 def section_8_risk_escalation(emit_risk_escalation, check_risk_escalation):
@@ -184,7 +228,7 @@ def section_8_risk_escalation(emit_risk_escalation, check_risk_escalation):
     print("\n┌─ Check 8: Risk Escalation Deadline ──────────────────┐")
     issue_count += emit_risk_escalation(check_risk_escalation())
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("8", issue_count)
 
 
 def section_9_task_deadlines(check_task_deadline):
@@ -206,7 +250,7 @@ def section_9_task_deadlines(check_task_deadline):
         print(f"│  [PASS] {td_result.get('reason') or 'No active tasks with passed plan-complete dates.'}")
     print(f"│  Total active tasks checked: {td_result['total_active']}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("9", issue_count)
 
 
 def section_12_cross_references(
@@ -223,7 +267,7 @@ def section_12_cross_references(
         if xr_result["dangling"]:
             xr_issues += len(xr_result["dangling"])
             issue_count += len(xr_result["dangling"])
-            emit_health_issue("12", "WARN", f"{len(xr_result['dangling'])} dangling reference(s):")
+            emit_health_issue("12", "FAIL", f"{len(xr_result['dangling'])} dangling reference(s):")
             for d in xr_result["dangling"][:10]:
                 print(f"│    - {d['source']}:{d['line']} -> {d['target']}")
             if len(xr_result["dangling"]) > 10:
@@ -233,7 +277,7 @@ def section_12_cross_references(
         if xr_result["deprecated"]:
             xr_issues += len(xr_result["deprecated"])
             issue_count += len(xr_result["deprecated"])
-            emit_health_issue("12", "WARN", f"{len(xr_result['deprecated'])} deprecated path(s):")
+            emit_health_issue("12", "FAIL", f"{len(xr_result['deprecated'])} deprecated path(s):")
             for d in xr_result["deprecated"][:10]:
                 print(f"│    - {d['source']}:{d['line']}: {d['target']} ({d['deprecated_pattern']})")
             if len(xr_result["deprecated"]) > 10:
@@ -243,7 +287,7 @@ def section_12_cross_references(
         if xr_result["cycles"]:
             xr_issues += len(xr_result["cycles"])
             issue_count += len(xr_result["cycles"])
-            emit_health_issue("12", "WARN", f"{len(xr_result['cycles'])} circular reference(s):")
+            emit_health_issue("12", "FAIL", f"{len(xr_result['cycles'])} circular reference(s):")
             for cycle in xr_result["cycles"]:
                 print(f"│    - {' -> '.join(cycle)}")
         else:
@@ -255,7 +299,7 @@ def section_12_cross_references(
         if xr_quote:
             xr_issues += len(xr_quote)
             issue_count += len(xr_quote)
-            emit_health_issue("12", "WARN", f"{len(xr_quote)} quote-sync issue(s):")
+            emit_health_issue("12", "FAIL", f"{len(xr_quote)} quote-sync issue(s):")
             for issue in xr_quote[:10]:
                 print(f"│    - {issue}")
             if len(xr_quote) > 10:
@@ -295,22 +339,31 @@ def section_12_cross_references(
     else:
         _print_product_gate_skipped("Check 12")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("12", issue_count)
 
 
 def section_13_sequential_ids(check_sequential_ids, _print_sequential_id_check):
     issue_count = 0
     print("\n┌─ Check 13: Sequential ID Checking ───────────────────┐")
-    si_result = check_sequential_ids()
-    issue_count += _print_sequential_id_check(si_result)
+    si_result = release_scope.narrow("13", check_sequential_ids())
+    printed = _print_sequential_id_check(si_result)
+    # FIX-709 (design 3 row 13 / addendum G-3): the gap arm and the evidence
+    # arm are WARN-level B findings; a scoped release gate counts neither
+    # (fail_only), while the display stays WARN.  The split rides on the
+    # printer's int-compatible return value (review R5 N-5: no input
+    # mutation).  Any other printed count (a new arm) keeps counting.
+    warn_arm = (getattr(printed, "gap_issues", 0)
+                + getattr(printed, "evidence_issues", 0))
+    issue_count += (int(printed) - warn_arm
+                    + release_scope.fail_only("13", "WARN", warn_arm))
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("13", issue_count)
 
 
 def section_14_structural_validity(check_structural_validity, blocking_structural_issues):
     issue_count = 0
     print("\n┌─ Check 14: Structural Validity ──────────────────────┐")
-    sv_issues = check_structural_validity()
+    sv_issues = release_scope.narrow("14", check_structural_validity())
     if sv_issues:
         blocking_sv = blocking_structural_issues(sv_issues)
         issue_count += len(blocking_sv)
@@ -336,13 +389,13 @@ def section_14_structural_validity(check_structural_validity, blocking_structura
     else:
         print(f"│  [PASS] All governance files have valid structure.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("14", issue_count)
 
 
 def section_25_untracked_files(check_untracked_files):
     issue_count = 0
     print("\n┌─ Check 25: Untracked Files ──────────────────────────┐")
-    uf_result = check_untracked_files()
+    uf_result = release_scope.narrow("25", check_untracked_files())
     if uf_result["pass"] is None:
         print(f"│  [INFO] Skipped: could not run git ls-files.")
     elif uf_result["pass"] is True:
@@ -352,7 +405,11 @@ def section_25_untracked_files(check_untracked_files):
         actionable_entry_files = uf_result.get("actionable_entry_files", [])
         issue_count += len(actionable_entry_files)
         if actionable_entry_files:
-            emit_health_issue("25", "WARN", f"{count} untracked file(s) detected "
+            # FIX-709 (design 4.2): the entry-surface face is the one guard
+            # against "entry file on disk but never committed" — a release
+            # content fact, so it counts as FAIL.  Ordinary scratch files
+            # stay a non-counted WARN in the branch below.
+            emit_health_issue("25", "FAIL", f"{count} untracked file(s) detected "
                   f"({len(actionable_entry_files)} actionable entry surface file(s)):")
         else:
             emit_health_issue("25", "WARN", f"{count} untracked file(s) detected (ordinary scratch/non-blocking):")
@@ -384,7 +441,7 @@ def section_25_untracked_files(check_untracked_files):
             for f in uf_result["suggest_manual"]:
                 print(f"│    - {f}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("25", issue_count)
 
 
 def section_26_locks(check_agent_lock_consistency, lock_issue_is_blocking):
@@ -410,7 +467,7 @@ def section_26_locks(check_agent_lock_consistency, lock_issue_is_blocking):
             print(f"│  State: {al_result['active_task_count']} active task(s), "
                   f"{al_result['file_lock_count']} file lock(s).")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("26", issue_count)
 
 
 def section_27_archives(check_archive_integrity):
@@ -436,7 +493,7 @@ def section_27_archives(check_archive_integrity):
         )
         print(f"│  [PASS] Archive integrity verified — {archive_detail}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("27", issue_count)
 
 
 def section_28c_hot_facts(check_hot_fact_source_consistency, _host_plugin_roots_divergent):
@@ -458,7 +515,7 @@ def section_28c_hot_facts(check_hot_fact_source_consistency, _host_plugin_roots_
     else:
         print("│  [PASS] Project configuration, release and requirement records are aligned.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28c", issue_count)
 
 
 def section_28g_governance_context(check_governance_context):
@@ -475,7 +532,7 @@ def section_28g_governance_context(check_governance_context):
     else:
         print("│  [PASS] Governance context discovery is fact-based and not-found safe.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28g", issue_count)
 
 
 def section_28s_data_size(
@@ -509,7 +566,7 @@ def section_28s_data_size(
         if (s["errors"] or s["warnings"]):
             print("│  (advisory — fatal_on_error=false; does not block release)")
     print("└──────────────────────────────────────────────────────┘")
-    return 0
+    return release_scope.finalise("28s", 0)
 
 
 def section_35_snapshot_freshness(check_snapshot_freshness):
@@ -545,7 +602,7 @@ def section_35_snapshot_freshness(check_snapshot_freshness):
     else:
         print(f"│  [{cr35['verdict']}] {cr35['reason']}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("35", issue_count)
 
 
 def section_36_risk_mitigation(
@@ -553,9 +610,10 @@ def section_36_risk_mitigation(
 ):
     issue_count = 0
     print("\n┌─ Check 36: Risk Mitigation Closure (FIX-265) ───────┐")
-    issue_count += emit_risk_mitigation_closure(check_risk_mitigation_closure_with_archive())
+    issue_count += emit_risk_mitigation_closure(
+        release_scope.narrow("36", check_risk_mitigation_closure_with_archive()))
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("36", issue_count)
 
 
 def section_43_question_channel(root, args):
@@ -563,7 +621,7 @@ def section_43_question_channel(root, args):
     if getattr(args, "quick", False):
         print("│  [SKIP] Check 43 仅在完整检查运行")
         print("└──────────────────────────────────────────────────────┘")
-        return 0
+        return release_scope.finalise("43", 0)
 
     from checks.question_checks import check_question_channel
 
@@ -577,4 +635,4 @@ def section_43_question_channel(root, args):
     if not failures and not warnings:
         print("│  [PASS] 待裁决事项及决定回指符合检查条件")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("43", issue_count)

@@ -85,6 +85,53 @@ class ProjectWipBudgetTests(unittest.TestCase):
         self.assertEqual(restored["budgets"]["middle"], empty["budgets"]["middle"])
         self.assertEqual(restored["history"][0]["change_id"], changed["receipt"]["change_id"])
 
+    def _fill_inner_and_keep_a_candidate(self):
+        for i in range(5):
+            self.start(f"holder-{i}")
+            self.step(f"holder-{i}")
+        self.start("candidate")
+
+    def test_status_default_full_line_discloses_and_keeps_the_slot_requestable(self):
+        # FIX-708 R7S (DEC-639, DEC-640, P11): budget_full stays the occupancy
+        # fact; the default line adds a disclosure-only effect and wording.
+        self._fill_inner_and_keep_a_candidate()
+        wip = self.cli("loop", "status", "--unit", "candidate")["wip"]
+        self.assertEqual(wip["state"], "budget_full")
+        self.assertEqual(wip["line_effect"], "disclosure_only")
+        self.assertIn("default line only discloses", wip["reason"])
+        self.assertIn("still request a slot", wip["reason"])
+
+    def test_status_defensive_fuse_flag_uses_the_next_step_reason(self):
+        # KI1 item 9 / KI2 item 8: DEFENSIVE branch. A real fuse write sets
+        # the flag AND runtime_status="blocked" together, and the blocked
+        # branch earlier in the reader already returns the next-step reason;
+        # this fixture hand-makes the inconsistent record (flag true, status
+        # active) to exercise the fallback. The point stays the same: the
+        # default-line "this unit can still request a slot" wording must not
+        # sit beside a tripped fuse's own next step.
+        self._fill_inner_and_keep_a_candidate()
+        state = json.loads(self.runtime.read_text(encoding="utf-8"))
+        unit = next(item for item in state["flow_units"]
+                    if item["flow_unit_id"] == "candidate")
+        unit["loop_state"]["fuse"]["tripped"] = True
+        self.runtime.write_text(json.dumps(state), encoding="utf-8")
+        wip = self.cli("loop", "status", "--unit", "candidate")["wip"]
+        self.assertEqual(wip["available"], 0)
+        self.assertEqual(wip["state"], "blocked")
+        self.assertIn("do not ask the user", wip["reason"])
+        self.assertNotIn("still request a slot", wip["reason"])
+
+    def test_status_project_full_line_keeps_the_admission_limit_wording(self):
+        # FIX-708 R7S: a project override still limits admission; the original
+        # reason is unchanged and the effect field names the limit.
+        self.change("--set", "inner=5")
+        self._fill_inner_and_keep_a_candidate()
+        wip = self.cli("loop", "status", "--unit", "candidate")["wip"]
+        self.assertEqual(wip["state"], "budget_full")
+        self.assertEqual(wip["line_effect"], "limits_admission")
+        self.assertEqual(wip["reason"],
+                         "No slot is available for this unit in the current tier.")
+
     def test_invalid_request_and_unsafe_repair_do_not_write(self):
         clean = self.footprint(self.root)
         for arguments in (

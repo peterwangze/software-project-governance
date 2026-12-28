@@ -194,3 +194,120 @@ class ReviewFactsTests(unittest.TestCase):
         record.write_text("# historical note\nAPPROVED", encoding="utf-8")
         with self.assertRaises(ValueError):
             self.derive(ref)
+
+    # ── FIX-713: parallel branches bind their own staged trees ──────────
+    # A review recorded with ``bind_tree`` belongs to the tree it names.
+    # Two branches of one task may each hold a passing review for their
+    # own staged tree; the delivery of one branch must not be judged by
+    # the other branch's review (nor by its later rejection).  These
+    # helpers write the real tree-bound ledger shape, unlike ``sign``
+    # (unbound historical records).
+
+    def _stage_bytes(self, data, path="first.txt"):
+        (self.root / path).write_bytes(data)
+        self.git("add", path)
+
+    def _staged_tree(self):
+        return self.git("write-tree")
+
+    def _sign_tree(self, round_n, tree, verdict="APPROVED", *, reviewer,
+                   paths=("first.txt",)):
+        report = "report-{0}-{1}.md".format(round_n, tree[:8])
+        text = "review finding for round {0}\ncandidate tree {1}\n".format(
+            round_n, tree)
+        if verdict == "APPROVED_WITH_NOTES":
+            text += "unresolved_blockers=0\n"
+        (self.root / report).write_text(text)
+        result = write_review_record(
+            task_id="FIX-301", round_n=round_n, result=verdict,
+            reviewer=reviewer, report_path=report, root=self.root,
+            bind_files=list(paths), bind_tree=tree)
+        self.assertNotIn("error", result, result)
+        return result["review_id"]
+
+    def _two_branch_reviews(self, order, verdicts=None):
+        """Record one tree-bound review per branch, registering them in
+        ``order`` (round numbers follow registration order).  Returns
+        (refs, trees) keyed by branch name."""
+        verdicts = verdicts or {}
+        self._stage_bytes(b"branch a\n")
+        trees = {"a": self._staged_tree()}
+        self._stage_bytes(b"branch b\n")
+        trees["b"] = self._staged_tree()
+        refs = {}
+        for round_n, name in enumerate(order):
+            self._stage_bytes(b"branch " + name.encode() + b"\n")
+            refs[name] = self._sign_tree(
+                round_n, trees[name],
+                verdict=verdicts.get(name, "APPROVED_WITH_NOTES"),
+                reviewer="Reviewer " + name.upper())
+        return refs, trees
+
+    def _assert_both_branches_commit(self, refs, trees):
+        for name in ("a", "b"):
+            with self.subTest(branch=name):
+                self._stage_bytes(b"branch " + name.encode() + b"\n")
+                self.assertEqual(trees[name], self._staged_tree())
+                result = self.derive(refs["a"], refs["b"])
+                self.assertEqual(result["review"]["conclusion"],
+                                 "APPROVED_WITH_NOTES")
+
+    def test_parallel_branch_approvals_pass_a_then_b(self):
+        refs, trees = self._two_branch_reviews(("a", "b"))
+        self._assert_both_branches_commit(refs, trees)
+
+    def test_parallel_branch_approvals_pass_b_then_a(self):
+        refs, trees = self._two_branch_reviews(("b", "a"))
+        self._assert_both_branches_commit(refs, trees)
+
+    def test_staged_tree_without_a_matching_review_blocks_and_names_it(self):
+        refs, trees = self._two_branch_reviews(("a", "b"))
+        self._stage_bytes(b"branch c\n")
+        current = self._staged_tree()
+        self.assertNotIn(current, (trees["a"], trees["b"]))
+        with self.assertRaises(ValueError) as caught:
+            self.derive(refs["a"], refs["b"])
+        message = str(caught.exception)
+        # the compared review is the max-round applicable one, named with
+        # its own bound tree; the acceptance rule is stated.
+        self.assertIn(refs["b"], message)
+        self.assertIn(trees["b"], message)
+        self.assertIn("differs from the current staged tree", message)
+        self.assertIn("only a review bound to the current tree", message)
+
+    def test_other_branch_later_needs_change_does_not_block_this_branch(self):
+        refs, trees = self._two_branch_reviews(
+            ("a", "b"), verdicts={"b": "NEEDS_CHANGE"})
+        self._stage_bytes(b"branch a\n")
+        self.assertEqual(trees["a"], self._staged_tree())
+        # (1) the omitted-disposition loop ignores B's tree-bound rejection
+        self.assertEqual(self.derive(refs["a"])["review"]["conclusion"],
+                         "APPROVED_WITH_NOTES")
+        # (2) the final-round merge ignores it too when both refs arrive
+        self.assertEqual(
+            self.derive(refs["a"], refs["b"])["review"]["conclusion"],
+            "APPROVED_WITH_NOTES")
+
+    def test_same_tree_later_needs_change_still_blocks(self):
+        # Safety direction: a rejection bound to the SAME tree still
+        # blocks that tree's delivery, both when omitted and when supplied.
+        self._stage_bytes(b"reviewed branch\n")
+        tree = self._staged_tree()
+        approved = self._sign_tree(0, tree, reviewer="Reviewer A")
+        rejected = self._sign_tree(1, tree, verdict="NEEDS_CHANGE",
+                                   reviewer="Reviewer B")
+        with self.assertRaisesRegex(ValueError, "unaccounted review disposition"):
+            self.derive(approved)
+        self.assertEqual(
+            self.derive(approved, rejected)["review"]["conclusion"],
+            "NEEDS_CHANGE")
+
+    def test_single_branch_tree_bound_reading_unchanged(self):
+        self._stage_bytes(b"reviewed branch\n")
+        tree = self._staged_tree()
+        ref = self._sign_tree(0, tree, reviewer="Reviewer A")
+        self.assertEqual(self.derive(ref)["review"]["conclusion"], "APPROVED")
+        self._stage_bytes(b"late edit\n")
+        with self.assertRaisesRegex(
+                ValueError, "differs from the current staged tree"):
+            self.derive(ref)

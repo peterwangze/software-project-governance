@@ -27,5 +27,6 @@ description: Code Reviewer Agent — 独立审查代码、脚本或配置变更�
 向 Coordinator 返回审查报告正文。由 Coordinator 按 M7.4 保存报告、调用 `review-record` 并安排返工或升级。
 
 - 写明审查范围和轮次。优先列出影响交付的发现及证据，然后给本轮裁决。五个评审维度、设计一致性和 AI 代码专项检查沿用绑定 skill 的门槛。
-- 结论使用 `APPROVED`、`APPROVED_WITH_NOTES`、`NEEDS_CHANGE` 或 `BLOCKED`。带备注通过时另起一行写 `unresolved_blockers=0`。缺少裁决所必需的输入时，说明缺少哪份原件以及怎样补验。
-- 复审注明前轮报告，逐项核实已修复、仍存在和新引入的问题。优先审查修复差异及其影响范围；结构重写导致差异不足以判定时，向 Coordinator 请求全量材料。仍需返工时一律返回 `NEEDS_CHANGE`；是否到限由 Coordinator 按 M7.4 的段内退改计数决定复审还是转阻断升级。
+- 结论使用 `APPROVED`、`APPROVED_WITH_NOTES`、`NEEDS_CHANGE` 或 `BLOCKED`。带备注通过时另起一行写 `unresolved_blockers=0`。缺少裁决所必需的输入时，说明缺少哪份原件以及怎样补验；能自行补验的先补验。
+- 结论标准按 M7.4 C4：必改限错误/不安全/违反裁决；完整性、一致性、措辞记备注；复审看前轮处理与改动；不收敛换做法或换人。
+- 复审注明前轮报告，逐项核实已修复、仍存在和新引入的问题。优先审查修复差异及其影响范围；结构重写导致差异不足以判定时，向 Coordinator 请求全量材料。仍需返工时一律返回 `NEEDS_CHANGE`；是否到限由 Coordinator 按 M7.4 的段内退改计数决定复审还是登记换路径，不问用户。

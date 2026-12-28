@@ -209,10 +209,7 @@ append(child, 'assistant/message', { turn: 1, usage: { totalTokens: 18 } })
 assert.equal(root.goal.phase, 'active')
 assert.equal(requests[0].usage.tokens, 36)
 assert.equal(requests[0].tree.observation.sessions, 2)
-const stream = fake.callbacks.get('llm/stream')
-assert.throws(() => stream({ sessionId: root.session.id }, () => {}), /budget stopped/u)
-assert.throws(() => stream({ sessionId: child.session.id }, () => {}), /budget stopped/u)
-assert.equal(stream({ sessionId: unrelated.session.id }, () => 'ok'), 'ok')
+assert.equal(fake.callbacks.has('llm/stream'), false)
 grantStop()
 let deadline
 try {
@@ -238,12 +235,12 @@ writeFileSync(state, JSON.stringify({ goal_id: root.goal.id, native_dsh: { sessi
   tree_stop: { id: requests[0].tree.id, revision: request.revision, status: 'SETTLED' } }))
 registerGoalAdmission(fake.ctx, { tree: () => recovered })
 const manual = { id: 'human', source: { kind: 'user' } }
-assert.equal((await runStep(fake, child, [manual])).kind, 'reject')
+assert.equal((await runStep(fake, child, [manual])).kind, 'enter')
 assert.equal((await runStep(fake, unrelated, [manual])).kind, 'enter')
 recovered.dispose()
 """)
 
-    def test_native_tree_restores_scope_before_root_and_child_manual_steps(self):
+    def test_native_tree_paused_goal_rejects_the_reserved_round_but_not_manual_steps(self):
         self.run_probe(r"""
 const fake = host()
 const root = actor(), child = actor('child-1'), other = actor('other')
@@ -252,13 +249,14 @@ child.session.header.origin = 'subagent'
 const stop = { id: 'a'.repeat(32), revision: 3, status: 'SETTLED' }
 const saved = { goal_id: root.goal.id, native_dsh: { session_id: root.session.id }, tree_stop: stop }
 writeFileSync(state, JSON.stringify(saved))
-const tree = () => ({ isHeld: () => false, watch() {}, async coldRootFor(agent) {
+const tree = () => ({ isGoalHeld: () => false, watch() {}, async coldRootFor(agent) {
   return agent === child ? { header: root.session.header, sessionId: root.session.id, goalId: root.goal.id } : null
 } })
 registerGoalAdmission(fake.ctx, { tree })
 const manual = { id: 'human', source: { kind: 'user' } }
-assert.equal((await runStep(fake, root, [manual])).kind, 'reject')
-assert.equal((await runStep(fake, child, [manual])).kind, 'reject')
+assert.equal((await runStep(fake, root, [reserved(root)])).kind, 'reject')
+assert.equal((await runStep(fake, root, [manual])).kind, 'enter')
+assert.equal((await runStep(fake, child, [manual])).kind, 'enter')
 assert.equal((await runStep(fake, other, [manual])).kind, 'enter')
 writeFileSync(state, JSON.stringify({ ...saved, tree_stop: { ...stop, resumed_revision: 7 } }))
 assert.equal((await runStep(fake, root, [manual])).kind, 'enter')
@@ -283,12 +281,12 @@ assert.deepEqual(seen[0].usage, { rounds: 7 }) // last legal reservation may sti
 assert.match(fake.context().text({ agent }), /FEAT-116:repair:resume/u)
 assert.equal(fake.context().text({ agent: actor('different') }), '')
 const manual = { id: 'human', source: { kind: 'user' } }
-assert.equal((await runStep(fake, agent, [manual])).kind, 'reject')
-assert.equal(seen.length, 2) // subsequent model step rechecks policy
-assert.equal(agent.goal.phase, 'blocked')
-assert.equal(agent.blocks.length, 1)
-assert.deepEqual(agent.inbox.nextStep, [manual])
-assert.equal(fake.context().text({ agent }), '')
+assert.equal((await runStep(fake, agent, [manual])).kind, 'enter')
+assert.equal(seen.length, 1) // no-reservation steps never re-run admission
+assert.equal(agent.goal.phase, 'active')
+assert.equal(agent.blocks.length, 0)
+assert.deepEqual(agent.inbox.nextStep, [])
+assert.match(fake.context().text({ agent }), /FEAT-116:repair:resume/u) // same-turn course text stays
 assert.ok(!fake.warnings.join(' ').includes(agent.goal.objective))
 """)
 
@@ -312,7 +310,7 @@ registerGoalAdmission(fake.ctx, { directRepair: configured, admit: rootPolicy,
     assert.ok(!Object.hasOwn(request, 'direct_repair'))
     return hold('DELIVERY_ACCEPTANCE_FAILED')
   },
-  tree: () => ({ isHeld: () => false, watch({ request }) {
+  tree: () => ({ isGoalHeld: () => false, watch({ request }) {
     assert.ok(!Object.hasOwn(request, 'direct_repair'))
     return false
   } }),
@@ -323,23 +321,26 @@ assert.match(fake.context().text({ agent }), /Trusted native direct repair for t
 assert.equal((await runStep(fake, foreign, [reserved(foreign)])).kind, 'enter')
 assert.ok(!Object.hasOwn(received[1], 'direct_repair'))
 assert.doesNotMatch(fake.context().text({ agent: foreign }), /Trusted native direct repair/u)
+const before = received.length
 assert.equal((await runStep(fake, agent)).kind, 'enter')
-assert.equal(received[2].direct_repair.contractSha256, pass.contract_sha256)
+assert.equal(received.length, before) // no-reservation steps do not re-run policy
+assert.equal((await runStep(fake, agent, [reserved(agent)])).kind, 'enter')
+assert.equal(received.at(-1).direct_repair.contractSha256, pass.contract_sha256)
 assert.throws(() => fake.ctx.goals.complete(agent, ref(agent)), /DELIVERY_ACCEPTANCE_FAILED/u)
 agent.session.preset = 'standard'
-assert.equal((await runStep(fake, agent)).kind, 'enter')
-assert.ok(!Object.hasOwn(received[3], 'direct_repair'))
+assert.equal((await runStep(fake, agent, [reserved(agent)])).kind, 'enter')
+assert.ok(!Object.hasOwn(received.at(-1), 'direct_repair'))
 agent.session.preset = 'governance'
 agent.goal = { ...agent.goal, id: 'other-goal' }
 assert.equal((await runStep(fake, agent, [reserved(agent)], 2)).kind, 'enter')
-assert.ok(!Object.hasOwn(received[4], 'direct_repair'))
+assert.ok(!Object.hasOwn(received.at(-1), 'direct_repair'))
 
 agent.events.push({ type: 'goal/change', data: { operation: 'clear' } },
   { type: 'goal/change', data: { operation: 'create', goal: agent.goal } })
 const restarted = host()
 registerGoalAdmission(restarted.ctx, { directRepair: configured, admit: rootPolicy })
 assert.equal((await runStep(restarted, agent, [reserved(agent)], 3)).kind, 'enter')
-assert.ok(!Object.hasOwn(received[5], 'direct_repair'))
+assert.ok(!Object.hasOwn(received.at(-1), 'direct_repair'))
 """)
 
     def test_completion_wrapper_keeps_scope_after_restart_and_restores_ownership(self):

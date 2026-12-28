@@ -7,7 +7,7 @@
 ## 触发条件
 
 用户说以下任意一句即触发：
-- `/governance-review` — 交互式选择审查类型
+- `/governance-review` — 触发独立审查（类型按单元阶段与改动路径推定，可显式指定）
 - `/governance-review code` — 代码审查
 - `/governance-review requirement` — 需求审查
 - `/governance-review design` — 设计审查
@@ -23,7 +23,7 @@
 用 `loop status --unit <id> --json` 核对当前层、轮次、任务、工件和独立验收条件。沿该单元选择所需审查；退回时把原样本交回执行者，修正后另行复验。
 
 - **IF** 用户指定了审查类型 → 直接进入 Step 2
-- **IF** 用户未指定 → AskUserQuestion："选择审查类型"选项：(1) 需求审查——立项+调研阶段 (2) 设计审查——选型+基础设施+架构阶段 (3) 代码审查——开发阶段 (4) 测试审查——测试阶段 (5) 发布审查——CI/CD+发布阶段 (6) 复盘审查——运营+维护阶段 (7) 该单元适用的审查
+- **IF** 用户未指定 → 按单元所处阶段与改动路径推定；推不出唯一类型时按该单元适用的全部审查（all）执行，不问用户
 
 ### Step 2: 派生 Reviewer Agent
 
@@ -108,7 +108,7 @@ Reviewer runtime 不可用时输出：
 
 ## 自校验
 
-- [ ] 审查类型已确定（用户指定或交互选择）
+- [ ] 审查类型已按单元阶段与改动路径推定（用户显式指定时按指定）
 - [ ] Reviewer Agent 已派生且加载正确 SKILL，或已尝试平台支持的 Reviewer fallback
 - [ ] Coordinator 未自行执行审查
 - [ ] 审查结论已写入 evidence-log

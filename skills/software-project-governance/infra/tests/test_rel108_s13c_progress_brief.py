@@ -23,9 +23,13 @@ class ProgressBriefTests(unittest.TestCase):
     def test_four_paragraphs_distinguish_an_inquiry_from_natural_completion(self):
         body = protocol._unfenced(protocol._find_section(self.lines, "M5.7 ", 3))
         paragraphs = [line for line in body if line.startswith("**")]
-        self.assertEqual([line.split("**")[1].split("（")[0] for line in paragraphs],
+        # FIX-691（DEC-592 第 (2) 条，Q-0051 第 2 问；M5.7 取数规则见 DEC-609 第 (3) 项）在 M5.7 新增「审查债显示（条件项）」一段；必选四段未变。
+        # 按 DEC-612（P11）调整本用例：必选四段照旧，条件项单列看护。
+        mandatory = [line for line in paragraphs if not line.split("**")[1].endswith("（条件项）")]
+        conditional = [line for line in paragraphs if line.split("**")[1].endswith("（条件项）")]
+        self.assertEqual([line.split("**")[1].split("（")[0] for line in mandatory],
                          ["触发", "内容", "与 M7.4 第 6 步、M5.8 的先后", "之后"])
-        trigger, contents, order, after = paragraphs
+        trigger, contents, order, after = mandatory
         for requirement in ("用户询问进度、全貌或现状", "会话恢复", "任务收口（进入 M7.4 第 6 步时）",
                             "MUST 先给进度简报", "不含问号、不含选项", "MUST NOT 把进度包装成决策问题"):
             self.assertIn(requirement, trigger)
@@ -42,6 +46,19 @@ class ProgressBriefTests(unittest.TestCase):
         self.assertIn("状态查询是只读动作", after)
         self.assertIn("silent-track 模式下不主动输出简报", after)
         self.assertIn("用户询问时仍按本条答复", after)
+        self.assertEqual(len(conditional), 1)
+        (debt,) = conditional
+        self.assertEqual(debt.split("**")[1].split("（")[0], "审查债显示")
+        self.assertTrue(debt.split("**")[1].endswith("（条件项）"), debt)
+        self.assertLess(paragraphs.index(contents), paragraphs.index(debt))
+        self.assertLess(paragraphs.index(debt), paragraphs.index(order))
+        for requirement in ("enforcement-check", "review_debt.limit_state"):
+            self.assertIn(requirement, debt)
+        for line in paragraphs:
+            label = line.split("**")[1]
+            self.assertTrue(
+                label.split("（")[0] in ("触发", "内容", "与 M7.4 第 6 步、M5.8 的先后", "之后")
+                or label.endswith("（条件项）"), line)
 
     def test_step_six_reuses_the_trigger_before_candidates(self):
         brief = protocol._find_section(self.lines, "M5.7 ", 3)

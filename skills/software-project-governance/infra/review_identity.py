@@ -29,6 +29,15 @@ _FILE_BINDING_EVENT_FIELDS = frozenset({
 })
 
 
+def _legacy_file_binding_payload(entry):
+    """True for the pre-native payload shape, with or without FIX-686 line markers."""
+    from review_record import LINE_MARKER_FIELDS, RECORD_ONLY_LINE_KIND
+    keys = entry.keys()
+    return keys == _FILE_BINDING_EVENT_FIELDS or (
+        keys == _FILE_BINDING_EVENT_FIELDS | frozenset(LINE_MARKER_FIELDS)
+        and entry.get("line_kind") == RECORD_ONLY_LINE_KIND)
+
+
 @dataclass(frozen=True)
 class ReviewIdentity:
     task: str
@@ -223,12 +232,18 @@ def _candidate_rows(root):
 
 
 def _obligation_for(event, open_keys, registered):
+    from review_record import RECORD_ONLY_LINE_KIND, recheck_obligation_key
     entry = event["payload"]
     if entry.get("verdict") != "NEEDS_CHANGE":
         return None
     binding = entry.get("loop_binding") or {}
     scope = f"{binding.get('unit')}-{binding.get('gate')}" if binding else None
-    key = f"RECHECK-{scope or entry['task_id']}-R{entry['round'] + 1}"
+    slug = (entry.get("line_reviewer_slug")
+            if entry.get("line_kind") == RECORD_ONLY_LINE_KIND else None)
+    key = recheck_obligation_key(
+        entry["task_id"], entry["round"] + 1, scope=scope,
+        line_reviewer_slug=(slug if isinstance(slug, str) and slug.strip()
+                            else None))
     prior = open_keys.get(key)
     if prior is not None and prior.get("task_id") == entry["task_id"] and prior.get("gate_scope") == scope:
         return key
@@ -288,7 +303,7 @@ def _by_printed_id(events):
 def _pre_native_file_binding(candidate, record_date):
     """Recognize the original file-binding event and its recorded generation."""
     entry = candidate.payload
-    if (not candidate.before_native_binding or entry.keys() != _FILE_BINDING_EVENT_FIELDS
+    if (not candidate.before_native_binding or not _legacy_file_binding_payload(entry)
             or not entry["bindings"]):
         return False
     try:
@@ -340,7 +355,7 @@ def _matching_rows(ref, candidate, verdict, record_date, rows, *, allow_identica
     if len(exact) != 1 and not (allow_identical and len({row.text for row in exact}) == 1):
         # Both the pre-native writer and a current record-only review can
         # leave this same file-binding payload without identifying the writer.
-        if (len(rows) == 1 and entry.keys() == _FILE_BINDING_EVENT_FIELDS
+        if (len(rows) == 1 and _legacy_file_binding_payload(entry)
                 and rows[0].text == render("G11")):
             raise ValueError(
                 f"{ref}: evidence row at {rows[0].location} differs only in gate column 9 (G11). "

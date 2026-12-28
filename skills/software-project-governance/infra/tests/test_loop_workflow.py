@@ -1,6 +1,7 @@
 """Native work units through the same entry points used by a host project."""
 import json
 from pathlib import Path
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,25 @@ INFRA = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(INFRA))
 import loop_workflow
 from review_record import write_review_record
+
+
+class _MonotonicClock:
+    """A controllable clock for the acceptance-command timeout tests.
+
+    FIX-708 R9T: rather than assuming "the first monotonic read is the
+    start", the test advances the clock explicitly inside the
+    ``subprocess.run`` stand-in. The elapsed time is then exactly what the
+    stand-in consumed and does not depend on a read order.
+    """
+
+    def __init__(self, start=100.0):
+        self.now = start
+
+    def advance(self, seconds):
+        self.now += seconds
+
+    def monotonic(self):
+        return self.now
 
 
 class NativeWorkflowTest(unittest.TestCase):
@@ -114,6 +134,9 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertIn("re-intake with a designated authority", refusal["remedy"])
         self.assertIn("--authority <person>", refusal["remedy"])
         self.assertIn("loop revise --unit sample --evidence", refusal["remedy"])
+        for phrase in ("技术联动", "下一次状态迁移", "决定记录本身即为留痕",
+                       "governance_id:", "core/lifecycle.md:45"):
+            self.assertIn(phrase, refusal["remedy"])
         # The recorded pre-fix shape (no authority key) reads the same way.
         runtime = loop_workflow.runtime_path(self.root)
         state = json.loads(runtime.read_bytes())
@@ -122,6 +145,19 @@ class NativeWorkflowTest(unittest.TestCase):
         refusal = self.cli(*changed, ok=False)
         self.assertIn("--authority <person>", refusal["remedy"])
         self.assertIn("loop revise --unit sample --evidence", refusal["remedy"])
+
+    def test_help_texts_document_the_technical_linkage_exit(self):
+        for command in (("loop", "start"), ("loop", "revise")):
+            with self.subTest(command=command):
+                proc = subprocess.run(
+                    [sys.executable, "-X", "utf8", str(INFRA / "verify_workflow.py"),
+                     *command, "--help"],
+                    capture_output=True, text=True, encoding="utf-8", timeout=60)
+                self.assertEqual(0, proc.returncode, proc.stderr)
+                squashed = "".join(proc.stdout.split())
+                for phrase in ("技术联动", "独立复核", "governance_id:",
+                               "下一次状态迁移", "core/lifecycle.md:45"):
+                    self.assertIn("".join(phrase.split()), squashed)
 
     def test_blank_authority_on_a_child_is_unspecified(self):
         self.start("parent", "middle")
@@ -308,7 +344,11 @@ class NativeWorkflowTest(unittest.TestCase):
             self.assertEqual(machine.read_bytes(), receipt)
             self.assertEqual((gov / "evidence-log.md").read_bytes(), hot)
 
-    def test_full_tier_refuses_review_before_registering_any_review_fact(self):
+    def test_full_default_tier_admits_review_and_discloses_the_default_line(self):
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): at the default WIP line the
+        # review is admitted with a disclosure instead of refused. A project
+        # override still denies (test_fix708_r7_wip_default_line covers that
+        # contrast at the admission layer).
         from authority_ledger import LedgerWriter
 
         for i in range(5):
@@ -316,13 +356,18 @@ class NativeWorkflowTest(unittest.TestCase):
             self.start(unit, "inner")
             loop_workflow.step(self.root, unit, "act")
         self.start("waiting", "inner")
-        refusal = self.review("waiting", "APPROVED")
-        self.assertIn("budget=5", refusal["error"])
-        self.assertEqual(0, self.state("waiting")["loop_state"]["cas_version"])
+        recorded = self.review("waiting", "APPROVED")
+        self.assertNotIn("error", recorded)
+        self.assertGreaterEqual(self.state("waiting")["loop_state"]["cas_version"], 1)
         gov = self.root / ".governance"
-        self.assertFalse(list(gov.glob("review-*.md")))
-        self.assertFalse(LedgerWriter(gov).state["reviews"])
-        self.assertFalse((gov / "evidence-log.md").exists())
+        self.assertTrue(list(gov.glob("review-*.md")))
+        self.assertTrue(LedgerWriter(gov).state["reviews"])
+        self.assertTrue((gov / "evidence-log.md").exists())
+        events = [json.loads(row) for row in (gov / "loop-event-log.jsonl").read_bytes().splitlines()]
+        admitted = [e for e in events if e["unit_id"] == "waiting" and e["event_type"] == "wip_admit"]
+        self.assertEqual(len(admitted), 1)
+        self.assertIs(admitted[0]["payload"]["over_default_budget"], True)
+        self.assertIn("默认线只披露", admitted[0]["reason"])
 
     def test_interrupted_registration_reuses_only_the_original_transaction(self):
         from unittest.mock import patch
@@ -522,7 +567,9 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(before, {p.relative_to(self.root): p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
         self.assertNotIn("wip_by_tier", loop_state(self.root)["summary"])
 
-    def test_start_registers_at_capacity_and_step_uses_the_slot(self):
+    def test_start_registers_at_capacity_and_the_default_line_admits_first_work(self):
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): the sixth unit's first work
+        # over the default line is admitted with ``over_default_budget``.
         from checks.flow_unit_runtime_v2 import validate_loop_runtime_v2_with_transitions
         from loop_admission import check_wip_budget
         from loop_event_log import read_events
@@ -557,27 +604,31 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertIn("loop status --unit sixth --json", replay["remedy"])
         self.assertEqual({k: v for k, v in replay.items() if k not in ("note", "remedy")}, fresh)
         self.assertEqual((runtime.read_bytes(), log.read_bytes()), (original, journal))
-        rejected = self.cli("loop", "step", "--unit", "sixth", "--phase", "act", ok=False)
-        for uid in holders:
-            self.assertIn(uid, rejected["error"])
-        self.assertEqual(runtime.read_bytes(), original)
-        denied = read_events(log_path=log)
-        self.assertEqual(denied[:-1], after)
-        self.assertEqual((denied[-1]["event_type"], denied[-1]["payload"]["occupants"]), ("wip_deny", holders))
-        self.assertNotIn("error", self.review(holders[0], "APPROVED"))
-        self.assertEqual(self.cli("loop", "step", "--unit", "sixth", "--phase", "act")["loop_state"]["cas_version"], 1)
+        admitted = self.cli("loop", "step", "--unit", "sixth", "--phase", "act")
+        self.assertEqual(admitted["loop_state"]["cas_version"], 1)
         events = read_events(log_path=log)
         self.assertEqual([e["event_type"] for e in events if e["unit_id"] == "sixth"],
-                         ["phase_enter", "wip_deny", "wip_admit", "phase_transition"])
+                         ["phase_enter", "wip_admit", "phase_transition"])
+        disclosure = next(e for e in events if e["unit_id"] == "sixth" and e["event_type"] == "wip_admit")
+        self.assertIs(disclosure["payload"]["over_default_budget"], True)
+        self.assertIn("默认线只披露", disclosure["reason"])
+        self.assertNotIn("error", self.review(holders[0], "APPROVED"))
+        self.assertEqual(self.cli("loop", "step", "--unit", "sixth", "--phase", "act")["loop_state"]["cas_version"], 1)
         self.assertEqual(validate_loop_runtime_v2_with_transitions(json.loads(runtime.read_bytes()), log), [])
 
     def test_ordinary_step_discloses_event_write_failures(self):
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): the default line no longer
+        # denies, so the uncommitted-denial branch below is exercised under a
+        # project override (项目覆盖), which still denies.
         from types import SimpleNamespace
         from unittest.mock import patch
         from loop_commands import cmd_loop
 
         runtime = loop_workflow.runtime_path(self.root)
         log = runtime.with_name("loop-event-log.jsonl")
+        (self.root / ".governance").mkdir(parents=True, exist_ok=True)
+        (self.root / ".governance" / "loop-wip-budget.json").write_text(
+            json.dumps({"schema_version": 1, "budgets": {"inner": 5}, "history": []}), encoding="utf-8")
         for index in range(4):
             holder = f"holder-{index}"
             self.start(holder, "inner")
@@ -1029,6 +1080,239 @@ class NativeWorkflowTest(unittest.TestCase):
         after = self.cli("loop", "start", "--unit", "feedback", "--tier", "outer", "--after", "greeting")
         self.assertEqual(("Display the requested greeting", ["greeting"]), (after["goal"], after["dependencies"]))
 
+    def test_verify_long_running_command_discloses_instead_of_killing_at_120(self):
+        # FIX-708 R8/R8N (design L5; DEC-587 R5, DEC-639, DEC-640/P11): the
+        # fallback is 1800 seconds; crossing the old 120-second mark only
+        # discloses progress on the success path. R9T: all four timeout keys
+        # are asserted on the returned receipt, not only on the observation.
+        from unittest.mock import patch
+        self._acceptance_probe()
+        completed = subprocess.CompletedProcess(["actual-check.py"], 0, b"certified\n", b"")
+        clock = _MonotonicClock()
+
+        def finish(*args, **kwargs):
+            clock.advance(130.0)
+            return completed
+
+        with patch.object(loop_workflow.subprocess, "run", side_effect=finish) as run, \
+             patch.object(loop_workflow, "time", clock):
+            result = loop_workflow.verify_command(self.root, "probe")
+        self.assertEqual(result["decision"], "exit")
+        self.assertEqual(run.call_args.kwargs["timeout"], 1800)
+        ref = self.state("probe")["gate_history"][-1]["evidence_ref"]
+        observation = json.loads((self.root / ".governance" / ref).read_text(encoding="utf-8"))
+        self.assertEqual(observation["elapsed_seconds"], 130.0)
+        self.assertIs(observation["timed_out"], False)
+        self.assertEqual(observation["timeout_seconds"], 1800)
+        self.assertEqual(observation["timeout_source"], "fallback")
+        # KI1 item 7: the disclosure threshold is "more than 120 seconds", so
+        # the printed number rounds DOWN and reads 「N 秒以上」 (the old
+        # half-to-even round printed 120 for 120.0 < elapsed < 120.5).
+        self.assertEqual(observation["disclosure"], "仍在运行、已用时 130 秒以上")
+        self.assertEqual(result["disclosure"], observation["disclosure"])
+        self.assertIs(result["timed_out"], False)
+        self.assertEqual(result["elapsed_seconds"], 130.0)
+        self.assertEqual(result["timeout_seconds"], 1800)
+        self.assertEqual(result["timeout_source"], "fallback")
+
+    def test_verify_uses_the_1800_second_fallback_and_records_it_on_timeout(self):
+        # FIX-708 R8/R8N (design L5; DEC-587 R5, DEC-639, DEC-640/P11): no
+        # explicit timeout uses the 1800-second fallback; the observation names
+        # it, keeps elapsed time, and does not claim the command is still running.
+        # R9T: all four timeout keys are asserted on the returned receipt.
+        from unittest.mock import patch
+        self._acceptance_probe()
+        expired = subprocess.TimeoutExpired(["actual-check.py"], 1800)
+        clock = _MonotonicClock()
+
+        def expire(*args, **kwargs):
+            clock.advance(1800.0)
+            raise expired
+
+        with patch.object(loop_workflow.subprocess, "run", side_effect=expire) as run, \
+             patch.object(loop_workflow, "time", clock):
+            result = loop_workflow.verify_command(self.root, "probe")
+        self.assertEqual(result["decision"], "iterate")
+        self.assertEqual(run.call_args.kwargs["timeout"], 1800)
+        ref = self.state("probe")["gate_history"][-1]["evidence_ref"]
+        observation = json.loads((self.root / ".governance" / ref).read_text(encoding="utf-8"))
+        self.assertEqual(observation["elapsed_seconds"], 1800.0)
+        self.assertIs(observation["timed_out"], True)
+        self.assertEqual(observation["timeout_seconds"], 1800)
+        self.assertEqual(observation["timeout_source"], "fallback")
+        self.assertEqual(observation["disclosure"],
+                         "到时未见结果，已用时 1800 秒以上；超时判定使用兜底值 1800 秒")
+        self.assertIs(result["timed_out"], True)
+        self.assertEqual(result["elapsed_seconds"], 1800.0)
+        self.assertEqual(result["timeout_seconds"], 1800)
+        self.assertEqual(result["timeout_source"], "fallback")
+
+    def test_verify_explicit_timeout_controls_the_deadline(self):
+        # FIX-708 R8/R8N (design L5; DEC-587 R5, DEC-639, DEC-640/P11): an
+        # explicit --timeout value replaces the fallback and the observation
+        # names that source; explicit values have no upper bound.
+        # R9T: all four timeout keys are asserted on the returned receipt.
+        from unittest.mock import patch
+        self._acceptance_probe()
+        expired = subprocess.TimeoutExpired(["actual-check.py"], 5)
+        clock = _MonotonicClock()
+
+        def expire(*args, **kwargs):
+            clock.advance(5.0)
+            raise expired
+
+        with patch.object(loop_workflow.subprocess, "run", side_effect=expire) as run, \
+             patch.object(loop_workflow, "time", clock):
+            result = loop_workflow.verify_command(self.root, "probe", timeout_seconds=5)
+        self.assertEqual(result["decision"], "iterate")
+        self.assertEqual(run.call_args.kwargs["timeout"], 5)
+        ref = self.state("probe")["gate_history"][-1]["evidence_ref"]
+        observation = json.loads((self.root / ".governance" / ref).read_text(encoding="utf-8"))
+        self.assertIs(observation["timed_out"], True)
+        self.assertEqual(observation["timeout_seconds"], 5)
+        self.assertEqual(observation["timeout_source"], "cli")
+        self.assertEqual(observation["disclosure"],
+                         "到时未见结果，已用时 5 秒以上；超时判定使用命令行 --timeout 5 秒")
+        self.assertIs(result["timed_out"], True)
+        self.assertEqual(result["elapsed_seconds"], 5.0)
+        self.assertEqual(result["timeout_seconds"], 5)
+        self.assertEqual(result["timeout_source"], "cli")
+
+    def test_verify_disclosure_in_the_120_to_120_5_band_rounds_down(self):
+        # KI1 item 7 (FIX-690): 120.0 < elapsed < 120.5 used to print
+        # 「已用时 120 秒」 through round() (half-to-even) while the disclosure
+        # condition is "more than 120 seconds".  The receipt now floors the
+        # number and reads 「N 秒以上」, so this boundary case is red on the
+        # old wording.
+        from unittest.mock import patch
+        self._acceptance_probe()
+        completed = subprocess.CompletedProcess(["actual-check.py"], 0, b"certified\n", b"")
+        clock = _MonotonicClock()
+
+        def finish(*args, **kwargs):
+            clock.advance(120.4)
+            return completed
+
+        with patch.object(loop_workflow.subprocess, "run", side_effect=finish), \
+             patch.object(loop_workflow, "time", clock):
+            result = loop_workflow.verify_command(self.root, "probe")
+        ref = self.state("probe")["gate_history"][-1]["evidence_ref"]
+        observation = json.loads((self.root / ".governance" / ref).read_text(encoding="utf-8"))
+        self.assertEqual(observation["elapsed_seconds"], 120.4)
+        self.assertEqual(observation["disclosure"], "仍在运行、已用时 120 秒以上")
+        self.assertEqual(result["disclosure"], "仍在运行、已用时 120 秒以上")
+
+    def test_verify_timeout_disclosure_in_the_120_to_120_5_band_rounds_down(self):
+        # KI1 item 7: the same boundary on the timed-out branch.  An explicit
+        # 120-second timeout makes 120.4 seconds the exact over-limit case
+        # that used to print 「已用时 120 秒」.
+        from unittest.mock import patch
+        self._acceptance_probe()
+        expired = subprocess.TimeoutExpired(["actual-check.py"], 120)
+        clock = _MonotonicClock()
+
+        def expire(*args, **kwargs):
+            clock.advance(120.4)
+            raise expired
+
+        with patch.object(loop_workflow.subprocess, "run", side_effect=expire), \
+             patch.object(loop_workflow, "time", clock):
+            result = loop_workflow.verify_command(self.root, "probe", timeout_seconds=120)
+        ref = self.state("probe")["gate_history"][-1]["evidence_ref"]
+        observation = json.loads((self.root / ".governance" / ref).read_text(encoding="utf-8"))
+        self.assertEqual(observation["elapsed_seconds"], 120.4)
+        self.assertEqual(
+            observation["disclosure"],
+            "到时未见结果，已用时 120 秒以上；超时判定使用命令行 --timeout 120 秒")
+
+    def test_verify_success_within_120_seconds_has_no_disclosure(self):
+        # FIX-708 R8N N-5 (DEC-639, DEC-640/P11): a fast success carries the
+        # same timeout fields but writes no long-running disclosure.
+        # R9T: all four timeout keys are asserted on the returned receipt.
+        from unittest.mock import patch
+        self._acceptance_probe()
+        completed = subprocess.CompletedProcess(["actual-check.py"], 0, b"certified\n", b"")
+        clock = _MonotonicClock()
+
+        def finish(*args, **kwargs):
+            clock.advance(5.0)
+            return completed
+
+        with patch.object(loop_workflow.subprocess, "run", side_effect=finish), \
+             patch.object(loop_workflow, "time", clock):
+            result = loop_workflow.verify_command(self.root, "probe")
+        self.assertEqual(result["decision"], "exit")
+        ref = self.state("probe")["gate_history"][-1]["evidence_ref"]
+        observation = json.loads((self.root / ".governance" / ref).read_text(encoding="utf-8"))
+        self.assertIs(observation["timed_out"], False)
+        self.assertEqual(observation["timeout_seconds"], 1800)
+        self.assertEqual(observation["timeout_source"], "fallback")
+        self.assertEqual(observation["elapsed_seconds"], 5.0)
+        self.assertNotIn("disclosure", observation)
+        self.assertIs(result["timed_out"], False)
+        self.assertEqual(result["elapsed_seconds"], 5.0)
+        self.assertEqual(result["timeout_seconds"], 1800)
+        self.assertEqual(result["timeout_source"], "fallback")
+        self.assertNotIn("disclosure", result)
+
+    def test_verify_long_running_disclosure_threshold_is_strictly_over_120_seconds(self):
+        # FIX-708 R9T N-2 (design L5): the disclosure rule is "超过" — exactly
+        # 120.0 seconds writes no disclosure, 120.5 seconds does.
+        from unittest.mock import patch
+        completed = subprocess.CompletedProcess(["actual-check.py"], 0, b"certified\n", b"")
+        for uid, elapsed, disclosed in (("probe-at-line", 120.0, False),
+                                        ("probe-over-line", 120.5, True)):
+            with self.subTest(uid=uid, elapsed=elapsed):
+                self._acceptance_probe(uid=uid)
+                clock = _MonotonicClock()
+
+                def finish(*args, **kwargs):
+                    clock.advance(elapsed)
+                    return completed
+
+                with patch.object(loop_workflow.subprocess, "run", side_effect=finish), \
+                     patch.object(loop_workflow, "time", clock):
+                    result = loop_workflow.verify_command(self.root, uid)
+                self.assertEqual(result["decision"], "exit")
+                self.assertEqual(result["elapsed_seconds"], elapsed)
+                self.assertIs(result["timed_out"], False)
+                self.assertEqual(result["timeout_seconds"], 1800)
+                self.assertEqual(result["timeout_source"], "fallback")
+                if disclosed:
+                    self.assertIn("disclosure", result)
+                else:
+                    self.assertNotIn("disclosure", result)
+
+    def test_verify_rejects_invalid_timeouts_without_side_effects(self):
+        # FIX-708 R8N N-5 (DEC-639, DEC-640/P11): zero, negative, non-integer,
+        # string and boolean values are refused before any unit or evidence write.
+        self._acceptance_probe()
+        path = loop_workflow.runtime_path(self.root)
+        before = path.read_bytes()
+        for bad in (0, -1, 5.5, "5", True):
+            with self.subTest(timeout=bad):
+                with self.assertRaisesRegex(ValueError, "positive integer"):
+                    loop_workflow.verify_command(self.root, "probe", timeout_seconds=bad)
+        self.assertEqual(path.read_bytes(), before)
+        self.assertFalse((self.root / "command-marker.json").exists())
+        self.assertFalse((path.parent / "loop-evidence").exists())
+
+    def test_verify_timeout_option_reaches_verify_command(self):
+        # FIX-708 R8N N-5 (DEC-639, DEC-640/P11): loop verify --timeout is an
+        # option of the existing command; omitting it passes None.
+        import argparse
+        from unittest.mock import patch
+        parser = argparse.ArgumentParser()
+        loop_workflow.add_arguments(parser)
+        with_timeout = parser.parse_args(["verify", "--unit", "probe", "--timeout", "5"])
+        with patch.object(loop_workflow, "verify_command", return_value={"decision": "exit"}) as command:
+            self.assertEqual(loop_workflow.run(self.root, with_timeout), {"decision": "exit"})
+        command.assert_called_once_with(self.root, "probe", timeout_seconds=5)
+        without_timeout = parser.parse_args(["verify", "--unit", "probe"])
+        with patch.object(loop_workflow, "verify_command", return_value={"decision": "exit"}) as command:
+            self.assertEqual(loop_workflow.run(self.root, without_timeout), {"decision": "exit"})
+        command.assert_called_once_with(self.root, "probe", timeout_seconds=None)
+
     def test_amount_requires_complete_stdout_in_command_and_receipt(self):
         from checks.loop_receipts import verify_attempt
         emitter = self.root / "invoice.py"
@@ -1183,6 +1467,11 @@ class NativeWorkflowTest(unittest.TestCase):
         return unit
 
     def test_resume_reclaims_capacity_once_and_replays_resolution_before_quota(self):
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): a denial now needs a
+        # project override (项目覆盖); the default line only discloses.
+        (self.root / ".governance").mkdir(parents=True, exist_ok=True)
+        (self.root / ".governance" / "loop-wip-budget.json").write_text(
+            json.dumps({"schema_version": 1, "budgets": {"inner": 5}, "history": []}), encoding="utf-8")
         command = self._blocked_recovery()
         runtime = loop_workflow.runtime_path(self.root)
         log = runtime.with_name("loop-event-log.jsonl")
@@ -1234,6 +1523,11 @@ class NativeWorkflowTest(unittest.TestCase):
         self.assertEqual(validate_loop_runtime_v2_with_transitions(json.loads(original), log), [])
 
     def test_recheck_counts_a_peer_who_committed_before_the_cas_lock(self):
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): keep the denial branch under
+        # a project override (项目覆盖); the default line only discloses.
+        (self.root / ".governance").mkdir(parents=True, exist_ok=True)
+        (self.root / ".governance" / "loop-wip-budget.json").write_text(
+            json.dumps({"schema_version": 1, "budgets": {"inner": 5}, "history": []}), encoding="utf-8")
         from contextlib import contextmanager
         from unittest.mock import patch
         import loop_alignment
@@ -1574,6 +1868,11 @@ class NativeWorkflowTest(unittest.TestCase):
         return self.start(uid, "inner", check_command=command, expect_output="certified", dependencies=dependencies)
 
     def test_verify_owns_its_slot_before_executing_the_declared_command(self):
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): the default line no longer
+        # denies; keep the no-slot refusal under a project override (项目覆盖).
+        (self.root / ".governance").mkdir(parents=True, exist_ok=True)
+        (self.root / ".governance" / "loop-wip-budget.json").write_text(
+            json.dumps({"schema_version": 1, "budgets": {"inner": 5}, "history": []}), encoding="utf-8")
         self._acceptance_probe(challenger=True)
         self.start("rival", "inner")
         for i in range(5):
@@ -1600,6 +1899,10 @@ class NativeWorkflowTest(unittest.TestCase):
         self.addCleanup(product.doCleanups)
         self.root = product.root
         product.start()
+        # FIX-708 R7 (design §7 L2, DEC-639/P11): the default line no longer
+        # denies; keep the two-slot middle refusal under a project override (项目覆盖).
+        (self.root / ".governance" / "loop-wip-budget.json").write_text(
+            json.dumps({"schema_version": 1, "budgets": {"middle": 2}, "history": []}), encoding="utf-8")
         for uid in ("busy-0", "busy-1"):
             self.start(uid, "middle")
             loop_workflow.step(self.root, uid, "act")
@@ -1864,6 +2167,486 @@ class NativeWorkflowTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "one-time"):
             loop_workflow.start(self.root, unit_id="other", tier="setup", gate="G1",
                                 goal="Second request", acceptance="Scope authorization")
+
+    def test_fuse_trip_then_resume_returns_the_unit_to_plan(self):
+        """FIX-690 K3 (redo-k2.r5 §2.3, §5.3 item 2, first half).
+
+        A loop fuse still blocks the unit and records ``fuse_trip``; the next
+        local step is ``loop resume`` (after the path-switch record), which
+        returns the unit to active/plan. The <=10-minute blocked bound is
+        guaranteed by that execution order — no timer check is added — so this
+        test pins the order: the resume's ``phase_enter(plan)`` event comes
+        after the ``fuse_trip`` event.
+
+        FIX-690 KI2 (K3 review N-6, design §2.3): the resume preserves the
+        accumulated record (gate_history, both last_result fields,
+        round_evidence, return_to, fuse.max_rounds) and the loop continues —
+        one more gate result after the recovery enters the next round instead
+        of being refused or re-tripping.
+        """
+        unit = "fused"
+        loop_workflow.start(self.root, unit_id=unit, tier="setup", gate="G2",
+                            goal="Deliver " + unit,
+                            acceptance="The specified behavior is observed")
+        # setup max_rounds=2: failures at counts 0,1,2 iterate; the fourth
+        # failure sees loop_count=3 > 2 and trips the fuse.
+        for _ in range(4):
+            self.assertNotIn("error", self.review(unit, "NEEDS_CHANGE"))
+        blocked = self.state(unit)
+        self.assertEqual("blocked", blocked["runtime_status"])
+        self.assertTrue(blocked["loop_state"]["fuse"]["tripped"])
+        self.assertEqual("blocked", blocked["gate_state"]["status"])
+        action = self.cli("loop", "status", "--unit", unit, "--json")["next_action"]
+        self.assertIn("do not ask the user", action)
+        self.assertIn("path-switch", action)
+        self.assertIn("loop resume", action)
+        self.assertNotIn("Resolve the escalation", action)
+        # The resident bootstrap projection clips next_action at 100 chars;
+        # the two required actions must survive that bound.
+        self.assertIn("do not ask the user", action[:100])
+        self.assertIn("path switch", action[:100])
+        self.assertIn("loop resume", action[:100])
+
+        (self.root / "resolution.md").write_text(
+            "Registered the path switch for this review line; resuming the same gate.",
+            encoding="utf-8")
+        resumed = self.cli("loop", "resume", "--unit", unit, "--evidence", "resolution.md",
+                           "--actor", "coordinator")
+        self.assertEqual(("active", "pending"),
+                         (resumed["runtime_status"], resumed["gate_state"]["status"]))
+        self.assertFalse(resumed["loop_state"]["fuse"]["tripped"])
+        self.assertEqual("plan", resumed["loop_state"]["agent_phase"])
+        self.assertEqual(0, resumed["loop_state"]["loop_count"])
+
+        # K3 review N-6 (FIX-690 KI2): design §2.3 says the resume RESETS the
+        # counters but PRESERVES the accumulated record — gate history, both
+        # last-result fields, round evidence, return_to and the fuse's
+        # max_rounds. The old test pinned only the reset values.
+        # KI2-N1 (integration small batch 2 note 1): ``return_to`` lives in
+        # ``loop_state`` (the reader reads it there), not at the unit top
+        # level; this fixture is a setup-G2 fuse resume and writes no
+        # rework frames, so the field is empty — pin that emptiness instead
+        # of comparing two absent top-level keys. The two last-result fields
+        # get the non-empty guards they were missing.
+        self.assertEqual(resumed["gate_history"], blocked["gate_history"])
+        self.assertTrue(resumed["gate_state"]["last_result"])
+        self.assertEqual(resumed["gate_state"]["last_result"],
+                         blocked["gate_state"]["last_result"])
+        self.assertTrue(resumed["loop_state"]["last_gate_result"])
+        self.assertEqual(resumed["loop_state"]["last_gate_result"],
+                         blocked["loop_state"]["last_gate_result"])
+        self.assertEqual(resumed["loop_state"]["round_evidence"],
+                         blocked["loop_state"]["round_evidence"])
+        self.assertEqual([], resumed["loop_state"].get("return_to", []))
+        self.assertEqual(resumed["loop_state"].get("return_to"),
+                         blocked["loop_state"].get("return_to"))
+        self.assertEqual(resumed["loop_state"]["fuse"]["max_rounds"],
+                         blocked["loop_state"]["fuse"]["max_rounds"])
+        self.assertTrue(resumed["gate_history"])
+        self.assertTrue(resumed["loop_state"]["round_evidence"])
+
+        log = self.root / ".governance" / "loop-event-log.jsonl"
+        events = [json.loads(row) for row in log.read_text(encoding="utf-8").splitlines()]
+        fuse_at = next(index for index, event in enumerate(events)
+                       if event.get("unit_id") == unit and event["event_type"] == "fuse_trip")
+        resume_at = next(index for index, event in enumerate(events)
+                         if index > fuse_at and event.get("unit_id") == unit
+                         and event["event_type"] == "phase_enter" and event.get("to_phase") == "plan")
+        self.assertLess(fuse_at, resume_at,
+                        "the fuse_trip event must precede the resume's phase_enter(plan)")
+
+        # K3 review N-6 (FIX-690 KI2): the loop continues after the recovery
+        # — one more gate result is accepted and enters round 1 of the same
+        # gate (no refusal, no immediate re-trip).
+        after = self.review(unit, "NEEDS_CHANGE")
+        self.assertNotIn("error", after)
+        continuing = self.state(unit)
+        self.assertEqual("active", continuing["runtime_status"])
+        self.assertEqual("plan", continuing["loop_state"]["agent_phase"])
+        self.assertEqual(1, continuing["loop_state"]["loop_count"])
+        self.assertFalse(continuing["loop_state"]["fuse"]["tripped"])
+        self.assertEqual(len(resumed["gate_history"]) + 1,
+                         len(continuing["gate_history"]))
+
+    def test_fuse_hint_names_the_complete_command_shapes(self):
+        # KI1 item 1 (K5R/K2 merge N-1, N-2, N-3): the old hint printed a
+        # goal-line command without --line-key/--unresolved-findings/
+        # trigger_review= and a bare "Task-only line: evidence-append" — all
+        # refused when executed. Both channels now carry their full shapes,
+        # the route rule, and the do-not-resume-after-a-refusal sentence.
+        # FIX-690 MK6R M1: the task-level channel also names --artifacts and
+        # the description's 目标对齐： skeleton (the real writer refuses a
+        # description without it); the shapes are the canonical constants
+        # pinned against the docs by the reconciliation test below.
+        unit = "fuse-hint"
+        loop_workflow.start(self.root, unit_id=unit, tier="setup", gate="G2",
+                            goal="Deliver " + unit,
+                            acceptance="The specified behavior is observed")
+        for _ in range(4):
+            self.assertNotIn("error", self.review(unit, "NEEDS_CHANGE"))
+        action = self.cli("loop", "status", "--unit", unit, "--json")["next_action"]
+        for fragment in (
+                "--line-key <task>:<gate>", "--idea",
+                "--unresolved-findings", "trigger_id=<trigger-id>",
+                "trigger_review=<REVIEW-{task}-R{n}>",
+                "--path-trigger-id", "--path-trigger-review",
+                "--path-switch-type", "--path-unresolved-findings",
+                "--path-line record_only", "任务级线", "do not resume"):
+            self.assertIn(fragment, action)
+        # KI1 item 5 / KI2 item 8: the task-level command names the
+        # evidence-append base required fields too (the five --path-* alone
+        # would be refused), and the goal-line guidance is relaxed to "at its
+        # limit" — a marker only discloses/accelerates; the entry verifies
+        # the limit round against the ledger without one (design §2.2).
+        for fragment in ("--task <task-id>", "--description", "--basis",
+                         "--artifacts", "base required fields", "目标对齐："):
+            self.assertIn(fragment, action)
+        self.assertNotIn("at its limit and carries a marker", action)
+        self.assertNotIn("Task-only line", action)
+        # MK6R-M3 (P11): the goal line requires a usable goal artifact and an
+        # enabled bridge — "at its limit" alone is NOT the route condition.
+        # The previous assertion pinned the unconditional route as correct;
+        # it encoded an incomplete assumption and is replaced here.
+        self.assertIn("has a usable goal line", action)
+        self.assertIn("RUNNING goal artifact", action)
+        self.assertIn("bridge disabled", action)
+        self.assertIn("no usable goal line", action)
+        # The resident projection clips next_action at 100 characters; both
+        # required actions must survive that bound (MK6R M1 keeps the
+        # sentence order, so the commands never push it out).
+        self.assertIn("run loop resume", action[:100])
+
+    def test_fuse_hint_commands_match_the_canonical_shapes(self):
+        """FIX-690 MK6R M1: one source for the two command shapes.
+
+        The fuse hint, ``infra/TOOLS.md`` TOOL-058 and
+        ``references/behavior-protocol.md`` M7.4 4.6 must not drift; any
+        hand-written command missing a required field goes red here.
+        """
+        from governance_readers import (GOAL_PATH_SWITCH_COMMAND,
+                                        TASK_PATH_SWITCH_COMMAND)
+
+        protocol = (INFRA.parent / "references" /
+                    "behavior-protocol.md").read_text(encoding="utf-8")
+        tools = (INFRA / "TOOLS.md").read_text(encoding="utf-8")
+        for command in (TASK_PATH_SWITCH_COMMAND, GOAL_PATH_SWITCH_COMMAND):
+            self.assertIn(command, protocol)
+            self.assertIn(command, tools)
+
+    def test_task_level_hint_command_parses_and_registers(self):
+        """FIX-690 MK6R M1 (DEC-592 (1), DEC-638, DEC-640, P11).
+
+        Replace the placeholders in the hint's task-level command with real
+        data: the result must pass the REAL argparse parser (the same
+        parser the CLI wires) and register through the REAL entry — a new
+        ``换路径`` row on the task line. The counter-examples keep the base
+        requirements: no ``--artifacts`` is an argparse error, and a
+        description without ``目标对齐：`` is refused by the writer.
+        """
+        from governance_readers import TASK_PATH_SWITCH_COMMAND
+
+        unit = "MKROW-690"  # a task-shaped id: the same task registers and recovers
+        loop_workflow.start(self.root, unit_id=unit, tier="setup", gate="G2",
+                            goal="Deliver " + unit,
+                            acceptance="The specified behavior is observed")
+        records = [self.review(unit, "NEEDS_CHANGE") for _ in range(4)]
+        for record in records:
+            self.assertNotIn("error", record)
+        action = self.cli("loop", "status", "--unit", unit, "--json")["next_action"]
+        start = action.index(TASK_PATH_SWITCH_COMMAND)
+        command = action[start:start + len(TASK_PATH_SWITCH_COMMAND)]
+        review_id = records[-1]["review_id"]
+        description = ("换路径登记；目标对齐：以新的审查路径继续验证同一验收标准，"
+                       "不停止等待用户，恢复后保留既有复审义务。")
+        substitutions = {
+            "<task-id>": unit,
+            "<change note; 目标对齐：<at least 30 chars>>": description,
+            "<fact basis>": review_id + " 到限回执",
+            "<artifacts>": "-",
+            "<trigger-id>": review_id,
+            "<REVIEW-{task}-R{n}>": review_id,
+            "<menu-id>": "narrow-step",
+            "<unresolved finding>": "The reviewed step is still failing",
+        }
+        argv = [substitutions.get(token, token) for token in shlex.split(command)]
+
+        def run(extra_args, *, expect_zero):
+            proc = subprocess.run(
+                [sys.executable, "-X", "utf8",
+                 str(INFRA / "verify_workflow.py"),
+                 "--project-root", str(self.root), *extra_args],
+                cwd=self.root, capture_output=True, encoding="utf-8")
+            if expect_zero:
+                self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+            else:
+                self.assertNotEqual(0, proc.returncode, proc.stdout + proc.stderr)
+            return proc
+
+        run(argv, expect_zero=True)
+        log = (self.root / ".governance" / "evidence-log.md").read_text(
+            encoding="utf-8")
+        self.assertIn("| MKROW-690 | 换路径 |", log)
+        self.assertIn("path-switch evidence:", log)
+        # MK6R3-N1: the LANDED row's machine fields must equal the last
+        # receipt, not just the substituted placeholder.
+        self.assertIn("trigger_review={0}".format(review_id), log)
+        self.assertIn("trigger_id={0}".format(review_id), log)
+
+        # Counter-example 1: --artifacts stays an argparse-required field.
+        missing = list(argv)
+        index = missing.index("--artifacts")
+        del missing[index:index + 2]
+        proc = run(missing, expect_zero=False)
+        self.assertIn("--artifacts", proc.stderr)
+
+        # Counter-example 2: a description without 目标对齐： is refused by
+        # the real registration entry (Check 16 skeleton mirror).
+        broken = list(argv)
+        broken[broken.index("--description") + 1] = "换路径登记但描述缺少必填字段"
+        proc = run(broken, expect_zero=False)
+        self.assertIn("目标对齐", proc.stdout + proc.stderr)
+
+    def test_double_limit_makes_no_user_parking_and_keeps_the_obligation(self):
+        """FIX-690 MK6R M2 (DEC-592 (1), DEC-638, DEC-640, P11).
+
+        One NEEDS_CHANGE receipt both reaches the review path window limit
+        and trips the unit's loop fuse, with no user decision pending. The
+        protocol no longer routes this to M5.6's observation receipt: no
+        ``--awaiting-user`` flag, no BLOCKED observation row and no question
+        sheet appear, and the resume keeps the existing re-review
+        obligation.
+        """
+        from authority_ledger import LedgerWriter, obligation_key
+
+        unit = "MKROW-690"  # task-shaped: the task-level row registers for it
+        loop_workflow.start(self.root, unit_id=unit, tier="setup", gate="G2",
+                            goal="Deliver " + unit,
+                            acceptance="The specified behavior is observed")
+        records = [self.review(unit, "NEEDS_CHANGE") for _ in range(4)]
+        last = records[-1]
+        self.assertNotIn("error", last, last)
+        self.assertNotIn("awaiting_user", last)
+        # MK6R-N2: the key exists on the pre-limit warning too; check this is
+        # the ACTUAL limit branch, then execute the final output's command.
+        guidance = last["next_round_guidance"]
+        self.assertIn("the limit is reached", guidance)
+        self.assertNotIn("last permitted rework round", guidance)
+        blocked = self.state(unit)
+        self.assertEqual("blocked", blocked["runtime_status"])
+        self.assertTrue(blocked["loop_state"]["fuse"]["tripped"])
+
+        gov = self.root / ".governance"
+        evidence = (gov / "evidence-log.md").read_text(encoding="utf-8")
+        self.assertNotIn("awaiting_user", evidence)
+        rows = [line for line in evidence.splitlines()
+                if line.startswith("| REVIEW-")]
+        self.assertTrue(rows)
+        self.assertFalse([line for line in rows if "BLOCKED" in line])
+        questions = gov / "pending-questions.json"
+        if questions.exists():
+            payload = json.loads(questions.read_text(encoding="utf-8"))
+            self.assertFalse(payload.get("questions") or payload.get("items"))
+
+        obligations = [obligation_key(item) for item in
+                       LedgerWriter(gov).state["open_recheck_obligations"]]
+        self.assertTrue(obligations)
+        # MK6R-N2: register ONE real path switch from the final output, for
+        # the same task that was fused (no goal artifact -> task-level exit).
+        review_id = last["review_id"]
+        substitutions = {
+            "<trigger-id>": review_id,
+            "<REVIEW-{task}-R{n}>": review_id,
+            "<change note; 目标对齐：<at least 30 chars>>":
+                "换路径登记；目标对齐：以新的审查路径继续验证同一验收标准，"
+                "不停止等待用户，恢复后保留既有复审义务。",
+            "<fact basis>": review_id + " 到限回执",
+            "<artifacts>": "-",
+            "<menu-id>": "narrow-step",
+            "<unresolved finding>": "The reviewed step is still failing",
+        }
+        argv = []
+        for token in shlex.split(guidance[guidance.index("evidence-append"):
+                                          guidance.index("; do not stop")]):
+            for key, value in substitutions.items():
+                token = token.replace(key, value)
+            argv.append(token)
+        proc = subprocess.run(
+            [sys.executable, "-X", "utf8",
+             str(INFRA / "verify_workflow.py"),
+             "--project-root", str(self.root), *argv],
+            cwd=self.root, capture_output=True, encoding="utf-8")
+        self.assertEqual(0, proc.returncode, proc.stdout + proc.stderr)
+        log = (gov / "evidence-log.md").read_text(encoding="utf-8")
+        path_rows = [line for line in log.splitlines()
+                     if line.startswith("| EVD-") and
+                     "| {0} | 换路径 |".format(unit) in line]
+        self.assertEqual(1, len(path_rows), path_rows)
+        # MK6R3-N1: the landed machine fields equal the last receipt.
+        self.assertIn("trigger_review={0}".format(review_id), path_rows[0])
+        self.assertIn("trigger_id={0}".format(review_id), path_rows[0])
+        (self.root / "resolution.md").write_text(
+            "Registered the path switch for this review line; resuming the "
+            "same gate.", encoding="utf-8")
+        resumed = self.cli("loop", "resume", "--unit", unit,
+                           "--evidence", "resolution.md", "--actor", "coordinator")
+        self.assertEqual("active", resumed["runtime_status"])
+        self.assertEqual(obligations,
+                         [obligation_key(item) for item in
+                          LedgerWriter(gov).state["open_recheck_obligations"]])
+
+        # The protocol sentence is the defect this case guards: N-10 must
+        # not route a double limit to M5.6 step 4's observation receipt.
+        protocol = (INFRA.parent / "references" /
+                    "behavior-protocol.md").read_text(encoding="utf-8")
+        self.assertNotIn("适用 M5.6「停放怎么落」第 4 条的观察回执", protocol)
+        self.assertIn("同一触发只登记一次有效换路径", protocol)
+
+    def test_legacy_escalated_status_hint_covers_both_sides(self):
+        # KI1 item 3 / KI2 item 8: no current writer produces gate_status
+        # "escalated" (the gate processor maps every escalate decision to
+        # "blocked"); only old data carries it.  For a blocked old record the
+        # hint says so (at the END, so the first 100 characters keep both
+        # actions) and the resume command works.  For a non-blocked old
+        # record the branch is DEFENSIVE: the runtime validator judges the
+        # combination invalid (an escalated gate requires a blocked unit), so
+        # the text is one truthful repair pointer — no command resume would
+        # refuse.
+        from governance_readers import _pending_unit_action
+
+        unit = {
+            "flow_unit_id": "legacy", "runtime_status": "blocked",
+            "loop_state": {"fuse": {"tripped": False}, "active_loop": True},
+            "gate_state": {"status": "escalated"}, "blockers": [],
+            "dependencies": [], "open_children": [],
+        }
+        action = _pending_unit_action(unit, [], [])
+        self.assertIn("Legacy escalated status: treat it as blocked", action)
+        self.assertTrue(action.endswith(
+            "Legacy escalated status: treat it as blocked."), action)
+        self.assertIn("loop resume --unit legacy", action)
+        self.assertIn("run loop resume", action[:100])
+        legacy = {**unit, "runtime_status": "escalated"}
+        action = _pending_unit_action(legacy, [], [])
+        self.assertIn("the loop runtime validator judges this record invalid",
+                      action)
+        self.assertNotIn("Resume: loop resume --unit legacy", action)
+
+    def test_fuse_hint_goal_line_flow_runs_without_a_refusal(self):
+        # KI1 item 1: the review line is at its limit WITH a marker, so the
+        # hint's goal line is the channel that works: register the line-level
+        # path switch, resume, then send the next review/gate result — no
+        # step is refused.
+        import goal_bridge as gb
+
+        gov = self.root / ".governance"
+        task = "FIX-690"
+        gb.record_execution("goal-x", rounds=1, task_ref=task,
+                            governance_dir=gov)
+        gb.write_checkpoint("goal-x", task_ref=task, governance_dir=gov)
+        loop_workflow.start(self.root, unit_id=task, tier="setup", gate="G2",
+                            goal="Deliver the fused line",
+                            acceptance="The specified behavior is observed")
+        for _ in range(4):
+            self.assertNotIn("error", self.review(task, "NEEDS_CHANGE"))
+        artifact = json.loads(
+            (gov / "goal-bridge" / "goal-x.json").read_text(encoding="utf-8"))
+        marker = artifact["path_state"]["line_pending"][task + ":G2"]
+        action = self.cli("loop", "status", "--unit", task, "--json")["next_action"]
+        self.assertIn("Goal line (目标线)", action)
+        registered = gb.record_path_switch(
+            "goal-x", path_id="line-path-1", switch_type="narrow-step",
+            idea="Narrow the failing step",
+            stagnation_evidence=(
+                "observed the same failure trigger_id={0} "
+                "trigger_review={1}".format(marker["trigger_id"],
+                                            marker["trigger_review"])),
+            unresolved_findings="The reviewed step still fails",
+            line_key=task + ":G2", governance_dir=gov)
+        self.assertFalse(registered.get("error"), registered)
+        (self.root / "resolution.md").write_text(
+            "Registered the path switch for this review line.",
+            encoding="utf-8")
+        resumed = loop_workflow.resume(
+            self.root, task, "resolution.md", "coordinator")
+        self.assertEqual(("active", "pending"),
+                         (resumed["runtime_status"],
+                          resumed["gate_state"]["status"]))
+        next_round = self.review(task, "NEEDS_CHANGE")
+        self.assertNotIn("error", next_round)
+        unit = self.state(task)
+        self.assertEqual("active", unit["runtime_status"])
+        self.assertFalse(unit["loop_state"]["fuse"]["tripped"])
+
+    def test_fuse_hint_task_line_flow_runs_without_a_refusal(self):
+        # KI1 item 1: the fuse trips while the review line is NOT at its
+        # limit (the R3 limit marker was consumed by a goal-line switch;
+        # R4..R6 add no new marker), so the task-level line is the working
+        # channel: evidence-append --type 换路径 with the five --path-*
+        # options, then resume and the next review.  No step is refused.
+        import goal_bridge as gb
+        import governance_store as gs
+
+        gov = self.root / ".governance"
+        task = "FIX-690"
+        goal_text = ("目标对齐：任务级审查线的换路径登记与停放由同一套机器"
+                     "校验把住，与项目目标（过程自动、到限不停下问用户）一致。")
+        gb.record_execution("goal-x", rounds=1, task_ref=task,
+                            governance_dir=gov)
+        gb.write_checkpoint("goal-x", task_ref=task, governance_dir=gov)
+        loop_workflow.start(self.root, unit_id=task, tier="inner", gate="G6",
+                            goal="Deliver the fused line",
+                            acceptance="The specified behavior is observed")
+        for _ in range(4):
+            self.assertNotIn("error", self.review(task, "NEEDS_CHANGE"))
+        artifact = json.loads(
+            (gov / "goal-bridge" / "goal-x.json").read_text(encoding="utf-8"))
+        marker = artifact["path_state"]["line_pending"][task + ":G6"]
+        consumed = gb.record_path_switch(
+            "goal-x", path_id="line-path-1", switch_type="narrow-step",
+            idea="Narrow the failing step",
+            stagnation_evidence=(
+                "observed the same failure trigger_id={0} "
+                "trigger_review={1}".format(marker["trigger_id"],
+                                            marker["trigger_review"])),
+            unresolved_findings="The reviewed step still fails",
+            line_key=task + ":G6", governance_dir=gov)
+        self.assertFalse(consumed.get("error"), consumed)
+        for _ in range(3):
+            self.assertNotIn("error", self.review(task, "NEEDS_CHANGE"))
+        unit = self.state(task)
+        self.assertEqual("blocked", unit["runtime_status"])
+        self.assertTrue(unit["loop_state"]["fuse"]["tripped"])
+        artifact = json.loads(
+            (gov / "goal-bridge" / "goal-x.json").read_text(encoding="utf-8"))
+        self.assertNotIn(task + ":G6", artifact["path_state"]["line_pending"])
+        self.assertNotIn(task + ":G6", artifact["path_state"]["line_parked"])
+        action = self.cli("loop", "status", "--unit", task, "--json")["next_action"]
+        self.assertIn("Task-level line (任务级线)", action)
+        row = gs.evidence_append(
+            task_id=task, evd_type="换路径",
+            description=goal_text, basis="事实依据：按提示登记任务级线的换路径",
+            artifacts="evidence-log.md", actor="coordinator",
+            date="2026-12-19", gate="G6", conclusion="✅ 完成",
+            governance_dir=gov, repo_root=self.root,
+            path_trigger_id="loop-fuse-FIX-690",
+            path_trigger_review="REVIEW-FIX-690-R6",
+            path_switch_type="probe-prototype",
+            path_unresolved_findings="The reviewed step still fails",
+            path_line="record_only")
+        self.assertFalse(row.get("error"), row)
+        (self.root / "resolution.md").write_text(
+            "Registered the task-level path switch for this review line.",
+            encoding="utf-8")
+        resumed = loop_workflow.resume(
+            self.root, task, "resolution.md", "coordinator")
+        self.assertEqual(("active", "pending"),
+                         (resumed["runtime_status"],
+                          resumed["gate_state"]["status"]))
+        next_round = self.review(task, "NEEDS_CHANGE")
+        self.assertNotIn("error", next_round)
+        unit = self.state(task)
+        self.assertEqual("active", unit["runtime_status"])
+        self.assertFalse(unit["loop_state"]["fuse"]["tripped"])
 
     def test_inner_test_gate_reworks_then_returns_to_its_original_scope(self):
         unit = loop_workflow.start(self.root, unit_id="tested", tier="inner", gate="G7",

@@ -10,7 +10,10 @@ envelope), with ``details.cause_key`` chosen by this priority:
   1. task, unit and gate match but the gate is outside the reviewer's
      signable gates -> ``reviewer_gate_not_allowed`` (the remedy names the
      registry roles with quotes, or ``--record-only`` with its consequence);
-  2. ``--task`` names a work unit -> ``unit_not_found`` (point at its task);
+  2. ``--task`` names a work unit whose ``task_id`` is not ``PREFIX-NNN``
+     (FIX-717 design v2 §4.4 third input; a unit whose ``task_id`` is
+     ``PREFIX-NNN`` is an alias and binds to that task) -> ``unit_not_found``
+     (point at its task);
   3. the task's units are all ended or blocked -> ``unit_not_found``
      (completed -> ``--record-only``, blocked -> ``loop resume --unit``);
   4. the task has no unit -> ``unit_not_found`` (``loop start``, or
@@ -216,15 +219,21 @@ class ReviewerGateDiagnosticTests(_ObjectDiagnosticsFixture):
 
 class TaskIsAUnitDiagnosticTests(_ObjectDiagnosticsFixture):
     def test_task_given_a_unit_id_points_at_its_task(self):
-        self.start_unit()
+        # FIX-717 design v2 §4.4: a unit whose task_id is PREFIX-NNN makes its
+        # unit id an alias for that task (covered in
+        # test_fix717_task_line_window.AliasIdentityTests). The "task is a
+        # work unit id" refusal remains reachable for the third input — a unit
+        # id whose task_id is not PREFIX-NNN.
+        legacy_task = "rel108.s6.task"
+        self.start_unit(task=legacy_task)
         payload, details = self.assert_diagnostic(
             self.review_record("--gate", "G6", task=UNIT), "unit_not_found",
             requested_task=UNIT)
         self.assert_candidates(details, [(UNIT, "active", "G6")])
-        self.assertIn(TASK, payload["remedy"])
+        self.assertIn(legacy_task, payload["remedy"])
         self.assertIn("--task", payload["remedy"])
         self.assertIn(UNIT, payload["cause"])
-        self.assertIn(TASK, payload["cause"])
+        self.assertIn(legacy_task, payload["cause"])
 
 
 class EndedUnitDiagnosticTests(_ObjectDiagnosticsFixture):

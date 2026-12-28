@@ -78,7 +78,7 @@
         "properties": {
           "trust": {
             "required": ["candidate_commit"],
-            "properties": {"candidate_commit": {"$ref": "#/$defs/derivedCommit"}}
+            "properties": {"candidate_commit": {"$ref": "#/$defs/commitRef"}}
           }
         }
       }

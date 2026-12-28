@@ -34,7 +34,7 @@
 
 ### 交互规则
 
-- **AskUserQuestion 是唯一合法用户提问方式**——MUST NOT 内联文字提问；关键决策永远停下来（范围/用户可见行为/发布/风险接受/带成本、许可证或长期运维负担的外部依赖/数据格式或对外接口的不兼容变更/模式/切换目标、退出未收敛单元），非关键决策自动执行。
+- **AskUserQuestion 是唯一合法用户提问方式**——MUST NOT 内联文字提问；提问按主技能 B3 三关，非关键决策自动执行。
 - **M7.4 任务完成协议**：完成 → evidence → check-governance → audit → 交付物审查（触发时，在 commit 之前）→ commit → 再开新任务；**M7.5 先入账再动手**：任何新任务 MUST 先出现在 plan-tracker 中。
 - **治理文件读取编码（FIX-278 G4/F）**：pwsh 读 `.governance` 治理文件 MUST 显式 UTF-8（`-Encoding UTF8` / `ReadAllText(..., [Text.Encoding]::UTF8)`）——裸 `Get-Content` 产生 mojibake（AUDIT-147 D6）。
 - **完整交互规则**（M7.4/M7.5 全文、健康摘要 `--summary-only` 输出契约 FIX-278 G1 + `--scope quick|full` 执行面契约 FEAT-084、编码规约全文）见 `commands/governance/overview.md`。
@@ -93,7 +93,7 @@
 
 恢复或查看本身只读；健康检查延期标为待检查。各宿主共用 `core/lifecycle.md` 的运行命令。
 
-对照单元的 `intent` 和 `acceptance` 选择能验证用户结果的下一步。试用改变方案时记录 `loop learn --kind decision` 并复验原条件。交付后向用户说明实测结果，也可从 `opportunity` 给出有反馈依据的下一项试验及通过条件。既有事务全部收尾或被阻断的静止点做下一步导航：推进与演进两类候选，加本 session 继续或先收工换 session 的建议。导航快照用 `next-nav --record` 写；命令不可用时手工追加一条证据行，描述以「下一步导航快照（手工）」开头。跨会话按单元 ID 查阅完整记录。[运行示例](../skills/software-project-governance/core/lifecycle.md)
+对照单元的 `intent` 和 `acceptance` 选择能验证用户结果的下一步。试用改变方案时记录 `loop learn --kind decision` 并复验原条件。交付后向用户说明实测结果，也可从 `opportunity` 给出有反馈依据的下一项试验及通过条件。既有事务全部收尾或被阻断的静止点做下一步导航：推进与演进两类候选，加本 session 继续或「换次会话继续」的建议；已授权直接继续并通知，需要新授权才问。导航快照用 `next-nav --record` 写；命令不可用时手工追加一条证据行，描述以「下一步导航快照（手工）」开头。跨会话按单元 ID 查阅完整记录。[运行示例](../skills/software-project-governance/core/lifecycle.md)
 
 ## 现有命令路由（按需 Read）
 
@@ -101,7 +101,7 @@
 
 ---
 
-提问前用 `question-batch check` 检查草稿，`new` 登记并冻结，`ask --id <事项编号>` 核对后出题；收到宿主结果后用 `record` 原样登记。需改写时用 `revise`，待处理事项用 `list --json` 查看。向用户使用可读题面，内部编号放在引用中。参数与逐问复核示例见主技能 `infra/TOOLS.md` 的 question-batch 小节。
+提问前用 `question-batch check` 检查草稿，`new` 登记并冻结，`ask --id <事项编号>` 核对后出题；收到宿主结果后用 `record` 原样登记。需改写时用 `revise`，待处理事项用 `list --json` 查看。向用户使用可读题面，内部编号放在引用中。参数与机检说明见主技能 `infra/TOOLS.md` 的 question-batch 小节。
 
 ## 错误码（按需 Read）
 

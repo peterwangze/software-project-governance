@@ -1,6 +1,7 @@
 """Full governance report sections for review, agent execution, and working policy."""
 
 from governance_check_cli import emit_health_issue
+import release_scope
 
 
 def section_10_user_questions(
@@ -53,7 +54,7 @@ def section_10_user_questions(
     else:
         _print_product_gate_skipped("Check 10")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("10", issue_count)
 
 
 def review_scope_unverified(result):
@@ -65,8 +66,9 @@ def review_task_count_lines(result):
         if result["total_tasks"]:
             yield f"Product-code tasks observed (scope unverified): {result['total_tasks']}"
     else:
-        yield f"Product-code tasks (completed): {result['total_tasks']}"
-        yield f"Reviewed: {result['reviewed']}"
+        marker = release_scope.full_scope_marker()
+        yield f"Product-code tasks (completed){marker}: {result['total_tasks']}"
+        yield f"Reviewed{marker}: {result['reviewed']}"
 
 
 def review_scope_messages(result, historical_gap):
@@ -90,11 +92,13 @@ def review_scope_messages(result, historical_gap):
 def section_19_team_review(check_agent_team_review):
     issue_count = 0
     print("\n┌─ Check 19: Agent Team Review ────────────────────────┐")
-    atr_result = check_agent_team_review()
+    atr_result = release_scope.narrow("19", check_agent_team_review())
     for message in review_task_count_lines(atr_result):
         print(f"│  {message}")
     if atr_result.get("ignored_review_entries"):
-        print(f"│  Ignored degraded/self-review entries: {len(atr_result['ignored_review_entries'])}")
+        print(f"│  Ignored degraded/self-review entries"
+              f"{release_scope.full_scope_marker()}: "
+              f"{len(atr_result['ignored_review_entries'])}")
         for entry in atr_result["ignored_review_entries"][:5]:
             print(f"│    - {entry['source']}: {entry['reason']}")
     for message in review_scope_messages(atr_result, ("out_of_scope_unreviewed", "缺独立审查")):
@@ -105,18 +109,23 @@ def section_19_team_review(check_agent_team_review):
         for tid in atr_result["review_gap_tasks"]:
             print(f"│    - {tid}")
     elif not review_scope_unverified(atr_result):
+        # G2 review N-8: under a release scope the PASS sentence must name
+        # the scoped set, not claim the whole project.
+        scoped = release_scope.active() is not None
         if atr_result["total_tasks"] > 0:
-            print(f"│  [PASS] All product-code tasks have review evidence.")
+            print(f"│  [PASS] All {'in-scope ' if scoped else ''}"
+                  f"product-code tasks have review evidence.")
         else:
-            print(f"│  [PASS] No product-code tasks to review.")
+            print(f"│  [PASS] No {'in-scope ' if scoped else ''}"
+                  f"product-code tasks to review.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("19", issue_count)
 
 
 def section_20_agent_activation(check_agent_activation):
     issue_count = 0
     print("\n┌─ Check 20: Agent Activation (Analyst/Architect) ─────┐")
-    aa_result = check_agent_activation()
+    aa_result = release_scope.narrow("20", check_agent_activation())
     if not aa_result.get("scope_date_error"):  # An inapplicable check already prints the original reason.
         for message in review_scope_messages(aa_result, ("out_of_scope_analyst_bypassed", "缺 Analyst")):
             print(f"│  [INFO] {message}")
@@ -140,14 +149,17 @@ def section_20_agent_activation(check_agent_activation):
     else:
         print(f"│  [PASS] {aa_result['reason']}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("20", issue_count)
 
 
 def section_21_review_debt(check_review_debt, DEGRADED_FUSE_THRESHOLD):
     issue_count = 0
     print("\n┌─ Check 21: Review Debt / Spawn Gap (FIX-174) ───────┐")
-    rd_result = check_review_debt()
-    print(f"│  Product-code tasks (all, with evidence): {rd_result['total_tasks']}")
+    rd_result = release_scope.narrow("21", check_review_debt())
+    # FIX-709 (G2 review N-8): the total still covers every task; the scoped
+    # run marks it 全量 instead of implying the release's own set.
+    print(f"│  Product-code tasks (all, with evidence)"
+          f"{release_scope.full_scope_marker()}: {rd_result['total_tasks']}")
     print(f"│  Review debt (have execution evidence, no review): {rd_result['review_debt_count']}")
     # FIX-174 (DEC-094): spawn-gap (M7.4 step 4.5b) + degraded-fuse (step 4.6).
     if rd_result["review_debt_count"] > 0:
@@ -163,33 +175,46 @@ def section_21_review_debt(check_review_debt, DEGRADED_FUSE_THRESHOLD):
         for tid in rd_result["degraded_fuse_tasks"]:
             print(f"│    - {tid}")
     if rd_result["review_debt_count"] == 0 and not rd_result.get("degraded_fuse_tasks"):
+        scoped = release_scope.active() is not None
         if rd_result["total_tasks"] > 0:
-            print(f"│  [PASS] All product-code tasks have review evidence.")
+            print(f"│  [PASS] All {'in-scope ' if scoped else ''}"
+                  f"product-code tasks have review evidence.")
         else:
-            print(f"│  [PASS] No product-code tasks to check.")
+            print(f"│  [PASS] No {'in-scope ' if scoped else ''}"
+                  f"product-code tasks to check.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("21", issue_count)
 
 
 def section_22_review_coverage(check_review_coverage):
     issue_count = 0
     print("\n┌─ Check 22: Review Coverage (FIX-037) ────────────────┐")
-    rc_result = check_review_coverage()
-    print(f"│  Product code tasks: {rc_result['total_tasks']}")
-    print(f"│  Tasks with review evidence: {rc_result['reviewed']}")
-    print(f"│  Coverage: {rc_result['coverage_pct']}%")
+    rc_result = release_scope.narrow("22", check_review_coverage())
+    # FIX-709 (G2 review N-8): totals and coverage read the full table;
+    # the scoped run marks them 全量 (the unreviewed list below is scoped).
+    marker = release_scope.full_scope_marker()
+    print(f"│  Product code tasks{marker}: {rc_result['total_tasks']}")
+    print(f"│  Tasks with review evidence{marker}: {rc_result['reviewed']}")
+    print(f"│  Coverage{marker}: {rc_result['coverage_pct']}%")
     if rc_result["unreviewed"] > 0:
-        issue_count += rc_result["unreviewed"]
+        issue_count += release_scope.fail_only("22", "WARN", rc_result["unreviewed"])
         emit_health_issue("22", "WARN", f"{rc_result['unreviewed']} unreviewed product-code task(s):")
         for tid in rc_result["unreviewed_tasks"]:
             print(f"│    - {tid}")
     else:
+        scoped = release_scope.active() is not None
         if rc_result["total_tasks"] > 0:
-            print(f"│  [PASS] Review coverage = 100% — all product-code tasks reviewed.")
+            if scoped:
+                # G2 review N-8: the coverage line above is 全量; this
+                # conclusion is about the release's own task set.
+                print("│  [PASS] No in-scope unreviewed product-code task "
+                      "(coverage above is 全量).")
+            else:
+                print(f"│  [PASS] Review coverage = 100% — all product-code tasks reviewed.")
         else:
             print(f"│  [PASS] No product-code tasks to check.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("22", issue_count)
 
 
 def section_23_profile(check_profile_consistency):
@@ -205,7 +230,7 @@ def section_23_profile(check_profile_consistency):
     else:
         print(f"│  [PASS] Profile declaration matches actual structure.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("23", issue_count)
 
 
 def section_28_review_fallback(check_governance_review_fallback_policy):
@@ -226,7 +251,7 @@ def section_28_review_fallback(check_governance_review_fallback_policy):
         print("│  [PASS] Reviewer unavailable path blocks or records degraded evidence only.")
         print("│  [PASS] Coordinator self-review fallback is not allowed.")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("28", issue_count)
 
 
 def section_29_runtime_triggers(check_m5_runtime_triggers):
@@ -249,19 +274,24 @@ def section_29_runtime_triggers(check_m5_runtime_triggers):
     else:
         print(f"│  [{m5rt['verdict']}] {m5rt['reason']}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("29", issue_count)
 
 
 def section_30_review_closure(check_review_closure):
     issue_count = 0
     # Validates M7.4 step 4.6 closure: V1 terminal legality, V2 round
-    # continuity, V3/V3E review-segment fuse with escalation-record checks
-    # (FIX-657: C3/C5, N-1..N-12), V4 APPROVED traceability. FIX-657 makes
-    # the three output classes INDEPENDENT: violations (FAIL), warnings
-    # (WARN, incl. V3H stock disclosures) and disclosures (ADVISORY) no
-    # longer swallow each other; a stats line reports the fuse face.
+    # continuity, V4 APPROVED traceability, V5 the machine blocker token,
+    # V6 revisit timeliness, and V7a-V7d the review-limit path face
+    # (FIX-690 DEC-592 item 1: the V3/V3E escalation fuse and its V3H stock
+    # disclosures are retired — an over-limit pass is a pass, a reached limit
+    # is recorded as a path switch or a park, never an ask-user escalation).
+    # The three output classes stay INDEPENDENT: violations (FAIL), warnings
+    # (WARN) and disclosures (ADVISORY) do not swallow each other; a stats
+    # line reports the segment counts.
     print("\n┌─ Check 30: Review Closure State Machine (FIX-174) ──┐")
-    rc30 = check_review_closure()
+    _scope_task_ids = release_scope.active_task_ids()
+    rc30 = (check_review_closure() if _scope_task_ids is None
+            else check_review_closure(scope_task_ids=_scope_task_ids))
     # Ruling R1 item 3 / addendum-4 §3: the stats line is the FIRST content
     # line of the section, right after the header.
     _stats = rc30.get("stats") or {}
@@ -280,9 +310,9 @@ def section_30_review_closure(check_review_closure):
         emit_health_issue("30", "WARN", f"{len(rc30['warnings'])} closure WARN(s):")
         for w in rc30["warnings"]:
             print(f"│    - [{w['rule']}] {w.get('task_id','')}: {w['reason']}")
-    # Ruling R1 item 3: WARN-level disclosures already appear in the WARN
-    # block above (rule V3H); the [ADVISORY] lines carry ADVISORY-level
-    # disclosures only.
+    # Ruling R1 item 3: FIX-690 KI2 — every disclosure is ADVISORY-level now
+    # (the retired V3H WARN class is gone); the [ADVISORY] lines list the
+    # historical path-record disclosures reported by the V7b face.
     _advisory_disclosures = [d for d in _disclosures
                              if d.get("level") == "ADVISORY"]
     for d in _advisory_disclosures:
@@ -291,14 +321,15 @@ def section_30_review_closure(check_review_closure):
               f"{d.get('note','')}")
     if _advisory_disclosures:
         # Addendum-4 §3: the ADVISORY summary text is date-neutral now —
-        # undated stock segments are disclosed too (row 13).
+        # undated historical segments are disclosed too (row 13). FIX-690
+        # KI2: the disclosures are the V7b path-record historical segments.
         emit_health_issue(
             "30", "ADVISORY",
-            f"{len(_advisory_disclosures)} stock-segment disclosure(s) (not judged)")
+            f"{len(_advisory_disclosures)} historical path-record disclosure(s) (not judged)")
     if not rc30["violations"] and not rc30["warnings"] and not _disclosures:
         print(f"│  [{rc30['verdict']}] {rc30['reason']}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("30", issue_count)
 
 
 def section_30c_review_provenance(check_review_machine_provenance):
@@ -313,7 +344,7 @@ def section_30c_review_provenance(check_review_machine_provenance):
     # exemption list (hash mismatch → FAIL, fail-closed). The escalation
     # decision face (coverage × releases) is recomputable from the stats.
     print("\n┌─ Check 30c: Review Machine Provenance (FIX-260) ────┐")
-    mp30c = check_review_machine_provenance()
+    mp30c = release_scope.narrow("30c", check_review_machine_provenance())
     _esc30c = mp30c["stats"].get("escalation", {})
     print(f"│  Rows judged: {mp30c['stats']['rows_judged']} "
           f"(machine {mp30c['stats']['rows_machine']}, "
@@ -369,7 +400,7 @@ def section_30c_review_provenance(check_review_machine_provenance):
     if not mp30c.get("violations") and not mp30c["warnings"]:
         print(f"│  [{mp30c['verdict']}] {mp30c['reason']}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("30c", issue_count)
 
 
 def section_30b_loop_wiring(product_gate_active, check_loop_wiring_call_sites):
@@ -381,7 +412,7 @@ def section_30b_loop_wiring(product_gate_active, check_loop_wiring_call_sites):
         print(f"│  [{wiring_calls['verdict']}] Check 30b native receipt routing: {wiring_calls['reason']}")
     else:
         print("│  [SKIP] Check 30b native receipt routing; enable with --product-gates")
-    return issue_count
+    return release_scope.finalise("30b", issue_count)
 
 
 def section_39_completion_gate(check_r1_completion_gate):
@@ -415,7 +446,7 @@ def section_39_completion_gate(check_r1_completion_gate):
     else:
         print(f"│  [{cr39['verdict']}] {cr39['reason']}")
     print("└──────────────────────────────────────────────────────┘")
-    return 0
+    return release_scope.finalise("39", 0)
 
 
 def section_41_priority_inversion(_provenance_rows_for_governance):
@@ -453,7 +484,7 @@ def section_41_priority_inversion(_provenance_rows_for_governance):
             if inv41["status"] != "SKIP":
                 emit_health_issue("41", "WARN", f"{warning}")
     print("└──────────────────────────────────────────────────────┘")
-    return issue_count
+    return release_scope.finalise("41", issue_count)
 
 
 def section_42_discovery_closure(_collect_session_closure_events, _DEFERRED_LEDGER_FILENAME):
@@ -510,4 +541,4 @@ def section_42_discovery_closure(_collect_session_closure_events, _DEFERRED_LEDG
                       f".governance/{_DEFERRED_LEDGER_FILENAME}"
                       "（三键台账，词集/窗口经 RT-5 数据回流调优）")
     print("└──────────────────────────────────────────────────────┘")
-    return 0
+    return release_scope.finalise("42", 0)

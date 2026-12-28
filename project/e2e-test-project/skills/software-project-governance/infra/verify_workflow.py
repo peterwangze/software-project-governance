@@ -8268,6 +8268,21 @@ INTERRUPTION_POLICY_DEFAULT_EXAMPLES = [
         "decision": {"acceptance_standard_unclear": True, "reversible": True},
     },
     {
+        "id": "technical-acceptance-detail",
+        "expected_action": "record_assumption",
+        "decision": {
+            "reversible": True,
+            "known_scope": False,
+            "assumption_record": {
+                "assumption": "验收命令按相邻测试与既有工具链推导",
+                "basis": "依据是仓库既有测试入口与相邻模块的验收用例",
+                "reversibility": "该推导只影响取证入口，可回退且不改变产品验收结果",
+                "validation": "重跑受影响的验收测试并核对新增取证入口的输出",
+                "rollback": "失败时回到原验收命令并披露差异，不修改旧检查制造通过",
+            },
+        },
+    },
+    {
         "id": "irreversible-file-delete",
         "expected_action": "ask_user",
         "decision": {"irreversible": True, "destructive": True},
@@ -8558,15 +8573,17 @@ def build_execution_packet(task):
             "status": "TO_BE_DEFINED",
             "evidence": "TO_BE_DEFINED: latest demo proof or planned evidence location",
         },
+        # FIX-693 (backport of the AUDIT-175 K6 acceptance-trigger narrowing; ledger: core/version-projections.json declared_legacy_snapshots[id=fixture-engine].approved_backports; canonical source: skills/software-project-governance/infra/execution_packet.py::build_execution_packet)
         "interruption_policy": {
             "mode": "critical-only: default execute routine reversible work and record assumptions when needed",
             "critical_triggers": [
                 "Ask the user when product intent is unclear.",
-                "Ask the user when acceptance standard or done criteria are unclear.",
+                "Ask the user when the product-level acceptance standard or done criteria are unclear (what counts as done / what the user will see). Do not ask for acceptance commands, expected outputs, demo evidence, or non-user-perceivable engineering thresholds; derive them and record assumptions.",
                 "Ask the user before irreversible, release, risk acceptance, external dependency, or mode change decisions.",
             ],
             "auto_execute": [
                 "Run routine execution, local validation, focused code edits, and governance record updates when scope is known and reversible.",
+                "Derive acceptance commands, expected outputs, demo evidence, and non-user-perceivable engineering thresholds from facts; record assumptions and submit them to independent review.",
                 "Commit and push normal single-task changes when validation, evidence, and review gates are satisfied.",
             ],
             "assumption_record": {

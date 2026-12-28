@@ -172,6 +172,11 @@ def cmd_review_record(args):
     return run(args, host_root=paths.HOST_PROJECT_ROOT)
 
 
+def cmd_review_pins(args):
+    from review_record import cmd_review_pins as run
+    return run(args, host_root=paths.HOST_PROJECT_ROOT)
+
+
 def cmd_next_candidates(args):
     from recommendation_checks import cmd_next_candidates as run
     return run(args, inputs=_recommendation_command_inputs)

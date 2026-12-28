@@ -416,7 +416,7 @@ class FormalReviewIdentityTests(unittest.TestCase):
         self.assertTrue(integrity["ok"])
         self.assertIn(old_event, {event["transaction_id"] for event in raw_review_events})
         state = ledger.fold_state(raw_review_events)
-        self.assertIn("RECHECK-FIX-578-R1",
+        self.assertIn("RECHECK-FIX-578-R1-FIRST-REVIEWER",
                       [item["obligation_id"] for item in state["open_recheck_obligations"]])
         self.assertTrue(Path(second["previous_record_backup"]).is_file())
         self.assertEqual(before, files(self.root))

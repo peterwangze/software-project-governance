@@ -1761,19 +1761,11 @@ class FIX410bColdLayerRoundDateTests(unittest.TestCase):
         self.assertTrue(v1_warnings, r["warnings"])
         self.assertIn("downgraded", v1_warnings[0]["reason"])
 
-    def test_undated_blocked_chain_stays_violation(self):
-        """无任何日期贡献（无冷行）→ 豁免不可证 → V1 violation 保持。"""
-        r = self._run(cold_file_text=None)
-        v1 = [v for v in r["violations"]
-              if v["rule"] == "V1" and v["task_id"] == "REL-058"]
-        self.assertTrue(v1, r["violations"])
-
-    def test_post_normalization_cold_date_keeps_violation(self):
-        """冷行日期晚于规范化（2026-09-28）→ 非历史链 → V1 violation 保持。"""
-        r = self._run(cold_file_text=self._cold_file("2026-09-28"))
-        v1 = [v for v in r["violations"]
-              if v["rule"] == "V1" and v["task_id"] == "REL-058"]
-        self.assertTrue(v1, r["violations"])
+    # FIX-690 K2: the two「undated / post-normalization BLOCKED keeps a V1
+    # violation」cases are DELETED with the V1 BLOCKED arm itself — BLOCKED
+    # is no longer a violation by its own final state; the exit is judged by
+    # V7a (design redo-k2.r5 §3.9; DEC-592 item (1), DEC-638, DEC-640, P11).
+    # The pre-normalization WARN above is the one arm that survives.
 
 
 # ── FIX-413：冷源无日期非终链按历史降级（V1 re-spawn 误报关闭） ────────

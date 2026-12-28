@@ -51,15 +51,25 @@ class ReviewNeutralityTests(unittest.TestCase):
                          '<a id="c1"></a>', '<a id="c2"></a>')
         self.assertIn("不得预设裁决", "\n".join(clause))
 
-    def test_c4_carries_two_additions(self):
+    def test_c4_carries_the_three_part_conclusion_standard(self):
+        # FIX-708 R4 (design §5.1; DEC-638/DEC-640/P11): the old "备注去向"
+        # paragraph is replaced by the mandatory scope, re-review and
+        # non-convergence standard; the pass semantics stay unchanged.
         lines = review_machine()
         start, = [i for i, line in enumerate(lines) if line.lstrip().startswith("(C4) ")]
         end, = [i for i, line in enumerate(lines) if line.lstrip().startswith("(C5) ")]
         clause = "\n".join(lines[start:end])
-        for name in ("**可证明为零**：", "**备注去向**："):
+        for name in ("**可证明为零**：", "**必改的范围**：", "**复审**：", "**不收敛**："):
             self.assertEqual("\n".join(lines).count(name), 1)
             self.assertIn(name, clause)
         for rule in ("写入与读取采用同一判定", "不带前导零的 ASCII 数字",
                      "首格是 `unresolved_blockers` 的表格行不是这个字段", "把那一行改写成字段行即可",
-                     "MUST NOT 不做该决定而继续开审查轮次"):
+                     "只限会让结果错误、不安全或违反用户裁决/验收读数的发现",
+                     "第 2 轮之后不再新增审查维度",
+                     "不改变结果正确性的完整性、前后一致、措辞类发现记备注",
+                     "前轮已修复的不再重开，新引入的问题按必改处理",
+                     "不升级用户",
+                     "`APPROVED_WITH_NOTES` 且 `unresolved_blockers=0` 仍是通过终态",
+                     "审查记录工具与字段写法不动"):
             self.assertIn(rule, clause)
+        self.assertNotIn("MUST NOT 不做该决定而继续开审查轮次", clause)

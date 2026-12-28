@@ -108,7 +108,8 @@ def install():
     _evidence_domain._unfinished_markers = lambda: policies._host_policy("GOVERNANCE_CONTEXT_EVIDENCE_UNFINISHED_MARKERS")
 
     _evidence_domain._grounding_inputs = lambda: (
-        delivery_checks._current_release_impact_entries, FACT_BASIS_RE, UNGROUNDED_CLAIM_RE)
+        delivery_checks._current_release_impact_entries, FACT_BASIS_RE,
+        _evidence_domain.resolve_first_ungrounded_claim())
     _evidence_domain._structured_inputs = lambda: (
         delivery_checks._current_release_impact_entries, guard_checks._row_has_governance_store_machine_credential)
     _evidence_domain._goal_inputs = lambda: (

@@ -112,9 +112,14 @@ class LoopRegistryTests(unittest.TestCase):
             )
 
     def test_get_pause_point_lookup(self):
+        # FIX-690 K6 / K-08 (design 4 §registry; DEC-592(1), P11): the fuse no
+        # longer pauses for a human — it registers a path switch and resumes.
+        # The pause point stays in the registry as a retired declaration so the
+        # back-edge can name it; active must now be False.
         pp = loop_engine.get_pause_point("PP-Fuse-Escalate", PLUGIN_HOME)
         self.assertIsNotNone(pp)
-        self.assertTrue(pp["active"])
+        self.assertFalse(pp["active"])
+        self.assertIn("path switch", pp["velocity_cost_justification"])
         self.assertIsNone(loop_engine.get_pause_point("PP-Does-Not-Exist", PLUGIN_HOME))
 
     # ─── Back-edge conjuncts ────────────────────────────────────────────────
@@ -151,7 +156,7 @@ class LoopRegistryTests(unittest.TestCase):
         self.assertIn("G5", ref_keys, "G5 concurrence conjunct required")
         self.assertIn(
             "PP-Fuse-Escalate", ref_keys,
-            "PP-Fuse-Escalate human-approval conjunct required",
+            "PP-Fuse-Escalate path-switch conjunct required",
         )
 
     # ─── Fail-closed loader ─────────────────────────────────────────────────
@@ -196,16 +201,57 @@ class LoopRegistryTests(unittest.TestCase):
         self.assertEqual(loop_engine.get_fuse("FUSE-OUTER-DEFAULT", PLUGIN_HOME)["max_rounds"], 2)
 
     def test_fuse_escalation_exits_declared(self):
-        for fuse_id, expected_exit in (
-            ("FUSE-SETUP-DEFAULT", "initiation-re-scope"),
-            ("FUSE-INNER-DEFAULT", "askuser-escalation"),
-            ("FUSE-MIDDLE-DEFAULT", "askuser-escalation"),
-            ("FUSE-OUTER-DEFAULT", "strategy-review"),
+        """FIX-690 K3: every fuse exit is a path switch, never an AskUserQuestion.
+
+        The old exits (the AskUserQuestion-style escalation names in the
+        setup/inner/middle/outer fuses) asked the user when a segment hit its
+        limit. The design replaces that stop with the automatic path switch
+        (redo-k2.r5 §2.3/§4, DEC-592(1), DEC-638, DEC-640, P11).
+        """
+        for fuse_id in (
+            "FUSE-SETUP-DEFAULT",
+            "FUSE-INNER-DEFAULT",
+            "FUSE-MIDDLE-DEFAULT",
+            "FUSE-OUTER-DEFAULT",
         ):
             fuse = loop_engine.get_fuse(fuse_id, PLUGIN_HOME)
             self.assertIsNotNone(fuse, f"{fuse_id} missing")
-            self.assertEqual(fuse["escalation_exit"], expected_exit)
+            self.assertEqual(fuse["escalation_exit"], "path-switch")
             self.assertEqual(fuse["loop_tier"], fuse_id.split("-")[1].lower())
+
+    def test_review_segment_fuse_exit_is_a_path_switch(self):
+        """The review-segment fuse declares the same automatic path switch."""
+        data, issues = loop_engine.load_loop_registry(PLUGIN_HOME)
+        self.assertEqual(issues, [])
+        segment = data["review_segment_fuse"]
+        self.assertEqual(segment["escalation_exit"], "path-switch")
+        self.assertEqual(segment["max_rework_rounds"], 3)
+        self.assertIn("第 M+1 次 NEEDS_CHANGE", segment["counts"])
+        self.assertIn("换路径不清零审查段历史", segment["counts"])
+        self.assertIn("按路径窗口计", segment["counts"])
+
+    def test_no_askuser_escalation_exit_remains_in_the_plugin(self):
+        """FIX-690 K3 (redo-k2.r5 §5.3 item 11): the old exit token is gone.
+
+        The five exits are ``path-switch`` and no shipped file may still name the
+        AskUserQuestion exit. The token is assembled here so this test's own
+        source does not trip the scan. Byte-code caches are skipped: they may
+        still hold the pre-change constant until the interpreter rewrites them.
+        """
+        token = "askuser" + "-escalation"
+        offenders = []
+        for path in PLUGIN_HOME.rglob("*"):
+            if not path.is_file() or "__pycache__" in path.parts:
+                continue
+            if path.suffix.lower() in {".pyc", ".png", ".jpg", ".zip", ".gz"}:
+                continue
+            try:
+                text = path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                continue
+            if token in text:
+                offenders.append(str(path.relative_to(PLUGIN_HOME)))
+        self.assertEqual(offenders, [], "old AskUserQuestion exit still named in: " + ", ".join(offenders))
 
 
 if __name__ == "__main__":

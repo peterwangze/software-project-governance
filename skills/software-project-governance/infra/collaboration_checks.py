@@ -117,6 +117,15 @@ def check_agent_locks_format(*, governance_dir):
                         "type": "schema_violation",
                         "detail": f"agent-locks.json file_locks['{file_path}'] missing required field: '{rk}'"
                     })
+            if "locked_by" in entry and not (
+                    isinstance(entry["locked_by"], str)
+                    and entry["locked_by"].strip()):
+                # FIX-709 G7R (review G7-N1): mirror of the writer's schema —
+                # the holder field must be a non-empty task-id string.
+                issues.append({
+                    "type": "schema_violation",
+                    "detail": f"agent-locks.json file_locks['{file_path}'].locked_by must be a non-empty string",
+                })
             if "ttl_seconds" in entry and not isinstance(entry["ttl_seconds"], (int, float)):
                 issues.append({
                     "type": "schema_violation",
@@ -224,6 +233,12 @@ def check_agent_lock_consistency(*, current_governance_dir, check_agent_locks_fo
 
     now = datetime.now(timezone.utc)
 
+    def _valid_holder(value):
+        # FIX-709 G7R2 (review G7R-F2): the same non-blank condition the
+        # format check uses; only a valid holder takes part in the
+        # membership tests below (blank/other shapes are format issues).
+        return isinstance(value, str) and bool(value.strip())
+
     # ── Check 1: Task existence — every locked_by / active_tasks key must be in plan-tracker ──
     all_lock_task_ids = set()
 
@@ -238,7 +253,10 @@ def check_agent_lock_consistency(*, current_governance_dir, check_agent_locks_fo
     for file_path, entry in file_locks.items():
         if isinstance(entry, dict):
             locker = entry.get("locked_by", "")
-            if locker:
+            # FIX-709 G7R (review G7-N1): only a string holder is a task id;
+            # a malformed shape is already a format schema issue and must
+            # not be hashed into the member test.
+            if _valid_holder(locker):
                 all_lock_task_ids.add(locker)
                 if plan_task_ids and locker not in plan_task_ids:
                     result["issues"].append({
@@ -251,32 +269,38 @@ def check_agent_lock_consistency(*, current_governance_dir, check_agent_locks_fo
     for file_path, entry in file_locks.items():
         if isinstance(entry, dict):
             locker = entry.get("locked_by", "")
-            if locker and locker not in active_task_ids:
+            if _valid_holder(locker) and locker not in active_task_ids:
                 result["issues"].append({
                     "type": "orphan_lock",
                     "detail": f"file_locks['{file_path}'] is locked by '{locker}' which has no active_tasks entry (orphan lock).",
                 })
 
     # ── Check 3: Expired locks ──
+    # FIX-709 G7: ONE expiry judgment for the whole lock family — acquisition,
+    # locks-amend and this check call ``governance_store.lock_entry_expired``
+    # (the shared reading also swallows the ``OSError`` Windows raises for
+    # pre-1970 naive timestamps, so this check never crashes on them).
+    from governance_store import lock_entry_expired
+
     for file_path, entry in file_locks.items():
         if not isinstance(entry, dict):
             continue
-        locked_at_str = entry.get("locked_at", "")
-        ttl = entry.get("ttl_seconds", 0)
-        if locked_at_str and ttl:
-            try:
-                locked_at = datetime.fromisoformat(locked_at_str.replace("Z", "+00:00"))
-                expiry = locked_at.timestamp() + float(ttl)
-                if now.timestamp() > expiry:
-                    locker = entry.get("locked_by", "unknown")
-                    elapsed = int(now.timestamp() - locked_at.timestamp())
-                    result["issues"].append({
-                        "type": "expired_lock",
-                        "detail": (f"file_locks['{file_path}'] expired (locked by '{locker}', "
-                                   f"TTL {ttl}s, elapsed {elapsed}s) — stale lock should be cleaned up."),
-                    })
-            except (ValueError, TypeError, OverflowError):
-                pass
+        if not lock_entry_expired(entry, now):
+            continue
+        locker = entry.get("locked_by", "unknown")
+        # Display-only elapsed time; the approved judgment already proved both
+        # conversions succeed, so this cannot raise where the check got here.
+        try:
+            locked_at = datetime.fromisoformat(
+                str(entry.get("locked_at")).replace("Z", "+00:00"))
+            elapsed = int(now.timestamp() - locked_at.timestamp())
+        except (ValueError, TypeError, OverflowError, OSError):
+            elapsed = 0
+        result["issues"].append({
+            "type": "expired_lock",
+            "detail": (f"file_locks['{file_path}'] expired (locked by '{locker}', "
+                       f"TTL {entry.get('ttl_seconds')}s, elapsed {elapsed}s) — stale lock should be cleaned up."),
+        })
 
     # Also check active_tasks expiry (based on spawned_at + max TTL 600s)
     for task_id, entry in active_tasks.items():
@@ -301,7 +325,7 @@ def check_agent_lock_consistency(*, current_governance_dir, check_agent_locks_fo
     for file_path, entry in file_locks.items():
         if isinstance(entry, dict):
             locker = entry.get("locked_by", "")
-            if locker and locker in active_task_ids:
+            if _valid_holder(locker) and locker in active_task_ids:
                 file_to_lockers.setdefault(file_path, set()).add(locker)
 
     for file_path, lockers in file_to_lockers.items():

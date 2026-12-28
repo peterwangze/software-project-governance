@@ -4,6 +4,19 @@ import re
 
 _REVIEW_ROUND_ARG_RE = re.compile(r"[Rr]?([0-9]+)")
 
+#: FIX-694: synced copy of loop_alignment.TECHNICAL_LINKAGE_REMEDY (asserted
+#: equal by test_audit175_k5_admission_rule.py). Importing loop_alignment here
+#: would only add two modules without in-repo dependencies (loop_alignment and
+#: delivery_acceptance) at startup, but it would change ArchGuard R6's startup
+#: import-set fingerprint; the parser registers every subcommand on each
+#: invocation, so the copy keeps that fingerprint stable.
+_TECHNICAL_LINKAGE_REMEDY = (
+    "技术联动无需用户授权，也不改根契约：由协调者用 decision-append 把技术决定记为决定记录，"
+    "经独立复核；任务行在下一次状态迁移时用 task-row-update --refs governance_id:<决定号> 引用它，"
+    "没有待迁移时决定记录本身即为留痕；在进度摘要披露。技术联动可补充取证入口或证据路径，"
+    "不改单元的固定验收命令；固定验收命令的变更按 core/lifecycle.md:45 另建获授权单元；"
+    "不手工改行，不写自由文本约束字段。")
+
 
 def review_round_arg(text):
     """``3``/``R3``/``r3`` → 3; anything else is returned unchanged.
@@ -19,7 +32,7 @@ def _register_question_actions(parser):
     actions = parser.add_subparsers(dest="question_action", required=True)
     for action, help_text in (("check", "Check a draft without writing"),
                               ("new", "Freeze and register a draft"),
-                              ("revise", "Replace a registered draft and restart its review")):
+                              ("revise", "Replace a registered draft under the same machine check")):
         draft = actions.add_parser(action, help=help_text)
         draft.add_argument("--sheet", metavar="FILE", default="-",
                            help="UTF-8 JSON draft relative to the project root; '-' reads stdin (default)")
@@ -30,7 +43,7 @@ def _register_question_actions(parser):
         elif action == "revise":
             draft.add_argument("--id", required=True, metavar="Q-ID")
 
-    ask = actions.add_parser("ask", help="Issue frozen questions after checking each item's review")
+    ask = actions.add_parser("ask", help="Issue frozen questions")
     ask.add_argument("--id", dest="ids", required=True, action="append", metavar="Q-ID",
                      help="Include this item in one host call (repeatable)")
     ask.add_argument("--user-requested", action="store_true", help="The user explicitly requested another attempt")
@@ -39,9 +52,14 @@ def _register_question_actions(parser):
     listing.add_argument("--json", action="store_true", help="Emit the JSON report (also the default)")
     listing.add_argument("--state", help="Only list items in this state")
 
-    record = actions.add_parser("record", help="Persist the outcome, review or disposition")
+    record = actions.add_parser(
+        "record",
+        help="Persist the outcome or disposition; per-question review is cancelled (DEC-640)",
+    )
     results = record.add_subparsers(dest="result", required=True)
-    for result in ("review", "provisional", "answered", "conflicting", "unanswered", "host_cannot_ask",
+    # FIX-690 K4R / K-07(6): the conflict path is gone, so ``conflicting`` is
+    # no longer a result subcommand (the domain refuses it as state-invalid).
+    for result in ("review", "provisional", "answered", "unanswered", "host_cannot_ask",
                    "not_sent", "ratified", "parked", "withdrawn", "batch"):
         outcome = results.add_parser(result)
         if result == "batch":
@@ -49,19 +67,23 @@ def _register_question_actions(parser):
                                  help="UTF-8 JSON array of item outcomes; '-' reads stdin")
         else:
             outcome.add_argument("--id", required=True, metavar="Q-ID")
-        if result in ("answered", "conflicting"):
+        if result == "answered":
             outcome.add_argument("--answers", metavar="FILE",
                                  help="JSON object keyed by question number; '-' reads stdin")
-        if result in ("answered", "conflicting", "unanswered", "host_cannot_ask", "ratified", "batch"):
+        if result in ("answered", "unanswered", "host_cannot_ask", "ratified", "batch"):
             raw = outcome.add_mutually_exclusive_group(required=True)
             raw.add_argument("--raw-reply", help="The host's complete, unmodified reply")
             raw.add_argument("--raw-reply-file", metavar="FILE", help="Read the exact UTF-8 reply from a file")
         if result in ("unanswered", "host_cannot_ask"):
             outcome.add_argument("--error", help="Original host error text, if any")
         if result == "review":
-            outcome.add_argument("--review", required=True, help="Review receipt relative to the project root")
+            # Per-question review is cancelled (DEC-640); these arguments stay
+            # only so the command can return the named cancellation error.
+            outcome.add_argument("--review", required=True,
+                                 help="Deprecated: per-question review is cancelled (DEC-640)")
             outcome.add_argument("--conclusion", dest="conclusions", required=True, action="append",
-                                 metavar="N=RESULT", help="Per-question verdict (通过 / 属技术取法 / 需修改)")
+                                 metavar="N=RESULT",
+                                 help="Deprecated per-question verdict; kept only for the cancellation error")
         if result == "provisional":
             for field in ("assumption", "basis", "reversibility", "validation", "rollback"):
                 outcome.add_argument("--" + field, required=True)
@@ -136,7 +158,7 @@ def run_question_batch(args, *, root, plan_path):
             values["wait_minutes"] = _question_wait_minutes(plan_path)
     except (OSError, ValueError) as exc:
         code, result = 2, refused(str(exc), cause_key="question_input_invalid",
-                                  remedy="核对输入原件、逐问结论与项目配置后重试。")
+                                  remedy="核对输入原件与项目配置后重试。")
     else:
         code, result = question_batch(root, action, **values)
     print(json.dumps(result, ensure_ascii=False))
@@ -144,7 +166,7 @@ def run_question_batch(args, *, root, plan_path):
 
 
 def register_task_review(subparsers):
-    questions = subparsers.add_parser("question-batch", help="Check, review and record questions for the user")
+    questions = subparsers.add_parser("question-batch", help="Check and record questions for the user")
     _register_question_actions(questions)
 
     # task-priority-analysis (FIX-226 / AUDIT-141 / DEC-134)
@@ -247,6 +269,20 @@ def register_task_review(subparsers):
                       help="FEAT-094: supervisor's reason for an ABORTED / "
                            "UNKNOWN terminal record (agent death)")
 
+    # review-pins (FIX-715 — read-only inventory / create-only protection
+    # refs for review snapshot-tree pins; TOOL-059)
+    rp_p = subparsers.add_parser(
+        "review-pins",
+        help="Inspect or protect pinned review snapshot trees (FIX-715)",
+    )
+    rp_mode = rp_p.add_mutually_exclusive_group(required=True)
+    rp_mode.add_argument("--status", action="store_true",
+                         help="Read-only inventory of review snapshot-tree pins")
+    rp_mode.add_argument("--protect", action="store_true",
+                         help="Create missing create-only protection refs for present tree pins")
+    rp_p.add_argument("--format", choices=["json", "text"], default="json",
+                      help="Output format (default json)")
+
     # next-candidates (FIX-236.3 / ADR-017 §3.4, P3-5 — read end of the
     # loop_exit → next-unit recommendation bridge)
     nc_p = subparsers.add_parser(
@@ -322,7 +358,8 @@ def register_change_requests(subparsers):
     ctri_p.add_argument("--authority", default="",
                         help="FIX-679: project-designated person authorized to revise the root acceptance "
                              "(optional; blank or missing records the string 未指定 — "
-                             "授权人可未指定；未指定时不能改验收标准)")
+                             "授权人可未指定；未指定时不能改验收标准。"
+                             + _TECHNICAL_LINKAGE_REMEDY + ")")
     ctri_p.add_argument("--side-effects", default="",
                         help="Side-effect declaration (surface + blast "
                              "radius) for outside-repo effects (installer "

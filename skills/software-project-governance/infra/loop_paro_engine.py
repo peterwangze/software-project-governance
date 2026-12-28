@@ -39,8 +39,8 @@ introduced by FEAT-005) using optimistic concurrency control.
     SEPARATE function (``validate_loop_runtime_v2_with_transitions``) added to
     that module.
   - ``loop_engine.py``'s pure functions (``derive_round`` / ``fuse_decision`` /
-    ``escalation_payload`` / ``activate_loop_state``) are NOT modified. This
-    module's fuse boundary deliberately matches ``fuse_decision`` exactly
+    ``activate_loop_state``) are NOT modified. This module's fuse boundary
+    deliberately matches ``fuse_decision`` exactly
     (``escalate if loop_count > max_rounds else iterate``) so the two never
     diverge.
   - The contract ``schema_version`` stays ``"2.0"``; ``cas_version`` is a

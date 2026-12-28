@@ -46,17 +46,22 @@ FEAT-094 — 审查可信链 (five-step indivisible review transaction):
   pins (untracked-safe — a rewrite after the record is detectable via
   :func:`verify_review_trust`).
   ② **R2 obligations live in the authority ledger** — a NEEDS_CHANGE
-  record registers its ``RECHECK-{task}-R{n+1}`` obligation in the SAME
-  ledger ``transact`` batch as the ``review_recorded`` event (atomic;
-  evaporation structurally impossible — the append-only log never drops
-  events) and the key is unique (duplicate open registrations refused at
-  the writer).  The ONLY discharger is the discharging round's own review
-  transaction (or an explicit manual ``recheck_obligation_cleared`` event).
+  record registers its obligation in the SAME ledger ``transact`` batch as
+  the ``review_recorded`` event (atomic; evaporation structurally
+  impossible — the append-only log never drops events). The key is
+  gate-scoped ``RECHECK-{unit}-{gate}-R{n+1}`` for gate-bound reviews,
+  reviewer-line ``RECHECK-{task}-R{n+1}-{SLUG}`` for record-only reviews,
+  and legacy ``RECHECK-{task}-R{n+1}`` when the reviewer is missing/unknown
+  or the observation is not record-only; the key is unique (duplicate open
+  registrations refused at the writer). The ONLY discharger is the same
+  review line's discharging round transaction (exact key; legacy task-key
+  compatibility; death handoff per FIX-686) or an explicit manual
+  ``recheck_obligation_cleared`` event.
   ③ **CONFLICT, never the optimistic winner** — when the report clearly
   carries verdict token(s) and the claimed result disagrees, the write is
   REFUSED with a manual-resolution disposition (nothing written).
-  Supervisor escalation states (BLOCKED — the T2 round≥3 escalation;
-  ABORTED / UNKNOWN — agent death) are exempt: an escalation RECORDING a
+  Supervisor terminal states (BLOCKED — the supervisor's blocked terminal;
+  ABORTED / UNKNOWN — agent death) are exempt: a terminal RECORDING a
   harsher state than the report is the designed trigger semantics, not an
   inconsistency.
   ⑤ **Agent death** — the supervisor records ABORTED / UNKNOWN terminal
@@ -90,8 +95,24 @@ from datetime import date, datetime
 from pathlib import Path
 
 from cli_diagnostics import Refusal, refused, refused_exc
+from governance_store import is_task_id
 
-_TASK_ID_RE = re.compile(r"^[A-Z]+-\d+$")
+try:
+    import goal_bridge as _goal_bridge_impl
+except Exception:  # noqa: BLE001 — disclosed by the reader as unreadable
+    _goal_bridge_impl = None
+
+
+def _goal_api():
+    """Resolve the goal_bridge typed-field API (fake-module safe)."""
+    import sys
+    module = sys.modules.get("goal_bridge")
+    if module is not None and hasattr(module, "goal_field_str"):
+        return module
+    if _goal_bridge_impl is not None and hasattr(_goal_bridge_impl, "goal_field_str"):
+        return _goal_bridge_impl
+    import goal_bridge as module
+    return module
 # REL-108 S4: the one command shape for a fresh round (--task, --result and
 # --report are required) and the one overwrite command shape shared by the
 # refusal remedy and the help text. The help lives in another module and
@@ -139,10 +160,10 @@ _SOURCE_BLOCKER_TABLE_ROW_RE = re.compile(
     re.MULTILINE | re.IGNORECASE)
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _GIT_OID = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
-# FEAT-094 ③: conflict-check exemptions — BLOCKED is the T2 round≥3
-# escalation verdict (recording ABOVE the report's NEEDS_CHANGE is
-# designed trigger semantics); ABORTED/UNKNOWN are supervisor facts about
-# the agent. No optimistic uplift is possible through this set.
+# FEAT-094 ③: conflict-check exemptions — BLOCKED is a supervisor terminal
+# (recording ABOVE the report's NEEDS_CHANGE is designed trigger semantics);
+# ABORTED/UNKNOWN are supervisor facts about the agent. No optimistic uplift
+# is possible through this set.
 _CONFLICT_EXEMPT_RESULTS = frozenset(("BLOCKED", "ABORTED", "UNKNOWN"))
 # FEAT-094: results that DISCHARGE an open recheck obligation for their
 # own round (agent death deliberately does not discharge the owed recheck).
@@ -166,6 +187,10 @@ _REPORT_FIELD_RE = re.compile(
 # safety); a name that normalizes to nothing fails closed at the caller.
 _REVIEWER_SLUG_RE = re.compile(r"[^a-z0-9]+")
 
+# FIX-686: record-only review-line marker schema shared by writer/readers.
+RECORD_ONLY_LINE_KIND = "record_only"
+LINE_MARKER_FIELDS = ("line_kind", "line_reviewer", "line_reviewer_slug")
+
 # FIX-314: the ``- reviewer:`` field line of an existing record — the owner
 # probe that decides whether an incoming record matches the canonical slot
 # or must be namespaced beside it.
@@ -188,6 +213,27 @@ def _record_names(task_id, round_n, slug=None):
     name = f"review-{task_id}-R{round_n}"
     ref = f"REVIEW-{task_id}-R{round_n}"
     return (f"{name}-{slug}.md", f"{ref}-{slug.upper()}") if slug else (f"{name}.md", ref)
+
+
+def recheck_obligation_key(task_id, round_n, *, scope=None,
+                           line_reviewer_slug=None):
+    """FIX-686 single-source recheck-obligation key formula.
+
+    The obligation line is the reviewer slug (not the N-2 review line
+    ``(task, gate)`` built by :func:`_line_binding`): gate-bound reviews use
+    ``scope`` (``{unit}-{gate}``), record-only reviews use
+    ``RECHECK-{task}-R{n}-{SLUG}``, and legacy/unknown or non-record-only
+    paths use ``RECHECK-{task}-R{n}``.
+    """
+    if line_reviewer_slug:
+        return "RECHECK-{0}-R{1}-{2}".format(
+            task_id, round_n, str(line_reviewer_slug).strip().upper())
+    return "RECHECK-{0}-R{1}".format(scope or task_id, round_n)
+
+
+def _record_only_line_markers(line_reviewer, line_reviewer_slug):
+    return dict(zip(LINE_MARKER_FIELDS,
+                    (RECORD_ONLY_LINE_KIND, line_reviewer, line_reviewer_slug)))
 
 
 def _read_record_reviewer(review_file):
@@ -223,6 +269,900 @@ def _line_refusal(message, code, remedy=None):
     DEC-570); this thin wrapper only carries the code as its ``cause_key``.
     """
     return refused(message, code=code, cause_key=code, remedy=remedy)
+
+
+# ── FIX-690 K1: parked-line guard + goal-bridge line hooks ─────────────────
+
+def _goal_line_state_dir(governance_dir) -> Path:
+    return Path(governance_dir) / "goal-bridge"
+
+
+def _shared_goal_artifact_scan(governance_dir, task_id):
+    """Call the ONE shared goal-artifact reader in goal_bridge."""
+    import sys
+    module = sys.modules.get("goal_bridge")
+    scan_fn = (getattr(module, "_scan_task_artifacts", None)
+               if module is not None else None)
+    if scan_fn is None and _goal_bridge_impl is not None:
+        scan_fn = getattr(_goal_bridge_impl, "_scan_task_artifacts", None)
+    if scan_fn is None:
+        raise ImportError("goal_bridge shared artifact reader unavailable")
+    return scan_fn(governance_dir, task_id)
+
+
+def _read_goal_line_artifacts(governance_dir, task_id):
+    """Compatibility wrapper returning the shared reader snapshot."""
+    return _shared_goal_artifact_scan(governance_dir, task_id)
+
+
+def _goal_line_snapshot(governance_dir, task_id):
+    """One validated artifact snapshot for one judgment (never raises)."""
+    try:
+        scan = _read_goal_line_artifacts(governance_dir, task_id)
+    except Exception as exc:  # noqa: BLE001 — fail closed, never crash
+        return {
+            "status": "enumeration_failed",
+            "directory": str(_goal_line_state_dir(governance_dir)),
+            "artifacts": [],
+            "unreadable": [],
+            "detail": ("cannot read the goal-bridge state directory: {0}"
+                       .format(exc)),
+            "path": "",
+            "field": "",
+        }
+    if not isinstance(scan, dict):
+        return {
+            "status": "enumeration_failed",
+            "directory": str(_goal_line_state_dir(governance_dir)),
+            "artifacts": [],
+            "unreadable": [],
+            "detail": ("goal-bridge shared artifact reader returned an "
+                       "invalid snapshot"),
+            "path": "",
+            "field": "",
+        }
+    return scan
+
+
+def _snapshot_failure(scan):
+    return str(scan.get("status") or "") not in (
+        "ok", "no_match", "directory_absent")
+
+
+def _goal_line_unreadable_detail(scan):
+    detail = str(scan.get("detail") or "")
+    if detail:
+        return detail
+    entries = scan.get("unreadable") or []
+    if entries and isinstance(entries[0], dict):
+        return "goal artifact unreadable: {0} ({1})".format(
+            entries[0].get("path") or "", entries[0].get("error") or "")
+    return "goal artifact unreadable (status: {0})".format(
+        scan.get("status") or "unknown")
+
+
+def _snapshot_fail_closed_detail(scan):
+    detail = _goal_line_unreadable_detail(scan)
+    if detail.startswith("goal artifact unreadable"):
+        return (detail + " — the parked-line guard has no conclusion; "
+                "fix or remove the artifact (fail-closed)")
+    return detail + " — the parked-line guard has no conclusion (fail-closed)"
+
+
+def goal_line_parked_state(governance_dir, task_id, gate, *, snapshot=None):
+    """Shared read-only effective parked judgment (addendum 2 B3).
+
+    Uses the ONE validated snapshot when supplied (one read per judgment);
+    otherwise reads the shared snapshot once.  The scope is every goal
+    artifact whose ``task_ref`` equals ``task_id`` (no RUNNING filter, no
+    bridge switch); a ``line_parked`` entry after which the same line has a
+    later ``recorded_at`` path record is already recovered and not parked.
+    Unreadable/invalid input is ``unverified`` — the guard refuses
+    fail-closed, the status face discloses it.  Every consumed field is read
+    through goal_bridge's typed fail-closed accessors; recovery compares
+    parsed timestamps, never raw string order.
+    """
+    line_key = "{0}:{1}".format(task_id, gate) if gate else None
+    scan = (snapshot if snapshot is not None
+            else _goal_line_snapshot(governance_dir, task_id))
+    if _snapshot_failure(scan):
+        return {"state": "unverified", "line_key": line_key,
+                "detail": _snapshot_fail_closed_detail(scan)}
+    try:
+        api = _goal_api()
+        GoalFieldError = api.GoalFieldError
+        for path, artifact in scan.get("artifacts") or []:
+            path_text = str(path)
+            if "path_state" not in artifact:
+                continue
+            path_state = api.goal_field_dict(
+                artifact, "path_state", "path_state",
+                artifact_path=path_text)
+            parked_map = api.goal_field_dict(
+                path_state, "line_parked", "path_state.line_parked",
+                artifact_path=path_text, default={})
+            line_paths = api.goal_field_dict(
+                path_state, "line_paths", "path_state.line_paths",
+                artifact_path=path_text, default={})
+            for key in sorted(parked_map):
+                if line_key is not None and key != line_key:
+                    continue
+                entry = api.goal_field_dict(
+                    parked_map, key,
+                    "path_state.line_parked[{0!r}]".format(key),
+                    artifact_path=path_text)
+                parked_at_raw = api.goal_field_optional_str(
+                    entry, "parked_at",
+                    "path_state.line_parked[{0!r}].parked_at".format(key),
+                    artifact_path=path_text)
+                records = api.goal_field_list(
+                    line_paths, key,
+                    "path_state.line_paths[{0!r}]".format(key),
+                    artifact_path=path_text, default=[])
+                reopened = False
+                for index, record in enumerate(records):
+                    record_field = "path_state.line_paths[{0!r}][{1}]".format(
+                        key, index)
+                    record = api.goal_field_checked(
+                        record, record_field, "dict",
+                        artifact_path=path_text)
+                    recorded_at = api.goal_field_optional_str(
+                        record, "recorded_at", record_field + ".recorded_at",
+                        artifact_path=path_text)
+                    if recorded_at is None:
+                        continue
+                    if parked_at_raw is None:
+                        raise GoalFieldError(
+                            "path_state.line_parked[{0!r}].parked_at".format(
+                                key),
+                            "is missing and cannot prove recovery order",
+                            artifact_path=path_text)
+                    cmp = api.goal_compare_times(
+                        parked_at_raw, recorded_at,
+                        earlier_field="path_state.line_parked[{0!r}]"
+                                      ".parked_at".format(key),
+                        later_field=record_field + ".recorded_at",
+                        artifact_path=path_text)
+                    if cmp > 0:
+                        reopened = True
+                        break
+                if reopened:
+                    continue
+                handoff = api.goal_field_dict(
+                    entry, "handoff",
+                    "path_state.line_parked[{0!r}].handoff".format(key),
+                    artifact_path=path_text, default={})
+                try:
+                    judgment = api.goal_path_switch_judgment(
+                        artifact, line_key=key,
+                        governance_dir=governance_dir,
+                        artifact_path=path_text)
+                    line_judgment = (judgment.get("lines") or {}).get(key) or {}
+                except Exception as exc:  # noqa: BLE001 — fail closed, no fake command
+                    return {"state": "unverified", "line_key": line_key,
+                            "detail": "goal applicability judgment failed: {0}"
+                                      " — the parked-line guard has no conclusion "
+                                      "(fail-closed)".format(exc)}
+                goal_id = api.goal_field_optional_str(
+                    artifact, "goal_id", "goal_id",
+                    artifact_path=path_text) or path.stem
+                goal_state = api.goal_field_optional_str(
+                    artifact, "state", "state",
+                    artifact_path=path_text) or ""
+                tree_stop = api.goal_field_nullable(
+                    artifact, "tree_stop", "tree_stop", kind="dict",
+                    artifact_path=path_text, default=None)
+                tree_pending = False
+                if isinstance(tree_stop, dict):
+                    tree_status = api.goal_field_optional_str(
+                        tree_stop, "status", "tree_stop.status",
+                        artifact_path=path_text)
+                    tree_pending = tree_status == "PENDING"
+                return {"state": "parked", "line_key": key,
+                        "goal_id": goal_id,
+                        "trigger_id": line_judgment.get("trigger_id"),
+                        "trigger_review": line_judgment.get("trigger_review"),
+                        "goal_state": goal_state,
+                        "tree_stop_pending": tree_pending,
+                        "parked_at": parked_at_raw or "",
+                        "handoff": handoff,
+                        "applicability": line_judgment,
+                        "verify_reason": line_judgment.get("verify_reason") or ""}
+    except Exception as exc:
+        if type(exc).__name__ == "GoalFieldError" or isinstance(exc, ValueError):
+            return {"state": "unverified", "line_key": line_key,
+                    "detail": str(exc) + " — the parked-line guard has no "
+                              "conclusion (fail-closed)"}
+        raise
+    return {"state": "open", "line_key": line_key}
+
+
+def _task_line_parked_row(governance_dir, task_id):
+    """The task-level line's parked evidence row (``换路径-停放``), if any.
+
+    FIX-717 D4/E1: normal reads and the bridge-unavailable fallback are ONE
+    path through the low-level ``task_line_events`` module — it runs the
+    same field validation and parking calculation with or without the goal
+    bridge.  A read failure returns ``{"unreadable": True, ...}`` so the
+    guard stays fail-closed.
+    """
+    try:
+        from task_line_events import task_line_parked_row
+        return task_line_parked_row(governance_dir, task_id)
+    except (OSError, ValueError, UnicodeError, ImportError) as exc:
+        return {"unreadable": True,
+                "path": str(Path(governance_dir) / "evidence-log.md"),
+                "error": str(exc)}
+
+
+def _usable_goal_line(task_id, *, governance_dir, snapshot=None):
+    """MK6R-M3: the bridge's own applicability condition for a goal line.
+
+    Returns ``(state, goal_id)`` with state one of ``ok`` / ``disabled`` /
+    ``none`` / ``multiple`` / ``unreadable``.  A goal line is usable when
+    the bridge is enabled and a RUNNING artifact is bound to this task; a
+    read error is reported as ``unreadable`` (never as "no artifact"), and
+    multiple RUNNING artifacts defer to the bridge hook's own selection.
+    """
+    scan = (snapshot if snapshot is not None
+            else _goal_line_snapshot(governance_dir, task_id))
+    if _snapshot_failure(scan):
+        return "unreadable", None
+    try:
+        api = _goal_api()
+        GoalFieldError = api.GoalFieldError
+        if api.bridge_disabled():
+            return "disabled", None
+        usable = []
+        for path, data in scan.get("artifacts") or []:
+            path_text = str(path)
+            state = api.goal_field_str(
+                data, "state", "state", artifact_path=path_text, default="")
+            if state != "RUNNING":
+                continue
+            goal_id = api.goal_field_optional_str(
+                data, "goal_id", "goal_id", artifact_path=path_text)
+            usable.append((path, goal_id or path.stem))
+    except Exception as exc:
+        if type(exc).__name__ == "GoalFieldError" or isinstance(exc, ValueError):
+            return "unreadable", None
+        raise
+    if not usable:
+        return "none", None
+    if len(usable) > 1:
+        return "multiple", None
+    _path, goal_id = usable[0]
+    return "ok", goal_id
+
+
+def _selected_goal_applicability(goal_id, task_id, line_gate, *,
+                                 governance_dir, snapshot=None):
+    """M2-02: the selected goal's ONE applicability judgment for guidance.
+
+    Uses the passed validated snapshot (no second artifact read) and calls
+    ``goal_path_switch_judgment`` so the post-registration guidance uses the
+    same registration facts as the status and actual entry (tree tail,
+    marker state, reconcile).  Returns ``{"judgment": ..., "tree_pending":
+    bool}`` or ``None`` when the selected artifact cannot be verified.
+    """
+    if not goal_id:
+        return None
+    scan = (snapshot if snapshot is not None
+            else _goal_line_snapshot(governance_dir, task_id))
+    if _snapshot_failure(scan):
+        return None
+    try:
+        api = _goal_api()
+        selected = None
+        selected_path = None
+        for path, data in scan.get("artifacts") or []:
+            if not isinstance(data, dict):
+                continue
+            candidate_goal = api.goal_field_optional_str(
+                data, "goal_id", "goal_id", artifact_path=str(path))                 or path.stem
+            if str(candidate_goal) == str(goal_id):
+                selected = data
+                selected_path = str(path)
+                break
+        if selected is None:
+            return None
+        tree_stop = api.goal_field_nullable(
+            selected, "tree_stop", "tree_stop", kind="dict",
+            artifact_path=selected_path, default=None)
+        tree_pending = False
+        if isinstance(tree_stop, dict):
+            status = api.goal_field_optional_str(
+                tree_stop, "status", "tree_stop.status",
+                artifact_path=selected_path)
+            tree_pending = status == "PENDING"
+    except Exception as exc:
+        if type(exc).__name__ == "GoalFieldError" or isinstance(exc, ValueError):
+            return None
+        raise
+    judgment = None
+    try:
+        line_key = ("{0}:{1}".format(task_id, line_gate)
+                    if line_gate else None)
+        judgment = api.goal_path_switch_judgment(
+            selected, line_key=line_key, governance_dir=governance_dir,
+            artifact_path=selected_path)
+    except Exception:  # noqa: BLE001 — disclose/block, never fail registration
+        judgment = None
+    return {"judgment": judgment, "tree_pending": tree_pending}
+
+
+def _render_goal_path_command(*, goal_id, task_id, line_gate, review_id,
+                              trigger_id=None):
+    """One goal-line command; without a managed marker the trigger_id slot
+    is dropped so the bridge's no-marker verification path runs."""
+    from governance_readers import render_goal_path_switch_command
+    return render_goal_path_switch_command(
+        goal_id=goal_id, line_key="{0}:{1}".format(task_id, line_gate),
+        review_id=review_id, trigger_id=trigger_id)
+
+
+def _render_task_path_command(*, task_id, review_id):
+    """The task-level exit (MK6R M1); the trigger id example is the limit
+    round's own receipt, which satisfies the shape rule."""
+    from governance_readers import render_task_path_switch_command
+    return render_task_path_switch_command(task_id, review_id)
+
+
+def _line_marker_state(goal_id, task_id, line_gate, *, governance_dir,
+                       snapshot=None):
+    """The persisted marker on ONE line (MK6R2-M1 / N2).
+
+    Uses the same validated task-bound snapshot as the parked-line guard;
+    returns ``(kind, trigger_id, trigger_review)`` with kind ``pending`` /
+    ``parked`` / ``none`` / ``unverified``.  This is a READ of what exists —
+    it never claims a recomputed id.  ``line_pending`` keeps its existing
+    semantics: a non-object collection/entry is ``unverified``.
+    """
+    line_key = "{0}:{1}".format(task_id, line_gate) if line_gate else None
+    scan = (snapshot if snapshot is not None
+            else _goal_line_snapshot(governance_dir, task_id))
+    if _snapshot_failure(scan):
+        return "unverified", None, None
+    try:
+        api = _goal_api()
+        for path, data in scan.get("artifacts") or []:
+            path_text = str(path)
+            if not isinstance(data, dict):
+                continue
+            data_goal = api.goal_field_optional_str(
+                data, "goal_id", "goal_id", artifact_path=path_text) or ""
+            if str(data_goal) != str(goal_id):
+                continue
+            if "path_state" not in data:
+                return "unverified", None, None
+            path_state = api.goal_field_dict(
+                data, "path_state", "path_state", artifact_path=path_text)
+            parked = api.goal_field_dict(
+                path_state, "line_parked", "path_state.line_parked",
+                artifact_path=path_text, default={})
+            pending = api.goal_field_nullable(
+                path_state, "line_pending", "path_state.line_pending",
+                kind="dict", artifact_path=path_text, default=None)
+            if pending is None:
+                pending = {}
+            if line_key and line_key in parked:
+                entry = api.goal_field_dict(
+                    parked, line_key,
+                    "path_state.line_parked[{0!r}]".format(line_key),
+                    artifact_path=path_text)
+                handoff = api.goal_field_dict(
+                    entry, "handoff",
+                    "path_state.line_parked[{0!r}].handoff".format(line_key),
+                    artifact_path=path_text, default={})
+                return ("parked",
+                        api.goal_field_optional_str(
+                            entry, "trigger_id",
+                            "path_state.line_parked[{0!r}].trigger_id".format(
+                                line_key), artifact_path=path_text),
+                        api.goal_field_optional_str(
+                            handoff, "trigger_review",
+                            "path_state.line_parked[{0!r}].handoff"
+                            ".trigger_review".format(line_key),
+                            artifact_path=path_text))
+            if line_key and line_key in pending:
+                entry = api.goal_field_dict(
+                    pending, line_key,
+                    "path_state.line_pending[{0!r}]".format(line_key),
+                    artifact_path=path_text)
+                return ("pending",
+                        api.goal_field_optional_str(
+                            entry, "trigger_id",
+                            "path_state.line_pending[{0!r}].trigger_id".format(
+                                line_key), artifact_path=path_text),
+                        api.goal_field_optional_str(
+                            entry, "trigger_review",
+                            "path_state.line_pending[{0!r}].trigger_review"
+                            .format(line_key), artifact_path=path_text))
+            return "none", None, None
+    except Exception as exc:
+        if type(exc).__name__ == "GoalFieldError" or isinstance(exc, ValueError):
+            return "unverified", None, None
+        raise
+    return "unverified", None, None
+
+
+def _validated_marker_fields(trigger_id, trigger_review):
+    """MK6-M2 (R42) + MK6R6-M1 (R43): both pending-marker fields must be
+    non-blank strings matching the bridge's own field contracts — the
+    trigger id shape and the review receipt shape (a reviewer suffix is
+    kept). Arrays, objects, numbers and whitespace are NOT machine markers
+    and are never stringified into a command. The contracts run on the RAW
+    strings: a trigger id is a machine identity, not free text the renderer
+    may trim — the stripped value is used for the emptiness check only and
+    never replaces the fields. Returns ``(trigger_id, trigger_review)``
+    (the original values) or ``None``. Shared by the hook-returned and
+    artifact-read pending paths.
+    """
+    if not isinstance(trigger_id, str) or not isinstance(trigger_review, str):
+        return None
+    if not trigger_id.strip() or not trigger_review.strip():
+        return None
+    try:
+        from goal_bridge import _PATH_TRIGGER_ID_RE, _REVIEW_ROUND_RE
+    except Exception:  # noqa: BLE001 — no bridge field rules: cannot verify
+        return None
+    if not _PATH_TRIGGER_ID_RE.fullmatch(trigger_id):
+        return None
+    if not _REVIEW_ROUND_RE.fullmatch(trigger_review):
+        return None
+    return trigger_id, trigger_review
+
+
+def _validated_judgment_trigger_facts(line_face):
+    """Validate the trigger facts the unified judgment confirmed for a line.
+
+    Returns ``(trigger_review, trigger_id)`` (``trigger_id`` may be ``None``
+    for the stale/no-marker paths) or ``None`` when the judgment does not
+    carry valid trigger facts.  The command renderer must use exactly these
+    facts, never the hook face or an unverified marker comparison.
+    """
+    review = line_face.get("trigger_review")
+    trigger_id = line_face.get("trigger_id")
+    if not isinstance(review, str) or not review.strip():
+        return None
+    try:
+        from goal_bridge import _PATH_TRIGGER_ID_RE, _REVIEW_ROUND_RE
+    except Exception:  # noqa: BLE001 — no bridge field rules: cannot verify
+        return None
+    if not _REVIEW_ROUND_RE.fullmatch(review):
+        return None
+    if trigger_id is not None:
+        if not isinstance(trigger_id, str) or not trigger_id.strip() \
+                or not _PATH_TRIGGER_ID_RE.fullmatch(trigger_id):
+            return None
+    return review, trigger_id
+
+
+def _target_line_command(*, goal_id, task_id, line_gate, trigger_review,
+                         trigger_id, marker_state):
+    """The ONE target-line command generation point for limit guidance.
+
+    The caller must have established the unified gate first and passes the
+    trigger facts confirmed by the unified judgment.  The rendered command
+    therefore has the same trigger round and trigger id as the status face
+    for the same line.
+    """
+    command = _render_goal_path_command(
+        goal_id=goal_id, task_id=task_id, line_gate=line_gate,
+        review_id=trigger_review, trigger_id=trigger_id)
+    if trigger_id:
+        fact = "use the marker's own trigger id and round as printed"
+    elif marker_state == "stale":
+        fact = ("the line's marker does not match the current limit round "
+                "({0}); this command carries only that current limit round's "
+                "receipt and no trigger id — the path-switch entry recomputes "
+                "the marker from the ledger, refreshes it and writes the "
+                "trigger id itself; do not fill the stale marker's id or "
+                "round and do not query the status first".format(
+                    trigger_review))
+    else:
+        fact = ("no managed marker exists on this line (verified from the "
+                "artifact); use the printed command WITHOUT a trigger_id — the "
+                "goal line verifies the limit round from the ledger with "
+                "trigger_review={0} (the no-marker path)".format(
+                    trigger_review))
+    return command, fact
+
+
+def _render_limit_guidance(*, branch, task_id, line_gate, review_id,
+                           governance_dir, bridge_face, nc_after=None,
+                           limit=None, unit_id=None):
+    """MK6R-M1/M2/M3 + MK6R2-M1/M2/N2 + MK6R5 + MK6-M1/M2 + M3-01: render
+    from the ACTUAL result.
+
+    Three facts stay separate: whether the hook returned a marker, whether a
+    goal line is usable, and whether this line truly has no managed marker.
+    A hook failure is an UNKNOWN: it never proves "no marker" and never
+    justifies a task-level row while a goal line is usable. MK6R5 (DEC-651):
+    a persisted marker that points to an older round than this limit round
+    is actionable through the path-switch entry (it recomputes and refreshes
+    the marker), so the guidance carries this limit round's receipt only.
+    MK6-M1 (R42): a pending hook face whose ledger recompute had no
+    conclusion is NOT a verified current marker — disclose, no command.
+    MK6-M2 (R42): marker fields are validated against the bridge's field
+    contracts before any command is formed.
+    M3-01: every target-line executable command goes through ONE gate,
+    computed once after the hook returned: the selected goal artifact is
+    readable, the unified applicability judgment exists, and the target
+    line is explicitly executable.  String-valid marker fields never
+    substitute for that judgment; a failed gate yields only a verification
+    path (for both NEEDS_CHANGE and non-awaiting-user BLOCKED).
+    """
+    face = bridge_face or {}
+    result = str(face.get("result") or "")
+    if branch == "warning":
+        return ("this registration brings the review path window to "
+                "{0}/{1} NEEDS_CHANGE rounds (the last permitted rework "
+                "round). If the next review is NEEDS_CHANGE, use the "
+                "path-switch command printed by THAT round's registration "
+                "(its receipt is the trigger round); do not reuse this "
+                "round's receipt and do not stop to ask the user.".format(
+                    nc_after, limit))
+    snapshot = _goal_line_snapshot(governance_dir, task_id)
+    state, goal_id = _usable_goal_line(
+        task_id, governance_dir=governance_dir, snapshot=snapshot)
+    hook_goal = str(face.get("goal_id") or "")
+    if state in ("ok", "multiple") and hook_goal:
+        state, goal_id = "ok", hook_goal
+    line_key = "{0}:{1}".format(task_id, line_gate) if line_gate else ""
+    # ONE target-line gate, computed once after the hook returned.  All
+    # three conditions are required: selected target readable, unified
+    # judgment present, and the target line explicitly executable.
+    applicability = None
+    judgment = None
+    line_face = {}
+    if state == "ok" and goal_id and line_gate:
+        applicability = _selected_goal_applicability(
+            goal_id, task_id, line_gate, governance_dir=governance_dir,
+            snapshot=snapshot)
+        if isinstance(applicability, dict):
+            judgment = applicability.get("judgment")
+            if isinstance(judgment, dict):
+                raw_face = (judgment.get("lines") or {}).get(line_key)
+                line_face = raw_face if isinstance(raw_face, dict) else {}
+    if state == "ok" and applicability is None:
+        return ("the selected goal line cannot be verified for registration "
+                "now. Run `goal-bridge --action status --goal {0}` "
+                "(READ-ONLY) and register only after the goal artifact and "
+                "marker state are confirmed. Do not register on the "
+                "task-level line; do not stop to ask the user.".format(
+                    goal_id or "<goal>"))
+    if state == "ok" and applicability.get("tree_pending"):
+        lead = (
+            "a BLOCKED registration without --awaiting-user is a review "
+            "limit round. " if branch == "blocked" else
+            "this registration is NEEDS_CHANGE {0} in the review path "
+            "window and the limit is reached. ".format(nc_after))
+        return (lead + "the selected goal {0} has an unsettled DSH tree tail "
+                "(tree_stop PENDING). Settle the DSH tree tail first, then "
+                "run `goal-bridge --action status --goal {0}` (READ-ONLY) "
+                "to confirm the line marker and current command. Do not "
+                "register a goal-line or task-level path switch now; do not "
+                "stop to ask the user.".format(goal_id))
+    status_goal = goal_id or hook_goal
+    status_cmd = ("`goal-bridge --action status --goal {0}`".format(
+        status_goal) if status_goal else
+        "`goal-bridge --action status --goal <goal>`")
+    trigger_facts = (
+        _validated_judgment_trigger_facts(line_face)
+        if isinstance(judgment, dict) else None)
+    target_line_executable = bool(
+        state == "ok"
+        and applicability is not None
+        and isinstance(judgment, dict)
+        and line_face.get("executable") is True
+        and line_face.get("command_kind") == "goal_line_pending"
+        and trigger_facts is not None)
+    if isinstance(applicability, dict) and not isinstance(judgment, dict):
+        gate_reason = "the unified goal-line judgment is unavailable"
+    elif isinstance(judgment, dict) and trigger_facts is None:
+        gate_reason = ("the unified goal-line judgment has no valid trigger "
+                       "facts")
+    else:
+        gate_reason = str(line_face.get("verify_reason")
+                          or "goal-line registration is not executable")
+    status = "the review ledger holds this limit round"
+    if result in ("pending", "already_pending"):
+        # MK6-M1 (R42): pending/already_pending does not prove the hook's
+        # recompute had a conclusion — with no conclusion the hook returns
+        # the OLD entry unrefreshed (goal_bridge._review_limit_trigger).
+        reconcile = face.get("reconcile") if isinstance(
+            face.get("reconcile"), dict) else {}
+        if str(reconcile.get("result") or "") == "no_conclusion":
+            return ("the bridge hook returned a pending marker ({0}) but its "
+                    "ledger recompute had NO CONCLUSION ({1}) — the returned "
+                    "marker is NOT verified as the current limit round. Do "
+                    "not register with its trigger id or round and do not "
+                    "register on the task-level line. Fix the ledger/runtime "
+                    "read, then run {2} (READ-ONLY; it creates and refreshes "
+                    "no trigger id) and register only after the marker "
+                    "state is confirmed — the path-switch entry recomputes "
+                    "and refreshes the marker from the ledger itself. Do "
+                    "not stop to ask the user.".format(
+                        result, str(reconcile.get("detail") or
+                                    "no detail returned"), status_cmd))
+    elif result in ("parked", "already_parked"):
+        handoff = face.get("handoff") if isinstance(
+            face.get("handoff"), dict) else {}
+        known = handoff.get("trigger_review") or face.get("trigger_review")
+        return ("the review line is parked. Do not reuse the PRE-PARK "
+                "pending marker; re-registering needs NEW decision or "
+                "evidence information (a new DEC-<n> or EVD-<n>) AND the "
+                "CURRENT handoff's real trigger id/round. Read the handoff "
+                "with {0} ({1}); use the handoff marker plus the new "
+                "information. Do not fill a stale marker, do not claim the "
+                "line is unparked, and do not stop to ask the user."
+                .format(status_cmd,
+                        "handoff round: " + str(known) if known
+                        else "no handoff round was returned; verify the "
+                             "parked line's handoff before re-registering"))
+    command = None
+    fact = None
+    if state == "ok":
+        if result in ("pending", "already_pending"):
+            fields = _validated_marker_fields(face.get("trigger_id"),
+                                              face.get("trigger_review"))
+            if fields is None:
+                return ("the bridge hook returned a pending marker ({0}) whose "
+                        "trigger id/round structure cannot be verified — do not "
+                        "register with it. Re-read with {1} (READ-ONLY) after "
+                        "the artifact is readable; register only after the "
+                        "marker state is confirmed. Do not stop to ask the "
+                        "user.".format(result, status_cmd))
+        elif result in ("", "not_triggered", "disclosed"):
+            kind, _real_id, _real_review = _line_marker_state(
+                goal_id, task_id, line_gate,
+                governance_dir=governance_dir, snapshot=snapshot)
+            if kind == "pending":
+                # MK6R5 (DEC-651, addendum-2 §4): a persisted marker is
+                # actionable through the path-switch entry, which recomputes
+                # the markers from the ledger before validating.
+                # MK6-M2 (R42): the fields must pass the same validation as
+                # the hook-returned path before any command is formed; a
+                # malformed entry is the unverified disclosure.
+                fields = _validated_marker_fields(_real_id, _real_review)
+                if fields is None:
+                    kind = "unverified"
+            if kind == "parked":
+                return ("the bridge hook could not confirm the line ({0}) "
+                        "and the line already has a parked marker. Do not "
+                        "reuse the PRE-PARK pending marker; re-registration "
+                        "needs NEW decision/evidence information plus the "
+                        "current handoff's real marker. Read it with {1}, "
+                        "then register with the handoff marker and the new "
+                        "information; do not stop to ask the user.".format(
+                            result or "no marker result", status_cmd))
+            if kind == "unverified":
+                return ("the bridge hook failed ({0}) and this line's "
+                        "marker structure cannot be verified — do not treat "
+                        "this as an absent goal or an absent marker. Re-read "
+                        "with {1} after the artifact is readable; register "
+                        "only after the marker state is confirmed. Do not "
+                        "stop to ask the user.".format(
+                            result or "no marker result", status_cmd))
+        # THE single gate before every target-line executable command exit.
+        if not target_line_executable:
+            return ("the bridge hook could not confirm a registrable goal "
+                    "line ({0}) and the selected goal line cannot be "
+                    "verified as registrable now ({1}). Run {2} (READ-ONLY) "
+                    "and register only after the goal artifact and line "
+                    "marker state are confirmed. Do not register on the "
+                    "task-level line; do not stop to ask the user.".format(
+                        result or "no marker result", gate_reason, status_cmd))
+        judgment_review, judgment_trigger_id = trigger_facts
+        if judgment_review != str(review_id):
+            # M4-01 case 2: this registration receipt is not the current
+            # latest limit round.  Never render a command that the real
+            # entry would reject; name the actual pending round and verify.
+            return ("the review ledger's current pending limit round for "
+                    "this line is {0}, not this registration round {1}; "
+                    "this registration does not print an immediate switch "
+                    "command for {1}. Run {2} (READ-ONLY) and register only "
+                    "after the goal artifact and line marker state are "
+                    "confirmed. Do not register on the task-level line; do "
+                    "not stop to ask the user.".format(
+                        judgment_review, str(review_id), status_cmd))
+        command, fact = _target_line_command(
+            goal_id=goal_id, task_id=task_id, line_gate=line_gate,
+            trigger_review=judgment_review,
+            trigger_id=judgment_trigger_id,
+            marker_state=str(line_face.get("marker_state") or "none"))
+    elif state in ("disabled", "none"):
+        if not is_task_id(task_id):
+            return ("this review line is at its limit, but task id {0} has "
+                    "no PREFIX-NNN owning task: the task-level path record "
+                    "cannot be registered under it. Two exits: (1) bind a "
+                    "goal artifact to this task and register through the "
+                    "goal line (goal-bridge --action path-switch, or the "
+                    "whole-goal switch when that is the trigger); (2) start "
+                    "a new unit under a PREFIX-NNN task (loop start --unit "
+                    "<id> --task <PREFIX-NNN> ...) and continue the work "
+                    "there — the existing unit is not rebound and its "
+                    "history stays where it is. Do not stop to ask the "
+                    "user.".format(task_id))
+        try:
+            from goal_bridge import verify_task_line_path_candidate
+            candidate = verify_task_line_path_candidate(
+                governance_dir, task_id, str(review_id))
+        except Exception as exc:  # noqa: BLE001 — disclose, never command
+            candidate = {"accepted": False, "reason": str(exc)}
+        if not candidate.get("accepted"):
+            reason = str(candidate.get("reason")
+                         or "not accepted as a valid current boundary")
+            verify_cmd = ("loop status --unit {0} --json".format(unit_id)
+                          if unit_id else "loop status --json")
+            lead = (
+                "a BLOCKED registration without --awaiting-user is a "
+                "review limit round" if branch == "blocked" else
+                "this registration is NEEDS_CHANGE {0} in the review path "
+                "window and the limit is reached".format(nc_after))
+            return (
+                "{0}. This registration receipt {1} cannot be registered "
+                "as a task-level path boundary now: {2}. Do not append a "
+                "task-level path row for {1}. Run `{3}` (READ-ONLY) to "
+                "verify the current task line and accepted boundary, then "
+                "continue with a new review round; do not stop to ask the "
+                "user.".format(lead, review_id, reason, verify_cmd))
+        command = _render_task_path_command(
+            task_id=task_id, review_id=review_id)
+        fact = ("no usable goal line ({0}); register on the task-level "
+                "line and use the limit round's own receipt {1} as the "
+                "trigger id (it satisfies the shape rule)".format(
+                    "goal bridge disabled" if state == "disabled"
+                    else "no RUNNING goal artifact bound to this task",
+                    review_id))
+    elif state == "multiple":
+        if _snapshot_failure(snapshot):
+            return ("the goal line cannot be verified (artifact unreadable) — "
+                    "a read error is not an absent goal and not an absent "
+                    "marker. Re-read with {0} after the artifact is readable, "
+                    "then register on the verified goal line; do not register "
+                    "on the task line while the goal line may be usable. Do "
+                    "not stop to ask the user.".format(status_cmd))
+        arts = snapshot.get("artifacts") or []
+        api = _goal_api()
+        candidates = set()
+        for path, data in arts:
+            if not isinstance(data, dict):
+                continue
+            path_text = str(path)
+            state = api.goal_field_str(
+                data, "state", "state", artifact_path=path_text, default="")
+            if state != "RUNNING":
+                continue
+            goal = api.goal_field_optional_str(
+                data, "goal_id", "goal_id", artifact_path=path_text) \
+                or path.stem
+            candidates.add(str(goal))
+        candidates = sorted(candidates)
+        return ("multiple RUNNING goal artifacts are bound to this task and "
+                "this hook returned no selection ({0}); candidates: {1}. Do "
+                "NOT register on the task-level line for a usable goal "
+                "line. Run `goal-bridge --action status --goal <one "
+                "candidate>`; the actual selection is disclosed at "
+                "line_review.reconcile.multiple_goals.hook_goal_id — do not "
+                "treat the queried artifact's own goal id as the selection. "
+                "Register on the selected goal's line once that field names "
+                "it; do not stop to ask the user.".format(
+                    result or "no selection result",
+                    ", ".join(candidates) or "(none readable)"))
+    else:
+        return ("the goal line cannot be verified ({0}) — a read error is "
+                "not an absent goal and not an absent marker. Re-read with "
+                "{1} after the artifact is readable, then register on the "
+                "verified goal line; do not register on the task line while "
+                "the goal line may be usable. Do not stop to ask the "
+                "user.".format(
+                    "artifact unreadable" if state == "unreadable"
+                    else (result or "artifact unreadable"), status_cmd))
+    if branch == "blocked":
+        lead = ("a BLOCKED registration without --awaiting-user is a review "
+                "limit round. {0}; register the path switch now "
+                "(path-switch): {1}; do not stop to ask the user. {2}.".format(
+                    status, command, fact))
+    else:
+        lead = ("this registration is NEEDS_CHANGE {0} in the review path "
+                "window and the limit is reached. {1}; register the path "
+                "switch now (path-switch): {2}; do not stop to ask the "
+                "user. {3}. Check 30 reports the missing path record (V7a) "
+                "until then.".format(nc_after, status, command, fact))
+    return lead
+
+
+def line_parked_guard(task_id, gate, round_n, *, governance_dir,
+                      snapshot=None):
+    """FIX-690 §3.1 (RD-K2-M-7): refuse a review round on a parked line.
+
+    Applies to every registration, including ``--record-only`` observation
+    receipts and the M5.6 blocking receipt (N-38).  No goal artifact means
+    no target line (pass); an unreadable artifact or a malformed line
+    collection cannot prove the line is open and is refused.  The exit is a
+    NEW-information re-registration, named in the refusal text.
+    """
+    target_state = goal_line_parked_state(
+        governance_dir, task_id, gate, snapshot=snapshot)
+    if target_state.get("state") == "unverified":
+        return refused(
+            str(target_state.get("detail")
+                or "the parked-line guard has no conclusion (fail-closed)"),
+            code="command_refused", cause_key="line_parked_unverified")
+    if target_state.get("state") == "parked":
+        from governance_readers import render_goal_parked_guidance
+        guidance = render_goal_parked_guidance(
+            goal_id=str(target_state.get("goal_id") or ""),
+            line_key=str(target_state.get("line_key") or ""),
+            trigger_id=target_state.get("trigger_id"),
+            trigger_review=str(target_state.get("trigger_review") or ""),
+            goal_state=str(target_state.get("goal_state") or "RUNNING"),
+            tree_stop_pending=bool(target_state.get("tree_stop_pending")),
+            include_legacy_correction=True,
+            judgment=target_state.get("applicability"))
+        return refused(
+            "review line {0} is parked (3 path switches without an "
+            "accepted result, or the menu is exhausted): round R{1} and "
+            "every other review round on it are refused, including "
+            "--record-only observations and the blocking receipt. {2} "
+            "(parked_at={3}, trigger_review={4})".format(
+                target_state.get("line_key"), round_n, guidance["text"],
+                target_state.get("parked_at") or "-",
+                target_state.get("trigger_review") or "-"),
+            code="command_refused", cause_key="line_parked")
+    parked_row = _task_line_parked_row(governance_dir, task_id)
+    if isinstance(parked_row, dict) and parked_row.get("unreadable"):
+        return refused(
+            "evidence-log.md unreadable ({0}) — the parked-line guard has no "
+            "conclusion (fail-closed); repair the evidence ledger".format(
+                parked_row.get("error")), code="command_refused",
+            cause_key="line_parked_unverified")
+    if parked_row:
+        from governance_readers import render_task_parked_guidance
+        from task_line_events import task_line_parking_handoff
+        try:
+            handoff = task_line_parking_handoff(governance_dir, task_id)
+        except (OSError, ValueError) as exc:
+            handoff = {"ok": False, "parked_row": parked_row,
+                       "trigger_review": None, "diagnostic": str(exc)}
+        guidance = render_task_parked_guidance(
+            task_id=task_id, parked_row=parked_row, handoff=handoff)
+        return refused(
+            "the task-level review line for {0} is parked ({1}): review "
+            "rounds are refused until new information is registered. "
+            "{2}".format(task_id, parked_row, guidance["text"]),
+            code="command_refused", cause_key="line_parked")
+    return None
+
+
+def _review_bridge_hooks(*, task_id, gate, round_n, review_id, result_norm,
+                         awaiting_user, limit_hit, governance_dir):
+    """FIX-690 §1.2 step 4 — best-effort line hooks after the ledger commit.
+
+    A failure here is a disclosure, never a registration failure: the next
+    entry point reconciles the markers from the ledger (§3.1).
+    """
+    if not gate:
+        return {"result": "no_line"}
+    try:
+        # K1R 必改 2(b): the import runs inside the post-commit window too —
+        # an unavailable bridge module is a disclosure here, never a
+        # registration failure after the ledger is already written.
+        from goal_bridge import note_review_accepted, note_review_segment_limit
+        if result_norm in ("APPROVED", "APPROVED_WITH_NOTES"):
+            return note_review_accepted(
+                task_id, gate=gate, trigger_review=review_id,
+                governance_dir=governance_dir)
+        if limit_hit and not (result_norm == "BLOCKED" and awaiting_user):
+            return note_review_segment_limit(
+                task_id, gate=gate, round_n=round_n,
+                trigger_review=review_id, governance_dir=governance_dir)
+    except Exception as exc:  # noqa: BLE001 — best-effort hook, never raises
+        return {"result": "disclosed",
+                "error": "{0}: {1}".format(type(exc).__name__, exc)}
+    return {"result": "not_triggered"}
 
 
 def _resolved_path(root, spec):
@@ -845,6 +1785,267 @@ def _git_output(repo_root, *argv, input_bytes=None):
     return text if "\0" in text else text.strip()
 
 
+_GIT_CAPABILITY_CACHE = {}
+
+
+def _reset_git_capability_cache():
+    """Drop the per-process ``git --no-lazy-fetch`` capability cache (tests)."""
+    _GIT_CAPABILITY_CACHE.clear()
+
+
+def _resolve_git_program():
+    """Resolve the git executable once for this invocation."""
+    import shutil
+
+    return shutil.which("git") or "git"
+
+
+def _git_program_cache_key(program):
+    """Identify the executable object, or None when identity is unavailable."""
+    try:
+        stat = os.stat(program)
+    except OSError:
+        return None
+    return (program, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns)
+
+
+def _git_run(program, repo_root, *argv, input_bytes=None, no_lazy_fetch=False, timeout=30):
+    command = [program, "--no-optional-locks"]
+    if no_lazy_fetch:
+        command.append("--no-lazy-fetch")
+    command.extend(["-c", "core.optionalLocks=false", "-C", str(repo_root), *argv])
+    env = os.environ.copy()
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    try:
+        proc = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              timeout=timeout, input=input_bytes, env=env)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return {"returncode": proc.returncode, "stdout": proc.stdout, "stderr": proc.stderr}
+
+
+def _git_capture(repo_root, *argv, input_bytes=None, no_lazy_fetch=False, timeout=30,
+                 program=None, _probe=False):
+    """The stderr-carrying variant of :func:`_git_output`.
+
+    FIX-715: object probing and pin protection need the exit code, stdout and
+    stderr together; the older no-stderr reader above stays unchanged for its
+    existing callers. Every invocation carries ``GIT_NO_LAZY_FETCH=1`` and
+    ``core.optionalLocks=false``; ``--no-lazy-fetch`` is only added when the
+    same resolved executable is confirmed to understand it.
+    """
+    if program is None:
+        program = _resolve_git_program()
+    if no_lazy_fetch and not _probe:
+        if not _git_program_capability(program, repo_root):
+            return None
+    return _git_run(program, repo_root, *argv, input_bytes=input_bytes,
+                    no_lazy_fetch=no_lazy_fetch, timeout=timeout)
+
+
+def _git_program_capability(program, repo_root=None):
+    """Probe the selected executable; cache only when its identity is known.
+
+    The accepted version string grammar is ``git version <digits>(.<digits>)+``,
+    optionally followed by ``.windows.<digits>``: at least two dot-separated
+    decimal components are required, and the major version is not fixed. The
+    Unix ``git version 2.x.y`` and Windows ``git version 2.x.y.windows.n``
+    forms are typical examples, not an exhaustive list; for example
+    ``git version 2.43``, ``git version 2.43.0.1`` and ``git version 3.0.0``
+    are also accepted. Distribution-suffixed output such as
+    ``git version 2.39.5 (Apple Git-154)`` and any extra text are conservatively
+    rejected: full clones still query locally without the flag, partial clones
+    skip new inventory/backup object queries, and ``--protect`` cannot safely
+    complete.
+    """
+    key = _git_program_cache_key(program)
+    if key is not None and key in _GIT_CAPABILITY_CACHE:
+        return _GIT_CAPABILITY_CACHE[key]
+    root = Path(repo_root) if repo_root is not None else Path.cwd()
+    result = _git_capture(root, "version", no_lazy_fetch=True, program=program, _probe=True)
+    capable = False
+    if result is not None and result["returncode"] == 0 and not result["stderr"]:
+        try:
+            text = result["stdout"].decode("utf-8")
+        except UnicodeDecodeError:
+            text = ""
+        if re.fullmatch(r"git version \d+(?:\.\d+)+(?:\.windows\.\d+)?", text.strip()):
+            capable = True
+    if key is not None:
+        _GIT_CAPABILITY_CACHE[key] = capable
+    return capable
+
+
+def _git_no_lazy_fetch_capability(repo_root=None):
+    """Whether the selected git executable recognizes ``--no-lazy-fetch``.
+
+    The probe runs ``git --no-lazy-fetch version`` with the exact executable
+    object resolved for the call. Timeouts, execution failures, nonzero exits
+    and missing/malformed version output all mean "not capable". Cached per
+    process when executable identity is available (path + stat identity);
+    replacement detection is limited to observable identity changes. When
+    stat identity cannot be obtained, no reading is reused and every call
+    re-probes.
+    """
+    program = _resolve_git_program()
+    return _git_program_capability(program, repo_root)
+
+
+def _clone_completeness(repo_root):
+    """Classify the repository as ``full``, ``partial`` or ``unknown``.
+
+    ``extensions.partialClone`` is a remote name (read as a plain string);
+    ``remote.<name>.promisor`` is a boolean read through Git's own type
+    conversion; a non-empty ``remote.<name>.partialclonefilter`` alone also
+    creates an on-demand fetch environment. Any family that reliably proves
+    a partial clone wins; only when all families were read reliably and none
+    proves it is the repository a confirmed full clone.
+    """
+    partial = False
+    unknown = False
+    result = _git_capture(repo_root, "config", "--get", "extensions.partialClone")
+    if result is None or result["stderr"]:
+        unknown = True
+    else:
+        code = result["returncode"]
+        if code == 0:
+            try:
+                value = result["stdout"].decode("utf-8").strip()
+            except UnicodeDecodeError:
+                unknown = True
+            else:
+                if value:
+                    partial = True
+                else:
+                    unknown = True
+        elif code != 1:
+            unknown = True
+    result = _git_capture(repo_root, "config", "--type=bool", "--get-regexp",
+                          r"^remote\..*\.promisor$")
+    if result is None or result["stderr"]:
+        unknown = True
+    else:
+        code = result["returncode"]
+        if code == 0:
+            try:
+                text = result["stdout"].decode("utf-8")
+            except UnicodeDecodeError:
+                unknown = True
+            else:
+                lines = [line for line in text.splitlines() if line.strip()]
+                if not lines:
+                    unknown = True
+                for line in lines:
+                    parts = line.split(None, 1)
+                    if len(parts) != 2 or parts[1].strip().lower() not in ("true", "false"):
+                        unknown = True
+                        break
+                    if parts[1].strip().lower() == "true":
+                        partial = True
+        elif code != 1:
+            unknown = True
+    result = _git_capture(repo_root, "config", "--get-regexp",
+                          r"^remote\..*\.partialclonefilter$")
+    if result is None or result["stderr"]:
+        unknown = True
+    else:
+        code = result["returncode"]
+        if code == 0:
+            try:
+                text = result["stdout"].decode("utf-8")
+            except UnicodeDecodeError:
+                unknown = True
+            else:
+                lines = [line for line in text.splitlines() if line.strip()]
+                if not lines:
+                    unknown = True
+                for line in lines:
+                    parts = line.split(None, 1)
+                    if len(parts) != 2 or not parts[1].strip():
+                        unknown = True
+                        break
+                    partial = True
+        elif code != 1:
+            unknown = True
+    if partial:
+        return "partial"
+    if unknown:
+        return "unknown"
+    return "full"
+
+
+def _cat_file_batch(repo_root, queries, *, no_lazy_fetch=False):
+    """Run one ``cat-file --batch-check`` query and return its exact lines, or None."""
+    if not queries:
+        return []
+    payload = ("\n".join(queries) + "\n").encode("ascii")
+    result = _git_capture(repo_root, "cat-file", "--batch-check=%(objectname) %(objecttype)",
+                          input_bytes=payload, no_lazy_fetch=no_lazy_fetch)
+    if result is None or result["returncode"] != 0 or result["stderr"]:
+        return None
+    try:
+        text = result["stdout"].decode("utf-8")
+    except UnicodeDecodeError:
+        return None
+    lines = text.splitlines()
+    if len(lines) != len(queries):
+        return None
+    return lines
+
+
+def _tree_object_probe(repo_root, tree_oid, *, no_lazy_fetch=False):
+    """One bare tree-OID probe → (state, actual_object_type).
+
+    state ∈ ``present`` / ``absent`` / ``wrong_type`` / None. Any protocol
+    deviation (nonzero exit, stderr, wrong line count, unexpected line) is
+    None — never a fabricated absent.
+    """
+    if not isinstance(tree_oid, str) or not re.fullmatch(_GIT_OID, tree_oid):
+        return None, None
+    from review_pin_objects import parse_bare_object_line, tree_state_from_object_type
+    lines = _cat_file_batch(repo_root, [tree_oid], no_lazy_fetch=no_lazy_fetch)
+    if lines is None:
+        return None, None
+    parsed = parse_bare_object_line(lines[0], expected_oid=tree_oid)
+    if parsed is None:
+        return None, None
+    _oid, obj_type = parsed
+    state = tree_state_from_object_type(obj_type)
+    if state is None:
+        return None, None
+    if state == "absent":
+        return "absent", None
+    if state == "wrong_type":
+        return "wrong_type", obj_type
+    return "present", "tree"
+
+
+def _tree_object_state(repo_root, tree_oid, *, no_lazy_fetch=False):
+    """FIX-715 shared probe: ``present`` / ``absent`` / ``wrong_type`` / None."""
+    return _tree_object_probe(repo_root, tree_oid, no_lazy_fetch=no_lazy_fetch)[0]
+
+
+def _tree_states_batch(repo_root, oids, *, no_lazy_fetch=False):
+    """Batch probe distinct tree OIDs; any malformed response voids the batch."""
+    queries = list(oids)
+    if not queries:
+        return {}
+    from review_pin_objects import parse_bare_object_lines, tree_state_from_object_type
+    lines = _cat_file_batch(repo_root, queries, no_lazy_fetch=no_lazy_fetch)
+    if lines is None:
+        return None
+    parsed = parse_bare_object_lines(lines, queries)
+    if parsed is None:
+        return None
+    states = {}
+    for oid, obj_type in parsed:
+        state = tree_state_from_object_type(obj_type)
+        if state is None:
+            return None
+        states[oid] = state
+    return states
+
+
 def _file_binding(root, spec):
     """Pin working bytes using Git clean filters and Git's recorded file types."""
     from delivery_acceptance import _plain_stat
@@ -1052,10 +2253,17 @@ def _snapshot_binding(repo_root, bind_files, reviewed_tree):
     }
 
 
-def _pin_check(checks, kind, pinned, current, note=""):
-    """Append one standardized pin-check record (single literal site)."""
-    state = "unverified" if current is None else (
-        "match" if current == pinned else "mismatch")
+def _pin_check(checks, kind, pinned, current, note="", *, absent=False):
+    """Append one standardized pin-check record (single literal site).
+
+    FIX-715: only a snapshot-tree pin may produce the explicit ``absent``
+    state; callers pass their probe outcome rather than a special string.
+    """
+    if absent and current is None:
+        state = "absent"
+    else:
+        state = "unverified" if current is None else (
+            "match" if current == pinned else "mismatch")
     record = {"check": kind, "pinned": pinned, "state": state}
     if current is not None:
         record["current"] = current
@@ -1066,7 +2274,7 @@ def _pin_check(checks, kind, pinned, current, note=""):
 
 
 class PublishedReviewObjects:
-    """Git-confirmed object types for one repository during one receipt scan."""
+    """Git-confirmed object states for one repository during one receipt scan."""
 
     def __init__(self, root, receipts):
         self.root = Path(root).resolve()
@@ -1078,25 +2286,41 @@ class PublishedReviewObjects:
                 if isinstance(oid, str) and re.fullmatch(_GIT_OID, oid):
                     # Preserve rev-parse's commit peeling and verification.
                     query = oid + "^{commit}" if key == "commit" else oid
-                    queries[query] = (oid, key)
+                    queries.setdefault(query, (oid, key))
         if not queries:
             return
-        output = _git_output(self.root, "cat-file", "--batch-check=%(objectname) %(objecttype)",
-                             input_bytes=("\n".join(queries) + "\n").encode("ascii"))
-        lines = output.splitlines() if output else []
-        if len(lines) != len(queries):
+        try:
+            completeness = _clone_completeness(self.root)
+        except (OSError, ValueError):
+            completeness = "unknown"
+        from review_pin_objects import parse_bare_object_lines
+        items = list(queries.values())
+        lines = _cat_file_batch(self.root, list(queries))
+        if lines is None:
             return
-        for (oid, expected), line in zip(queries.values(), lines):
-            if line == f"{oid} {expected}":
-                self._types[oid] = expected
+        parsed = parse_bare_object_lines(lines, [oid for oid, _key in items])
+        if parsed is None:
+            # Any misaligned or malformed response voids the whole batch:
+            # no positive or negative record survives it.
+            return
+        for (oid, key), (_parsed_oid, obj_type) in zip(items, parsed):
+            if key == "commit":
+                if obj_type == "commit":
+                    self._types[oid] = "commit"
+            elif obj_type == "tree":
+                self._types[oid] = "tree"
+            elif obj_type == "missing" and completeness == "full":
+                # Absent is only provable for a confirmed full clone.
+                self._types[oid] = "absent"
 
     def verify(self, review_file, root):
         return self.verify_record(review_file, root, current_worktree=False)
 
     def verify_record(self, review_file, root, *, current_worktree, record_text=None):
         # Only directly confirmed, matching OIDs take the fast path. Missing
-        # objects, tags, abbreviated names and failed/malformed Git responses
-        # retain the individual reader's HEAD and type-discrimination checks.
+        # objects (absent only for a confirmed full clone), tags, abbreviated
+        # names and failed/malformed Git responses retain the individual
+        # reader's HEAD and type-discrimination checks.
         try:
             confirmed = self._types if Path(root).resolve() == self.root else {}
         except (OSError, RuntimeError):
@@ -1105,25 +2329,432 @@ class PublishedReviewObjects:
                                     confirmed=confirmed, record_text=record_text)
 
 
-def verify_review_trust(review_file, repo_root=None, *, current_worktree=True):
+def verify_review_trust(review_file, repo_root=None, *, current_worktree=True, record_text=None):
     """FEAT-094 — re-verify a record's trust pins (tamper detection face).
 
     Re-reads the pinned report bytes and re-hashes them against the
     record's ``- report_sha256:`` pin; resolves the pinned commit and any
-    ``- snapshot_bind:`` blob pins against the repo. Returns a structured
-    verdict dict — never raises:
+    ``- snapshot_bind:`` blob pins against the repo. ``record_text`` lets a
+    caller that already verified the original machine record reuse that exact
+    text instead of reading the file again. Returns a structured verdict dict
+    — never raises:
 
     * ``CLEAN`` — every pin re-verified;
+    * ``PRUNED`` — git is up and the pinned snapshot tree object is absent
+      from the object store; the record, its report pin and its other pins
+      re-verified, but the reviewed snapshot itself cannot be re-verified;
     * ``CONFLICT`` — a pin no longer matches (the report was rewritten
-      after the record / the bound file drifted / the commit vanished);
-      disposition is MANUAL (re-review or supersede — the record itself is
-      immutable, provenance honest);
+      after the record / the bound file drifted / the commit vanished /
+      the wrong object type was pinned); disposition is MANUAL (re-review or
+      supersede — the record itself is immutable, provenance honest);
     * ``UNKNOWN`` — a pin exists but cannot be re-verified now (report
-      unreadable / git unavailable);
+      unreadable / git unavailable / partial clone / any other unverified
+      pin takes priority over PRUNED);
     * ``UNPINNED`` — a legacy pre-FEAT-094 record (no pins by design;
       deliberately NOT a conflict — assumption_record compatibility).
     """
-    return _verify_review_trust(review_file, repo_root, current_worktree=current_worktree, confirmed={})
+    return _verify_review_trust(review_file, repo_root, current_worktree=current_worktree,
+                                confirmed={}, record_text=record_text)
+
+
+def closed_history_pruned(trust, unit):
+    """FIX-715 shared predicate: a closed unit's pure snapshot-tree absence.
+
+    Only the historical read purpose may accept this outcome; the consumer
+    never compares verdict strings itself.
+    """
+    if not isinstance(trust, dict) or trust.get("verdict") != "PRUNED":
+        return False
+    if not isinstance(unit, dict) or unit.get("runtime_status") != "completed":
+        return False
+    checks = trust.get("checks") or []
+    tree_absent = any(check.get("check") == "snapshot_tree" and check.get("state") == "absent"
+                      for check in checks if isinstance(check, dict))
+    others_match = all(check.get("state") == "match" for check in checks
+                       if isinstance(check, dict) and check.get("check") != "snapshot_tree")
+    return tree_absent and others_match
+
+
+# ── FIX-715 pin protection, inventory and review-pins command ───────────────
+
+
+def _tree_protection_ref(tree_oid):
+    return f"refs/governance/review-trees/tree-{tree_oid}"
+
+
+def _read_ref_target(repo_root, ref, *, no_lazy_fetch=False):
+    """Return ``(symbolic_target, target_oid, error)`` for one protection ref."""
+    symbolic = _git_capture(repo_root, "symbolic-ref", "-q", ref, no_lazy_fetch=no_lazy_fetch)
+    if symbolic is None:
+        return None, None, "git unavailable"
+    if symbolic["stderr"]:
+        return None, None, "symbolic-ref diagnostic"
+    if symbolic["returncode"] == 0:
+        try:
+            return symbolic["stdout"].decode("utf-8").strip(), None, None
+        except UnicodeDecodeError:
+            return None, None, "cannot decode symbolic-ref output"
+    if symbolic["returncode"] != 1:
+        return None, None, "symbolic-ref failed"
+    target = _git_capture(repo_root, "rev-parse", "--verify", "--quiet", ref,
+                          no_lazy_fetch=no_lazy_fetch)
+    if target is None:
+        return None, None, "git unavailable"
+    if target["stderr"]:
+        return None, None, "rev-parse diagnostic"
+    if target["returncode"] == 0:
+        try:
+            value = target["stdout"].decode("utf-8").strip()
+        except UnicodeDecodeError:
+            return None, None, "cannot decode ref target"
+        return None, value, None
+    if target["returncode"] == 1:
+        return None, None, None
+    return None, None, "rev-parse failed"
+
+
+def _protect_tree(repo_root, tree_oid, *, no_lazy_fetch=False, verified_present=False):
+    """Create-only protection ref for one tree; never moves or deletes refs."""
+    if not isinstance(tree_oid, str) or not re.fullmatch(_GIT_OID, tree_oid):
+        return {"result": "unavailable", "detail": "invalid tree object id"}
+    if not verified_present:
+        state = _tree_object_state(repo_root, tree_oid, no_lazy_fetch=no_lazy_fetch)
+        if state != "present":
+            return {"result": "unavailable",
+                    "detail": f"tree object not present ({state or 'unverified'})"}
+    ref = _tree_protection_ref(tree_oid)
+    symbolic, existing, error = _read_ref_target(repo_root, ref, no_lazy_fetch=no_lazy_fetch)
+    if error:
+        return {"result": "unavailable", "detail": error}
+    if symbolic is not None:
+        return {"result": "unavailable", "detail": f"protection ref is symbolic: {ref}"}
+    if existing is not None:
+        if existing == tree_oid:
+            return {"result": "protected", "ref": ref, "created": False}
+        return {"result": "unavailable",
+                "detail": f"protection ref already points to {existing}"}
+    zeros = "0" * len(tree_oid)
+    result = _git_capture(repo_root, "update-ref", "--no-deref", ref, tree_oid, zeros,
+                          no_lazy_fetch=no_lazy_fetch)
+    if result is not None and result["returncode"] == 0 and not result["stderr"]:
+        return {"result": "protected", "ref": ref, "created": True}
+    # A concurrent worktree may have created the same non-symbolic target.
+    symbolic, existing, error = _read_ref_target(repo_root, ref, no_lazy_fetch=no_lazy_fetch)
+    if error is None and symbolic is None and existing == tree_oid:
+        return {"result": "protected", "ref": ref, "created": False}
+    detail = "update-ref failed"
+    if result is not None:
+        try:
+            text = result["stderr"].decode("utf-8", errors="replace").strip()
+        except (AttributeError, UnicodeDecodeError):
+            text = ""
+        if text:
+            detail = text
+    return {"result": "unavailable", "detail": detail}
+
+
+def _tree_pins_from_record(text):
+    return [match.group(1) for match in _TREE_FIELD_RE.finditer(text)]
+
+
+def _protect_backup_trees(repo_root, previous_text, *, new_tree=None, new_tree_verified=False):
+    """Protect the historical trees in a ``--force`` backup record.
+
+    The backup's trees were not written by this registration, so they use the
+    same local-query boundary as the new inventory: a confirmed full clone
+    probes normally (with the flag when git knows it); a partial clone needs
+    the capability and the flag; otherwise the probe is skipped and disclosed.
+    """
+    trees = list(dict.fromkeys(_tree_pins_from_record(previous_text)))
+    if not trees:
+        return None
+    from review_pin_objects import SKIP_REASON, local_query_eligibility
+    completeness = _clone_completeness(repo_root)
+    capability = _git_no_lazy_fetch_capability(repo_root)
+    eligibility = local_query_eligibility(completeness, capability)
+    no_lazy = eligibility["no_lazy_fetch"]
+    results = []
+    for tree in trees:
+        if new_tree_verified and tree == new_tree:
+            outcome = _protect_tree(repo_root, tree, no_lazy_fetch=no_lazy,
+                                    verified_present=True)
+        elif not eligibility["allowed"]:
+            outcome = {"result": "unavailable", "reason": SKIP_REASON}
+        else:
+            state = _tree_object_state(repo_root, tree, no_lazy_fetch=no_lazy)
+            if state == "present":
+                outcome = _protect_tree(repo_root, tree, no_lazy_fetch=no_lazy,
+                                        verified_present=True)
+            else:
+                outcome = {"result": "unavailable",
+                           "detail": f"backup tree object not present ({state or 'unverified'})"}
+        results.append(outcome)
+    if len(results) == 1:
+        return results[0]
+    unavailable = next((item for item in results if item.get("result") == "unavailable"), None)
+    return unavailable if unavailable is not None else {"result": "protected", "items": results}
+
+
+def _scan_review_pins(repo_root):
+    governance = Path(repo_root) / ".governance"
+    try:
+        with os.scandir(governance) as iterator:
+            entries = list(iterator)
+    except FileNotFoundError:
+        entries = []
+    except OSError as exc:
+        return {"records": None, "pins": [], "problem": f"cannot list review records: {exc}"}
+    files = sorted(
+        Path(entry.path) for entry in entries
+        if entry.name.startswith("review-") and entry.name.endswith(".md"))
+    pins = []
+    for path in files:
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            return {"records": None, "pins": [],
+                    "problem": f"cannot read review record {path.name}: {exc}"}
+        for match in _TREE_FIELD_RE.finditer(text):
+            pins.append((path.name, match.group(1)))
+    return {"records": len(files), "pins": pins, "problem": None}
+
+
+def _review_pin_inventory_details(repo_root):
+    root = Path(repo_root)
+    scan = _scan_review_pins(root)
+    base = {
+        "records": scan["records"],
+        "tree_pins": None if scan["problem"] else len(scan["pins"]),
+        "distinct_trees": None if scan["problem"] else len({oid for _, oid in scan["pins"]}),
+        "present": None,
+        "protected": None,
+        "unprotected": None,
+        "missing": None,
+        "unresolved": None,
+        "symbolic_refs": None,
+        "complete": False,
+        "unprotected_records": [],
+        "missing_records": [],
+    }
+    if scan["problem"]:
+        base["reason"] = scan["problem"]
+        return base, None
+    probe = _git_capture(root, "rev-parse", "--git-dir")
+    if probe is None or probe["returncode"] != 0 or probe["stderr"]:
+        base["reason"] = "inventory unreadable: git repository unavailable"
+        return base, None
+    completeness = _clone_completeness(root)
+    capability = _git_no_lazy_fetch_capability(root)
+    from review_pin_objects import SKIP_REASON, local_query_eligibility, tree_is_protected
+    eligibility = local_query_eligibility(completeness, capability)
+    if not eligibility["allowed"]:
+        base["reason"] = "inventory skipped: " + SKIP_REASON
+        return base, None
+    no_lazy = eligibility["no_lazy_fetch"]
+    partial_mode = eligibility["partial"]
+    boundary_reason = eligibility["boundary_reason"]
+    refs_result = _git_capture(root, "for-each-ref", "--format=%(objectname) %(symref)",
+                               "refs/governance/review-trees/", no_lazy_fetch=no_lazy)
+    if refs_result is None or refs_result["returncode"] != 0 or refs_result["stderr"]:
+        base["reason"] = "inventory unreadable: cannot read protection refs"
+        return base, None
+    try:
+        refs_text = refs_result["stdout"].decode("utf-8")
+    except UnicodeDecodeError:
+        base["reason"] = "inventory unreadable: cannot decode protection refs"
+        return base, None
+    symbolic_refs = 0
+    protected_oids = set()
+    for line in refs_text.splitlines():
+        parts = line.split(" ", 1)
+        if len(parts) < 2:
+            continue
+        oid, symref = parts[0].strip(), parts[1].strip()
+        if symref:
+            symbolic_refs += 1
+        elif re.fullmatch(_GIT_OID, oid):
+            protected_oids.add(oid)
+    pins = scan["pins"]
+    oids = list(dict.fromkeys(oid for _, oid in pins))
+    states = _tree_states_batch(root, oids, no_lazy_fetch=no_lazy) if oids else {}
+    if states is None:
+        states = {oid: _tree_object_state(root, oid, no_lazy_fetch=no_lazy) for oid in oids}
+    present = protected = unprotected = missing = unresolved = 0
+    unprotected_records = []
+    missing_records = []
+    for record_name, oid in pins:
+        state = states.get(oid)
+        if state == "present":
+            present += 1
+            if tree_is_protected(state, oid, protected_oids):
+                protected += 1
+            else:
+                unprotected += 1
+                if len(unprotected_records) < 50 and record_name not in unprotected_records:
+                    unprotected_records.append(record_name)
+        elif state == "absent" and not partial_mode:
+            missing += 1
+            if len(missing_records) < 50 and record_name not in missing_records:
+                missing_records.append(record_name)
+        else:
+            unresolved += 1
+    if partial_mode:
+        complete = False
+        reason = boundary_reason
+        missing_value = None
+    else:
+        complete = unresolved == 0
+        reason = None if complete else "inventory incomplete: some tree states could not be determined"
+        missing_value = missing
+    result = dict(base)
+    result.update({
+        "present": present,
+        "protected": protected,
+        "unprotected": unprotected,
+        "missing": missing_value,
+        "unresolved": unresolved,
+        "symbolic_refs": symbolic_refs,
+        "complete": complete,
+        "unprotected_records": unprotected_records,
+        "missing_records": missing_records,
+    })
+    if reason:
+        result["reason"] = reason
+    details = {"states": states, "protected_oids": protected_oids, "pins": pins,
+               "no_lazy": no_lazy, "partial": partial_mode, "capability": capability}
+    return result, details
+
+
+def review_pin_inventory(repo_root):
+    """FIX-715 shared read-only inventory of review snapshot-tree pins."""
+    return _review_pin_inventory_details(repo_root)[0]
+
+
+_INVENTORY_SUMMARY_KEYS = (
+    "records", "tree_pins", "distinct_trees", "present", "protected",
+    "unprotected", "missing", "unresolved", "symbolic_refs", "complete", "reason",
+)
+
+
+def review_pin_inventory_summary(repo_root):
+    """Compact startup projection: numbers, completeness and reason only."""
+    inventory = review_pin_inventory(repo_root)
+    return {key: inventory[key] for key in _INVENTORY_SUMMARY_KEYS if key in inventory}
+
+
+def protect_review_pins(repo_root):
+    """FIX-715 idempotent protection for present, unprotected tree pins."""
+    root = Path(repo_root)
+    inventory, details = _review_pin_inventory_details(root)
+    result = {
+        "created": 0,
+        "kept": 0,
+        "failed": [],
+        "missing": inventory.get("missing"),
+        "symbolic_refs": inventory.get("symbolic_refs"),
+        "remaining_unprotected": None,
+        "complete": inventory.get("complete", False),
+    }
+    if details is None:
+        result["reason"] = inventory.get("reason", "inventory unreadable")
+        result["complete"] = False
+        return result
+    from review_pin_objects import tree_is_protected
+    states = details["states"]
+    protected_oids = set(details["protected_oids"])
+    pins = details["pins"]
+    no_lazy = details["no_lazy"]
+    partial = details["partial"]
+    distinct = list(dict.fromkeys(oid for _, oid in pins))
+    for oid in distinct:
+        state = states.get(oid)
+        if tree_is_protected(state, oid, protected_oids):
+            result["kept"] += 1
+            continue
+        if state == "absent" and not partial:
+            continue
+        if state != "present":
+            result["failed"].append({
+                "tree": oid,
+                "reason": f"tree object not present ({state or 'unverified'})",
+            })
+            continue
+        outcome = _protect_tree(root, oid, no_lazy_fetch=no_lazy, verified_present=True)
+        if outcome.get("result") == "protected":
+            if outcome.get("created"):
+                result["created"] += 1
+            else:
+                result["kept"] += 1
+            protected_oids.add(oid)
+        else:
+            result["failed"].append({"tree": oid,
+                                     "reason": outcome.get("detail", "unavailable")})
+    remaining = 0
+    for _record_name, oid in pins:
+        state = states.get(oid)
+        if tree_is_protected(state, oid, protected_oids):
+            continue
+        if state == "absent" and not partial:
+            continue
+        remaining += 1
+    result["remaining_unprotected"] = remaining
+    result["complete"] = bool(result["complete"] and remaining == 0)
+    return result
+
+
+def _format_inventory_text(inventory):
+    first = (
+        f"review pins: complete: {str(bool(inventory.get('complete'))).lower()} | "
+        f"tree_pins {inventory.get('tree_pins')} present {inventory.get('present')} "
+        f"protected {inventory.get('protected')} unprotected {inventory.get('unprotected')} "
+        f"missing {inventory.get('missing')}")
+    if inventory.get("reason"):
+        first += f" | reason: {inventory['reason']}"
+    return "\n".join([
+        first,
+        f"records {inventory.get('records')} distinct_trees {inventory.get('distinct_trees')} "
+        f"unresolved {inventory.get('unresolved')} symbolic_refs {inventory.get('symbolic_refs')}",
+    ])
+
+
+def _format_protect_text(result):
+    first = (
+        f"review-pins protect: skipped(symbolic_refs) {result.get('symbolic_refs')} | "
+        f"failed {len(result.get('failed') or [])} | "
+        f"remaining_unprotected {result.get('remaining_unprotected')} | "
+        f"created {result.get('created')} kept {result.get('kept')} "
+        f"missing {result.get('missing')} complete: {str(bool(result.get('complete'))).lower()}")
+    if result.get("reason"):
+        first += f" | reason: {result['reason']}"
+    lines = [first]
+    for item in result.get("failed") or []:
+        lines.append(f"failed: {item.get('tree')} — {item.get('reason')}")
+    return "\n".join(lines)
+
+
+def cmd_review_pins(args, *, host_root):
+    """Thin entry — review-pins CLI (FIX-715 read-only inventory / protect)."""
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    fmt = getattr(args, "format", None) or ("text" if getattr(args, "text", False) else "json")
+    if getattr(args, "json", False):
+        fmt = "json"
+    if getattr(args, "protect", False):
+        result = protect_review_pins(host_root)
+        print(_format_protect_text(result) if fmt == "text"
+              else json.dumps(result, ensure_ascii=False, indent=2))
+        if result.get("remaining_unprotected") is None:
+            sys.exit(2)
+        if result.get("failed") or result.get("remaining_unprotected", 0) > 0:
+            sys.exit(1)
+        return
+    inventory = review_pin_inventory(host_root)
+    print(_format_inventory_text(inventory) if fmt == "text"
+          else json.dumps(inventory, ensure_ascii=False, indent=2))
+    if inventory.get("records") is None or inventory.get("reason", "").startswith("inventory unreadable"):
+        sys.exit(2)
 
 
 def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed, record_text=None):
@@ -1148,7 +2779,7 @@ def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed,
             "not conflict-judged by design")
         return face
     root = Path(repo_root) if repo_root is not None else Path.cwd()
-    conflict = unknown = False
+    conflict = unknown = pruned = False
 
     # 1. report bytes vs the pinned hash
     current = None
@@ -1188,11 +2819,26 @@ def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed,
     tree_match = _TREE_FIELD_RE.search(text)
     if tree_match:
         tree = tree_match[1]
-        obj_type = "tree" if confirmed.get(tree) == "tree" else _git_output(root, "cat-file", "-t", tree)
-        state = _pin_check(face["checks"], "snapshot_tree", tree,
-                           tree if obj_type == "tree" else obj_type)
+        if confirmed.get(tree) == "tree":
+            state = _pin_check(face["checks"], "snapshot_tree", tree, tree)
+        elif confirmed.get(tree) == "absent":
+            state = _pin_check(face["checks"], "snapshot_tree", tree, None, absent=True)
+        else:
+            probe_state, obj_type = _tree_object_probe(root, tree)
+            if probe_state == "present":
+                state = _pin_check(face["checks"], "snapshot_tree", tree, tree)
+            elif probe_state == "absent":
+                if _clone_completeness(root) == "full":
+                    state = _pin_check(face["checks"], "snapshot_tree", tree, None, absent=True)
+                else:
+                    state = _pin_check(face["checks"], "snapshot_tree", tree, None)
+            elif probe_state == "wrong_type":
+                state = _pin_check(face["checks"], "snapshot_tree", tree, obj_type)
+            else:
+                state = _pin_check(face["checks"], "snapshot_tree", tree, None)
         conflict |= state == "mismatch"
         unknown |= state == "unverified"
+        pruned |= state == "absent"
 
     # 3. per-file blob pins (the untracked-safe bindings)
     modes = dict(_MODE_FIELD_RE.findall(text))
@@ -1228,6 +2874,13 @@ def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed,
     elif unknown:
         face["verdict"] = "UNKNOWN"
         face["reason"] = "pins present but not fully re-verifiable right now"
+    elif pruned:
+        face["verdict"] = "PRUNED"
+        face["reason"] = (
+            "the pinned snapshot tree is no longer in the object store "
+            "(git is up, the object is absent); the record, its report pin and "
+            "its other pins re-verified; the reviewed snapshot itself cannot be "
+            "re-verified")
     else:
         face["verdict"] = "CLEAN"
         face["reason"] = "all trust pins re-verified"
@@ -1236,10 +2889,18 @@ def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed,
 
 
 
+def _single_line_json(value):
+    """Compact single-line JSON with Unicode line separators escaped."""
+    return (json.dumps(value, ensure_ascii=False, sort_keys=True,
+                       separators=(",", ":"))
+            .replace("\u2028", "\\u2028").replace("\u2029", "\\u2029"))
+
+
 def _review_file_text(task_id, round_n, result, reviewer, report_path,
                       date_str, wiring_note, force_note=None,
                       scope="full", delta_base=None, trust_fields=None,
-                      abort_reason=None, awaiting_user=False):
+                      abort_reason=None, awaiting_user=False,
+                      path_window=None):
     """Machine-written review record markdown (Check 30 file-scan parseable).
 
     ``force_note`` (FIX-289⑤) is the backup filename when this write is a
@@ -1271,6 +2932,8 @@ def _review_file_text(task_id, round_n, result, reviewer, report_path,
         lines.append("- delta_base: {0}".format(delta_base))
     if trust_fields:
         lines.extend(trust_fields)
+    if path_window is not None:
+        lines.append("- path_window: " + _single_line_json(path_window))
     if abort_reason:
         lines.append("- abort_reason: {0}".format(abort_reason))
     if force_note:
@@ -1301,7 +2964,7 @@ def _evidence_pins(report_sha256, commit, obligations=()):
 
 def _evidence_row(task_id, round_n, result, reviewer, report_path,
                   review_file_name, date_str, review_id=None, pins=None,
-                  gate_id=None, line_reopen=None):
+                  gate_id=None):
     """Evidence-log row in the Check 30 live-scan contract.
 
     Column shape mirrors existing rows: | id | task_ref | type | description |
@@ -1314,8 +2977,7 @@ def _evidence_row(task_id, round_n, result, reviewer, report_path,
     way the Check 30/30c row scans keep matching its canonical prefix.
     ``pins`` (FEAT-094) appends short grep-able trust pins to the artifacts
     cell (full hashes live in the review record; the row carries the
-    12-char identification prefix). ``line_reopen`` (FIX-664) appends the
-    explicit reopen decision id to the same cell as plain text.
+    12-char identification prefix).
     """
     cells = [
         review_id or "REVIEW-{0}-R{1}".format(task_id, round_n),
@@ -1331,11 +2993,67 @@ def _evidence_row(task_id, round_n, result, reviewer, report_path,
     ]
     if pins:
         cells[5] = "{0}; {1}".format(cells[5], pins)
-    if line_reopen:
-        cells[5] = "{0}; line_reopen={1}".format(cells[5], line_reopen)
     if result == "APPROVED_WITH_NOTES":
         cells.append("unresolved_blockers=0")
     return "| " + " | ".join(cells) + " |\n", cells
+
+
+# FIX-686: the "obligation line" helpers below belong to recheck
+# obligations (reviewer slug), NOT the N-2 review line (task, gate) built by
+# _line_binding / line_gate in the CLI path.
+def _recheck_line_identity(reviewer):
+    """FIX-686: record-only obligation-line identity (reviewer-only).
+
+    Returns ``(line_reviewer, line_reviewer_slug)``. A missing/empty or
+    case-insensitive ``unknown`` reviewer has no obligation-line identity:
+    callers fall back to the legacy task+round obligation key with a ``None``
+    slug.
+    """
+    text = str(reviewer or "")
+    if text.strip() and text.strip().lower() != "unknown":
+        slug = _reviewer_slug(text).upper()
+        if slug:
+            return text, slug
+    return text or "unknown", None
+
+
+def _death_handoff_targets(task_id, round_n, reviewer, open_items, reviews):
+    """FIX-686 3.4(c): obligations owed by a dead record-only line.
+
+    Only same-task, same-target-round, non-gate obligations are candidates.
+    A slug-suffixed obligation clears only when a same-round death record
+    marked ``line_kind="record_only"`` names that obligation's reviewer and
+    the current record names another reviewer. A unique slug-less candidate
+    is the conservative fallback (canonical writers route those through the
+    legacy-key branch first; ambiguity is never guessed).
+    """
+    deaths = {
+        str(item.get("line_reviewer_slug") or "").strip().upper()
+        for item in reviews or ()
+        if (item.get("task_id") == task_id
+            and item.get("round") == round_n
+            and item.get("verdict") in ("ABORTED", "UNKNOWN")
+            and item.get("line_kind") == RECORD_ONLY_LINE_KIND
+            and item.get("line_reviewer_slug"))
+    }
+    if not deaths:
+        return []
+    current_slug = _recheck_line_identity(reviewer)[1]
+    slug_targets = []
+    slugless_targets = []
+    for key, item in open_items:
+        if (item.get("task_id") != task_id or item.get("gate_scope")
+                or item.get("round") != round_n):
+            continue
+        slug = str(item.get("line_reviewer_slug") or "").strip().upper()
+        if slug:
+            if slug in deaths and current_slug and current_slug != slug:
+                slug_targets.append(key)
+        else:
+            slugless_targets.append(key)
+    if slug_targets:
+        return slug_targets
+    return slugless_targets if len(slugless_targets) == 1 else []
 
 
 def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
@@ -1343,7 +3061,7 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
                                report_path, report_sha256, binding,
                                scope_norm, review_file_name, today, gate_id,
                                native_binding=None, observed_loop=None,
-                               awaiting_user=False, line_reopen=None):
+                               awaiting_user=False, record_only=False):
     """FEAT-094 steps 3+4 — the ATOMIC ledger core of the review
     transaction: the ``review_recorded`` event and the recheck-obligation
     lifecycle events land in ONE ``transact`` batch (validation atomicity,
@@ -1359,17 +3077,28 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
     """
     from authority_ledger import LedgerWriter, obligation_key
     writer = LedgerWriter(evidence_dir, actor="review_record")
-    open_keys = {
-        obligation_key(item) for item in
-        writer.state.get("open_recheck_obligations", ())}
-    this_key = "RECHECK-{0}-R{1}".format(task_id, round_n)
-    next_key = "RECHECK-{0}-R{1}".format(task_id, round_n + 1)
+    open_obligations = list(writer.state.get("open_recheck_obligations", ()))
+    open_by_key = {obligation_key(item): item for item in open_obligations}
+    open_keys = set(open_by_key)
+    line_reviewer = line_reviewer_slug = None
+    if record_only and native_binding is None:
+        line_reviewer, line_reviewer_slug = _recheck_line_identity(reviewer)
+    legacy_this_key = recheck_obligation_key(task_id, round_n)
+    legacy_next_key = recheck_obligation_key(task_id, round_n + 1)
     if native_binding:
         # A repair gate cannot discharge the parent gate's outstanding recheck.
         scope_key = f"{native_binding['unit']}-{native_binding['gate']}"
-        this_key = next((obligation_key(o) for o in writer.state.get("open_recheck_obligations", [])
+        this_key = next((obligation_key(o) for o in open_obligations
                          if o.get("gate_scope") == scope_key), "")
-        next_key = f"RECHECK-{scope_key}-R{round_n + 1}"
+        next_key = recheck_obligation_key(task_id, round_n + 1, scope=scope_key)
+    elif record_only:
+        this_key = recheck_obligation_key(
+            task_id, round_n, line_reviewer_slug=line_reviewer_slug)
+        next_key = recheck_obligation_key(
+            task_id, round_n + 1, line_reviewer_slug=line_reviewer_slug)
+    else:
+        this_key = legacy_this_key
+        next_key = legacy_next_key
     review_payload = {
         "review_id": review_id,
         "task_id": task_id,
@@ -1391,25 +3120,65 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
         review_payload["loop_binding"] = native_binding
     if awaiting_user:
         review_payload["awaiting_user"] = True
+    if record_only and not awaiting_user and native_binding is None:
+        review_payload.update(_record_only_line_markers(
+            line_reviewer, line_reviewer_slug))
     batch = [("review_recorded", review_payload)]
     obligations = []
-    if result_norm in _OBLIGATION_DISCHARGING_RESULTS and this_key in open_keys:
-        if not awaiting_user:
+    if awaiting_user:
+        if native_binding:
+            if this_key and this_key in open_keys:
+                obligations.append({"id": this_key, "state": "kept_open",
+                                    "by": review_id})
+        elif record_only:
+            for item in open_obligations:
+                if (item.get("task_id") == task_id
+                        and not item.get("gate_scope")):
+                    obligations.append({"id": obligation_key(item),
+                                        "state": "kept_open",
+                                        "by": review_id})
+        elif (result_norm in _OBLIGATION_DISCHARGING_RESULTS
+              and this_key in open_keys):
+            obligations.append({"id": this_key, "state": "kept_open",
+                                "by": review_id})
+    elif result_norm in _OBLIGATION_DISCHARGING_RESULTS:
+        clear_keys = []
+        if native_binding:
+            if this_key and this_key in open_keys:
+                clear_keys = [this_key]
+        elif record_only:
+            if this_key in open_keys:
+                clear_keys = [this_key]
+            else:
+                legacy = open_by_key.get(legacy_this_key)
+                if (legacy is not None and not legacy.get("gate_scope")
+                        and not legacy.get("line_reviewer_slug")):
+                    clear_keys = [legacy_this_key]
+                else:
+                    clear_keys = _death_handoff_targets(
+                        task_id, round_n, reviewer,
+                        list(open_by_key.items()),
+                        writer.state.get("reviews", ()))
+        else:
+            # 0.103.3 legacy observation path: same task+round key only.
+            if this_key in open_keys:
+                clear_keys = [this_key]
+        for clear_key in clear_keys:
             batch.append(("recheck_obligation_cleared", {
-                "obligation_id": this_key,
+                "obligation_id": clear_key,
                 "task_id": task_id,
                 "round": round_n,
                 "cleared_by": review_id,
                 "verdict": result_norm,
             }))
-        obligations.append({"id": this_key, "state": "kept_open" if awaiting_user else "cleared",
-                            "by": review_id})
+            obligations.append({"id": clear_key, "state": "cleared",
+                                "by": review_id})
     if result_norm == "NEEDS_CHANGE":
         if next_key in open_keys:
             obligations.append({"id": next_key, "state": "already_open",
                                 "by": review_id})
         else:
-            batch.append(("recheck_obligation_registered", {
+            registration = {
                 "obligation_id": next_key,
                 "task_id": task_id,
                 "round": round_n + 1,
@@ -1418,7 +3187,11 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
                 "prev_report": str(report_path),
                 "prev_report_sha256": report_sha256,
                 "commit": binding["commit"],
-            }))
+            }
+            if record_only and native_binding is None:
+                registration.update(_record_only_line_markers(
+                    line_reviewer, line_reviewer_slug))
+            batch.append(("recheck_obligation_registered", registration))
             obligations.append({"id": next_key, "state": "registered",
                                 "by": review_id})
     registered = [ob["id"] for ob in obligations
@@ -1429,8 +3202,7 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
     row, cells = _evidence_row(
         task_id, round_n, result_norm, reviewer, report_path,
         review_file_name, today, review_id=review_id, pins=pins,
-        gate_id=native_binding["gate"] if native_binding else gate_id,
-        line_reopen=line_reopen)
+        gate_id=native_binding["gate"] if native_binding else gate_id)
     from governance_store import validate_machine_evidence_row
     validate_machine_evidence_row(row, with_notes=result_norm == "APPROVED_WITH_NOTES",
                                   source_cells=cells)
@@ -1503,7 +3275,7 @@ def _review_summary_artifacts(report, record, review_id, wiring):
 
 def _existing_gate_review(root, units, events, review_id, task, rnd, reviewer, result, report_path,
                           unit_id, gate_id, scope, record_only, ledger, bind_files, bind_tree, delta_base,
-                          awaiting_user):
+                          awaiting_user, *, alias_identity=False):
     from loop_workflow import _review_receipt
     txns = [e.get("transaction_id") for e in events]
     try:
@@ -1514,7 +3286,13 @@ def _existing_gate_review(root, units, events, review_id, task, rnd, reviewer, r
         unit = next((u for u in units if u["flow_unit_id"] == binding["unit"]), None)
         if unit is None:
             raise ValueError(f"original unit {binding['unit']} is missing")
-        name, _, receipt = _review_receipt(root, unit, binding["gate"], review_id, ledger=ledger,
+        # FIX-717 E3: only a confirmed old alias receipt is verified under
+        # its ORIGINAL task identity (the caller passes the alias unit id
+        # and receipt id).  Canonical receipts keep the real unit ownership.
+        verify_unit = unit
+        if alias_identity and str(unit.get("task_id") or "") != str(task):
+            verify_unit = {**unit, "task_id": str(task)}
+        name, _, receipt = _review_receipt(root, verify_unit, binding["gate"], review_id, ledger=ledger,
                                            expected_delta_base=delta_base)
         if awaiting_user != (receipt.get("awaiting_user") is True):
             raise ValueError("requested --awaiting-user mode differs from the original registration")
@@ -1550,6 +3328,376 @@ def _existing_gate_review(root, units, events, review_id, task, rnd, reviewer, r
         return refused(f"{review_id} original transaction(s) {txns}: {exc}", code="loop_gate_pending",
                        review_id=review_id, transactions=txns,
                        remedy="Preserve the original registration and restore its verified originals before gate consumption.")
+
+
+def _path_window_output(*, evidence_dir, task_id, raw_task_id, task_contract,
+                        line_gate, round_n, result_norm, limit,
+                        alias_note=None, snapshot=None):
+    """FIX-717 4.1 — the registration's path_window output contract.
+
+    Returns ``(face, window)``; ``window`` is the underlying
+    ``review_path_window`` result (or None) used for the limit judgment.
+    When the state is not ``ok`` the numeric fields are null and ``reason``
+    is present (A7 note 2); a third-contract input is
+    ``{"line": "alias:<id>", "state": "not_applicable"}``.  The route
+    selection handles every non-success snapshot classification explicitly:
+    an unreadable/shape-invalid/parse-failed snapshot is a no-conclusion
+    window, never an ``ok`` window and never "no path records".
+    """
+    face = {"line": None, "state": None, "nc": None, "limit": None,
+            "switches": None}
+    window = None
+    if task_contract == "third":
+        face["line"] = "alias:{0}".format(raw_task_id)
+        face["state"] = "not_applicable"
+        face["reason"] = ("this id has no PREFIX-NNN owning task; "
+                          "task-level path records cannot be registered "
+                          "under it")
+    if line_gate and result_norm not in ("ABORTED", "UNKNOWN"):
+        usable_state = "none"
+        switches = None
+        line_name = ("goal:{0}".format(line_gate)
+                     if task_contract == "third" else "task")
+        try:
+            from goal_bridge import (line_path_records, review_path_window,
+                                     _review_event_rows,
+                                     _review_round_number,
+                                     verified_task_line_path_records)
+            scan = (snapshot if snapshot is not None
+                    else _goal_line_snapshot(evidence_dir, task_id))
+            if _snapshot_failure(scan):
+                detail = (_goal_line_unreadable_detail(scan)
+                          or "goal artifact unreadable")
+                window = {"ok": False, "result": "no_conclusion",
+                          "detail": detail}
+                switches = None
+                line_name = "goal:{0}".format(line_gate)
+            elif task_contract != "third":
+                usable_state, _goal_id = _usable_goal_line(
+                    task_id, governance_dir=evidence_dir,
+                    snapshot=scan)
+            if window is None:
+                if task_contract == "third" \
+                        or usable_state in ("ok", "multiple"):
+                    line_name = "goal:{0}".format(line_gate)
+                    raw_paths = line_path_records(
+                        task_id, line_gate, governance_dir=evidence_dir,
+                        snapshot=scan)
+                    api = _goal_api()
+                    line_paths = []
+                    line_key = "{0}:{1}".format(task_id, line_gate)
+                    for index, record in enumerate(raw_paths):
+                        record_field = "path_state.line_paths[{0!r}][{1}]".format(
+                            line_key, index)
+                        record = api.goal_field_checked(
+                            record, record_field, "dict")
+                        trigger_review = api.goal_field_optional_str(
+                            record, "trigger_review",
+                            record_field + ".trigger_review")
+                        parsed = _review_round_number(trigger_review)
+                        if round_n is None or parsed is None \
+                                or parsed < int(round_n):
+                            line_paths.append(record)
+                    window = review_path_window(
+                        task_id, line_gate, governance_dir=evidence_dir,
+                        line_paths=line_paths, before_round=round_n,
+                        max_rounds=limit)
+                    switches = len(line_paths)
+                elif usable_state in ("disabled", "none"):
+                    line_name = "task"
+                    review_rows = _review_event_rows(evidence_dir)
+                    accepted, _rejected = verified_task_line_path_records(
+                        evidence_dir, task_id, rows=review_rows,
+                        max_rounds=limit, before_round=round_n)
+                    boundaries = [item for item in accepted
+                                  if item.get("kind") == "boundary"]
+                    window = review_path_window(
+                        task_id, "", governance_dir=evidence_dir,
+                        line_paths=boundaries, before_round=round_n,
+                        max_rounds=limit, rows=review_rows)
+                    switches = len(accepted)
+                else:
+                    detail = (_goal_line_unreadable_detail(scan)
+                              or "goal artifact unreadable")
+                    window = {"ok": False, "result": "no_conclusion",
+                              "detail": detail}
+                    switches = None
+                    line_name = "goal:{0}".format(line_gate)
+        except Exception as exc:  # noqa: BLE001 — disclosed as no conclusion
+            window = {"ok": False, "result": "no_conclusion",
+                      "detail": str(exc)}
+            switches = None
+        if task_contract != "third":
+            face["line"] = line_name
+            if window and window.get("ok"):
+                nc = 0
+                if result_norm == "NEEDS_CHANGE":
+                    nc = int(window.get("nc", 0)) + 1
+                face.update({"state": "ok", "nc": nc,
+                             "limit": int(limit) if limit is not None else None,
+                             "switches": switches})
+            else:
+                face.update({
+                    "state": "no_conclusion",
+                    "reason": str((window or {}).get("detail")
+                                  or "review path window has no conclusion"),
+                })
+    elif task_contract != "third":
+        face["line"] = "task"
+        face["state"] = "not_judged"
+        face["reason"] = ("no bound review line" if not line_gate
+                          else "supervisor terminal result")
+    if alias_note:
+        face["note"] = alias_note
+    return face, window
+
+
+def _alias_disclosure_note(units, ledger, task_id, alias_unit=None):
+    """Design 4.4 — disclose old alias-era receipts in path_window.note."""
+    if ledger is None:
+        return None
+    unit_ids = {str(u.get("flow_unit_id") or "") for u in units or ()
+                if str(u.get("task_id") or "") == str(task_id)
+                and not is_task_id(str(u.get("flow_unit_id") or ""))}
+    old_ids = []
+    for event in ledger.events:
+        if event.get("kind") != "review_recorded":
+            continue
+        payload = event.get("payload") or {}
+        if str(payload.get("task_id") or "") in unit_ids \
+                and str(payload.get("task_id") or "") != str(task_id):
+            rid = str(payload.get("review_id") or "")
+            if rid and rid not in old_ids:
+                old_ids.append(rid)
+    if alias_unit or old_ids:
+        detail = ", ".join(sorted(old_ids)) or "none"
+        return ("alias-era receipts ({0}) stay under their original unit "
+                "identity in the ledger; they are not migrated and do not "
+                "participate in task {1}'s task-level path window".format(
+                    detail, task_id))
+    return None
+
+
+def _alias_receipt_candidates(evidence_dir, ledger, units, task_id, round_n,
+                              reviewer):
+    """Old alias-era receipts for canonical task ``task_id`` at round ``n``.
+
+    Candidates are found by identity (unit of the canonical task, round,
+    reviewer key) — report differences never exclude a candidate (D1).
+    """
+    from checks.loop_receipts import review_events
+    reviewer_text = str(reviewer).strip() if reviewer else None
+    slug = _reviewer_slug(reviewer) if reviewer else None
+    candidates = {}
+    for unit in units or ():
+        if str(unit.get("task_id") or "") != str(task_id):
+            continue
+        uid = str(unit.get("flow_unit_id") or "")
+        if not uid or is_task_id(uid):
+            continue
+        review_ids = ["REVIEW-{0}-R{1}".format(uid, round_n)]
+        if slug:
+            review_ids.append("REVIEW-{0}-R{1}-{2}".format(
+                uid, round_n, slug.upper()))
+        for rid in review_ids:
+            events = review_events(ledger, rid)
+            if not events:
+                continue
+            matching_events = []
+            for event in events:
+                payload = event.get("payload") or {}
+                if event.get("actor") != "review_record":
+                    continue
+                event_reviewer = payload.get("reviewer")
+                if reviewer_text is not None:
+                    if str(event_reviewer or "").strip() != reviewer_text:
+                        continue
+                elif event_reviewer not in (None, "", "unknown"):
+                    continue
+                if str(payload.get("task_id") or "") != uid:
+                    continue
+                binding = payload.get("loop_binding")
+                if binding is not None and (
+                        not isinstance(binding, dict)
+                        or str(binding.get("unit") or "") != uid):
+                    continue
+                matching_events.append(event)
+            if not matching_events:
+                continue
+            bound = any((e.get("payload") or {}).get("loop_binding")
+                        for e in matching_events)
+            event_reviewer = (matching_events[0].get("payload") or {}).get(
+                "reviewer")
+            if rid == "REVIEW-{0}-R{1}".format(uid, round_n):
+                fname = "review-{0}-R{1}.md".format(uid, round_n)
+            else:
+                event_slug = _reviewer_slug(
+                    event_reviewer or reviewer or "")
+                fname = "review-{0}-R{1}-{2}.md".format(
+                    uid, round_n, event_slug)
+            candidates[(uid, rid)] = {
+                "unit": uid, "review_id": rid, "events": events,
+                "bound": bound, "file": evidence_dir / fname,
+                "reviewer": event_reviewer,
+            }
+    return list(candidates.values())
+
+
+_PATH_WINDOW_FIELD_PREFIX = "- path_window:"
+_PATH_WINDOW_GOAL_LINE_RE = re.compile(r"^goal:[A-Za-z0-9][A-Za-z0-9._-]*$")
+_PATH_WINDOW_ALIAS_LINE_RE = re.compile(
+    r"^alias:[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$")
+
+
+def _path_window_field_lines(text):
+    """Every line carrying the path_window field name, in file order.
+
+    Existence and duplicate counting use this ONE definition across the
+    reader, replay and ``_review_receipt``: a line whose field name is
+    ``- path_window:`` exists even when its value is empty, truncated or
+    corrupt.  Content validation happens only after the count is decided.
+    """
+    return [line for line in str(text).split("\n")
+            if line.startswith(_PATH_WINDOW_FIELD_PREFIX)]
+
+
+def _path_window_invalid_reason(face):
+    """Validate a stored path_window fact against the H1/H6 contract."""
+    if not isinstance(face, dict):
+        return "stored path_window is not a JSON object"
+    required = ("line", "state", "nc", "limit", "switches")
+    missing = [key for key in required if key not in face]
+    if missing:
+        return "stored path_window is missing required keys: {0}".format(
+            ", ".join(missing))
+    line = face.get("line")
+    if not isinstance(line, str) or not line:
+        return "stored path_window line must be a non-empty string"
+    state = face.get("state")
+    if state not in ("ok", "no_conclusion", "not_judged", "not_applicable"):
+        return "stored path_window state is invalid: {0!r}".format(state)
+    if line == "task":
+        allowed_states = ("ok", "no_conclusion", "not_judged")
+    elif _PATH_WINDOW_GOAL_LINE_RE.fullmatch(line):
+        allowed_states = ("ok", "no_conclusion")
+    elif _PATH_WINDOW_ALIAS_LINE_RE.fullmatch(line):
+        allowed_states = ("not_applicable",)
+    else:
+        return ("stored path_window line is not a valid line identity: "
+                "{0!r}".format(line))
+    if state not in allowed_states:
+        return ("stored path_window line {0!r} cannot have state {1!r}".format(
+            line, state))
+    nc, limit, switches = face.get("nc"), face.get("limit"), face.get("switches")
+    reason = face.get("reason")
+    if state == "ok":
+        if type(nc) is not int or nc < 0:
+            return "stored path_window nc must be a non-negative integer"
+        if type(limit) is not int or limit < 1:
+            return "stored path_window limit must be a positive integer"
+        if type(switches) is not int or switches < 0:
+            return "stored path_window switches must be a non-negative integer"
+        if "reason" in face and not isinstance(reason, str):
+            return "stored path_window reason must be a string"
+    else:
+        if nc is not None or limit is not None or switches is not None:
+            return ("stored path_window numeric fields must be null when "
+                    "state is {0}".format(state))
+        if not isinstance(reason, str) or not reason.strip():
+            return ("stored path_window requires a non-empty reason when "
+                    "state is {0}".format(state))
+    if "note" in face and not isinstance(face.get("note"), str):
+        return "stored path_window note must be a string"
+    return None
+
+
+def _stored_path_window(result):
+    """Read and classify the first-registration path_window field.
+
+    Returns a dict with status ``missing`` (legacy receipt), ``ok``
+    (verbatim stored face), ``invalid`` (line exists but fails the contract;
+    reason included) or ``duplicate`` (more than one field line).
+    """
+    raw = result.get("review_file")
+    if not raw:
+        return {"status": "missing"}
+    try:
+        text = Path(raw).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return {"status": "invalid",
+                "reason": "review record unreadable: {0}".format(exc)}
+    lines = _path_window_field_lines(text)
+    if not lines:
+        return {"status": "missing"}
+    if len(lines) > 1:
+        return {"status": "duplicate"}
+    remainder = lines[0][len(_PATH_WINDOW_FIELD_PREFIX):]
+    if not remainder.strip():
+        return {"status": "invalid",
+                "reason": "stored path_window value is empty"}
+    if not remainder.startswith(" "):
+        return {"status": "invalid",
+                "reason": "stored path_window field must use "
+                          "'- path_window: <json>'"}
+    value = remainder[1:]
+    try:
+        face = json.loads(value)
+    except (ValueError, RecursionError) as exc:
+        return {"status": "invalid",
+                "reason": "stored path_window is not valid JSON: {0}".format(
+                    exc)}
+    problem = _path_window_invalid_reason(face)
+    if problem:
+        return {"status": "invalid", "reason": problem}
+    return {"status": "ok", "face": face}
+
+
+def _with_path_window(result, *, evidence_dir, task_id, raw_task_id,
+                      task_contract, units, ledger, unit_id, gate_id,
+                      round_n, result_norm, plugin_home, alias_note,
+                      events=None):
+    """Return the first-registration path_window verbatim on replay.
+
+    A legacy receipt without the field recomputes and is marked
+    ``replay: "recomputed"``.  A present-but-invalid field is never silently
+    treated as legacy: the display face is recomputed but marked
+    ``replay: "stored_invalid"`` with ``replay_reason``.  Duplicate field
+    lines are refused by the same duplicate-field contract.
+    """
+    if result.get("error"):
+        return result
+    stored = _stored_path_window(result)
+    status = stored.get("status")
+    if status == "ok":
+        result["path_window"] = stored["face"]
+        return result
+    if status == "duplicate":
+        return refused("duplicate review receipt field path_window",
+                       code="loop_gate_pending")
+    from checks.review_fuse import load_segment_fuse_limit
+    limit, _warnings = load_segment_fuse_limit(plugin_home)
+    line_gate = gate_id
+    if not line_gate and events:
+        for event in events:
+            binding = (event.get("payload") or {}).get("loop_binding") or {}
+            if binding.get("gate"):
+                line_gate = binding.get("gate")
+                break
+    if not line_gate:
+        line_gate = _line_binding(
+            task_id, units=units, ledger=ledger, unit_id=unit_id).get("gate")
+    face, _window = _path_window_output(
+        evidence_dir=evidence_dir, task_id=task_id, raw_task_id=raw_task_id,
+        task_contract=task_contract, line_gate=line_gate, round_n=round_n,
+        result_norm=result_norm, limit=limit, alias_note=alias_note)
+    if status == "invalid":
+        face["replay"] = "stored_invalid"
+        face["replay_reason"] = (stored.get("reason")
+                                 or "stored path_window is invalid")
+    else:
+        face["replay"] = "recomputed"
+    result["path_window"] = face
+    return result
 
 
 _REQUIRE_RUNTIME_LOCK = object()
@@ -1696,10 +3844,14 @@ def write_review_record(
         the transaction (integrity broken / obligation contract). Never
         raises.
     """
-    # Input validation (fail-closed).
-    if not _TASK_ID_RE.match(str(task_id or "")):
+    # Input validation (fail-closed).  FIX-717 4.4: two input contracts —
+    # a PREFIX-NNN task id, or a unit alias registered in the runtime ledger
+    # whose task_id is PREFIX-NNN; anything else is the compatibility third
+    # input (existing registration behavior kept).
+    raw_task_id = str(task_id or "")
+    if not is_task_id(raw_task_id):
         from loop_workflow import UNIT_ID
-        if not (root and UNIT_ID.fullmatch(str(task_id or "")) and
+        if not (root and UNIT_ID.fullmatch(raw_task_id) and
                 (Path(root) / ".governance" / "flow-unit-runtime.json").is_file()):
             return refused("task_id must name a registered work unit or PREFIX-NNN task")
     try:
@@ -1762,6 +3914,19 @@ def write_review_record(
     from loop_workflow import _payload, review_binding
     try:
         units = _payload(runtime_path)["flow_units"]
+        alias_unit = None
+        task_contract = "task" if is_task_id(raw_task_id) else "third"
+        canonical_task = raw_task_id
+        if task_contract == "third":
+            alias_source = next(
+                (u for u in units
+                 if u.get("flow_unit_id") == raw_task_id), None)
+            if alias_source is not None and is_task_id(
+                    str(alias_source.get("task_id") or "")):
+                canonical_task = str(alias_source["task_id"])
+                alias_unit = raw_task_id
+                task_contract = "alias"
+        task_id = canonical_task
         matching = [u for u in units if u["task_id"] == task_id and (not unit_id or u["flow_unit_id"] == unit_id)]
         assigned = any(u["runtime_status"] in ("active", "dormant") for u in matching)
         if record_only and unit_id and not matching and result_norm != "BLOCKED":
@@ -1852,14 +4017,23 @@ def write_review_record(
     # with an audit trail.
     file_preexisted = review_file.exists()
     prior_events = review_events(original_ledger, review_id) if original_ledger else []
+    alias_note = _alias_disclosure_note(
+        units, original_ledger, task_id, alias_unit)
     if any(e["payload"].get("loop_binding") for e in prior_events):
         if force:
             return refused("the existing review record is bound to a unit or gate and is immutable; --force does not overwrite it",
                            code="loop_binding", cause_key="force_on_bound_existing_record", remedy=_NEW_ROUND_REMEDY)
-        return _existing_gate_review(evidence_dir.parent, units, prior_events, review_id, task_id, round_n,
+        replay = _existing_gate_review(evidence_dir.parent, units, prior_events, review_id, task_id, round_n,
                                      reviewer, result_norm, report_path, unit_id, gate_id, scope_norm,
                                      record_only, original_ledger, bind_files, bind_tree, delta_base,
                                      awaiting_user)
+        return _with_path_window(
+            replay, evidence_dir=evidence_dir, task_id=task_id,
+            raw_task_id=raw_task_id, task_contract=task_contract,
+            units=units, ledger=original_ledger, unit_id=unit_id,
+            gate_id=gate_id, round_n=round_n, result_norm=result_norm,
+            plugin_home=plugin_home, alias_note=alias_note,
+            events=prior_events)
     if file_preexisted and not force:
         return refused(
             "review record already exists: {0} — refusing to overwrite "
@@ -1872,6 +4046,69 @@ def write_review_record(
             "register a new review round instead.".format(review_file),
             code="review_record_exists",
             remedy=_NEW_ROUND_REMEDY)
+
+    # FIX-717 D1/C2/E3: canonical receipt priority is already applied above.
+    # With no canonical receipt/file at this key, look up old alias-era
+    # receipts by identity (unit of the canonical task, round, reviewer).
+    if not file_preexisted and not prior_events and original_ledger is not None:
+        candidates = _alias_receipt_candidates(
+            evidence_dir, original_ledger, units, task_id, round_n, reviewer)
+        if len(candidates) > 1:
+            if unit_id:
+                matches = [item for item in candidates
+                           if item.get("unit") == unit_id]
+                if len(matches) == 1:
+                    candidates = matches
+                else:
+                    return refused(
+                        "multiple alias-era review receipts match task {0} "
+                        "round R{1}, and --unit {2} matches none of them: "
+                        "{3}".format(
+                            task_id, round_n, unit_id,
+                            ", ".join(sorted(item["review_id"]
+                                             for item in candidates))),
+                        code="loop_gate_pending",
+                        candidates=sorted(item["review_id"]
+                                          for item in candidates))
+            else:
+                return refused(
+                    "multiple alias-era review receipts match task {0} round "
+                    "R{1}: {2}; name one with --unit".format(
+                        task_id, round_n,
+                        ", ".join(sorted(item["review_id"]
+                                         for item in candidates))),
+                    code="loop_gate_pending",
+                    candidates=sorted(item["review_id"]
+                                      for item in candidates))
+        if candidates:
+            candidate = candidates[0]
+            if candidate.get("bound"):
+                replay = _existing_gate_review(
+                    evidence_dir.parent, units, candidate["events"],
+                    candidate["review_id"], candidate["unit"], round_n,
+                    reviewer, result_norm, report_path, unit_id, gate_id,
+                    scope_norm, record_only, original_ledger, bind_files,
+                    bind_tree, delta_base, awaiting_user,
+                    alias_identity=True)
+                return _with_path_window(
+                    replay, evidence_dir=evidence_dir, task_id=task_id,
+                    raw_task_id=raw_task_id, task_contract=task_contract,
+                    units=units, ledger=original_ledger, unit_id=unit_id,
+                    gate_id=gate_id, round_n=round_n,
+                    result_norm=result_norm, plugin_home=plugin_home,
+                    alias_note=alias_note, events=candidate["events"])
+            return refused(
+                "review record already exists: {0} — refusing to overwrite "
+                "(FIX-289⑤ task+round+reviewer record guard; historical "
+                "backfill data is protected). An independent record can be "
+                "replaced deliberately with force=True (CLI: --record-only "
+                "--force, plus the record's own --reviewer when it names "
+                "one): the previous record is backed up and the overwrite "
+                "is marked in the new record. A gate review cannot be "
+                "overwritten — register a new review round instead.".format(
+                    candidate["file"]),
+                code="review_record_exists",
+                remedy=_NEW_ROUND_REMEDY)
 
     # 0b. REL-108 S4 overwrite guards (CR0-01): an existing record is read
     # once here — the binding face and the reviewer-signature face share this
@@ -2040,64 +4277,69 @@ def write_review_record(
                 return _line_refusal(
                     "a record-only BLOCKED must name the review line: pass "
                     "--unit <open-unit> or, on a single-line task, --bind-file "
-                    "<reviewed path>; this receipt is used by the 4a(ii) "
-                    "recovery check.",
+                    "<reviewed path>; this receipt is kept as an observation "
+                    "record for review coverage and the machine trail.",
                     "record_only_unbound")
             line_gate = next(iter(gate_lines))
             record_only_gate = line_gate
             line = {"task": task_id, "unit": None, "gate": line_gate,
                     "source": "implicit"}
-    line_reopen = None
-    if line_gate and result_norm not in ("ABORTED", "UNKNOWN"):
-        from checks.review_fuse import (
-            _UNVERIFIABLE, _line_reopen_decision, accepted_degraded_line)
-        closure = accepted_degraded_line(evidence_dir, task_id, line_gate,
-                                         ledger=original_ledger)
-        if closure is not None:
-            if closure[0] is _UNVERIFIABLE:
-                return _line_refusal(
-                    "cannot verify whether this line was closed by an accepted "
-                    "degraded delivery: {0}; repair pending-questions.json / "
-                    "the decision snapshot and re-run".format(closure[1]),
-                    "degraded_line_unverified")
-            sheet, decision = closure
-            line_reopen = _line_reopen_decision(
-                evidence_dir, sheet, decision, review_id)
-            if line_reopen is None:
-                refs = sheet.get("refs") or {}
-                pass_id = (refs.get("trigger_review")
-                           or refs.get("escalation_record") or "-")
-                return _line_refusal(
-                    "this line was closed by an accepted degraded delivery "
-                    "({0}, {1}, {2}); a further review round needs a new "
-                    "task/line or an explicit reopen decision naming {3}".format(
-                        pass_id, sheet.get("id"), decision.get("id"),
-                        review_id),
-                    "degraded_line_closed")
+    # FIX-690 §3.1 (RD-K2-M-7): a parked review line refuses every new
+    # round, including --record-only observations and the blocking receipt
+    # (N-38); the exit is a new-information re-registration.  ABORTED /
+    # UNKNOWN are supervisor terminal facts, not review rounds (N-12).
+    registration_snapshot = None
+    if result_norm not in ("ABORTED", "UNKNOWN"):
+        registration_snapshot = _goal_line_snapshot(evidence_dir, task_id)
+        parked_guard = line_parked_guard(
+            task_id, line_gate, round_n, governance_dir=evidence_dir,
+            snapshot=registration_snapshot)
+        if parked_guard is not None:
+            return parked_guard
+    # FIX-690 K2: the accepted-degraded line chain (FIX-664 C5) is retired
+    # with the escalation face — a further round on the same line is judged
+    # by the path window / V7 instead of a reopen decision.
     fuse_guidance = None
-    if result_norm == "NEEDS_CHANGE" and line_gate:
-        from checks.review_fuse import (
-            load_segment_fuse_limit, segment_rework_state)
+    limit_hit = False
+    limit_branch = None
+    limit_value = None
+    nc_after = None
+    path_window_face = None
+    path_window_out = None
+    if line_gate and result_norm not in ("ABORTED", "UNKNOWN"):
+        from checks.review_fuse import load_segment_fuse_limit
         limit, _limit_warnings = load_segment_fuse_limit(plugin_home)
-        nc_before = segment_rework_state(
-            evidence_dir, task_id, line_gate, round_n,
-            ledger=original_ledger, max_rounds=limit)
-        nc_after = nc_before + 1
-        if nc_after >= limit:
-            if nc_before >= limit:
-                fuse_guidance = (
-                    "this registration is NEEDS_CHANGE {0} in the segment; "
-                    "the fuse is already reached. The next round must be the "
-                    "BLOCKED escalation + F-02 sheet or a user acceptance "
-                    "record; Check 30 reports V3/V3E until then."
-                    .format(nc_after))
+        limit_value = limit
+        path_window_out, path_window_face = _path_window_output(
+            evidence_dir=evidence_dir, task_id=task_id,
+            raw_task_id=raw_task_id, task_contract=task_contract,
+            line_gate=line_gate, round_n=round_n, result_norm=result_norm,
+            limit=limit, alias_note=alias_note,
+            snapshot=registration_snapshot)
+        if result_norm == "NEEDS_CHANGE":
+            if not path_window_face or not path_window_face.get("ok"):
+                limit_hit = False
             else:
-                fuse_guidance = (
-                    "this registration brings the segment to {0}/{1} "
-                    "NEEDS_CHANGE rounds (the last permitted rework round). "
-                    "If the next review is NEEDS_CHANGE, register the BLOCKED "
-                    "escalation + F-02 sheet instead of another ordinary "
-                    "review.".format(nc_after, limit))
+                nc_before = int(path_window_face.get("nc", 0))
+                nc_after = nc_before + 1
+                limit_hit = nc_before >= limit
+                if limit_hit:
+                    limit_branch = "limit"
+                elif nc_after >= limit:
+                    # MK6R-M1: the warning is NOT a limit round — no command
+                    # is bound here (the current receipt would be the wrong
+                    # trigger round); the next registration prints its own.
+                    limit_branch = "warning"
+        elif result_norm == "BLOCKED" and not awaiting_user:
+            limit_hit = True
+            limit_branch = "blocked"
+    else:
+        path_window_out, _window = _path_window_output(
+            evidence_dir=evidence_dir, task_id=task_id,
+            raw_task_id=raw_task_id, task_contract=task_contract,
+            line_gate=line_gate, round_n=round_n, result_norm=result_norm,
+            limit=limit_value or 3, alias_note=alias_note,
+            snapshot=registration_snapshot)
 
     # ── FEAT-094 step 2 — 验证结构与修订: conflict check + snapshot ──
     declarations = _registration_verdict_tokens(report_text)
@@ -2117,7 +4359,7 @@ def write_review_record(
                 "禁乐观者胜出: report/machine-record divergence is never "
                 "auto-resolved). Disposition (manual): align the two (fix "
                 "the report's conclusion or the --result claim) and re-run; "
-                "a supervisor escalation may instead record BLOCKED / "
+                "a supervisor may instead record BLOCKED / "
                 "ABORTED / UNKNOWN without a matching token".format(
                     report_path, sorted(report_verdicts), result_norm),
                 code="conflict_report_vs_record",
@@ -2135,9 +4377,7 @@ def write_review_record(
             binding=binding, scope_norm=scope_norm, review_file_name=review_file.name,
             today=today, gate_id=record_only_gate,
             native_binding=native_binding, observed_loop=observed_loop,
-            awaiting_user=awaiting_user,
-            line_reopen=(str(line_reopen.get("id"))
-                         if line_reopen is not None else None))
+            awaiting_user=awaiting_user, record_only=record_only)
     except Refusal as exc:
         return refused_exc(exc)
     except Exception as exc:
@@ -2203,8 +4443,48 @@ def write_review_record(
                 "five-step transaction is refused wholesale (nothing "
                 "written; FEAT-094 fail-closed): {0}".format(exc), code="ledger_refused", ledger_detail=str(exc))
 
+    # ── FIX-690 §1.2 step 4 — best-effort line hooks AFTER the ledger
+    # commit (the ledger is the source of truth; a hook failure is a
+    # disclosure and the next entry point reconciles the markers) ──
+    bridge_face = _review_bridge_hooks(
+        task_id=task_id, gate=line_gate, round_n=round_n,
+        review_id=review_id, result_norm=result_norm,
+        awaiting_user=awaiting_user, limit_hit=limit_hit,
+        governance_dir=evidence_dir)
+
+    # FIX-690 MK6R2-M1/M2/M3: the guidance is rendered from the ACTUAL
+    # post-commit bridge result (marker id/round, hook failure, bridge
+    # disabled) and the bridge's own goal-line applicability condition;
+    # the pre-limit warning never binds this round's receipt.
+    if limit_branch is not None:
+        try:
+            fuse_guidance = _render_limit_guidance(
+                branch=limit_branch, task_id=task_id, line_gate=line_gate,
+                review_id=review_id, governance_dir=evidence_dir,
+                bridge_face=bridge_face, nc_after=nc_after,
+                limit=limit_value,
+                unit_id=(line.get("unit")
+                         or (native_binding or {}).get("unit")))
+        except Exception as exc:  # noqa: BLE001 — post-commit guidance read
+            # failure: keep the committed registration and finish the record
+            # and evidence row; disclose only a verification path.
+            goal_hint = ""
+            if isinstance(bridge_face, dict):
+                goal_hint = str(bridge_face.get("goal_id") or "")
+            verify = ("`goal-bridge --action status --goal {0}`".format(
+                goal_hint) if goal_hint else
+                "`goal-bridge --action status --goal <goal>`")
+            fuse_guidance = (
+                "the goal line cannot be verified (limit guidance read "
+                "failure: {0}) — a read error is not an absent goal and not "
+                "an absent marker. Run {1} (READ-ONLY) and register only "
+                "after the goal artifact and line marker state are confirmed. "
+                "Do not register on the task-level line; do not stop to ask "
+                "the user.".format(exc, verify))
+
     # ── FEAT-094 step 3 (file faces) + step 5 (状态) ──
     force_note = None
+    backup_pin_protection = None
     if file_preexisted:
         try:
             previous_text = review_file.read_text(encoding="utf-8")
@@ -2230,6 +4510,12 @@ def write_review_record(
                          "transaction {1} already committed)".format(
                              exc, ledger_face.get("transaction_id")), code="backup_unwritable", ledger=ledger_face)
         force_note = backup_name
+        try:
+            backup_pin_protection = _protect_backup_trees(
+                repo_root, previous_text, new_tree=binding.get("tree"),
+                new_tree_verified="tree" in binding)
+        except Exception as exc:  # protection is a disclosure, never a refusal
+            backup_pin_protection = {"result": "unavailable", "detail": str(exc)}
 
     trust_fields = [
         "- report_sha256: {0}".format(report_sha256),
@@ -2251,7 +4537,8 @@ def write_review_record(
         task_id, round_n, result_norm, reviewer, report_path, today, "pending",
         force_note=force_note, scope=scope_norm, delta_base=delta_base,
         trust_fields=trust_fields,
-        abort_reason=str(abort_reason) if abort_reason else None, awaiting_user=awaiting_user)
+        abort_reason=str(abort_reason) if abort_reason else None,
+        awaiting_user=awaiting_user, path_window=path_window_out)
     try:
         review_file.write_text(review_text, encoding="utf-8")
     except OSError as exc:
@@ -2292,6 +4579,15 @@ def write_review_record(
                     "{0}) ".format(force_note),
                     ledger_face.get("transaction_id")), code="evidence_row_unwritable", ledger=ledger_face)
 
+    pin_protection = None
+    if "tree" in binding:
+        try:
+            capability = _git_no_lazy_fetch_capability(repo_root)
+            pin_protection = _protect_tree(repo_root, binding["tree"],
+                                           no_lazy_fetch=capability, verified_present=True)
+        except Exception as exc:  # protection is a disclosure, never a refusal
+            pin_protection = {"result": "unavailable", "detail": str(exc)}
+
     wiring = {"wired": False, "decision": "recorded", "reason": "independent or interrupted observation"}
     if gate_action:
         _registration.close()
@@ -2330,7 +4626,13 @@ def write_review_record(
         "obligations": obligations,
         "binding_scope": binding_scope,
         "line": line,
+        "path_window": path_window_out,
     }
+    if pin_protection is not None or backup_pin_protection is not None:
+        protection = dict(pin_protection or {})
+        if backup_pin_protection is not None:
+            protection["backup"] = backup_pin_protection
+        summary["pin_protection"] = protection
     if awaiting_user:
         summary["awaiting_user"] = True
     if delta_base is not None:
@@ -2338,12 +4640,15 @@ def write_review_record(
     if result_norm == "NEEDS_CHANGE":
         summary["next_round"] = "REVIEW-{0}-R{1}".format(task_id, round_n + 1)
         summary["prev_report"] = str(report_path)
-    if line_reopen is not None:
-        summary["line_reopen"] = str(line_reopen.get("id"))
     if fuse_guidance:
         summary["next_round_guidance"] = fuse_guidance
         print("review-record: FUSE GUIDANCE: " + fuse_guidance,
               file=sys.stderr)
+    if bridge_face is not None:
+        summary["bridge_trigger"] = bridge_face
+        if bridge_face.get("result") in ("disclosed", "no_conclusion",
+                                         "disabled", "invalid"):
+            summary["bridge_trigger_disclosed"] = True
     if force_note is not None:
         summary["force_overwrite"] = True
         summary["previous_record_backup"] = str(evidence_dir / force_note)

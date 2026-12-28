@@ -6,11 +6,11 @@
 | --- | --- | --- |
 | FIX-688、FIX-690 | `GOVERNANCE_GOAL_BRIDGE` | 设为 `off` 恢复 0.103.3 的目标桥行为（审查到限后的线级换路径登记随之不可用，只作临时止血）；完整回退见[回退计划](rollback-plan-0.103.4.md) |
 | FIX-691、FIX-708 | `GOVERNANCE_ENFORCEMENT`；`STRATEGY.thresholds.review_debt_budget` 与 `review_debt_budget_semantics`；验收命令超时用 `loop verify --timeout`（既有命令的可选参数，没给时兜底 1800 秒并披露） | 关闭执法或恢复 `_decide` 第 2 层旧分支；无数据迁移 |
-| FIX-686、FIX-687、FIX-689、FIX-693、FIX-694、FIX-707、FIX-712、FIX-713、FIX-715、FIX-716、FIX-717、FIX-729、FIX-730 | 无开关 | 还原文件（FIX-689、FIX-712、FIX-716 的钩子按字节自升级回旧版；FIX-715 的保护引用保留、不随回退删除） |
+| FIX-686、FIX-687、FIX-689、FIX-693、FIX-694、FIX-707、FIX-712、FIX-713、FIX-715、FIX-716、FIX-717、FIX-729、FIX-730、FIX-731、FIX-732 | 无开关 | 还原文件（FIX-689、FIX-712、FIX-716 的钩子按字节自升级回旧版；FIX-715 的保护引用保留、不随回退删除） |
 | FIX-703、FIX-709 | 无开关；发布门的归类限定由 `check-release` 注入内部选项 `--release-scope`，使用者不直接写 | 还原文件：发布门的归类限定与检查 10 的记录形态识别（`FIX-703` 当时的挪文档已随根因修复挪回原位置） |
 | AUDIT-175 | 无行为，无开关 | 无需回退 |
 
-`FIX-703` 当时只移动一份已交付设计文档的位置并更新链接；重做之后根因修复随 `FIX-709` 落地（检查 10 识别记录形态），文档挪回原位置，`FIX-704` 按技术判断关闭。`FIX-709` 的发布门归类登记是一张静态表，不落盘、不迁移；`--release-scope` 是 `check-release` 注入的内部选项。`FIX-708`、`FIX-712`、`FIX-713` 不新增开关。候选验证期间并入的三项（`FIX-715`、`FIX-716`、`FIX-717`）与候选 C₆ 发布门预检失败后并入的 `FIX-729`、候选 C₇ 转换提交审查失败后并入的 `FIX-730` 同样不新增开关：`FIX-715` 新增的是只读命令 `review-pins`，不是开关；`FIX-716`、`FIX-717`、`FIX-729`、`FIX-730` 没有开关（`FIX-730` 回退靠还原 `core/release-ledger.schema.json`，纯代码回退、无数据迁移）。
+`FIX-703` 当时只移动一份已交付设计文档的位置并更新链接；重做之后根因修复随 `FIX-709` 落地（检查 10 识别记录形态），文档挪回原位置，`FIX-704` 按技术判断关闭。`FIX-709` 的发布门归类登记是一张静态表，不落盘、不迁移；`--release-scope` 是 `check-release` 注入的内部选项。`FIX-708`、`FIX-712`、`FIX-713` 不新增开关。候选验证期间并入的三项（`FIX-715`、`FIX-716`、`FIX-717`）与候选 C₆ 发布门预检失败后并入的 `FIX-729`、候选 C₇ 转换提交审查失败后并入的 `FIX-730` 同样不新增开关：`FIX-715` 新增的是只读命令 `review-pins`，不是开关；`FIX-716`、`FIX-717`、`FIX-729`、`FIX-730` 没有开关（`FIX-730` 回退靠还原 `core/release-ledger.schema.json`，纯代码回退、无数据迁移）；候选 C₈ 候选验证失败后并入的 `FIX-731`、`FIX-732` 也没有开关（只改测试夹具，纯测试改动、无数据迁移）。
 
 ## GOVERNANCE_GOAL_BRIDGE（FIX-688 回退开关）
 

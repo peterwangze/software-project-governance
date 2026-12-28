@@ -1,6 +1,6 @@
 # 0.103.4 发布签核
 
-REL-115 依据 `DEC-575`、`DEC-580`、`DEC-581`、`DEC-592`、`DEC-611`、`DEC-614`、`DEC-616`、`DEC-619`、`DEC-629`、`DEC-630`、`DEC-642`、`DEC-643`、`DEC-649`、`DEC-650` 至 `DEC-674` 处理 0.103.4 候选；集成阶段的记录与披露含原则 P11（`DEC-612`）的首次适用。**当前签核对象是重新冻结后的候选 C₈**：提交〔待填：C₈ 提交号〕，树〔待填：C₈ 树号〕，父提交 `8832cbff7f7e9367de629b93a9ca4b7dc907d58b`。候选 C₇（`0255afddbd99dad29174970952662bf7eb33b44b`，树 `990c62a052459b46505a20024c088d7d6488a0f3`）在转换提交 T 的内容审查中失败：Code Reviewer（`REVIEW-REL-115-R31`）查出清单事件键序不符合规范字节（`CANONICAL_BYTES`）；修正并运行 `release-ledger` 时，发布账本 schema 对 native 清单只允许 `trust.candidate_commit` 用推导对象，按 `DEC-673` 直接写 C₇ 提交号被判 FAIL（`expected type ['object']`），`release-ledger` 无法完成转换（`DEC-674`，披露第 32 条），不发布；缺陷受理为 `FIX-730` 并入本版，修复后重新冻结为候选 C₈。候选 C₆（`0d845dc572e03d112d66638c7f46582d44106eb2`，树 `8674f29c5c04d521e77f120c5c256f5b55f22d9b`）在发布门预检 c6-1 中因 FIX-717 引入的状态入口性能回归失败（loop status 等约 46–48 秒，e2e 源命令代理与单测 30 秒超时，披露第 30 条），不发布；缺陷受理为 FIX-729 并入本版，修复后重新冻结为候选 C₇。候选 C₃（`34ac925425f2715b392fb5ae062bd2153c61cceb`，树 `6978129146e93d732248dc8ab9e3eda53a575124`，父提交 `cad178a227f6d840a9a3119bbde8fed4bee67f2f`）在候选验证中没有通过，不发布（披露第 15 条）。候选 C₄（`c417237cf6a62d4f82d13fc453d8b7e14c6081bd`，树 `8db7103c7f556bafd1a48116b1b143b68b64f165`）在持续集成 verify 作业失败（4 条测试未随 FIX-715、FIX-717 适配，披露第 28 条），不发布。候选 C₅（`3caea4c2b9db9eeccd9a613f91d99902f84264d1`，树 `8327f406cf65d6ec381d87e7d0d572d3fb2f2578`）在持续集成 verify 作业失败（测试全部通过，但 Ubuntu 测试运行脚本把 FIX-717 新增的 0.103.3 旧读取器环境门控用例的跳过记成「Unexpected Ubuntu skip」并退出 1，披露第 29 条），不发布。候选在发布分支上（远端 `zcode/v0.103.4-release`，PR #61；本地工作分支 `zcode/v0.103.4-release-c2`），自候选 C₂ 的提交 `b50c289765c2a4fe58b8c50be4bce3a35a1ef053` 续做。2026-12-18 用户裁决本版重头再来（`DEC-642`）：重做前的候选 C（`98d454d9…`，`DEC-614` 退役）与 C₂（`b50c2897…`）都不发布，它们的读数不作为本页证据（留档位置见文末「历史证据」）；重做后的范围以工作流整体的改进分析（`FIX-707`，定稿 v4，`REVIEW-FIX-707-R4` 带备注通过）为准，见[版本计划](version-plan-0.103.4.md)。本页固定候选冻结与 G9 签核时可复核的证据；尚未产生的值一律写〔待填〕占位，不得以估计值代替。正式发布门的读数由协调者在正式门跑完后填入（写作〔协调者填：正式发布门读数〕），预检读数不作为正式门。转换与发行结果由发布回执与 GitHub Release 单独记录。
+REL-115 依据 `DEC-575`、`DEC-580`、`DEC-581`、`DEC-592`、`DEC-611`、`DEC-614`、`DEC-616`、`DEC-619`、`DEC-629`、`DEC-630`、`DEC-642`、`DEC-643`、`DEC-649`、`DEC-650` 至 `DEC-676` 处理 0.103.4 候选；集成阶段的记录与披露含原则 P11（`DEC-612`）的首次适用。**当前签核对象是重新冻结后的候选 C₉**：提交〔待填：C₉ 提交号〕，树〔待填：C₉ 树号〕，父提交 `c3977072d1a70526bdf4cf71eaaf8764cbe5b4d6`。候选 C₇（`0255afddbd99dad29174970952662bf7eb33b44b`，树 `990c62a052459b46505a20024c088d7d6488a0f3`）在转换提交 T 的内容审查中失败：Code Reviewer（`REVIEW-REL-115-R31`）查出清单事件键序不符合规范字节（`CANONICAL_BYTES`）；修正并运行 `release-ledger` 时，发布账本 schema 对 native 清单只允许 `trust.candidate_commit` 用推导对象，按 `DEC-673` 直接写 C₇ 提交号被判 FAIL（`expected type ['object']`），`release-ledger` 无法完成转换（`DEC-674`，披露第 32 条），不发布；缺陷受理为 `FIX-730` 并入本版，修复后重新冻结为候选 C₈。候选 C₈（`e3f6b24f25055bef935df71fb5a75c7a0274999d`，树 `b542e00b36c28a6eca86a73d19db43479a133fd0`）在候选验证中失败：持续集成 verify 作业（运行 52241689553，2026-12-28T06:56Z）两条失败——FIX-730 新增的 `test_release_ledger.py` 用例写死活动版本号使 `test_static_version_pins.py` 的 `test_real_tree_scan_is_warn_only_and_clean` 失败（`DEC-675`）；`test_fix717_task_line_window.py` 的完成态停放用例因 APPROVED 审查事件时间戳（当下 UTC 日期）与写死的换路径行日期 2026-12-28 同日、`task_line_state` 的 `row["date"] > last_pass` 窗口不计数而失败（`DEC-676`，披露第 33 条），不发布；缺陷受理为 `FIX-731`、`FIX-732` 并入本版，修复后重新冻结为候选 C₉。候选 C₆（`0d845dc572e03d112d66638c7f46582d44106eb2`，树 `8674f29c5c04d521e77f120c5c256f5b55f22d9b`）在发布门预检 c6-1 中因 FIX-717 引入的状态入口性能回归失败（loop status 等约 46–48 秒，e2e 源命令代理与单测 30 秒超时，披露第 30 条），不发布；缺陷受理为 FIX-729 并入本版，修复后重新冻结为候选 C₇。候选 C₃（`34ac925425f2715b392fb5ae062bd2153c61cceb`，树 `6978129146e93d732248dc8ab9e3eda53a575124`，父提交 `cad178a227f6d840a9a3119bbde8fed4bee67f2f`）在候选验证中没有通过，不发布（披露第 15 条）。候选 C₄（`c417237cf6a62d4f82d13fc453d8b7e14c6081bd`，树 `8db7103c7f556bafd1a48116b1b143b68b64f165`）在持续集成 verify 作业失败（4 条测试未随 FIX-715、FIX-717 适配，披露第 28 条），不发布。候选 C₅（`3caea4c2b9db9eeccd9a613f91d99902f84264d1`，树 `8327f406cf65d6ec381d87e7d0d572d3fb2f2578`）在持续集成 verify 作业失败（测试全部通过，但 Ubuntu 测试运行脚本把 FIX-717 新增的 0.103.3 旧读取器环境门控用例的跳过记成「Unexpected Ubuntu skip」并退出 1，披露第 29 条），不发布。候选在发布分支上（远端 `zcode/v0.103.4-release`，PR #61；本地工作分支 `zcode/v0.103.4-release-c2`），自候选 C₂ 的提交 `b50c289765c2a4fe58b8c50be4bce3a35a1ef053` 续做。2026-12-18 用户裁决本版重头再来（`DEC-642`）：重做前的候选 C（`98d454d9…`，`DEC-614` 退役）与 C₂（`b50c2897…`）都不发布，它们的读数不作为本页证据（留档位置见文末「历史证据」）；重做后的范围以工作流整体的改进分析（`FIX-707`，定稿 v4，`REVIEW-FIX-707-R4` 带备注通过）为准，见[版本计划](version-plan-0.103.4.md)。本页固定候选冻结与 G9 签核时可复核的证据；尚未产生的值一律写〔待填〕占位，不得以估计值代替。正式发布门的读数由协调者在正式门跑完后填入（写作〔协调者填：正式发布门读数〕），预检读数不作为正式门。转换与发行结果由发布回执与 GitHub Release 单独记录。
 
 ## 变更与复审
 
@@ -21,6 +21,8 @@ REL-115 依据 `DEC-575`、`DEC-580`、`DEC-581`、`DEC-592`、`DEC-611`、`DEC-
 | FIX-717 | REVIEW-FIX-717-R7（`fix717-design.v2.md` + 补遗 1–5，带备注通过）；补遗 6、7 与换路径登记 `path-switch-2026-12-27-r8.md` 是协调者在实现审查周期内的裁定（`DEC-655`、`DEC-656`、`DEC-662`、`DEC-663`）；`DEC-665` 把 `dsh_goal_native.py` 纳入范围并改为按声明式模式的完备校验 | R0 为设计复核的阻断轮；实现审查第 0 至 10 轮需修改（`REVIEW-FIX-717-R0` 至 `R10`，必改依次 8、4、3、3、2、4、2、2、3、4、4 条），第 11 轮带备注通过（`REVIEW-FIX-717-R11`，必改 0、备注 6），按其中三条备注返工第 12 轮后带备注通过（`REVIEW-FIX-717-R12`，必改 0、备注 5）；提交 `5e45f1e2`，证据行 EVD-3216、EVD-3217、EVD-3218 | 任务级窗口在换路径登记后重新起算；换路径命令的触发轮与触发号只取统一判定；目标工件在加载边界按模式逐层校验、变更入口在副本上修改并经写前门禁保存、DSH 原生请求在第一次业务保存之前完成输入校验；账本提交后不中断回执；`path_window` 一行是非授权性的展示事实。 |
 | FIX-729 | —（性能回归修复，保持语义不变，按受理记录实现，无设计文档） | R1（带备注通过） | 状态入口在项目真实账本上 `loop status --json`、`status --json`、`gates`、`gate G99` 由约 46–48 秒降到约 4 秒（0.103.3 约 3.7 秒）；单次只读 `loop_state` 用既有 `health_snapshot`/`read_health_snapshot` 设施共享证据账本与权威账本的读取；不引入跨调用全局缓存、不产生陈旧读；语义不变；回归先红后绿；不改写路径与既有用例。 |
 | FIX-730 | —（发布账本 schema 缺陷修复，按受理记录实现，无设计文档） | R1（带备注通过） | 发布账本 schema 的 native 分支允许 `trust.candidate_commit` 直接写 40 位提交号或推导对象；候选态与发布态均通过，非法值仍拒绝；released 转换直接写候选提交号且父提交匹配时 PASS、不匹配 FAIL；回归先红后绿；不改其他 schema 约束与 `historical_backfill` 分支。 |
+| FIX-731 | —（测试夹具的活动版本字面量修正，按受理记录实现，无设计文档） | R1（通过） | 把 FIX-730 新增用例的 `version` 字面量由活动版本 `0.103.4` 改为同文件既有夹具用的非活动版本 `0.66.0`；`test_static_version_pins.py` 与 `test_release_ledger.py` 通过；零产品行为改动。 |
+| FIX-732 | —（测试夹具的日期跨零点修正，按受理记录实现，无设计文档） | R1（通过） | 把 FIX-717 任务级窗口用例里写死的换路径行日期改为当前 UTC 日期 +1 天（原则 P11）；`test_fix717_task_line_window.py` 全文件通过；零产品行为改动。 |
 
 ### 保留的八项与 FIX-703 的历史处置（随候选 C₂ 的提交进入本版）
 
@@ -52,7 +54,9 @@ REL-115 依据 `DEC-575`、`DEC-580`、`DEC-581`、`DEC-592`、`DEC-611`、`DEC-
 - FIX-717（1 个提交）：`5e45f1e2`←R12（EVD-3218；第 12 轮复跑 EVD-3217；合并提交 `9b720671`：EVD-3219、EVD-3220、EVD-3221）。
 - FIX-729（1 个提交）：`f6dcafbf`←R1（EVD-3228、EVD-3229；快进并入发布分支，没有合并提交）。
 - FIX-730（1 个提交）：`8832cbff`←R1（EVD-3232；快进并入发布分支，没有合并提交）。
-- REL-115（发布分支上的合并、整目录回归返工、文档收尾与候选冻结，下表 18 行含 17 个已提交的提交与本次候选冻结占位）：见下表。
+- FIX-731（1 个提交）：`90454480`←R1（EVD-3234；快进并入发布分支，没有合并提交）。
+- FIX-732（1 个提交）：`c3977072`←R1（EVD-3235；快进并入发布分支，没有合并提交）。
+- REL-115（发布分支上的合并、整目录回归返工、文档收尾与候选冻结，下表 19 行含 18 个已提交的提交与本次候选冻结占位）：见下表。
 
 | 提交 | 内容 | 提交树 | 审查记录（结论／未解决阻断） | 证据行 |
 | --- | --- | --- | --- | --- |
@@ -73,7 +77,8 @@ REL-115 依据 `DEC-575`、`DEC-580`、`DEC-581`、`DEC-592`、`DEC-611`、`DEC-
 | `3caea4c2` | 候选重新冻结 C₅：三处测试随 FIX-715、FIX-717 适配（原则 P11；ADP），发布资料以 C₅ 为对象更新；C₅ 在持续集成 verify 作业失败（Ubuntu 测试运行脚本把 FIX-717 的旧读取器环境门控用例的跳过记成意外跳过；披露第 29 条），不发布 | `8327f406…` | REVIEW-REL-115-R25：NEEDS_CHANGE（2 条必改：路线图 0.103.4 行的发布授权措辞、核对清单耗时读数仍写 C₄；4 条备注）；REVIEW-REL-115-R26：APPROVED_WITH_NOTES，0（6 条备注） | EVD-3224、EVD-3225 |
 | `0d845dc5` | 候选重新冻结 C₆：Ubuntu 测试运行脚本登记 FIX-717 的 0.103.3 旧读取器环境门控用例为允许的跳过（先例 FIX-631；CISKIP），发布资料以 C₆ 为对象更新；C₆ 在发布门预检 c6-1 中因 FIX-717 引入的状态入口性能回归失败（披露第 30 条），不发布 | `8674f29c…` | REVIEW-REL-115-R27：APPROVED_WITH_NOTES，0（2 条备注） | EVD-3227 |
 | `0255afdd` | 候选重新冻结 C₇：FIX-729 修复 FIX-717 引入的状态入口性能回归（并入提交 `f6dcafbf`），发布资料以 C₇ 为对象更新；C₇ 在转换提交 T 的内容审查中失败（`REVIEW-REL-115-R31` 查出清单事件键序不符合规范字节；随后 `release-ledger` 查出 schema 与 `DEC-673` 的候选提交写法冲突，披露第 32 条），不发布 | `990c62a0…` | REVIEW-REL-115-R28：APPROVED_WITH_NOTES，0（11 条备注） | EVD-3230、EVD-3231 |
-| 〔待填：C₈ 短号〕 | 候选重新冻结 C₈：FIX-730 修复发布账本 schema 对 native 清单 `candidate_commit` 的约束（并入提交 `8832cbff`），发布资料以 C₈ 为对象更新 | 〔待填：C₈ 树号〕 | REVIEW-REL-115-R32 起：〔待填〕 | 〔待填〕 |
+| `e3f6b24f` | 候选重新冻结 C₈：FIX-730 修复发布账本 schema 对 native 清单 `candidate_commit` 的约束（并入提交 `8832cbff`），发布资料以 C₈ 为对象更新；C₈ 在候选验证中失败（`DEC-675`、`DEC-676`，披露第 33 条），不发布 | `b542e00b…` | REVIEW-REL-115-R33：APPROVED，0 | EVD-3233 |
+| 〔待填：C₉ 短号〕 | 候选重新冻结 C₉：FIX-731 修正 FIX-730 新增用例的活动版本字面量、FIX-732 修正 FIX-717 任务级窗口用例的日期跨零点失效（并入提交 `90454480`、`c3977072`），发布资料以 C₉ 为对象更新 | 〔待填：C₉ 树号〕 | REVIEW-REL-115-R34 起：〔待填〕 | 〔待填〕 |
 
 重做之前（候选 C₂ 及之前）的集成按 `DEC-611`：每个 cherry-pick 在落提交前由独立 Code Reviewer 绑定暂存树核验；下列记录证明「这一步集成没有夹带、冲突解法正确」，不替代各票自己的设计与代码审查。这些提交都是当前候选的祖先。
 
@@ -132,9 +137,11 @@ REL-115 依据 `DEC-575`、`DEC-580`、`DEC-581`、`DEC-592`、`DEC-611`、`DEC-
 
 32. **候选 C₇ 在转换提交审查中失败，修复 FIX-730 后重新冻结为 C₈**：候选 C₇（`0255afdd`，树 `990c62a0`）在 C₇ 上的候选验证全部完成后，转换提交 T 的内容审查（Code Reviewer `REVIEW-REL-115-R31`）先查出清单事件键序不符合规范字节（`CANONICAL_BYTES`）；协调者修正键序后运行 `release-ledger --version 0.103.4 --no-remote`，按 `DEC-673` 写进 T 的发布清单把 `trust.candidate_commit` 直接写成 C₇ 的提交号，但 `release-ledger.schema.json` 对 `provenance: "native"` 的清单只允许 `trust.candidate_commit` 为推导对象（`derivedCommit`），直接写提交号被 `validate_schema` 判 FAIL（`expected type ['object']`），`release-ledger` 无法完成转换；保持推导会让账本按首次添加清单的提交把候选认成 C₂ `b50c2897`，同样失败。按 `DEC-674`：C₇ 不发布，缺陷受理为 `FIX-730`（P1，0.103.4），在独立分支 `zcode/fix-730-release-ledger-candidate-ref` 上把 schema 的 native 分支约束改为 `commitRef`（允许直接写 40 位提交号或推导对象）并补回归用例，经 `REVIEW-FIX-730-R1` 带备注通过后提交 `8832cbff` 并快进并入发布分支，重新冻结为候选 C₈；C₇ 上已取的验证读数（持续集成 52176949313、本机双端整套、候选包与 QA-125 验收、双端演练、回放 A/B/C、DSH 隔离实跑、Analyst 复核、G9 签核 `REL-115.release-g9-c7-R0` 与正式候选门）只作历史，C₈ 上全部重取；C₈ 的 G9 单元与签核在 C₈ 上新建（`REL-115.release-g9-c8`）。
 
+33. **候选 C₈ 在候选验证中失败，修复 FIX-731 与 FIX-732 后重新冻结为 C₉**：候选 C₈（`e3f6b24f25055bef935df71fb5a75c7a0274999d`，树 `b542e00b36c28a6eca86a73d19db43479a133fd0`）在候选验证中失败。持续集成 verify 作业（运行 52241689553，2026-12-28T06:56Z）两条失败（windows-tests 作业 success）：`test_static_version_pins.RealTreeContractTests.test_real_tree_scan_is_warn_only_and_clean` 报 `test_release_ledger.py:557`、`:572` 两条未豁免的 `static-version-pin`（FIX-730 新增用例把夹具 `version` 写成活动版本 `0.103.4`）；`test_fix717_task_line_window.Round0CoverageTests.test_m08_status_surface_completed_withdrawn_and_issue_priority` 断言 `review_line.task.state` 为 parked 实际 open（该用例以当下 UTC 日期登记 APPROVED 审查，又把换路径行日期写死为 2026-12-28，`task_line_state` 的 `row["date"] > last_pass` 窗口在 UTC 跨过 2026-12-28 后不再计入同日行）。按 `DEC-675`、`DEC-676`：C₈ 不发布；缺陷受理为 `FIX-731`（P1，0.103.4；两处夹具 `version` 改为同文件既有夹具用的非活动版本 `0.66.0`，提交 `90454480`，`REVIEW-FIX-731-R1` 通过）与 `FIX-732`（P1，0.103.4；两处写死的换路径行日期改为当前 UTC 日期 +1 天，提交 `c3977072d1a70526bdf4cf71eaaf8764cbe5b4d6`，`REVIEW-FIX-732-R1` 通过），在独立分支上实现并快进并入发布分支，重新冻结为候选 C₉；C₈ 上已取的验证读数（持续集成 52241689553、回放 A/B/C 的回执、DSH 隔离实跑回执、`checks-c8/` 的只读检查与静态版本号扫描）只作历史，C₉ 上全部重取；C₉ 的 G9 单元与签核在 C₉ 上新建（`REL-115.release-g9-c9`）。
+
 ## 候选与持续集成
 
-候选 C₈ 为〔待填：提交号〕，树为〔待填：树号〕。本地原生账本核实候选身份：〔待填：`release-ledger --version 0.103.4 --no-remote` 的 `state`、`candidate_commit`、`trust_level`、`event_identity_digest`、`issues`；账本按「首次添加发布清单文件的提交」推导候选提交时得到的是重做前的 C₂，与 `DEC-652` 同一处置（C₄ 的候选提交决定为 `DEC-667`；C₅ 的候选提交决定为 `DEC-670`；C₆ 的候选提交决定为 `DEC-671`；C₇ 的候选提交决定为 `DEC-673`；C₈ 的候选提交决定为 `DEC-674`）：不改写分支历史，转换提交 T 以 C₈ 为唯一的直接父提交〕。持续集成运行链接为〔待填〕（PR #61），两个作业实际检出的合并提交为〔待填〕，其树等于候选的树。
+候选 C₉ 为〔待填：提交号〕，树为〔待填：树号〕。本地原生账本核实候选身份：〔待填：`release-ledger --version 0.103.4 --no-remote` 的 `state`、`candidate_commit`、`trust_level`、`event_identity_digest`、`issues`；账本按「首次添加发布清单文件的提交」推导候选提交时得到的是重做前的 C₂，与 `DEC-652` 同一处置（C₄ 的候选提交决定为 `DEC-667`；C₅ 的候选提交决定为 `DEC-670`；C₆ 的候选提交决定为 `DEC-671`；C₇ 的候选提交决定为 `DEC-673`；C₈ 的候选提交决定为 `DEC-674`；C₉ 的候选提交决定为 `DEC-675`、`DEC-676`）：不改写分支历史，转换提交 T 以 C₉ 为唯一的直接父提交〕。持续集成运行链接为〔待填〕（PR #61），两个作业实际检出的合并提交为〔待填〕，其树等于候选的树。
 
 | 作业 | 总计 | 通过 | 跳过 | 原始日志 SHA-256 |
 | --- | ---: | ---: | ---: | --- |
@@ -152,10 +159,10 @@ REL-115 依据 `DEC-575`、`DEC-580`、`DEC-581`、`DEC-592`、`DEC-611`、`DEC-
 
 ## 候选交付与恢复
 
-从 C₈ 导出的候选包 `peterwangze-software-project-governance-plugin-0.103.4.tgz`：〔待填：文件数、字节数、SHA-256、npm integrity〕。以下均为候选包读数；T 的树产生的正式包摘要与大小由协调者在 T 之后填，发行时以正式附件摘要为准。
+从 C₉ 导出的候选包 `peterwangze-software-project-governance-plugin-0.103.4.tgz`：〔待填：文件数、字节数、SHA-256、npm integrity〕。以下均为候选包读数；T 的树产生的正式包摘要与大小由协调者在 T 之后填，发行时以正式附件摘要为准。
 
 - 独立交付回执 `.governance/delivery-receipt.json`（SHA-256〔待填〕）：〔待填：结论；验收单元〔待填〕的三项 artifact、windows、ubuntu；验收说明路径与 SHA-256；只读评估的 state 与 issues〕。
-- 包与 C₈ 的 `git archive` 导出逐文件比对：〔待填：相同数、缺失数、内容不同数、包内独有数、未打包的受控文件数〕；与重做前候选包的逐文件差异记录：〔待填〕。
+- 包与 C₉ 的 `git archive` 导出逐文件比对：〔待填：相同数、缺失数、内容不同数、包内独有数、未打包的受控文件数〕；与重做前候选包的逐文件差异记录：〔待填〕。
 
 | 回退演练 | 结论与记录 SHA-256 |
 | --- | --- |
@@ -164,7 +171,7 @@ REL-115 依据 `DEC-575`、`DEC-580`、`DEC-581`、`DEC-592`、`DEC-611`、`DEC-
 
 ## 回放与 DSH 隔离实跑
 
-三个回放场景与隔离实跑都在含全部改动的本候选树（C₈）上重放，证据绑定 C₈ 的提交号或树号。C₃ 上的回放读数里场景 C 的判据不成立，是重新冻结的原因之一（披露第 15 条），不用于本次签核；C₄ 上的验证在持续集成失败后停下；C₅ 在持续集成失败后重新冻结为 C₆；C₆ 在发布门预检失败后重新冻结为 C₇；C₇ 在转换提交审查中失败后重新冻结为 C₈，C₅、C₆、C₇ 上的读数不用于本次签核。
+三个回放场景与隔离实跑都在含全部改动的本候选树（C₉）上重放，证据绑定 C₉ 的提交号或树号。C₃ 上的回放读数里场景 C 的判据不成立，是重新冻结的原因之一（披露第 15 条），不用于本次签核；C₄ 上的验证在持续集成失败后停下；C₅ 在持续集成失败后重新冻结为 C₆；C₆ 在发布门预检失败后重新冻结为 C₇；C₇ 在转换提交审查中失败后重新冻结为 C₈；C₈ 在候选验证中失败后重新冻结为 C₉，C₅、C₆、C₇、C₈ 上的读数不用于本次签核。
 
 - 场景 A（DOC-030 的五张提问单、九问）：〔待填：回执路径、SHA-256、逐问读数摘要、判据①至⑧的结论〕。
 - 场景 B（用户截图的预算暂停）：〔待填：回执路径、SHA-256、夹具与验收读数 1 至 7 的逐条对照、回退开关读数〕。
@@ -174,7 +181,7 @@ REL-115 依据 `DEC-575`、`DEC-580`、`DEC-581`、`DEC-592`、`DEC-611`、`DEC-
 
 ## 发布门
 
-Release Reviewer 对 C₈ 的独立签核：审查单元 `REL-115.release-g9-c8`，结论〔待填：记录号与结论〕，未解决阻断〔待填〕；报告路径与 SHA-256〔待填〕。本轮结论只对 C₈ 的 G9 签核有效；转换提交 T、正式发布门、合入主干、打标签、GitHub Release 与发行后验证不在该轮结论内。
+Release Reviewer 对 C₉ 的独立签核：审查单元 `REL-115.release-g9-c9`，结论〔待填：记录号与结论〕，未解决阻断〔待填〕；报告路径与 SHA-256〔待填〕。本轮结论只对 C₉ 的 G9 签核有效；转换提交 T、正式发布门、合入主干、打标签、GitHub Release 与发行后验证不在该轮结论内。
 
 [核对清单](release-checklist-0.103.4.md)第 4 步完整候选命令的正式读数：〔协调者填：正式发布门读数〕。预检读数不是正式门：〔待填：预检的读数与未能通过的项（若有）及其处置〕。
 
@@ -196,11 +203,11 @@ Release Reviewer 对 C₈ 的独立签核：审查单元 `REL-115.release-g9-c8`
 - 审查记录里 `- path_window:` 一行只作历史展示，内容被改而形状合法时检不出（`DEC-656`、`FIX-720`）。
 - 已失效的 81 个快照树钉子按「已修剪」披露、不恢复；已闭合单元若重开，重开后的门必须绑定当时在场的树重新审查（`DEC-658`）。
 - 提交钩子里既有的背书框架核对对引用的命令与描述缺陷的转述句没有识别（`DEC-664`、`FIX-722`）；0.103.4 的规避办法见披露第 25 条。
-- 〔待填：提交钩子传输核对的耗时读数（`DEC-661`），在空闲机器上、于 C₈ 上另取〕
+- 〔待填：提交钩子传输核对的耗时读数（`DEC-661`），在空闲机器上、于 C₉ 上另取〕
 
-## 历史证据（重做前的候选 C 与 C₂，以及没有通过候选验证的 C₃、没有通过持续集成的 C₄ 与 C₅、没有通过发布门预检的 C₆、转换提交审查未通过的 C₇；不用于本次签核）
+## 历史证据（重做前的候选 C 与 C₂，以及没有通过候选验证的 C₃ 与 C₈、没有通过持续集成的 C₄ 与 C₅、没有通过发布门预检的 C₆、转换提交审查未通过的 C₇；不用于本次签核）
 
-候选 C（`98d454d9…`，树 `c9bbaf20…`，`DEC-614` 退役）与候选 C₂（`b50c2897…`，树 `9749982c…`，`DEC-642` 不发布）的证据原件原样保留在本地维护工作区的 `.governance/materials/REL-115/` 下：C₂ 的有 `candidate-c2/`、`distribution-c2/`、`ci-c2/`、`checks-c2/`、`full-ubuntu-candidate2-summary.log`、`full-win-candidate2-summary.log`、`replay-A-receipt-c2.md`、`replay-B-receipt-c2.md`、`replay-verification-analyst-c2.md`、`dsh-isolated-run-candidate2-receipt.md`、`candidate2-review-R6.md`；审查记录 `REVIEW-REL-115-R0` 至 `R6` 与 `REVIEW-REL-115.release-g9-R0`，交付契约与回执的 C₂ 版本备份在 `C:\Users\peter\AppData\Local\Temp\spg-1034-rel115\backup\c2-contract-receipt\`。它们只证明当时的候选，不证明重做后的这棵树；重做前的发布授权（`Q-0053`、`DEC-627`）同样不适用于重做后的内容。候选 C₃（`34ac9254…`，树 `69781291…`）的候选验证读数（回放场景 A、B、C 的回执与对照预检输出）留在同一目录的 `checks-c3/` 下，它只证明 C₃ 没有通过候选验证（披露第 15 条）。候选 C₄（`c417237c…`，树 `8db7103c…`）的持续集成失败读数留在同一目录的 `ci-c4/` 与 `checks-c4/` 下，它只证明 C₄ 没有通过持续集成（披露第 28 条）。候选 C₅（`3caea4c2…`，树 `8327f406…`）的持续集成失败读数留在同一目录的 `ci-c5/` 与 `checks-c5/` 下，它只证明 C₅ 没有通过持续集成（披露第 29 条）。候选 C₆（`0d845dc5…`，树 `8674f29c…`）的发布门预检失败读数留在同一目录的 `checks-c6/` 与 `ci-c6/`、`candidate-c6/`、`distribution-c6/` 及 `replay-*-c6.md`、`dsh-isolated-run-candidate6-receipt.md`、`replay-verification-analyst-c6.md` 下，它只证明 C₆ 没有通过发布门预检（披露第 30 条）。候选 C₇（`0255afdd…`，树 `990c62a0…`）的验证读数留在同一目录的 `ci-c7/`、`checks-c7/`、`checks-frz4/`、`candidate-c7/`、`distribution-c7/`、`replay-A-receipt-c7.md`、`replay-B-receipt-c7.md`、`replay-C-receipt-c7.md`、`dsh-isolated-run-candidate7-receipt.md`、`replay-verification-analyst-c7.md` 下，它只证明 C₇ 未通过转换提交审查（披露第 32 条）。
+候选 C（`98d454d9…`，树 `c9bbaf20…`，`DEC-614` 退役）与候选 C₂（`b50c2897…`，树 `9749982c…`，`DEC-642` 不发布）的证据原件原样保留在本地维护工作区的 `.governance/materials/REL-115/` 下：C₂ 的有 `candidate-c2/`、`distribution-c2/`、`ci-c2/`、`checks-c2/`、`full-ubuntu-candidate2-summary.log`、`full-win-candidate2-summary.log`、`replay-A-receipt-c2.md`、`replay-B-receipt-c2.md`、`replay-verification-analyst-c2.md`、`dsh-isolated-run-candidate2-receipt.md`、`candidate2-review-R6.md`；审查记录 `REVIEW-REL-115-R0` 至 `R6` 与 `REVIEW-REL-115.release-g9-R0`，交付契约与回执的 C₂ 版本备份在 `C:\Users\peter\AppData\Local\Temp\spg-1034-rel115\backup\c2-contract-receipt\`。它们只证明当时的候选，不证明重做后的这棵树；重做前的发布授权（`Q-0053`、`DEC-627`）同样不适用于重做后的内容。候选 C₃（`34ac9254…`，树 `69781291…`）的候选验证读数（回放场景 A、B、C 的回执与对照预检输出）留在同一目录的 `checks-c3/` 下，它只证明 C₃ 没有通过候选验证（披露第 15 条）。候选 C₄（`c417237c…`，树 `8db7103c…`）的持续集成失败读数留在同一目录的 `ci-c4/` 与 `checks-c4/` 下，它只证明 C₄ 没有通过持续集成（披露第 28 条）。候选 C₅（`3caea4c2…`，树 `8327f406…`）的持续集成失败读数留在同一目录的 `ci-c5/` 与 `checks-c5/` 下，它只证明 C₅ 没有通过持续集成（披露第 29 条）。候选 C₆（`0d845dc5…`，树 `8674f29c…`）的发布门预检失败读数留在同一目录的 `checks-c6/` 与 `ci-c6/`、`candidate-c6/`、`distribution-c6/` 及 `replay-*-c6.md`、`dsh-isolated-run-candidate6-receipt.md`、`replay-verification-analyst-c6.md` 下，它只证明 C₆ 没有通过发布门预检（披露第 30 条）。候选 C₇（`0255afdd…`，树 `990c62a0…`）的验证读数留在同一目录的 `ci-c7/`、`checks-c7/`、`checks-frz4/`、`candidate-c7/`、`distribution-c7/`、`replay-A-receipt-c7.md`、`replay-B-receipt-c7.md`、`replay-C-receipt-c7.md`、`dsh-isolated-run-candidate7-receipt.md`、`replay-verification-analyst-c7.md` 下，它只证明 C₇ 未通过转换提交审查（披露第 32 条）。候选 C₈（`e3f6b24f…`，树 `b542e00b…`）的验证读数留在同一目录的 `ci-c8/`、`checks-c8/`、`replay-A-receipt-c8.md`、`replay-B-receipt-c8.md`、`replay-C-receipt-c8.md`、`dsh-isolated-run-candidate8-receipt.md` 下，它只证明 C₈ 没有通过候选验证（披露第 33 条；候选包与独立验收未做）。
 
 ## 转换后的验证
 

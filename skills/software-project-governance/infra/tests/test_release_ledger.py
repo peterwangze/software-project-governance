@@ -540,12 +540,65 @@ class ReleaseLedgerTests(unittest.TestCase, TempRepoMixin):
         item=json.loads(json.dumps(base)); item["version"]="not-semver"; variants.append(item)
         item=json.loads(json.dumps(base)); item["schema_version"]="1"; variants.append(item)
         item=json.loads(json.dumps(base)); item["trust"]={}; variants.append(item)
-        item=json.loads(json.dumps(base)); item["trust"]["candidate_commit"]="a"*40; variants.append(item)
+        # FIX-730: native manifests may declare a 40-hex candidate SHA directly;
+        # the rejected shape is a truncated or non-hex reference.
+        item=json.loads(json.dumps(base)); item["trust"]["candidate_commit"]="a"*39; variants.append(item)
         item=json.loads(json.dumps(base)); item["events"]=[{"id":"x","type":"amendment","recorded_at":"bad",
                                                            "claims":[],"integrity":"sha256:"+"0"*64}]; variants.append(item)
         for payload in variants:
             with self.subTest(payload=payload):
                 self.assertTrue(validate_schema(payload,schema))
+
+    def test_native_schema_accepts_direct_commit_sha_for_candidate_and_released(self):
+        # FIX-730: DEC-673 conversion manifests write the frozen candidate SHA
+        # directly; both lifecycle states already share the commitRef contract.
+        schema=json.loads((INFRA.parent/"core/release-ledger.schema.json").read_text(encoding="utf-8"))
+        candidate_sha="0255afddbd99dad29174970952662bf7eb33b44b"
+        base={"schema_version":1,"version":"0.103.4","lifecycle_state":"candidate","provenance":"native",
+              "artifacts":{"changelog":"x","release_docs":["x"],"review_evidence":["x"]},
+              "trust":{"candidate_commit":candidate_sha},"events":[],
+              "effective_state":{"lifecycle_state":"candidate","withdrawn":False,"amendments":[]}}
+        for state in ("candidate","released"):
+            for ref in (candidate_sha,{"derivation":"git_commit_adding_path"}):
+                with self.subTest(state=state,ref=ref):
+                    payload=json.loads(json.dumps(base))
+                    payload["lifecycle_state"]=state
+                    payload["effective_state"]["lifecycle_state"]=state
+                    payload["trust"]["candidate_commit"]=ref
+                    self.assertEqual([],validate_schema(payload,schema))
+
+    def test_native_schema_rejects_invalid_candidate_commit_values(self):
+        schema=json.loads((INFRA.parent/"core/release-ledger.schema.json").read_text(encoding="utf-8"))
+        base={"schema_version":1,"version":"0.103.4","lifecycle_state":"candidate","provenance":"native",
+              "artifacts":{"changelog":"x","release_docs":["x"],"review_evidence":["x"]},
+              "trust":{"candidate_commit":"a"*40},"events":[],
+              "effective_state":{"lifecycle_state":"candidate","withdrawn":False,"amendments":[]}}
+        invalid=(
+            ("short sha","a"*39),
+            ("non-hex string","g"*40),
+            ("uppercase hex","A"*40),
+            ("padded commit"," "+"a"*40),
+            ("unknown derivation",{"derivation":"git_commit_last"}),
+            ("unknown object",{"commit":"a"*40}),
+            ("derived object with extra key",{"derivation":"git_commit_adding_path","commit":"a"*40}),
+            ("integer",123),
+            ("null",None),
+        )
+        for label,ref in invalid:
+            with self.subTest(label=label):
+                payload=json.loads(json.dumps(base))
+                payload["trust"]["candidate_commit"]=ref
+                self.assertTrue(validate_schema(payload,schema))
+        missing=json.loads(json.dumps(base))
+        missing["trust"]={}
+        self.assertTrue(validate_schema(missing,schema))
+        # The historical_backfill branch is unchanged: a direct candidate SHA
+        # cannot replace its required original/backfill provenance fields.
+        historical=json.loads(json.dumps(base))
+        historical["provenance"]="historical_backfill"
+        historical["lifecycle_state"]="released"
+        historical["effective_state"]["lifecycle_state"]="released"
+        self.assertTrue(validate_schema(historical,schema))
 
     def test_rfc3339_rejects_date_only_naive_and_space_separated_values(self):
         schema=json.loads((INFRA.parent/"core/release-ledger.schema.json").read_text(encoding="utf-8"))
@@ -775,6 +828,71 @@ class ReleaseLedgerTests(unittest.TestCase, TempRepoMixin):
             invalid = validate_release_ledger(RepositoryContext(root), manifests_dir=releases, verify_remote=False)
             self.assertEqual(invalid.state, "FAIL", invalid.issues)
             self.assertIn(f"release document missing at {release_commit}: docs/later.md", " ".join(invalid.issues))
+
+    def test_release_transition_accepts_direct_candidate_commit_ref(self):
+        # FIX-730: the conversion commit writes the frozen candidate SHA into
+        # trust.candidate_commit instead of deriving it from the adding commit.
+        with tempfile.TemporaryDirectory() as td:
+            root=Path(td); self.init_repo(root)
+            releases=root/"releases"; releases.mkdir()
+            manifest=releases/"0.66.0.json"
+            candidate={"schema_version":1,"version":"0.66.0","lifecycle_state":"candidate","provenance":"native",
+                       "artifacts":self.artifacts(),"trust":{"candidate_commit":{"derivation":"git_commit_adding_path"}},
+                       "events":[],"effective_state":{"lifecycle_state":"candidate","withdrawn":False,"amendments":[]}}
+            write_manifest(manifest,candidate)
+            git(root,"add","."); git(root,"commit","-m","candidate")
+            candidate_commit=git(root,"rev-parse","HEAD")
+            candidate_result=validate_release_ledger(RepositoryContext(root),manifests_dir=releases,
+                                                     verify_remote=False)
+            self.assertEqual(candidate_result.state,"PASS",candidate_result.issues)
+
+            event={"id":"release-0.66.0","type":"candidate_to_released",
+                   "recorded_at":"2026-07-11T12:00:00Z","claims":{"candidate_parent":candidate_commit}}
+            event["integrity"]=event_integrity(event)
+            released=json.loads(json.dumps(candidate))
+            released["lifecycle_state"]="released"
+            released["events"]=[event]
+            released["effective_state"]["lifecycle_state"]="released"
+            released["trust"]["candidate_commit"]=candidate_commit
+            write_manifest(manifest,released)
+            git(root,"add","."); git(root,"commit","-m","release")
+            release_commit=git(root,"rev-parse","HEAD")
+            result=validate_release_ledger(RepositoryContext(root),manifests_dir=releases,verify_remote=False)
+            self.assertEqual(result.state,"PASS",result.issues)
+            facts=result.facts["manifests"][0]
+            self.assertEqual(facts["candidate_commit"],candidate_commit)
+            self.assertEqual(facts["release_commit"],release_commit)
+
+    def test_release_transition_rejects_mismatched_direct_candidate_commit_ref(self):
+        for scenario in ("wrong_declared_commit","intermediate_parent"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as td:
+                root=Path(td); base_commit=self.init_repo(root)
+                releases=root/"releases"; releases.mkdir()
+                manifest=releases/"0.66.0.json"
+                candidate={"schema_version":1,"version":"0.66.0","lifecycle_state":"candidate","provenance":"native",
+                           "artifacts":self.artifacts(),"trust":{"candidate_commit":{"derivation":"git_commit_adding_path"}},
+                           "events":[],"effective_state":{"lifecycle_state":"candidate","withdrawn":False,"amendments":[]}}
+                write_manifest(manifest,candidate)
+                git(root,"add","."); git(root,"commit","-m","candidate")
+                candidate_commit=git(root,"rev-parse","HEAD")
+                event={"id":"release-0.66.0","type":"candidate_to_released",
+                       "recorded_at":"2026-07-11T12:00:00Z","claims":{"candidate_parent":candidate_commit}}
+                event["integrity"]=event_integrity(event)
+                released=json.loads(json.dumps(candidate))
+                released["lifecycle_state"]="released"
+                released["events"]=[event]
+                released["effective_state"]["lifecycle_state"]="released"
+                released["trust"]["candidate_commit"]=(
+                    base_commit if scenario=="wrong_declared_commit" else candidate_commit)
+                if scenario=="intermediate_parent":
+                    (root/"intermediate").write_text("x",encoding="utf-8")
+                    git(root,"add","."); git(root,"commit","-m","intermediate")
+                write_manifest(manifest,released)
+                git(root,"add","."); git(root,"commit","-m","release")
+                result=validate_release_ledger(RepositoryContext(root),manifests_dir=releases,verify_remote=False)
+                self.assertEqual(result.state,"FAIL",result.as_dict())
+                self.assertIn("release transition parent must equal the committed candidate commit",
+                              " ".join(result.issues))
 
     def test_invalid_artifact_paths_fail_before_git_or_filesystem_lookup(self):
         with tempfile.TemporaryDirectory() as td:

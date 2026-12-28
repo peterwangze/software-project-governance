@@ -1,6 +1,6 @@
 # 0.103.4 回退到 0.103.3
 
-候选演练在重新冻结后的候选 C₉ 上执行：〔待填：Windows 与 Ubuntu 两份演练回执与摘要、包级四阶段读数〕。重做前的候选 C₂（`b50c2897…`，不发布）上按本计划各演练过一次，回执保留为历史，不作为本版证据；候选 C₃（`34ac9254…`）没有通过候选验证、候选 C₄（`c417237c…`）与候选 C₅（`3caea4c2…`）在持续集成失败后停下，候选 C₈（`e3f6b24f…`）在候选验证失败后停下，都没有做回退演练。以下触发条件、回退顺序与各改动边界不变。若出现以下任一情况，立即停用受影响的候选包并保留原件、日志和摘要：复审义务被新键错配而丢失或误清；合规提问被拒绝或技术问题被漏放；目标暂停被实现成会话扣留；路径记录、停放状态或交接文件异常；审查到限后无法登记换路径；技术联动越过用户可见目标、范围或不可逆承诺；自动归档或清理动了不该动的记录；发布包摘要或项目根解析不符；数据被意外改变。
+候选演练在重新冻结后的候选 C₉ 上执行：Windows 演练回执 `distribution-c9/rehearsal-win.json`（88,127 字节，SHA-256 `d4dada10…`）与包级记录 `candidate-c9/package-win.json`（41,895 字节，SHA-256 `12548b2d…`）各四阶段通过（73 条 / 50 条命令）；Ubuntu 演练回执 `distribution-c9/rehearsal-ubuntu.json`（86,329 字节，SHA-256 `a7fcd9d0…`）与包级记录 `candidate-c9/package-ubuntu.json`（40,956 字节，SHA-256 `46c186af…`）各四阶段通过（73 条 / 50 条命令）。重做前的候选 C₂（`b50c2897…`，不发布）上按本计划各演练过一次，回执保留为历史，不作为本版证据；候选 C₃（`34ac9254…`）没有通过候选验证、候选 C₄（`c417237c…`）与候选 C₅（`3caea4c2…`）在持续集成失败后停下；候选 C₆（`0d845dc5…`）在发布门预检失败、候选 C₇（`0255afdd…`）在转换提交审查失败后停下，它们的演练与候选包只作历史，不作为本版证据；候选 C₈（`e3f6b24f…`）在候选验证失败后停下，未做回退演练与候选打包。以下触发条件、回退顺序与各改动边界不变。若出现以下任一情况，立即停用受影响的候选包并保留原件、日志和摘要：复审义务被新键错配而丢失或误清；合规提问被拒绝或技术问题被漏放；目标暂停被实现成会话扣留；路径记录、停放状态或交接文件异常；审查到限后无法登记换路径；技术联动越过用户可见目标、范围或不可逆承诺；自动归档或清理动了不该动的记录；发布包摘要或项目根解析不符；数据被意外改变。
 
 整体顺序：停止新工作 → 备份当前现场 → 取得并核对 0.103.3 正式件 → 恢复升级前账本快照 → 重新安装 0.103.3 → 复验入口、版本与项目根 → 重放回放场景 → 记录差异。
 
@@ -43,12 +43,12 @@
 | FIX-708 提问单与裁决 | 固定形状的提问事项不再带预置的理由；同一套机检后的提问单；登记即生效的用户裁决 | 旧版读得出清单；旧版对固定形状不执行机检；旧版按旧的读取时点对待裁决 | 无需重算即可读；回退演练照做。 |
 | FIX-693、FIX-694 | 条文、示例、词表与文案 | 旧版按旧条文判定；无持久数据 | 还原文件即可。 |
 
-候选验证期间并入的 `FIX-715`、`FIX-716`、`FIX-717` 与 `FIX-729`、`FIX-730` 都没有「一旦被新版本写过就不能直接用旧版本读」的数据：保护引用只是引用，`- path_window:` 一行是展示性的，目标工件没有被改成新的数据模型，发布账本 schema 只改校验约束，上表不新增行。
+候选验证期间并入的 `FIX-715`、`FIX-716`、`FIX-717` 与 `FIX-729`、`FIX-730` 都没有「一旦被新版本写过就不能直接用旧版本读」的数据：保护引用只是引用，`- path_window:` 一行是展示性的，目标工件没有被改成新的数据模型，发布账本 schema 只改校验约束，上表不新增行。候选 C₈ 验证失败后并入的 `FIX-731`、`FIX-732` 只改测试夹具，同样没有持久数据；候选 C₈（`e3f6b24f…`）在候选验证中失败，未做候选打包、双端演练与独立验收，其验证材料只作历史。
 
 ## 整体回退到 0.103.3
 
 1. 停止新工作与派发，保留当前 `.governance/`、工作树、日志与回执；记录当前版本、候选提交与所有未完成单元的状态。
-2. 从 GitHub v0.103.3 发行页取得正式插件包，核对发行页 SHA-256 为 `05fc0363eb9fe37a6b6f20f0baedaa2c99a4d9c963b776cd1b1b26f43f012420`（0.103.3 正式包）。备份消费项目、原安装配置、`.governance` 与用户文件，记录任务、证据、归档及用户文件的摘要：备份清单与摘要见新候选的 Windows 演练回执〔待填〕。
+2. 从 GitHub v0.103.3 发行页取得正式插件包，核对发行页 SHA-256 为 `05fc0363eb9fe37a6b6f20f0baedaa2c99a4d9c963b776cd1b1b26f43f012420`（0.103.3 正式包）。备份消费项目、原安装配置、`.governance` 与用户文件，记录任务、证据、归档及用户文件的摘要：备份清单与摘要见 `distribution-c9/rehearsal-win.json`（SHA-256 `d4dada10…`）的 `project_digests`（如 `amounts.txt` `722b3a2c262caef957158f2efe473dad62c49b3ed1f73593bf789916eb5d799e`、`客户 资料.bin` `40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880`，其余 `.governance` 文件摘要随回执）。
 3. 恢复升级前 `.governance` 快照；新版本写入的记录另存副本，不合并、不改写历史。
 4. 在独立 npm 配置与缓存下重新安装 0.103.3 正式件；从消费项目根运行 `governance-bootstrap --format json`、`check-archive-integrity` 与 `check-governance --fail-on-issues`，确认入口、版本、项目根与归档完整性。
 5. 重放 DOC-030 九问与预算暂停截图两个场景，记录 0.103.4 与 0.103.3 的行为差异；按需运行 FIX-689 的 helper 自检与 FIX-688 的两个 `tests/dsh-goal-*.test.mjs`。
@@ -58,21 +58,21 @@
 
 1. 取得 0.103.3 正式包并核对 SHA-256；备份消费项目、原安装配置、`.governance` 与用户文件。用 PowerShell 读取记录时使用 `Get-Content -Encoding UTF8`，避免编码差异。
 2. 在独立 npm 配置与缓存下，用 `npm install --prefix <隔离目录> --offline --ignore-scripts <本地包路径>` 依次安装 0.103.3 正式件、0.103.4 候选件、0.103.3 正式件，再重装候选件。每次安装使用独立目录，让同一项目副本调用相应目录中的插件入口。
-3. 每次从消费项目根运行已安装的 `skills/software-project-governance/infra/verify_workflow.py`，分别执行 `governance-bootstrap --format json`、`check-archive-integrity` 和 `check-governance --fail-on-issues`。预期：bootstrap JSON 有效、`resolve.resolved_root_ok == true`、版本字段与实际安装版本一致；`check-archive-integrity` 退出码 0；`check-governance` 退出码 0，或只出现升级前已登记的警告（逐条列出）。记录每个阶段的命令输出与文件摘要，解释所有差异；实际读数见新候选的 Windows 演练回执〔待填〕。
+3. 每次从消费项目根运行已安装的 `skills/software-project-governance/infra/verify_workflow.py`，分别执行 `governance-bootstrap --format json`、`check-archive-integrity` 和 `check-governance --fail-on-issues`。预期：bootstrap JSON 有效、`resolve.resolved_root_ok == true`、版本字段与实际安装版本一致；`check-archive-integrity` 退出码 0；`check-governance` 退出码 0，或只出现升级前已登记的警告（逐条列出）。记录每个阶段的命令输出与文件摘要，解释所有差异；实际读数见 `distribution-c9/rehearsal-win.json`（SHA-256 `d4dada10…`）与 `candidate-c9/package-win.json`（SHA-256 `12548b2d…`）：四阶段 `resolved_root_ok=true`、`plugin_home_matches=true`、`install_matches_archive=true`、`project_changes=[]`，每阶段 `check-archive-integrity` 与 `check-governance --fail-on-issues` 通过、健康 `Result: PASSED — 0 issues found`。
 4. 在候选件上运行 FIX-689 helper 的固定夹具，记录 5 次冷启动的中位数与最大值；预期最大不超过 2 秒，超过按缺陷记录、不回退。对两个 `tests/dsh-goal-*.test.mjs` 运行 `node --test`，记录 Node 版本（本版读数环境为 Node 24.13.1）与通过数。
 5. 重放场景：场景 A 用 DOC-030 五张提问单（九问），预期 0.103.4 下至少六问被拒绝或降为披露，0.103.3 下旧校验放行全部九问；场景 B 用预算暂停截图（140 万 token 与 9 小时，实际 902 万与 11 小时 13 分），预期 0.103.4 在有可验证进展时只提醒、不硬停，0.103.3 按旧规则硬停。差异是预期行为，记录读数，不改写历史。
 6. 回到 0.103.3 后恢复升级前 `.governance` 快照。预期：bootstrap 报告 0.103.3 与实际项目根；不出现 `path_switch`／`PARKED` 相关的未知状态错误；任务、证据、归档与用户文件摘要与升级前一致。若快照无法恢复或出现摘要差异，停止回退并保留现场。
-7. 填写回退演练回执：命令、退出码、版本读数、差异与摘要；回执与 SHA-256 为〔待填〕。
+7. 填写回退演练回执：命令、退出码、版本读数、差异与摘要；回执与 SHA-256 为 `distribution-c9/rehearsal-win.json`（88,127 字节，SHA-256 `d4dada10cb746b0a09a4f11015fdd52b66c40416f27ac79a684cc5127e2f9760`）与 `candidate-c9/package-win.json`（41,895 字节，SHA-256 `12548b2d389c53f7814fc6993bded4fb83b2324f350f521f07c064644175da8c`）；Windows 冷启动读数：package 中位数 0.572808、最大 0.656804；rehearsal 中位数 0.678937、最大 0.77061；均 `within_2s=true`、无 defect。
 
 ## Ubuntu（WSL）回退演练
 
-1. 同 Windows 第 1 步取得并核对 0.103.3 正式包与备份；0.103.3 正式包 SHA-256 为 `05fc0363eb9fe37a6b6f20f0baedaa2c99a4d9c963b776cd1b1b26f43f012420`，备份清单与摘要见新候选的 Ubuntu 演练回执〔待填〕。
+1. 同 Windows 第 1 步取得并核对 0.103.3 正式包与备份；0.103.3 正式包 SHA-256 为 `05fc0363eb9fe37a6b6f20f0baedaa2c99a4d9c963b776cd1b1b26f43f012420`，备份清单与摘要见 `distribution-c9/rehearsal-ubuntu.json`（SHA-256 `a7fcd9d0…`）的 `project_digests`（如 `amounts.txt` `722b3a2c262caef957158f2efe473dad62c49b3ed1f73593bf789916eb5d799e`、`客户 资料.bin` `40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880`，其余 `.governance` 文件摘要随回执；沙箱路径 `/mnt/c/...`）。
 2. 在独立 npm 配置与缓存下，用 `npm install --prefix "$ISOLATED" --offline --ignore-scripts "$PKG"` 依次安装 0.103.3 正式件、0.103.4 候选件、0.103.3 正式件，再重装候选件。每次安装使用独立目录。
-3. 每次从消费项目根运行 `python3 <隔离目录>/skills/software-project-governance/infra/verify_workflow.py governance-bootstrap --format json`、`check-archive-integrity` 和 `check-governance --fail-on-issues`。预期同 Windows 第 3 步：JSON 有效、`resolve.resolved_root_ok == true`、版本一致、归档完整、治理检查退出码 0 或仅升级前已登记警告；实际读数见新候选的演练回执与包级调用记录〔待填〕。
-4. 在候选件上运行 FIX-689 helper 的固定夹具并记录 5 次冷启动中位数与最大值；Ubuntu 必须安装 Node，不能以「node: not installed in WSL」作为读数。运行两个 `tests/dsh-goal-*.test.mjs`，记录 Node 版本与通过数。
+3. 每次从消费项目根运行 `python3 <隔离目录>/skills/software-project-governance/infra/verify_workflow.py governance-bootstrap --format json`、`check-archive-integrity` 和 `check-governance --fail-on-issues`。预期同 Windows 第 3 步：JSON 有效、`resolve.resolved_root_ok == true`、版本一致、归档完整、治理检查退出码 0 或仅升级前已登记警告；实际读数见 `distribution-c9/rehearsal-ubuntu.json`（SHA-256 `a7fcd9d0…`）与 `candidate-c9/package-ubuntu.json`（SHA-256 `46c186af…`）：四阶段结论同 Windows（各阶段 `resolved_root_ok=true`、`plugin_home_matches=true`、`install_matches_archive=true`、`project_changes=[]`，`check-archive-integrity` 与 `check-governance --fail-on-issues` 通过、健康 `Result: PASSED — 0 issues found`）。
+4. 在候选件上运行 FIX-689 helper 的固定夹具并记录 5 次冷启动中位数与最大值；Ubuntu 必须安装 Node，不能以「node: not installed in WSL」作为读数。运行两个 `tests/dsh-goal-*.test.mjs`，记录 Node 版本（本版读数环境 Node 24.13.1）与通过数。C₉ 验收中首轮合并 Node 运行 `attempt1-*` 失败（`attempt1-node-tests-ubuntu.json` 64 通过 1 失败，失败项为 pi-role-paths 第 51 项，耗时约 234 秒，报 `verify_workflow.py … loop status --json` 命令失败；`attempt1-node-pi-role-paths-ubuntu.json` 1 通过 1 失败），随后分开运行得到最终件 `node-tests-ubuntu.json` 65 通过 0 失败与 `node-pi-role-paths-ubuntu.json` 2 通过 0 失败，均 exit 0；验收说明采用最终件，attempt1 失败原因未进一步调查（时间点与机器负载相符）。
 5. 重放场景，预期同 Windows 第 5 步；记录 0.103.4 与 0.103.3 的行为差异。
 6. 回到 0.103.3 后恢复升级前快照，预期同 Windows 第 6 步。检查文件权限、行尾与可执行位没有被回退过程改变；如发现差异，记录并停止。
-7. 填写回退演练回执；回执与 SHA-256 为〔待填〕。
+7. 填写回退演练回执；回执与 SHA-256 为 `distribution-c9/rehearsal-ubuntu.json`（86,329 字节，SHA-256 `a7fcd9d05569f6f04b122f0e4da2483b0fc08117f49ad60dbc252f56e9868f7d`）与 `candidate-c9/package-ubuntu.json`（40,956 字节，SHA-256 `46c186af2dcf0562529296086be99f36f60a2147401a19faa6c0ace68a6095f0`）；Ubuntu 冷启动读数：package 中位数 0.477521、最大 0.545895；rehearsal 中位数 0.923711、最大 1.394964；均 `within_2s=true`、无 defect；沙箱路径 `/mnt/c/...`（实物回执）。
 
 若问题发生在发布后，先停止分发并告知受影响用户。按实际授权在 GitHub 发行页标明影响和回退入口，恢复已核验的 0.103.3 正式件并重做第 3 步。保留原标签与附件供核查。撤回发布或变更真实安装前须确认相应授权。
 

@@ -49,6 +49,15 @@ EVIDENCE_HEADER = (
     "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n")
 
 
+def _utc_tomorrow():
+    # P11: _register() timestamps the review event with the current UTC
+    # date and task_line_state only counts path rows dated after the newest
+    # pass date, so parked rows must be dated strictly after today (UTC).
+    # A literal 2026-12-28 became stale once UTC crossed that day.
+    from datetime import datetime, timedelta, timezone
+    return (datetime.now(timezone.utc).date() + timedelta(days=1)).isoformat()
+
+
 def _prepare_project(root):
     gov = Path(root) / ".governance"
     gov.mkdir(parents=True, exist_ok=True)
@@ -3038,7 +3047,7 @@ class Round0CoverageTests(Fix717TestCase):
             completed, round_n=0, result="APPROVED", gate_id="G6",
             unit_id=TASK, reviewer="Code Reviewer")
         self.assertNotIn("error", approved, approved)
-        self._park_task_line(completed, date="2026-12-28")
+        self._park_task_line(completed, date=_utc_tomorrow())
         status = governance_readers.loop_state(completed)
         unit = next(item for item in status["units"]
                     if item["flow_unit_id"] == TASK)
@@ -4271,7 +4280,7 @@ class Round1ReworkTests(Fix717TestCase):
                              gate_id="G6", unit_id=TASK,
                              reviewer="Code Reviewer")
         self.assertNotIn("error", approved, approved)
-        self._park_task_line(completed, date="2026-12-28")
+        self._park_task_line(completed, date=_utc_tomorrow())
         unit, snapshot, text = self._views(completed)
         self.assertEqual("completed", unit["runtime_status"])
         self.assertIn("complete", unit["next_action"].lower())

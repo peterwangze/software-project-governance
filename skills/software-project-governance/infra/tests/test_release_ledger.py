@@ -554,7 +554,7 @@ class ReleaseLedgerTests(unittest.TestCase, TempRepoMixin):
         # directly; both lifecycle states already share the commitRef contract.
         schema=json.loads((INFRA.parent/"core/release-ledger.schema.json").read_text(encoding="utf-8"))
         candidate_sha="0255afddbd99dad29174970952662bf7eb33b44b"
-        base={"schema_version":1,"version":"0.103.4","lifecycle_state":"candidate","provenance":"native",
+        base={"schema_version":1,"version":"0.66.0","lifecycle_state":"candidate","provenance":"native",
               "artifacts":{"changelog":"x","release_docs":["x"],"review_evidence":["x"]},
               "trust":{"candidate_commit":candidate_sha},"events":[],
               "effective_state":{"lifecycle_state":"candidate","withdrawn":False,"amendments":[]}}
@@ -569,7 +569,7 @@ class ReleaseLedgerTests(unittest.TestCase, TempRepoMixin):
 
     def test_native_schema_rejects_invalid_candidate_commit_values(self):
         schema=json.loads((INFRA.parent/"core/release-ledger.schema.json").read_text(encoding="utf-8"))
-        base={"schema_version":1,"version":"0.103.4","lifecycle_state":"candidate","provenance":"native",
+        base={"schema_version":1,"version":"0.66.0","lifecycle_state":"candidate","provenance":"native",
               "artifacts":{"changelog":"x","release_docs":["x"],"review_evidence":["x"]},
               "trust":{"candidate_commit":"a"*40},"events":[],
               "effective_state":{"lifecycle_state":"candidate","withdrawn":False,"amendments":[]}}

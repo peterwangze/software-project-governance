@@ -64,16 +64,16 @@
           169
         ],
         "content_sha256": "11a78d2a0ce1c651cfc20975d3cabdb8f9b4138d5ffa69f5dcce7763097d288b",
-        "file_sha256": "a98a006583ecc0794b64570f9aaf634f0fd708947482bf537934324bb0d2b634",
-        "source_blob": "a84b282127b49ce45624ec93540d1699d73d6ba9"
+        "file_sha256": "4b5efd9da80781753b844bb53d344f46531a5f8988dca69593bf46f7effca0c6",
+        "source_blob": "4839ee680a1be85b10966a64961f65a66b019506"
       }
     ],
     "rebaseline": {
       "last": {
-        "at": "2026-12-17",
-        "task": "REL-115",
-        "authorization": "候选冻结提交的版本投影重钉（REL-113 / B5 docs sync 先例）；本提交由协调者以 REL-115 执行",
-        "scope": "版本投影 0.103.3→0.103.4：只改 SKILL.md front matter 的 version 一行（第 4 行），位于钉区间 [155, 169] 之外；区间 content_sha256 与 line_span 不变，整文件 file_sha256 与 source_blob 更新为升版后实测值；behavior-protocol.md 无版本行，协议顶钉（区间内容哈希、整文件哈希与 blob）不变；五个夹具逐个与文件实测核对一致、未动；其余冻结字段未动。",
+        "at": "2026-12-29",
+        "task": "REL-116",
+        "authorization": "候选冻结提交的版本投影重钉（REL-115 / 0.103.4 先例）；本提交由协调者以 REL-116 执行",
+        "scope": "版本投影 0.103.4→0.103.5：只改 SKILL.md front matter 的 version 一行（第 4 行），位于钉区间 [155, 169] 之外；区间 content_sha256 与 line_span 不变，整文件 file_sha256 与 source_blob 更新为升版后实测值（UTF-8 LF）；behavior-protocol.md 无版本行，协议顶钉（区间内容哈希、整文件哈希与 blob）不变；五个夹具逐个与文件实测核对一致、未动；其余冻结字段未动。",
         "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
         "prior": [
           {
@@ -87,8 +87,8 @@
               570,
               647
             ],
-            "content_sha256": "1657c3958a0b3832092686a9843611d363d7941f92e1609ac9879d63b3bc8bb8",
-            "file_sha256": "fa9f5a0cb76f14bdef8f66c782164bbf5b08f4c7e3ce6b3cb7a41d7b58657a1a",
+            "content_sha256": "8b420fe10f37ede2772b05770f113486cfca97831f52c036ab4a79f8354795a8",
+            "file_sha256": "effe7fabc0a9af335e1d6c3100c9c562eac8bb2fce603814caeb520354b5fb21",
             "source_blob": "2c96692f8d709c8f67326617b9c9a746ef2d1160"
           },
           {
@@ -99,14 +99,14 @@
               155,
               169
             ],
-            "content_sha256": "ca20c350377b3f0e8aa9c0e90b530ce135d2775df541ebea318e3398197912dd",
-            "file_sha256": "411392b8872aa3fdc5d38dccc2c000b20393145232a2975399d96f771efdfe8b",
-            "source_blob": "d5a5af167ee38d8b5309dd87f20b68a0eb69019d"
+            "content_sha256": "11a78d2a0ce1c651cfc20975d3cabdb8f9b4138d5ffa69f5dcce7763097d288b",
+            "file_sha256": "a98a006583ecc0794b64570f9aaf634f0fd708947482bf537934324bb0d2b634",
+            "source_blob": "a84b282127b49ce45624ec93540d1699d73d6ba9"
           }
         ],
         "source_blobs": {
           "skills/software-project-governance/references/behavior-protocol.md": "2c96692f8d709c8f67326617b9c9a746ef2d1160",
-          "skills/software-project-governance/SKILL.md": "a84b282127b49ce45624ec93540d1699d73d6ba9"
+          "skills/software-project-governance/SKILL.md": "4839ee680a1be85b10966a64961f65a66b019506"
         }
       },
       "history": [
@@ -726,6 +726,46 @@
           "source_blobs": {
             "skills/software-project-governance/references/behavior-protocol.md": "2c96692f8d709c8f67326617b9c9a746ef2d1160",
             "skills/software-project-governance/SKILL.md": "d5a5af167ee38d8b5309dd87f20b68a0eb69019d"
+          }
+        },
+        {
+          "at": "2026-12-17",
+          "task": "REL-115",
+          "authorization": "候选冻结提交的版本投影重钉（REL-113 / B5 docs sync 先例）；本提交由协调者以 REL-115 执行",
+          "scope": "版本投影 0.103.3→0.103.4：只改 SKILL.md front matter 的 version 一行（第 4 行），位于钉区间 [155, 169] 之外；区间 content_sha256 与 line_span 不变，整文件 file_sha256 与 source_blob 更新为升版后实测值；behavior-protocol.md 无版本行，协议顶钉（区间内容哈希、整文件哈希与 blob）不变；五个夹具逐个与文件实测核对一致、未动；其余冻结字段未动。",
+          "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
+          "prior": [
+            {
+              "path": "skills/software-project-governance/references/behavior-protocol.md",
+              "section": "M7.4 step 4.6 Review 闭环状态机（MANDATORY）——含转移表 + 强制条款 C1~C8（C8 含 FEAT-091 --scope/--delta-base 记录）+ FIX-253/REQ-112 最小契约投影 + FIX-224 确定性触发器 T1~T4（T1 含 FEAT-091 R2 复审注入面 delta 语义）",
+              "markers": {
+                "start": "4.6 **Review 闭环状态机（MANDATORY）** ——",
+                "end": "     不得自行\"拍板通过\"。"
+              },
+              "line_span": [
+                570,
+                647
+              ],
+              "content_sha256": "1657c3958a0b3832092686a9843611d363d7941f92e1609ac9879d63b3bc8bb8",
+              "file_sha256": "fa9f5a0cb76f14bdef8f66c782164bbf5b08f4c7e3ce6b3cb7a41d7b58657a1a",
+              "source_blob": "2c96692f8d709c8f67326617b9c9a746ef2d1160"
+            },
+            {
+              "path": "skills/software-project-governance/SKILL.md",
+              "section": "关键行为契约完整注入节（C1–C11）——含完整细则必读与不可读停止边界；FIX-450 已审正文迁移",
+              "heading": "### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）",
+              "line_span": [
+                155,
+                169
+              ],
+              "content_sha256": "ca20c350377b3f0e8aa9c0e90b530ce135d2775df541ebea318e3398197912dd",
+              "file_sha256": "411392b8872aa3fdc5d38dccc2c000b20393145232a2975399d96f771efdfe8b",
+              "source_blob": "d5a5af167ee38d8b5309dd87f20b68a0eb69019d"
+            }
+          ],
+          "source_blobs": {
+            "skills/software-project-governance/references/behavior-protocol.md": "2c96692f8d709c8f67326617b9c9a746ef2d1160",
+            "skills/software-project-governance/SKILL.md": "a84b282127b49ce45624ec93540d1699d73d6ba9"
           }
         }
       ]

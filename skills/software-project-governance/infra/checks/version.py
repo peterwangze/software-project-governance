@@ -307,8 +307,10 @@ STATIC_PIN_EXEMPTIONS = {
         # the VW_PATH constant) shifted the row 83->86 (token unchanged).
         # FIX-665 re-audit: the correction-entry description block added above
         # the fixture head shifted the row 87->89 (token and row unchanged).
+        # FIX-695 re-audit: the two sys.path lines added near the top of
+        # test_closure_chain.py shifted the fixture row 89->91 (token unchanged).
         # pins re-anchor op-51ff95449e0547c682b6d89249a1916e (FIX-462): 86->87 via machine writer (token unchanged)
-        (89, "0.86.0", _REASON_FIXTURE_ROW_TEXT),
+        (91, "0.86.0", _REASON_FIXTURE_ROW_TEXT),
     ],
     "skills/software-project-governance/infra/tests/test_triage_write_guard.py": [
         # 0.86.0 bump-time rows: FEAT-057 fixture tracker row (scenario

@@ -277,17 +277,19 @@ def _goal_line_state_dir(governance_dir) -> Path:
     return Path(governance_dir) / "goal-bridge"
 
 
+def _goal_reader_module():
+    """Resolve goal_bridge's shared artifact reader module (fake-module safe)."""
+    import sys
+    for module in (sys.modules.get("goal_bridge"), _goal_bridge_impl):
+        if module is not None and getattr(module, "_scan_task_artifacts", None):
+            return module
+    raise ImportError("goal_bridge shared artifact reader unavailable")
+
+
 def _shared_goal_artifact_scan(governance_dir, task_id):
     """Call the ONE shared goal-artifact reader in goal_bridge."""
-    import sys
-    module = sys.modules.get("goal_bridge")
-    scan_fn = (getattr(module, "_scan_task_artifacts", None)
-               if module is not None else None)
-    if scan_fn is None and _goal_bridge_impl is not None:
-        scan_fn = getattr(_goal_bridge_impl, "_scan_task_artifacts", None)
-    if scan_fn is None:
-        raise ImportError("goal_bridge shared artifact reader unavailable")
-    return scan_fn(governance_dir, task_id)
+    module = _goal_reader_module()
+    return module._scan_task_artifacts(governance_dir, task_id)
 
 
 def _read_goal_line_artifacts(governance_dir, task_id):
@@ -2316,7 +2318,8 @@ class PublishedReviewObjects:
     def verify(self, review_file, root):
         return self.verify_record(review_file, root, current_worktree=False)
 
-    def verify_record(self, review_file, root, *, current_worktree, record_text=None):
+    def verify_record(self, review_file, root, *, current_worktree, record_text=None,
+                      ledger=None):
         # Only directly confirmed, matching OIDs take the fast path. Missing
         # objects (absent only for a confirmed full clone), tags, abbreviated
         # names and failed/malformed Git responses retain the individual
@@ -2326,10 +2329,12 @@ class PublishedReviewObjects:
         except (OSError, RuntimeError):
             confirmed = {}
         return _verify_review_trust(review_file, root, current_worktree=current_worktree,
-                                    confirmed=confirmed, record_text=record_text)
+                                    confirmed=confirmed, record_text=record_text,
+                                    ledger=ledger)
 
 
-def verify_review_trust(review_file, repo_root=None, *, current_worktree=True, record_text=None):
+def verify_review_trust(review_file, repo_root=None, *, current_worktree=True, record_text=None,
+                        ledger=None):
     """FEAT-094 — re-verify a record's trust pins (tamper detection face).
 
     Re-reads the pinned report bytes and re-hashes them against the
@@ -2354,7 +2359,7 @@ def verify_review_trust(review_file, repo_root=None, *, current_worktree=True, r
       deliberately NOT a conflict — assumption_record compatibility).
     """
     return _verify_review_trust(review_file, repo_root, current_worktree=current_worktree,
-                                confirmed={}, record_text=record_text)
+                                confirmed={}, record_text=record_text, ledger=ledger)
 
 
 def closed_history_pruned(trust, unit):
@@ -2757,7 +2762,8 @@ def cmd_review_pins(args, *, host_root):
         sys.exit(2)
 
 
-def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed, record_text=None):
+def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed, record_text=None,
+                         ledger=None):
     face = {
         "review_file": str(review_file),
         "verdict": "UNKNOWN",
@@ -2866,11 +2872,18 @@ def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed,
             conflict |= state == "mismatch"
             unknown |= state == "unverified"
 
+    path_window_detail = _verify_path_window_anchor(
+        review_file, root, text, face["checks"], ledger=ledger)
+    if path_window_detail is not None:
+        conflict = True
+
     if conflict:
         face["verdict"] = "CONFLICT"
         face["reason"] = (
             "trust pins no longer match — 禁乐观者胜出: the conflicting "
             "half must be re-adjudicated manually (FEAT-094 ③)")
+        if path_window_detail is not None:
+            face["reason"] += " (" + path_window_detail + ")"
     elif unknown:
         face["verdict"] = "UNKNOWN"
         face["reason"] = "pins present but not fully re-verifiable right now"
@@ -2962,6 +2975,28 @@ def _evidence_pins(report_sha256, commit, obligations=()):
     return f"{pins}; obligation={','.join(obligations)}" if obligations else pins
 
 
+EVIDENCE_GATE_PLACEHOLDER = "—"
+
+
+def evidence_gate_cell(gate_id):
+    """FIX-706/FIX-719: the single rule for the evidence-row gate cell.
+
+    A machine-written review row shows the gate its ledger transaction
+    natively binds (``loop_binding.gate``); without a native gate binding
+    the cell is the placeholder ``—``. Writers render through this rule and
+    checkers expect the same value (``review_native_gate`` reads the
+    binding side of the same rule).
+    """
+    return str(gate_id) if gate_id else EVIDENCE_GATE_PLACEHOLDER
+
+
+def review_native_gate(entry):
+    """The gate label a review_recorded payload natively binds, or None."""
+    binding = entry.get("loop_binding") if isinstance(entry, dict) else None
+    gate = binding.get("gate") if isinstance(binding, dict) else None
+    return str(gate) if gate else None
+
+
 def _evidence_row(task_id, round_n, result, reviewer, report_path,
                   review_file_name, date_str, review_id=None, pins=None,
                   gate_id=None):
@@ -2988,7 +3023,7 @@ def _evidence_row(task_id, round_n, result, reviewer, report_path,
         "{0}; {1}".format(report_path, review_file_name),
         reviewer or "unknown",
         date_str,
-        gate_id or "—",
+        evidence_gate_cell(gate_id),
         result,
     ]
     if pins:
@@ -3059,9 +3094,10 @@ def _death_handoff_targets(task_id, round_n, reviewer, open_items, reviews):
 def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
                                result_norm, review_id, reviewer,
                                report_path, report_sha256, binding,
-                               scope_norm, review_file_name, today, gate_id,
+                               scope_norm, review_file_name, today,
                                native_binding=None, observed_loop=None,
-                               awaiting_user=False, record_only=False):
+                               awaiting_user=False, record_only=False,
+                               path_window=None):
     """FEAT-094 steps 3+4 — the ATOMIC ledger core of the review
     transaction: the ``review_recorded`` event and the recheck-obligation
     lifecycle events land in ONE ``transact`` batch (validation atomicity,
@@ -3123,6 +3159,13 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
     if record_only and not awaiting_user and native_binding is None:
         review_payload.update(_record_only_line_markers(
             line_reviewer, line_reviewer_slug))
+    if path_window is not None:
+        # FIX-720: the review record's `- path_window:` display line is not an
+        # authorization input (DEC-656), but an unchanged copy in the ledger
+        # event payload makes shape-valid alterations detectable on replay and
+        # in trust verification.  The key is optional so pre-FIX-720 events
+        # remain readable without migration.
+        review_payload["path_window"] = dict(path_window)
     batch = [("review_recorded", review_payload)]
     obligations = []
     if awaiting_user:
@@ -3202,7 +3245,7 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
     row, cells = _evidence_row(
         task_id, round_n, result_norm, reviewer, report_path,
         review_file_name, today, review_id=review_id, pins=pins,
-        gate_id=native_binding["gate"] if native_binding else gate_id)
+        gate_id=review_native_gate(review_payload))
     from governance_store import validate_machine_evidence_row
     validate_machine_evidence_row(row, with_notes=result_norm == "APPROVED_WITH_NOTES",
                                   source_cells=cells)
@@ -3611,21 +3654,13 @@ def _path_window_invalid_reason(face):
     return None
 
 
-def _stored_path_window(result):
-    """Read and classify the first-registration path_window field.
+def _stored_path_window_text(text):
+    """Classify the ``- path_window:`` field block of one record text.
 
     Returns a dict with status ``missing`` (legacy receipt), ``ok``
-    (verbatim stored face), ``invalid`` (line exists but fails the contract;
-    reason included) or ``duplicate`` (more than one field line).
+    (parsed face), ``invalid`` (line exists but fails the contract; reason
+    included) or ``duplicate`` (more than one field line).
     """
-    raw = result.get("review_file")
-    if not raw:
-        return {"status": "missing"}
-    try:
-        text = Path(raw).read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError) as exc:
-        return {"status": "invalid",
-                "reason": "review record unreadable: {0}".format(exc)}
     lines = _path_window_field_lines(text)
     if not lines:
         return {"status": "missing"}
@@ -3652,6 +3687,265 @@ def _stored_path_window(result):
     return {"status": "ok", "face": face}
 
 
+def _stored_path_window(result):
+    """Read and classify the first-registration path_window field.
+
+    Returns a dict with status ``missing`` (legacy receipt), ``ok``
+    (verbatim stored face), ``invalid`` (line exists but fails the contract;
+    reason included) or ``duplicate`` (more than one field line).
+    """
+    raw = result.get("review_file")
+    if not raw:
+        return {"status": "missing"}
+    try:
+        text = Path(raw).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        return {"status": "invalid",
+                "reason": "review record unreadable: {0}".format(exc)}
+    return _stored_path_window_text(text)
+
+
+PATH_WINDOW_ANCHOR_CHECK = "path_window_anchor"
+
+
+def _path_window_anchor_from_events(events):
+    """The ledger-anchored first-registration path_window copy, or None.
+
+    FIX-720 stores the copy in the ``review_recorded`` payload; pre-FIX-720
+    events have no such key and return None so DEC-656 legacy handling wins.
+    """
+    for event in reversed(list(events or ())):
+        if event.get("kind") != "review_recorded":
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        anchor = payload.get("path_window")
+        if (isinstance(anchor, dict)
+                and _path_window_invalid_reason(anchor) is None):
+            return anchor
+        return None
+    return None
+
+
+def path_window_only_trust_conflict(trust):
+    """True when the trust face's only non-match is the path_window anchor.
+
+    DEC-656 keeps the ``- path_window:`` line non-authoritative for gate and
+    status decisions; the anchor disclosure is reported by the trust face
+    itself without turning the display fact into an authorization input.
+    """
+    if not isinstance(trust, dict) or trust.get("verdict") != "CONFLICT":
+        return False
+    checks = trust.get("checks")
+    if not isinstance(checks, list) or not checks:
+        return False
+    flagged = False
+    for check in checks:
+        if not isinstance(check, dict):
+            return False
+        state = check.get("state")
+        if state == "match":
+            continue
+        if (check.get("check") == PATH_WINDOW_ANCHOR_CHECK
+                and state == "mismatch"):
+            flagged = True
+            continue
+        return False
+    return flagged
+
+
+def _ledger_events_for_path(ledger, events_path):
+    """The preloaded ledger's raw events when it names this exact events file."""
+    if ledger is None:
+        return None
+    ledger_path = getattr(ledger, "events_path", None)
+    if ledger_path is None:
+        return None
+    try:
+        if not _same_resolved(Path(ledger_path), Path(events_path)):
+            return None
+    except OSError:
+        return None
+    events = getattr(ledger, "events", None)
+    integrity = getattr(ledger, "integrity", None)
+    if events is None or not isinstance(integrity, dict):
+        return None
+    return events, integrity
+
+
+def _read_ledger_events_raw(events_path):
+    from authority_ledger import _read_events_raw
+    return _read_events_raw(Path(events_path))
+
+
+def _shared_ledger_events(events_path):
+    from governance_readers import read_health_snapshot
+    return read_health_snapshot(_read_ledger_events_raw, Path(events_path))
+
+
+def _path_window_anchor_value(anchor):
+    if (isinstance(anchor, dict)
+            and _path_window_invalid_reason(anchor) is None):
+        return anchor
+    return None
+
+
+def _build_ledger_path_window_index(ledger):
+    """First-reversed-match anchor lookup once per loaded ledger."""
+    exact = {}
+    any_reviewer = {}
+    complete = True
+    for event in reversed(list(getattr(ledger, "events", ()) or ())):
+        if event.get("kind") != "review_recorded":
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        task = payload.get("task_id")
+        round_n = payload.get("round")
+        digest = payload.get("report_sha256")
+        try:
+            key = (task, round_n, digest)
+            if key not in any_reviewer:
+                any_reviewer[key] = _path_window_anchor_value(
+                    payload.get("path_window"))
+            exact_key = (task, round_n, digest, payload.get("reviewer"))
+            if exact_key not in exact:
+                exact[exact_key] = _path_window_anchor_value(
+                    payload.get("path_window"))
+        except TypeError:
+            complete = False
+    return {"exact": exact, "any_reviewer": any_reviewer,
+            "complete": complete}
+
+
+def _build_ledger_path_window_index_cached(ledger, _count, _first,
+                                           _last_seq, _last_hash):
+    return _build_ledger_path_window_index(ledger)
+
+
+def _ledger_path_window_index(ledger):
+    from governance_readers import read_health_snapshot
+    events = getattr(ledger, "events", ())
+    try:
+        hash(ledger)
+    except TypeError:
+        return _build_ledger_path_window_index(ledger)
+    first = events[0] if events else {}
+    last = events[-1] if events else {}
+    return read_health_snapshot(
+        _build_ledger_path_window_index_cached, ledger, len(events),
+        first.get("hash"), last.get("seq"), last.get("hash"))
+
+
+def _ledger_path_window_anchor_for_record(review_file, repo_root, text, *, ledger=None):
+    """Find the anchored path_window copy for this record's ledger event."""
+    tasks = re.findall(r"^- task: (.*)$", text, re.MULTILINE)
+    rounds = re.findall(r"^- round: R(\d+)\s*$", text, re.MULTILINE)
+    reviewers = re.findall(r"^- reviewer: (.*)$", text, re.MULTILINE)
+    sha_match = _REPORT_SHA_FIELD_RE.search(text)
+    if (len(tasks) != 1 or len(rounds) != 1 or sha_match is None):
+        return None
+    task = tasks[0].strip()
+    round_n = int(rounds[0])
+    reviewer = reviewers[0].strip() if len(reviewers) == 1 else None
+    digest = sha_match.group(1)
+    candidates = []
+    review_path = Path(review_file)
+    if review_path.parent.name == ".governance":
+        candidates.append(review_path.parent)
+    if repo_root is not None:
+        candidates.append(Path(repo_root) / ".governance")
+    candidates.append(Path.cwd() / ".governance")
+    seen = set()
+    from authority_ledger import ledger_paths
+    for governance_dir in candidates:
+        key = str(governance_dir)
+        if key in seen:
+            continue
+        seen.add(key)
+        try:
+            _, events_path, _ = ledger_paths(governance_dir)
+            if not events_path.is_file():
+                continue
+            loaded = _ledger_events_for_path(ledger, events_path)
+            if loaded is not None:
+                events, integrity = loaded
+            else:
+                events, integrity = _shared_ledger_events(events_path)
+        except (OSError, ValueError, UnicodeDecodeError):
+            return None
+        if not integrity.get("ok"):
+            return None
+        from governance_readers import health_snapshot_active
+        if loaded is not None and health_snapshot_active():
+            index = _ledger_path_window_index(ledger)
+            if index["complete"]:
+                if reviewer is None:
+                    lookup = index["any_reviewer"]
+                    lookup_key = (task, round_n, digest)
+                else:
+                    lookup = index["exact"]
+                    lookup_key = (task, round_n, digest, reviewer)
+                try:
+                    return lookup.get(lookup_key)
+                except TypeError:
+                    pass
+        for event in reversed(events):
+            if event.get("kind") != "review_recorded":
+                continue
+            payload = event.get("payload")
+            if not isinstance(payload, dict):
+                continue
+            if (payload.get("task_id") != task
+                    or payload.get("round") != round_n
+                    or payload.get("report_sha256") != digest):
+                continue
+            if reviewer is not None and payload.get("reviewer") != reviewer:
+                continue
+            anchor = payload.get("path_window")
+            if (isinstance(anchor, dict)
+                    and _path_window_invalid_reason(anchor) is None):
+                return anchor
+            return None
+        return None
+    return None
+
+
+def _verify_path_window_anchor(review_file, root, text, checks, *, ledger=None):
+    """Compare the record line to its ledger anchor; return detail on mismatch."""
+    anchor = _ledger_path_window_anchor_for_record(
+        review_file, root, text, ledger=ledger)
+    if anchor is None:
+        return None
+    stored = _stored_path_window_text(text)
+    status = stored.get("status")
+    if status == "ok" and stored.get("face") == anchor:
+        return None
+    if status == "ok":
+        detail = "stored path_window line differs from its ledger anchor"
+        current = _single_line_json(stored["face"])
+    elif status == "missing":
+        detail = "stored path_window line is missing but its ledger anchor exists"
+        current = "missing"
+    elif status == "duplicate":
+        detail = "duplicate path_window field lines against the ledger anchor"
+        current = "duplicate"
+    else:
+        detail = ("stored path_window line is invalid against its ledger "
+                  "anchor: {0}".format(stored.get("reason") or "invalid"))
+        current = "invalid"
+    checks.append({
+        "check": PATH_WINDOW_ANCHOR_CHECK,
+        "pinned": _single_line_json(anchor),
+        "current": current,
+        "state": "mismatch",
+        "detail": detail,
+    })
+    return detail
+
+
 def _with_path_window(result, *, evidence_dir, task_id, raw_task_id,
                       task_contract, units, ledger, unit_id, gate_id,
                       round_n, result_norm, plugin_home, alias_note,
@@ -3668,12 +3962,29 @@ def _with_path_window(result, *, evidence_dir, task_id, raw_task_id,
         return result
     stored = _stored_path_window(result)
     status = stored.get("status")
-    if status == "ok":
-        result["path_window"] = stored["face"]
-        return result
+    anchor = _path_window_anchor_from_events(events)
     if status == "duplicate":
         return refused("duplicate review receipt field path_window",
                        code="loop_gate_pending")
+    if status == "ok":
+        if anchor is None or stored["face"] == anchor:
+            result["path_window"] = stored["face"]
+            return result
+        face = dict(anchor)
+        face["replay"] = "stored_mismatch"
+        face["replay_reason"] = (
+            "stored path_window line differs from its ledger anchor; "
+            "showing the anchored first-registration fact")
+        result["path_window"] = face
+        return result
+    if status == "missing" and anchor is not None:
+        face = dict(anchor)
+        face["replay"] = "stored_mismatch"
+        face["replay_reason"] = (
+            "stored path_window line is missing but its ledger anchor "
+            "exists; showing the anchored first-registration fact")
+        result["path_window"] = face
+        return result
     from checks.review_fuse import load_segment_fuse_limit
     limit, _warnings = load_segment_fuse_limit(plugin_home)
     line_gate = gate_id
@@ -4261,7 +4572,6 @@ def write_review_record(
             "review with --gate <Gx>".format(", ".join(sorted(gate_lines))),
             "line_unbound")
     line_gate = line.get("gate")
-    record_only_gate = None
     if record_only and result_norm == "BLOCKED":
         if unit_id:
             if not line_gate:
@@ -4270,7 +4580,6 @@ def write_review_record(
                     "has no current or recorded gate; bind an open unit or "
                     "register a gate review".format(unit_id),
                     "record_only_unbound")
-            record_only_gate = line_gate
         else:
             if (not any(str(raw).strip() for raw in (bind_files or ()))
                     or len(gate_lines) != 1):
@@ -4281,7 +4590,6 @@ def write_review_record(
                     "record for review coverage and the machine trail.",
                     "record_only_unbound")
             line_gate = next(iter(gate_lines))
-            record_only_gate = line_gate
             line = {"task": task_id, "unit": None, "gate": line_gate,
                     "source": "implicit"}
     # FIX-690 §3.1 (RD-K2-M-7): a parked review line refuses every new
@@ -4375,9 +4683,10 @@ def write_review_record(
             result_norm=result_norm, review_id=review_id, reviewer=reviewer,
             report_path=report_path, report_sha256=report_sha256,
             binding=binding, scope_norm=scope_norm, review_file_name=review_file.name,
-            today=today, gate_id=record_only_gate,
+            today=today,
             native_binding=native_binding, observed_loop=observed_loop,
-            awaiting_user=awaiting_user, record_only=record_only)
+            awaiting_user=awaiting_user, record_only=record_only,
+            path_window=path_window_out)
     except Refusal as exc:
         return refused_exc(exc)
     except Exception as exc:

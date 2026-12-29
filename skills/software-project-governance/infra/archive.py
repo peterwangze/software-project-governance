@@ -487,19 +487,43 @@ def _version_still_covered_by_task_archive(version_str, excluding_file):
     return False
 
 
+_PUBLISHED_ROADMAP_STATUS_PREFIX = "已发布"
+
+
+def _is_published_roadmap_status(status):
+    """FIX-737: published roadmap status — exact 「已发布」 or a decorated
+    form starting with it (e.g. 「已发布（缺陷补丁，2026-12-28，DEC-668）」).
+    Non-published states (规划中 / 未发布 / 已撤回 / 发布事故) never match."""
+    return str(status or "").strip().startswith(
+        _PUBLISHED_ROADMAP_STATUS_PREFIX)
+
+
+def _roadmap_release_date(entry):
+    """FIX-737: release date for a published roadmap row. Prefer the date
+    cell; fall back to an ISO date embedded in the decorated status (e.g.
+    「已发布（缺陷补丁，2026-12-13，DEC-566 授权）」 with 预计日期=待定).
+    Fail-closed: None when neither carries a valid ISO date."""
+    entry_date = _parse_iso_date(entry.get("date", ""))
+    if entry_date is not None:
+        return entry_date
+    return _parse_iso_date(entry.get("status", ""))
+
+
 def _window_end_release_date(version_end):
     """FEAT-076 (Q6): the release date of the window-end version, from the
-    plan-tracker roadmap's published rows (已发布 rows carry the release
-    date — FIX-349 taggerdate discipline). None when unresolvable (the
-    fallback then refuses to fire — fail-closed, never a guess)."""
+    plan-tracker roadmap's published rows (published rows carry the release
+    date — FIX-349 taggerdate discipline). A decorated published status
+    (FIX-737) counts; the date is read from the date cell or the status
+    annotation. None when unresolvable (the fallback then refuses to fire —
+    fail-closed, never a guess)."""
     try:
         content = _plan_tracker().read_text(encoding="utf-8")
     except OSError:
         return None
     for entry in _parse_version_roadmap_entries(content):
         if entry.get("version") == version_end and \
-                entry.get("status") == "已发布":
-            return _parse_iso_date(entry.get("date", ""))
+                _is_published_roadmap_status(entry.get("status")):
+            return _roadmap_release_date(entry)
     return None
 
 
@@ -1317,7 +1341,7 @@ def analyze_auto_archive_candidates():
     roadmap_entries = _parse_version_roadmap_entries(content)
     published = [
         entry for entry in roadmap_entries
-        if entry.get("status") == "已发布"
+        if _is_published_roadmap_status(entry.get("status"))
     ]
     published.sort(key=lambda entry: _version_to_tuple(entry["version"]))
     result["published_count"] = len(published)
@@ -1412,7 +1436,7 @@ def analyze_auto_archive_candidates():
         result["triggers"].append("task_incremental")
 
     version_end_entry = archive_entries[-1]
-    version_end_date = _parse_iso_date(version_end_entry.get("date", ""))
+    version_end_date = _roadmap_release_date(version_end_entry)
     if version_end_date and (date.today() - version_end_date).days >= FALLBACK_ARCHIVE_DAYS:
         result["triggers"].append("fallback_90d")
     elif result["days_since_archive"] is not None and result["days_since_archive"] >= FALLBACK_ARCHIVE_DAYS:

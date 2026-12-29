@@ -12,7 +12,7 @@ Machine judgements, each anchored to a live fact source (none hand-copied):
      synthetic projections carry the negative controls.
   ② startup import set unchanged — the ``-X importtime`` caliber named by the
      packet (§9.5, FEAT-018) plus the R6 ``sys.modules`` probe: the engine's
-     frozen 196-module face (``core/architecture-baseline.json`` r6) is
+     frozen startup face (``core/architecture-baseline.json`` r6) is
      neither grown by the registry nor reachable from ``import registry`` /
      per-command assembly, and the light faces stay under that budget. The
      importtime rows are parsed by ``perf_protocol.parse_importtime`` — the
@@ -62,7 +62,9 @@ REGISTRY_PATH = _INFRA_DIR / "registry.py"
 SNAPSHOT = _INFRA_DIR / "contract_matrix" / "snapshots.json"
 BASELINE = _SKILL_ROOT / "core" / "architecture-baseline.json"
 
-# Independent import budget measured by the isolated R6 probe.
+# Independent absolute cap measured by the isolated R6 probe; the portable
+# budget is the baseline's interpreter-calibrated reference plus its
+# import_count_max_delta (FIX-700/FIX-711, see StartupImportTests).
 FROZEN_ENGINE_IMPORT_COUNT = 212
 
 # Mechanism red lines (§9.1): no discovery scan, no third-party plugin loader.
@@ -946,12 +948,17 @@ class CommandRegistryTests(unittest.TestCase):
             empty_bin.mkdir()
             _copy_installed_sources(root)
             entry = root / "verify_workflow.py"
+            # FIX-727: resolve modules only from the fixture copy, never from a
+            # host checkout injected through an inherited PYTHONPATH.
+            child_env = {key: value for key, value in os.environ.items()
+                         if key.upper() not in ("PYTHONPATH", "PYTHONSAFEPATH")}
+            child_env["PATH"] = str(empty_bin)
 
             def observe(expected):
                 facts = inspect_cli_registration(entry, "quality-tools", "cmd_quality_tools")
                 self.assertEqual(all(facts.values()), expected, facts)
                 result = subprocess.run([sys.executable, "-B", str(entry), "quality-tools"], cwd=root,
-                                        capture_output=True, env={**os.environ, "PATH": str(empty_bin)})
+                                        capture_output=True, env=child_env)
                 if expected:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stderr, b"")
@@ -1902,29 +1909,50 @@ class StartupImportTests(unittest.TestCase):
         self.assertEqual(result, [[[1, 1, ["governance-bootstrap"], True]] * 2, []])
 
     def test_engine_baseline_is_an_executable_portable_budget(self):
-        """F-4: enforce the frozen R6 ceiling with an executable caliber.
+        """F-4 + FIX-700/FIX-711: enforce the calibrated R6 startup budget.
 
-        ``core/architecture-baseline.json`` labels its r6 block with the
-        shorthand ``python -I -B -c 'import verify_workflow' (isolated)``,
-        which cannot run as written: ``-I`` implies ``-P``, so the cwd never
-        enters ``sys.path`` and the import dies with ``ModuleNotFoundError``.
-        The executable caliber is the one both producers require
-        (``perf_protocol.probe_sys_modules(infra_dir)`` /
-        ``archguard_ratchet.measure_cold_import(infra_dir)``): the infra dir on
-        ``sys.path`` first. OS/interpreter standard-library imports vary, so
-        the recorded count is a ceiling, not an exact portable population.
-        The label string itself is baseline-owned — correcting
-        it is registered on the archguard/baseline side, not edited here.
+        The R6 label now names the executable caliber: an isolated
+        ``python -I -B`` subprocess prepends the infra directory to
+        ``sys.path`` before ``import verify_workflow`` (same probe as
+        ``archguard_ratchet.measure_cold_import`` /
+        ``perf_protocol.probe_sys_modules``); the shorthand form without
+        the ``sys.path`` step cannot run under ``-I`` (which implies
+        ``-P``).
+
+        FIX-700/FIX-711 calibration rationale: the recorded reference
+        (``import_count`` = 177) was measured on CI Python 3.11 (Ubuntu),
+        while the standard-library import face varies by interpreter and
+        platform. Same-probe readings at calibration (2026-12): 3.11 =
+        177, 3.12.3 = 173 (WSL Ubuntu), 3.13.13 = 175 (Windows conda),
+        3.14.3 = 185 (Windows; 3.14 adds compression/annotationlib/pathlib
+        submodules), spread = 12. A fixed 177 ceiling therefore fails on
+        3.14 for interpreter drift, not engine growth. The portable budget
+        is the baseline reference plus its annotated
+        ``import_count_max_delta`` (12), which still catches engine
+        startup growth on every supported interpreter and remains bounded
+        by ``FROZEN_ENGINE_IMPORT_COUNT`` (212). Recalibrate the baseline's
+        delta/reference (not this test) if a supported interpreter
+        legitimately moves the stdlib face beyond the allowance.
         """
         baseline = json.loads(BASELINE.read_text(encoding="utf-8"))
         budget = baseline["r6_startup_budget"]
         self.assertLessEqual(budget["import_count"], FROZEN_ENGINE_IMPORT_COUNT)
         self.assertIn("import verify_workflow", budget["probe"])
+        self.assertIn("sys.path", budget["probe"])
+        allowance = budget["import_count_max_delta"]
+        self.assertIsInstance(allowance, int)
+        self.assertGreaterEqual(allowance, 0)
+        ceiling = budget["import_count"] + allowance
+        self.assertLessEqual(
+            ceiling, FROZEN_ENGINE_IMPORT_COUNT,
+            "recording allowance must stay below the frozen absolute cap")
         face = _engine_startup_face()
         self.assertEqual(face["count"], len(set(face["modules"])))
         self.assertIn("verify_workflow", face["modules"])
-        self.assertLessEqual(face["count"], budget["import_count"],
-                             "cold startup exceeded the frozen R6 budget")
+        self.assertLessEqual(
+            face["count"], ceiling,
+            f"cold startup exceeded the R6 budget ({budget['import_count']} "
+            f"baseline + {allowance} interpreter allowance = {ceiling})")
 
     def test_importing_the_registry_pulls_no_engine_and_no_domain(self):
         probe = _probe(

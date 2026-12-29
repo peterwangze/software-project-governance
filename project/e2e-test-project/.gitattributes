@@ -1,0 +1,5 @@
+# FIX-696: fixture legacy hooks are LF in the index; keep them LF in the
+# working tree so a Windows checkout with core.autocrlf=true still lets bash
+# execute the scripts (including from WSL Ubuntu).
+.gitattributes text eol=lf
+skills/software-project-governance/infra/hooks/* text eol=lf

@@ -7,7 +7,11 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+_HERE = Path(__file__).resolve().parent
+for _path in (str(_HERE), str(_HERE.parent)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+from git_env import clean_git_env  # noqa: E402
 from review_record import derive_review_facts, verify_review_trust, write_review_record
 
 
@@ -31,8 +35,8 @@ class ReviewFactsTests(unittest.TestCase):
         self.git("add", "first.txt")
 
     def git(self, *args):
-        return subprocess.run(["git", *args], cwd=self.root, capture_output=True,
-                              text=True, check=True).stdout.strip()
+        return subprocess.run(["git", *args], cwd=self.root, env=clean_git_env(),
+                              capture_output=True, text=True, check=True).stdout.strip()
 
     def sign(self, n, *paths, verdict="APPROVED"):
         report = f"report{n}.md"

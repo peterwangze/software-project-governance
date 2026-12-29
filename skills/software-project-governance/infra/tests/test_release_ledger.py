@@ -10,9 +10,12 @@ import unittest
 from unittest import mock
 
 
-INFRA = Path(__file__).resolve().parents[1]
-if str(INFRA) not in sys.path:
-    sys.path.insert(0, str(INFRA))
+_HERE = Path(__file__).resolve().parent
+INFRA = _HERE.parent
+for _path in (str(_HERE), str(INFRA)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+from git_env import clean_git_env  # noqa: E402
 
 from checks.commit import check_release_lineage
 from release.context import RepositoryContext
@@ -28,7 +31,8 @@ from test_projection_legacy_snapshots import isolated_projection_root
 
 def git(root, *args):
     result = subprocess.run(
-        ["git", *args], cwd=root, capture_output=True, text=True, encoding="utf-8", check=False
+        ["git", *args], cwd=root, env=clean_git_env(),
+        capture_output=True, text=True, encoding="utf-8", check=False
     )
     if result.returncode != 0:
         raise AssertionError(result.stderr)
@@ -155,7 +159,8 @@ class ReleaseLedgerTests(unittest.TestCase, TempRepoMixin):
                     with self.subTest(host=kind, version=version):
                         run = subprocess.run(
                             [sys.executable, str(entry), "--project-root", str(root), "release-ledger",
-                             "--version", version, "--no-remote"], cwd=root, capture_output=True,
+                             "--version", version, "--no-remote"], cwd=root,
+                            env=clean_git_env(), capture_output=True,
                         )
                         self.assertEqual(run.returncode, code, (run.stdout, run.stderr))
                         self.assertEqual(run.stderr, b"")

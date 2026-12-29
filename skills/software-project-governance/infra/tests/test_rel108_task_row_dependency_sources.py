@@ -9,7 +9,11 @@ import sys
 import tempfile
 import unittest
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+_HERE = Path(__file__).resolve().parent
+for _path in (str(_HERE), str(_HERE.parent)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+from git_env import clean_git_env  # noqa: E402
 import task_priority as tp
 
 
@@ -188,14 +192,15 @@ class NativeIntakeDependencySnapshotTests(unittest.TestCase):
             (records / "invalid-owner.json").write_text(json.dumps({
                 "task_id": ["FIX-903"], "depends_on": ["FIX-904"], "files": ["src/same.py"],
             }), encoding="utf-8")
-            subprocess.run(["git", "init", "-q", str(root)], check=True, capture_output=True)
+            subprocess.run(["git", "init", "-q", str(root)], env=clean_git_env(),
+                           check=True, capture_output=True)
 
             def cli(*args):
                 return subprocess.run(
                     [sys.executable, "-I", "-B", "-X", "utf8",
                      str(Path(tp.__file__).with_name("verify_workflow.py")),
-                     "--project-root", str(root), *args], cwd=root, capture_output=True,
-                    encoding="utf-8", check=True, timeout=60).stdout
+                     "--project-root", str(root), *args], cwd=root, env=clean_git_env(),
+                    capture_output=True, encoding="utf-8", check=True, timeout=60).stdout
 
             def priority_report():
                 cli("task-priority-analysis", "--force")

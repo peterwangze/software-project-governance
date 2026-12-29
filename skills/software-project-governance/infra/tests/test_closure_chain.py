@@ -54,10 +54,12 @@ from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
 _INFRA_DIR = _HERE.parent
-if str(_INFRA_DIR) not in sys.path:
-    sys.path.insert(0, str(_INFRA_DIR))
+for _path in (str(_HERE), str(_INFRA_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import closure_chain as cc  # noqa: E402
+from git_env import clean_git_env  # noqa: E402
 import loop_event_log  # noqa: E402
 import loop_workflow  # noqa: E402
 import task_row_update as tru  # noqa: E402
@@ -168,7 +170,7 @@ SLOW_SCRIPT = (
 
 
 def _git(*argv, cwd=None, check=True):
-    proc = subprocess.run(["git"] + list(argv), cwd=cwd,
+    proc = subprocess.run(["git"] + list(argv), cwd=cwd, env=clean_git_env(),
                           capture_output=True, text=True, encoding="utf-8",
                           errors="replace", check=False)
     if check and proc.returncode != 0:
@@ -244,7 +246,7 @@ def _wait_marker(handshake_dir, point, timeout=60.0):
 
 
 def _clean_env(**extra):
-    env = dict(os.environ)
+    env = clean_git_env()
     env.pop(cc.CLOSURE_TEST_FAULT_ENV, None)
     env.update({k: v for k, v in extra.items() if v is not None})
     return env

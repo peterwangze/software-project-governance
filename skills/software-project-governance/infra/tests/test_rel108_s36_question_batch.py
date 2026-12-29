@@ -453,8 +453,9 @@ class QuestionBatchCliTests(unittest.TestCase):
         self.assertEqual(self.call("list", "--json", "--state", "answered")["items"][0]["id"], qid)
 
     def test_record_review_cli_is_cancelled_with_the_named_error(self):
-        # FIX-708 R3 (DEC-640/P11): the public CLI reports the named
-        # cancellation error instead of recording a review.
+        # FIX-708 R3 (DEC-640/P11): the old no-bases CLI call reports the named
+        # cancellation error instead of recording a review.  FIX-702 adds the
+        # evidence-bearing --bases/--bases-json path covered by its own tests.
         draft = build_sheet("F-01", refs={}, why_user=why_user(1))
         qid = self.call("new", input_bytes=json.dumps(draft).encode())["item"]["id"]
         failed = self.call(

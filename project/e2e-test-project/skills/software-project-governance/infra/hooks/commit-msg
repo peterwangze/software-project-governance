@@ -2,7 +2,7 @@
 # commit-msg governance hook — installed by software-project-governance
 # Runs AFTER prepare-commit-msg, so $1 reliably contains the current commit message.
 # Handles message-dependent checks that pre-commit cannot do (architectural fix: FIX-047).
-# @version: 0.103.4
+# @version: 0.103.5
 
 set -e
 
@@ -955,7 +955,17 @@ _fix445_verify() {
 # closed tables (24 negation + 19 filler tokens, longest-match in the
 # listed order), count==1 and no residue exempts; 0/>=2/residue/>16
 # chars/cross-clause borrowing all reject.  Clause terminators include
-# the ASCII , : . forms (review N1).  rc: 0=unexempted framework found
+# the ASCII , : . forms (review N1), plus the table-cell pipe boundary
+# (|) so a row cell cannot borrow a prefix or tail from a neighbouring
+# cell.  FIX-722 adds two closed exemptions:
+# (1) operator words wholly inside a quoted command span — a JSON
+# string value under the closed keys cmd/command, a backtick span, or a
+# quote span whose content matches the closed ASCII command-shape test;
+# (2) a defect-consequence transfer sentence whose clause-bounded prefix
+# window (<=16 chars) carries a closed qualifier (非法/伪造/篡改) and ends
+# with a closed modal (会/会被/将被/能被; or op 将 + 被), with no negation
+# token left after removing the qualifier.  Everything outside these
+# closed rules still fails closed.  rc: 0=unexempted framework found
 # (BLOCK); 1=none; 2=error (BLOCK).
 endorsement_frame_check() {
     # The char-wise tables require a UTF-8 awk locale (default C locale
@@ -976,12 +986,12 @@ endorsement_frame_check() {
         bad = 0
     }
     function isgap(ch) {
-        return (ch == "。" || ch == "，" || ch == "；" || ch == "“" || ch == "”" || ch == "\"")
+        return (ch == "。" || ch == "，" || ch == "；" || ch == "“" || ch == "”" || ch == "\"" || ch == "|")
     }
     function isterm(ch) {
         return (ch == "。" || ch == "；" || ch == ";" || ch == "，" || ch == "：" || \
                 ch == "," || ch == ":" || ch == "." || ch == "！" || ch == "？" || \
-                ch == "!" || ch == "?")
+                ch == "!" || ch == "?" || ch == "|")
     }
     function try_tail(k, n,   g2, ck, w3, w4) {
         g2 = 0
@@ -997,11 +1007,184 @@ endorsement_frame_check() {
         }
         return 0
     }
+    function is_cmd_text(s,   t, first, i, c, tok, rest, len) {
+        t = s
+        gsub(/^[ \t　]+|[ \t　]+$/, "", t)
+        if (t == "") { return 0 }
+        first = substr(t, 1, 1)
+        if (first !~ /[A-Za-z0-9_.\/\\~-]/) { return 0 }
+        tok = ""
+        len = length(t)
+        for (i = 1; i <= len; i++) {
+            c = substr(t, i, 1)
+            if (c == " " || c == "\t" || c == "　" || c == "|" || c == "&" || \
+                c == ";" || c == "<" || c == ">" || c == "(" || c == ")" || \
+                c == "$" || c == "`") { break }
+            tok = tok c
+        }
+        if (tok == "") { return 0 }
+        if (tok ~ /^[A-Za-z_][A-Za-z0-9_]*=/) {
+            if (len <= length(tok)) { return 0 }
+            rest = substr(t, length(tok) + 1)
+            gsub(/^[ \t　]+/, "", rest)
+            if (rest == "") { return 0 }
+            return is_cmd_text(rest)
+        }
+        if (tok !~ /[A-Za-z0-9]/) { return 0 }
+        for (i = 1; i <= length(tok); i++) {
+            c = substr(tok, i, 1)
+            if (c !~ /[A-Za-z0-9_.\/\\~:-]/) { return 0 }
+        }
+        return 1
+    }
+    function mark_json_regions(line, n,   i, depth, instr, esc, c) {
+        depth = 0; instr = 0; esc = 0
+        for (i = 1; i <= n; i++) {
+            c = substr(line, i, 1)
+            if (instr) {
+                if (depth > 0) { jreg[i] = 1 }
+                if (esc) { esc = 0 }
+                else if (c == "\\") { esc = 1 }
+                else if (c == "\"") { instr = 0 }
+                continue
+            }
+            if (c == "\"") {
+                if (depth > 0) { jreg[i] = 1 }
+                instr = 1; esc = 0
+                continue
+            }
+            if (c == "{") { depth++; jreg[i] = 1; continue }
+            if (c == "}") {
+                if (depth > 0) { jreg[i] = 1; depth-- }
+                continue
+            }
+            if (depth > 0) { jreg[i] = 1 }
+        }
+    }
+    function add_json_cmd_spans(line, n,   i, klen, j, k, c, esc, start, end) {
+        for (i = 1; i <= n; i++) {
+            if (substr(line, i, 1) != "\"") { continue }
+            if (i > 1 && substr(line, i - 1, 1) == "\\") { continue }
+            if (substr(line, i, 5) == "\"cmd\"") { klen = 5 }
+            else if (substr(line, i, 9) == "\"command\"") { klen = 9 }
+            else { continue }
+            j = i + klen
+            while (j <= n && (substr(line, j, 1) == " " || substr(line, j, 1) == "\t")) { j++ }
+            if (substr(line, j, 1) != ":") { continue }
+            j++
+            while (j <= n && (substr(line, j, 1) == " " || substr(line, j, 1) == "\t")) { j++ }
+            if (substr(line, j, 1) != "\"") { continue }
+            start = j + 1
+            k = start; esc = 0; end = 0
+            while (k <= n) {
+                c = substr(line, k, 1)
+                if (esc) { esc = 0; k++; continue }
+                if (c == "\\") { esc = 1; k++; continue }
+                if (c == "\"") { end = k - 1; break }
+                k++
+            }
+            if (end >= start && is_cmd_text(substr(line, start, end - start + 1))) {
+                nq++; qs[nq] = start; qe[nq] = end
+            }
+            i = k
+        }
+    }
+    function add_backtick_spans(line, n,   i, start, content) {
+        start = 0
+        for (i = 1; i <= n; i++) {
+            if (substr(line, i, 1) != "`") { continue }
+            if (i > 1 && substr(line, i - 1, 1) == "\\") { continue }
+            if (jreg[i] == 1) { continue }
+            if (start == 0) { start = i }
+            else {
+                content = substr(line, start + 1, i - start - 1)
+                if (is_cmd_text(content)) { nq++; qs[nq] = start + 1; qe[nq] = i - 1 }
+                start = 0
+            }
+        }
+    }
+    function add_delim_quote_spans(line, n, opch, clch,   i, start, content, c) {
+        start = 0
+        for (i = 1; i <= n; i++) {
+            if (jreg[i] == 1) { continue }
+            c = substr(line, i, 1)
+            if (c == opch) { if (start == 0) { start = i }; continue }
+            if (c == clch && start > 0) {
+                content = substr(line, start + 1, i - start - 1)
+                if (is_cmd_text(content)) { nq++; qs[nq] = start + 1; qe[nq] = i - 1 }
+                start = 0
+            }
+        }
+    }
+    function add_ascii_quotes(line, n, qc, single,   i, start, content, prev, nxt) {
+        start = 0
+        for (i = 1; i <= n; i++) {
+            if (substr(line, i, 1) != qc) { continue }
+            if (jreg[i] == 1) { continue }
+            if (i > 1 && substr(line, i - 1, 1) == "\\") { continue }
+            if (single) {
+                prev = (i > 1 ? substr(line, i - 1, 1) : "")
+                nxt = (i < n ? substr(line, i + 1, 1) : "")
+                if (prev ~ /[A-Za-z0-9]/ && nxt ~ /[A-Za-z0-9]/) { continue }
+            }
+            if (start == 0) { start = i }
+            else {
+                content = substr(line, start + 1, i - start - 1)
+                if (is_cmd_text(content)) { nq++; qs[nq] = start + 1; qe[nq] = i - 1 }
+                start = 0
+            }
+        }
+    }
+    function in_quoted_command(s, e,   q) {
+        for (q = 1; q <= nq; q++) {
+            if (s >= qs[q] && e <= qe[q] + 1) { return 1 }
+        }
+        return 0
+    }
+    function transfer_exempt(op,   cs, b, wl, window, wn, rest, k, modal_end) {
+        cs = 1
+        for (b = op - 1; b >= 1; b--) {
+            if (isterm(substr(line, b, 1))) { cs = b + 1; break }
+        }
+        wl = op - cs
+        if (wl > 16) { return 0 }
+        window = substr(line, cs, wl)
+        gsub(/^[ \t　]+|[ \t　]+$/, "", window)
+        wn = length(window)
+        if (wn > 16) { return 0 }
+        if (window !~ /(非法|伪造|篡改)/) { return 0 }
+        rest = window
+        gsub(/非法|伪造|篡改/, "", rest)
+        for (k = 1; k <= nn; k++) {
+            if (index(rest, negtab[k]) > 0) { return 0 }
+        }
+        modal_end = 0
+        if (op <= length(line) && substr(line, op, 1) == "将" && \
+            substr(line, op + 1, 1) == "被") { modal_end = 1 }
+        if (!modal_end) {
+            if (wn >= 2 && substr(window, wn - 1, 2) == "会被") { modal_end = 1 }
+            else if (wn >= 2 && substr(window, wn - 1, 2) == "将被") { modal_end = 1 }
+            else if (wn >= 2 && substr(window, wn - 1, 2) == "能被") { modal_end = 1 }
+            else if (wn >= 1 && substr(window, wn, 1) == "会") { modal_end = 1 }
+        }
+        return modal_end
+    }
     {
         line = $0
         n = length(line)
         nm = 0
         delete ms; delete me; delete mo
+        nq = 0
+        delete qs; delete qe; delete jreg
+        mark_json_regions(line, n)
+        add_json_cmd_spans(line, n)
+        add_backtick_spans(line, n)
+        add_delim_quote_spans(line, n, "“", "”")
+        add_delim_quote_spans(line, n, "「", "」")
+        add_delim_quote_spans(line, n, "『", "』")
+        add_delim_quote_spans(line, n, "‘", "’")
+        add_ascii_quotes(line, n, "\"", 0)
+        add_ascii_quotes(line, n, "\047", 1)
         for (i = 1; i <= n; i++) {
             c = substr(line, i, 1)
             two = substr(line, i, 2)
@@ -1061,6 +1244,8 @@ endorsement_frame_check() {
         for (m = 1; m <= nm; m++) {
             s = ms[m]; e = me[m]; op = mo[m]
             if (ex_s <= s && s < ex_e && e <= ex_e) { continue }
+            if (in_quoted_command(s, e)) { continue }
+            if (transfer_exempt(op)) { continue }
             cs = 1
             for (b = op - 1; b >= 1; b--) {
                 if (isterm(substr(line, b, 1))) { cs = b + 1; break }
@@ -1659,18 +1844,56 @@ normalize_existing_path() {
 # (existing behavior, including a tracked .governance) -> parent of
 # --git-common-dir (the main worktree) -> first `git worktree list` root with
 # .governance (bounded to 8 entries).  All three hooks share this sequence.
+# FIX-710: in a linked worktree, a local .governance only owns the root when it
+# carries ledger or work-unit state files; an empty directory or only tool
+# side-effect subdirectories (e.g. .governance/incidents) falls back through
+# the same order to the main worktree's governance root.  Ordinary repositories
+# and the main worktree keep the historical directory-based ownership.
 WORK_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo ".")
 REPO_ROOT="$WORK_ROOT"
 MAIN_WORKTREE=""
-SPG_GIT_COMMON_DIR=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+SPG_GIT_COMMON_DIR=""
+SPG_GIT_DIR=""
+if SPG_GIT_DIRS=$(git rev-parse --path-format=absolute --git-common-dir --git-dir 2>/dev/null); then
+    { IFS= read -r SPG_GIT_COMMON_DIR; IFS= read -r SPG_GIT_DIR; } <<< "$SPG_GIT_DIRS"
+fi
+SPG_LINKED_WORKTREE=0
+if [ -n "$SPG_GIT_COMMON_DIR" ] && [ -n "$SPG_GIT_DIR" ] && [ "$SPG_GIT_DIR" != "$SPG_GIT_COMMON_DIR" ]; then
+    SPG_LINKED_WORKTREE=1
+fi
 if [ -n "$SPG_GIT_COMMON_DIR" ]; then
     MAIN_WORKTREE=$(dirname "$SPG_GIT_COMMON_DIR")
 fi
 
+has_governance_ledger() {
+    local candidate="$1"
+    local ledger
+    for ledger in plan-tracker.md evidence-log.md decision-log.md risk-log.md session-snapshot.md flow-unit-runtime.json loop-event-log.jsonl; do
+        if [ -f "$candidate/.governance/$ledger" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+has_tracked_governance_ledger() {
+    local ledger
+    for ledger in plan-tracker.md evidence-log.md decision-log.md risk-log.md session-snapshot.md flow-unit-runtime.json loop-event-log.jsonl; do
+        if git cat-file -e "HEAD:.governance/$ledger" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 resolve_governance_root() {
     GOV_ROOT="$WORK_ROOT"
     GOV_SPLIT=0
-    if [ -d "$WORK_ROOT/.governance" ] || git cat-file -e HEAD:.governance 2>/dev/null; then
+    if [ "$SPG_LINKED_WORKTREE" = "1" ]; then
+        if has_governance_ledger "$WORK_ROOT" || has_tracked_governance_ledger; then
+            return 0
+        fi
+    elif [ -d "$WORK_ROOT/.governance" ] || git cat-file -e HEAD:.governance 2>/dev/null; then
         return 0
     fi
     if [ -n "$MAIN_WORKTREE" ] && [ -d "$MAIN_WORKTREE/.governance" ]; then
@@ -1688,7 +1911,7 @@ resolve_governance_root() {
                 if [ "$count" -gt 8 ]; then
                     break
                 fi
-                if [ -d "$path/.governance" ]; then
+                if has_governance_ledger "$path"; then
                     GOV_ROOT="$path"
                     GOV_SPLIT=1
                     return 0

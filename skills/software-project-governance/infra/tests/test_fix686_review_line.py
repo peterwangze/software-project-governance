@@ -15,10 +15,12 @@ from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
 _INFRA_DIR = _HERE.parent
-if str(_INFRA_DIR) not in sys.path:
-    sys.path.insert(0, str(_INFRA_DIR))
+for _path in (str(_HERE), str(_INFRA_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import authority_ledger as ledger  # noqa: E402
+from git_env import clean_git_env  # noqa: E402
 import loop_workflow  # noqa: E402
 import review_record  # noqa: E402
 import verify_workflow as vw  # noqa: E402
@@ -50,7 +52,7 @@ class _Fix686Base(unittest.TestCase):
         return subprocess.check_output(
             ["git", "-C", str(self.root), "-c", "user.name=Fixture",
              "-c", "user.email=fixture@example.invalid", *args],
-            text=True).strip()
+            env=clean_git_env(), text=True).strip()
 
     def write_review(self, round_n, result, reviewer=None, *,
                      report_text=None, **overrides):
@@ -393,10 +395,12 @@ class Fix686ObligationLineTests(_Fix686Base):
                          ["review_recorded", "recheck_obligation_registered"])
         recorded = events[0]["payload"]
         registered = events[1]["payload"]
+        # FIX-720 adds the optional path_window anchor copy to the payload;
+        # the previous gate-bound fields stay unchanged.
         self.assertEqual(set(recorded), {
             "review_id", "task_id", "round", "verdict", "reviewer",
             "report_path", "report_sha256", "commit", "worktree",
-            "bindings", "scope", "loop_binding"})
+            "bindings", "scope", "loop_binding", "path_window"})
         self.assertEqual(set(registered), {
             "obligation_id", "task_id", "round", "created_by", "gate_scope",
             "prev_report", "prev_report_sha256", "commit"})

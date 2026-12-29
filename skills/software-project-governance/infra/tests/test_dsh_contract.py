@@ -31,6 +31,7 @@ for _path in (str(_INFRA_DIR), str(_HERE)):
 import dsh_compat  # noqa: E402
 import dsh_contract  # noqa: E402
 import dsh_fixtures  # noqa: E402
+from git_env import clean_git_env  # noqa: E402
 
 TEMPLATE = _REPO_ROOT / "agent-presets" / "governance" / "overlay.cordis.yml"
 AUDIT_REPORT = (
@@ -2295,6 +2296,7 @@ class TestFixtureEmitter(unittest.TestCase):
     def test_fixtures_are_generated_not_committed(self):
         tracked = subprocess.run(
             ["git", "ls-files", "adapters/dsh"], cwd=str(_REPO_ROOT),
+            env=clean_git_env(),
             capture_output=True, text=True, encoding="utf-8",
             errors="replace").stdout.split()
         self.assertFalse([item for item in tracked

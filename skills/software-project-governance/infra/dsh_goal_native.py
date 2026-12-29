@@ -26,6 +26,10 @@ from governance_store import LOCK_DIR_NAME, StoreError, _TargetLock  # noqa: E40
 
 
 PROFILE = ".governance/dsh-goal.json"
+# FIX-733: stay well below the adapter's 20s policy subprocess timeout so active
+# contention returns a structured HOLD LOCK_CONTENTION instead of being killed
+# while holding the target lock.
+LOCK_WAIT_SECONDS = 5.0
 MAX_REQUEST = 64 * 1024
 _MAX_NUMBER = 2**53 - 1
 _REQUEST_FIELDS = {"schema_version", "action", "session_id", "goal_id", "revision", "objective", "max_rounds", "usage"}
@@ -578,7 +582,7 @@ def run(root, request):
             return _reply(request, "NOT_CONFIGURED", "NO_PROFILE")
         if not state_exists and request["action"] != "admit":
             return _reply(request, "HOLD", "NATIVE_BINDING_REQUIRED")
-        with _TargetLock(target):
+        with _TargetLock(target, timeout_seconds=LOCK_WAIT_SECONDS):
             return _run_locked(root, target, request)
     except StoreError as exc:
         code = "LOCK_CONTENTION" if exc.payload.get("code") == "lock_contention" else "GOVERNANCE_RECORD_INVALID"

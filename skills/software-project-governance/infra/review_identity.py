@@ -30,9 +30,14 @@ _FILE_BINDING_EVENT_FIELDS = frozenset({
 
 
 def _legacy_file_binding_payload(entry):
-    """True for the pre-native payload shape, with or without FIX-686 line markers."""
+    """True for the pre-native payload shape, with or without FIX-686 line markers.
+
+    FIX-720 adds an optional ``path_window`` anchor to new review_recorded
+    payloads; its presence does not change the legacy file-binding shape
+    compatibility of the remaining keys.
+    """
     from review_record import LINE_MARKER_FIELDS, RECORD_ONLY_LINE_KIND
-    keys = entry.keys()
+    keys = set(entry.keys()) - {"path_window"}
     return keys == _FILE_BINDING_EVENT_FIELDS or (
         keys == _FILE_BINDING_EVENT_FIELDS | frozenset(LINE_MARKER_FIELDS)
         and entry.get("line_kind") == RECORD_ONLY_LINE_KIND)
@@ -319,16 +324,15 @@ def _pre_native_file_binding(candidate, record_date):
 
 
 def _matching_rows(ref, candidate, verdict, record_date, rows, *, allow_identical=False):
-    from review_record import _evidence_pins, _evidence_row
+    from review_record import _evidence_pins, _evidence_row, review_native_gate
 
     if candidate.issue:
         raise ValueError(f"{ref}: {candidate.issue} ({candidate.describe()})")
     identity = candidate.identity
     entry = candidate.payload
-    binding = entry.get("loop_binding") or {}
     commit = entry["commit"] if _OID.fullmatch(entry.get("commit") or "") else None
     pins = _evidence_pins(entry["report_sha256"], commit, [candidate.obligation] if candidate.obligation else ())
-    gate = binding.get("gate")
+    gate = review_native_gate(entry)
     def render(display_gate):
         row, _ = _evidence_row(
             identity.task, identity.round, verdict, identity.reviewer, entry["report_path"],

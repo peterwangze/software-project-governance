@@ -254,7 +254,7 @@ class InjectionAnchorExtensionTests(unittest.TestCase):
                              "(DEC-161 raise)")
 
     def test_skill_contract_section_stays_within_budget(self):
-        """FIX-253/FIX-274 budget: entry SKILL 关键行为契约 section ≤ 4KB.
+        """FIX-253/FIX-274 budget: entry SKILL 关键行为契约 section ≤ 5KB.
 
         DEC-144 set a 2KB hard cap for this section; raised to 2.5KB by
         FIX-274 / DEC-162 (2026-08-23, four-clause era); raised to 3.0KB
@@ -269,9 +269,36 @@ class InjectionAnchorExtensionTests(unittest.TestCase):
         明细按需 — full text in behavior-protocol.md M7.8); measured 3686,
         +410B headroom — review-FEAT-090/091/092-R0 correction: the original
         3621/+475 reading predated the intro-line 九条 rewording (+65B)).
-        Guard mirrors the persona-block test above (the
-        persona budget stays at 2.5KB — different surface). DEC 回执由
-        Coordinator 收口入 decision-log（本票 Developer 不写 .governance/）。
+
+        FIX-699 (eleven-clause era, 2026-12-29): clauses 10/11 arrived
+        with FEAT-095/FEAT-097 after the 4.0KB cap was sized for nine
+        clauses; 0.103.4 kept them inside 4.0KB by compressing clause 10
+        and the enforcement paragraph (DEC-610, tightened again in
+        FIX-690), leaving 8B headroom (4088B). Under P11 (DEC-612:
+        existing tests are not authority; an outdated budget number is
+        recalibrated rather than compressing needed guidance), FIX-699
+        restores the coordinator-needed guidance in those two clauses and
+        recalibrates the ceiling by clause count: the nine-clause allowance
+        was 4096/9 ≈ 455B per clause, so eleven clauses need
+        11 × 455 ≈ 5005B, rounded up to the next whole KB — 5.0KB = 5120B.
+        Restored guidance (reviewed sentence by sentence against
+        coordinator execution needs): clause 10 budget/budget-line wording,
+        accepted-result trigger, explicit registration, consecutive-empty-
+        path/segment-menu-exhaustion parking, parked recovery on accepted
+        result, `handoff-note` limited to user decisions, and "ask only
+        user-decidable questions"; enforcement task/channel scoping, exact
+        whitelist scope (only related blocking review; catch-up/repair
+        channels open), merge-only WIP carve-out, and the two named
+        review-debt admission boundaries. Kept compressed because the
+        trigger mandates reading C1–C11/enforcement details and the CLI
+        enforces/reports them at the action point: path-switch field/dedupe
+        details and tree-tail retry, "no escalation path" remedy wording,
+        check-semantics invariant, and host-guard PoC evidence. Measured
+        4333B after restore, leaving 787B headroom (~1.7 clauses at
+        455B/clause, above the prior +410B headroom). Guard mirrors the
+        persona-block test above (the persona budget stays at 2.5KB —
+        different surface). DEC 回执由 Coordinator 收口入 decision-log
+        （本票 Developer 不写 .governance/）。
         """
         text = (
             vw.ROOT / "skills/software-project-governance/SKILL.md"
@@ -279,9 +306,9 @@ class InjectionAnchorExtensionTests(unittest.TestCase):
         start = text.index("关键行为契约")
         end = text.index("产品代码 vs 治理记录边界", start)
         block = text[start:end]
-        self.assertLessEqual(len(block.encode("utf-8")), 4096,
-                             "SKILL 关键行为契约 section exceeds the 4.0KB "
-                             "budget (FEAT-090/091 nine-clause era raise)")
+        self.assertLessEqual(len(block.encode("utf-8")), 5120,
+                             "SKILL 关键行为契约 section exceeds the 5.0KB "
+                             "budget (FIX-699 eleven-clause recalibration)")
 
 
 class MachineRowClassificationTests(unittest.TestCase):

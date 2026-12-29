@@ -615,6 +615,31 @@ def check_r5(skill_root: Path,
 
 # ── R6: startup budget (collection + comparison frame, no threshold yet) ─────
 
+# FIX-700/FIX-711: the probe label must describe the executable caliber
+# (isolated subprocess with the infra dir prepended to sys.path), and the
+# recorded count is an interpreter-dependent reference rather than a portable
+# exact number.  The portable delta is authored below and preserved on regen;
+# see the baseline note for the calibration readings.
+R6_PROBE = (
+    "python -I -B -c \"import sys; sys.path.insert(0, '<skill>/infra'); "
+    "import verify_workflow; print(len(sys.modules))\" "
+    "(isolated; infra dir prepended to sys.path — same caliber as "
+    "archguard_ratchet.measure_cold_import / perf_protocol.probe_sys_modules)"
+)
+R6_IMPORT_COUNT_MAX_DELTA = 12
+R6_NOTE = (
+    "collection + comparison frame only; FEAT-018's tolerance table fills "
+    "threshold, then the face tightens — advisory until then, never fatal in "
+    "v1. FIX-700/FIX-711 calibration (2026-12): import_count=177 is the "
+    "isolated-probe reading on CI Python 3.11 (Ubuntu); the stdlib import "
+    "face varies by interpreter/platform (same probe: 3.12.3=173 WSL Ubuntu, "
+    "3.13.13=175 Windows conda, 3.14.3=185 Windows — 3.14 adds "
+    "compression/annotationlib/pathlib submodules). The portable startup "
+    "budget is import_count + import_count_max_delta (12 = observed spread), "
+    "capped by FROZEN_ENGINE_IMPORT_COUNT=212; recalibrate this delta (and "
+    "rerun the probe) when a supported interpreter legitimately exceeds it."
+)
+
 
 @lru_cache(maxsize=4)
 def measure_cold_import(infra_dir_str: str) -> Optional[dict]:
@@ -790,6 +815,10 @@ def build_baseline(skill_root: Path,
     r4 = count_print_calls(engine_path)
     snapshot_present = (skill_root / CONTRACT_SNAPSHOT_REL).is_file()
     r6 = measure_cold_import(str(infra_dir))
+    existing_r6 = existing.get("r6_startup_budget", {})
+    r6_delta = existing_r6.get("import_count_max_delta")
+    if not isinstance(r6_delta, int) or isinstance(r6_delta, bool) or r6_delta < 0:
+        r6_delta = R6_IMPORT_COUNT_MAX_DELTA
     return {
         "schema": SCHEMA,
         "task": TASK_ID,
@@ -834,13 +863,12 @@ def build_baseline(skill_root: Path,
             "snapshot_present_at_regen": snapshot_present,
         },
         "r6_startup_budget": {
-            "probe": "python -I -B -c 'import verify_workflow' (isolated)",
+            "probe": R6_PROBE,
             "import_count": r6["import_count"] if r6 else None,
             "import_set_sha256": r6["import_set_sha256"] if r6 else None,
+            "import_count_max_delta": r6_delta,
             "threshold": None,
-            "note": "collection + comparison frame only; FEAT-018's "
-                    "tolerance table fills threshold, then the face "
-                    "tightens — advisory until then, never fatal in v1",
+            "note": R6_NOTE,
         },
         "exemptions": list(existing.get("exemptions", DEFAULT_EXEMPTIONS) or ()),
     }

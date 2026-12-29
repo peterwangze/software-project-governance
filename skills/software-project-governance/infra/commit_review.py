@@ -1,6 +1,7 @@
 """Authorize the actual staged product change against the named unit's current evidence."""
 from pathlib import Path
 import os
+import re
 import sys
 
 # ``python -I`` does not put the script directory on sys.path; re-add it before
@@ -13,7 +14,7 @@ from authority_ledger import LedgerWriter  # noqa: E402
 from checks.loop_receipts import verify_attempt  # noqa: E402
 from loop_engine import reviewer_gates  # noqa: E402
 from loop_workflow import _payload, runtime_path  # noqa: E402
-from review_facts import _git, derive_review_facts  # noqa: E402
+from review_facts import _delivery_diff, _git, derive_review_facts  # noqa: E402
 
 
 def delivery_path(path):
@@ -27,6 +28,87 @@ def _bind_remedy(message):
         return message
     return (message + "; bind it with review-record --unit <unit> --gate <gate> "
             "--bind-file <path>")
+
+
+def _cherry_pick_in_progress(root):
+    """A conflict-resolved cherry-pick keeps CHERRY_PICK_HEAD until commit."""
+    try:
+        return bool(_git(root, "rev-parse", "--verify", "--quiet", "CHERRY_PICK_HEAD").strip())
+    except ValueError:
+        return False
+
+
+def _commit_catalog(root):
+    """Reachable commits as (sha, tree, parents) for pristine cherry-pick lookup."""
+    try:
+        output = _git(root, "log", "--all", "--pretty=format:%H%x09%T%x09%P")
+    except ValueError:
+        return []
+    catalog = []
+    for line in output.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 2:
+            continue
+        sha, tree = parts[0].strip(), parts[1].strip()
+        if not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha):
+            continue
+        parents = parts[2].split() if len(parts) > 2 and parts[2].strip() else []
+        catalog.append((sha, tree, parents))
+    return catalog
+
+
+def _pristine_cherry_pick_allowed(root, eligible, reviews):
+    """FIX-698: a clean cherry-pick of a reviewed commit needs no new record.
+
+    The exemption applies only when no conflict is being continued
+    (CHERRY_PICK_HEAD absent), the staged patch is byte-for-byte identical
+    to the original reviewed commit's patch, and the original commit's
+    review record still verifies as APPROVED/APPROVED_WITH_NOTES.
+    """
+    if _cherry_pick_in_progress(root):
+        return False
+    try:
+        _changed, _summary, git = _delivery_diff(root, None, None)
+        staged_patch = _git(root, "diff-tree", "--no-commit-id", "-p", "--binary",
+                            "--full-index", "--no-renames", git["base"], git["tree"])
+    except ValueError:
+        return False
+    if not staged_patch:
+        return False
+    events = {event.get("review_id"): event for event in reviews}
+    catalog = _commit_catalog(root)
+    by_tree = {}
+    for sha, tree, parents in catalog:
+        by_tree.setdefault(tree, []).append(sha)
+    for task_id, ids in eligible.items():
+        for review_id in sorted(ids):
+            event = events.get(review_id)
+            if not event:
+                continue
+            if event.get("tree"):
+                candidates = by_tree.get(event["tree"], [])
+            else:
+                base_commit = event.get("commit")
+                if not base_commit or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", base_commit):
+                    continue
+                candidates = [sha for sha, _tree, parents in catalog if base_commit in parents]
+            for sha in candidates[:64]:
+                try:
+                    original_patch = _git(root, "diff-tree", "--no-commit-id", "-p",
+                                           "--binary", "--full-index", "--no-renames",
+                                           "--root", sha)
+                except ValueError:
+                    continue
+                if original_patch != staged_patch:
+                    continue
+                try:
+                    facts = derive_review_facts(root, task_id, [review_id], commit=sha,
+                                                path_filter=delivery_path)
+                except ValueError:
+                    continue
+                if facts["review"]["conclusion"] in ("APPROVED", "APPROVED_WITH_NOTES"):
+                    return True
+    return False
 
 
 def check(root, task):
@@ -45,6 +127,13 @@ def check(root, task):
         raise ValueError("review ledger integrity failure")
     reviews = ledger.state["reviews"]
     last_error = f"{task}: no current code-review receipt for the staged product change"
+    conflict_continue = _cherry_pick_in_progress(root)
+    head_commit = ""
+    if conflict_continue:
+        try:
+            head_commit = _git(root, "rev-parse", "--verify", "--quiet", "HEAD").strip()
+        except ValueError:
+            head_commit = ""
     eligible = {}
     for unit in units:
         history = unit.get("gate_history", [])
@@ -63,6 +152,11 @@ def check(root, task):
         ids = eligible.setdefault(unit["task_id"], set())
         for event in reviews:
             if event["task_id"] != unit["task_id"] or reviewer_gates(event["reviewer"]) != ["G6"]:
+                continue
+            # FIX-698: during a conflict-resolved cherry-pick continuation,
+            # only a review recorded against the integration HEAD counts;
+            # the original commit's pre-conflict record cannot authorize it.
+            if conflict_continue and (not head_commit or event.get("commit") != head_commit):
                 continue
             binding = event.get("loop_binding")
             if binding:
@@ -86,6 +180,11 @@ def check(root, task):
             continue
         if facts["review"]["conclusion"] in ("APPROVED", "APPROVED_WITH_NOTES"):
             return True
+    try:
+        if _pristine_cherry_pick_allowed(root, eligible, reviews):
+            return True
+    except (ValueError, OSError, KeyError, TypeError):
+        pass
     raise ValueError(_bind_remedy(last_error))
 
 

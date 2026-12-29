@@ -14,7 +14,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-_INFRA_DIR = Path(__file__).resolve().parent.parent
+_HERE = Path(__file__).resolve().parent
+_INFRA_DIR = _HERE.parent
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+from git_env import clean_git_env  # noqa: E402
+
 _HOOKS_DIR = _INFRA_DIR / "hooks"
 _REPO_ROOT = _INFRA_DIR.parent.parent.parent  # <repo>/skills/<skill>/infra -> <repo>
 _COMMIT_MSG = _HOOKS_DIR / "commit-msg"
@@ -107,7 +112,7 @@ else:
             log = base / "argv.jsonl"
             config = base / "empty-gitconfig"
             config.touch()
-            env = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+            env = clean_git_env()
             env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=str(config),
                        SOFTWARE_PROJECT_GOVERNANCE_HOME=plugin.as_posix(), SPG_TEST_HOOK_ARGV=str(log))
 
@@ -1331,7 +1336,7 @@ class PostCommitWriteGuardPanelTests(unittest.TestCase):
             str(verify_workflow).replace("\\", "/"),
             _wg_section())
         script = script.replace("\r\n", "\n").replace("\r", "\n")
-        env = dict(os.environ)
+        env = clean_git_env()
         env["WG_STUB_MODE"] = mode
         env["WG_STUB_MARKER"] = str(self.marker).replace("\\", "/")
         proc = subprocess.run(
@@ -1416,10 +1421,18 @@ sys.exit(0)
 """
 
 
+# FIX-724: inherited module-search variables would let a hook subprocess fall
+# back to a host checkout (e.g. PYTHONPATH=<infra>) instead of the fixture
+# plugin, masking a deliberately missing or broken fixture helper.
+_MODULE_SEARCH_ENV_VARS = ("PYTHONPATH", "PYTHONSAFEPATH")
+
+
 def _fix658_env(base):
-    """Hermetic hook environment: no inherited GIT_* / plugin pointers."""
-    env = {key: value for key, value in os.environ.items()
-           if not key.upper().startswith("GIT_")}
+    """Hermetic hook environment: no inherited GIT_* / plugin / module-search pointers."""
+    env = clean_git_env()
+    for key in list(env):
+        if key.upper() in _MODULE_SEARCH_ENV_VARS:
+            env.pop(key, None)
     home = base / "home"
     xdg = base / "xdg-cache"
     config = base / "empty-gitconfig"

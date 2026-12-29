@@ -121,9 +121,10 @@
   },
   "r6_startup_budget": {
     "import_count": 177,
+    "import_count_max_delta": 12,
     "import_set_sha256": "ac8cc66e5bd50cd79f5ff1e603a2f49f480e4e90104578d29937ae7b811dbb49",
-    "note": "collection + comparison frame only; FEAT-018's tolerance table fills threshold, then the face tightens — advisory until then, never fatal in v1",
-    "probe": "python -I -B -c 'import verify_workflow' (isolated)",
+    "note": "collection + comparison frame only; FEAT-018's tolerance table fills threshold, then the face tightens — advisory until then, never fatal in v1. FIX-700/FIX-711 calibration (2026-12): import_count=177 is the isolated-probe reading on CI Python 3.11 (Ubuntu); the stdlib import face varies by interpreter/platform (same probe: 3.12.3=173 WSL Ubuntu, 3.13.13=175 Windows conda, 3.14.3=185 Windows — 3.14 adds compression/annotationlib/pathlib submodules). The portable startup budget is import_count + import_count_max_delta (12 = observed spread), capped by FROZEN_ENGINE_IMPORT_COUNT=212; recalibrate this delta (and rerun the probe) when a supported interpreter legitimately exceeds it.",
+    "probe": "python -I -B -c \"import sys; sys.path.insert(0, '<skill>/infra'); import verify_workflow; print(len(sys.modules))\" (isolated; infra dir prepended to sys.path — same caliber as archguard_ratchet.measure_cold_import / perf_protocol.probe_sys_modules)",
     "threshold": null
   },
   "rules_version": 1,

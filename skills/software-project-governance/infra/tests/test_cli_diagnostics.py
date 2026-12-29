@@ -33,10 +33,12 @@ from pathlib import Path
 
 _HERE = Path(__file__).resolve().parent
 _INFRA_DIR = _HERE.parent
-if str(_INFRA_DIR) not in sys.path:
-    sys.path.insert(0, str(_INFRA_DIR))
+for _path in (str(_HERE), str(_INFRA_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import cli_diagnostics as cd  # noqa: E402
+from git_env import clean_git_env  # noqa: E402
 import registry  # noqa: E402
 from contracts import (  # noqa: E402
     ERROR_CODE_DISPOSITIONS,
@@ -74,7 +76,9 @@ GOLDEN_LOOP = {"command_refused": 2, "loop_binding": 2, "mystery": 2, "ok": 0}
 
 
 def _run_script(script, args, cwd, env_extra=None, timeout=180):
-    env = dict(os.environ)
+    # FIX-695: CLI children run against temporary project roots; inherited
+    # GIT_* redirection must not reach them or their hook/git subprocesses.
+    env = clean_git_env()
     env["PYTHONIOENCODING"] = "utf-8"
     env.pop("GOVERNANCE_ENFORCEMENT", None)
     env.pop("GOVERNANCE_CLI_TRACEBACK", None)
@@ -117,15 +121,16 @@ def _plan_table(task="FIX-999", state="🔄 进行中"):
 
 
 def _git_repo(root: Path):
+    env = clean_git_env()
     for args in (["init", "-q"], ["config", "user.email", "dev@example.invalid"],
                  ["config", "user.name", "dev"]):
         subprocess.run(["git", *args], cwd=str(root), check=True,
-                       capture_output=True)
+                       capture_output=True, env=env)
     (root / "doc.txt").write_text("x\n", encoding="utf-8")
     subprocess.run(["git", "add", "."], cwd=str(root), check=True,
-                   capture_output=True)
+                   capture_output=True, env=env)
     subprocess.run(["git", "commit", "-qm", "init"], cwd=str(root), check=True,
-                   capture_output=True)
+                   capture_output=True, env=env)
 
 
 class EnvelopeShapeTest(unittest.TestCase):

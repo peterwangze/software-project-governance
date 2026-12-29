@@ -78,6 +78,9 @@ _INFRA_DIR = _HERE.parent
 _REPO_ROOT = _INFRA_DIR.parents[2]
 _ADAPTER_DIR = _REPO_ROOT / "adapters" / "dsh"
 _HOOKS_DIR = _INFRA_DIR / "hooks"
+if str(_HERE) not in sys.path:
+    sys.path.insert(0, str(_HERE))
+from git_env import clean_git_env  # noqa: E402
 
 # FIX-310: the composition template and the preset metadata are the payload
 # of the preset they render, not adapter-side siblings.
@@ -575,10 +578,11 @@ class DshAdapterTests(unittest.TestCase):
         self.assertEqual(pkg["main"], "lib/index.js")
         self.assertEqual(pkg["type"], "module")
 
-    def _init_target_repo(self, root: Path) -> None:
+    def _init_target_repo(self, root: Path, extra_env=None) -> None:
         root.mkdir()
         subprocess.run(
-            ["git", "init"], cwd=root, check=True, capture_output=True, text=True
+            ["git", "init"], cwd=root, env=clean_git_env(extra=extra_env),
+            check=True, capture_output=True, text=True
         )
         (root / ".git" / "hooks").mkdir(parents=True, exist_ok=True)
         gov = root / ".governance"
@@ -624,10 +628,10 @@ class DshAdapterTests(unittest.TestCase):
         shutil.which("bash") or Path(os.environ.get("ProgramFiles", ""), "Git", "bin", "bash.exe").exists(),
         "bash unavailable (hook self-upgrade checks are bash-hosted)",
     )
-    def test_hook_discovers_dsh_link_mode_marker(self):
+    def test_hook_discovers_dsh_link_mode_marker(self, extra_env=None):
         with _sandbox_td() as td:
             root = Path(td) / "target"
-            self._init_target_repo(root)
+            self._init_target_repo(root, extra_env=extra_env)
 
             repo_home = Path(td) / "installed"
             source_hook = self._write_source_home(
@@ -694,8 +698,8 @@ class DshAdapterTests(unittest.TestCase):
         with _sandbox_td("g-") as td:
             empty = Path(td) / "empty"
             empty.mkdir()
-            with patch.dict(os.environ, {"GIT_TEMPLATE_DIR": str(empty)}):
-                self.test_hook_discovers_dsh_link_mode_marker()
+            self.test_hook_discovers_dsh_link_mode_marker(
+                extra_env={"GIT_TEMPLATE_DIR": str(empty)})
             self.assertEqual(list(empty.iterdir()), [])
 
     def test_hooks_carry_dsh_discovery_candidates(self):

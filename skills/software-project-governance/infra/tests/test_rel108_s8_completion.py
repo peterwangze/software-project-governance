@@ -30,10 +30,12 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 _INFRA_DIR = _HERE.parent
 _VW = _INFRA_DIR / "verify_workflow.py"
-if str(_INFRA_DIR) not in sys.path:
-    sys.path.insert(0, str(_INFRA_DIR))
+for _path in (str(_HERE), str(_INFRA_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import change_triage as ct  # noqa: E402
+from git_env import clean_git_env  # noqa: E402
 import governance_fact_cli as fact_cli  # noqa: E402
 import ledger_identifiers as ledger  # noqa: E402
 from governance_archive_data import GovernanceDataSource  # noqa: E402
@@ -868,18 +870,18 @@ class TriageReplayOutputTests(unittest.TestCase):
         self.tmpdir = _mkdtemp(self, "rel108s8rp_")
         self.root = Path(self.tmpdir)
         self.gov = _gov_dir(self.tmpdir)
-        subprocess.run(["git", "init", "-q", str(self.root)], check=True,
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(["git", "init", "-q", str(self.root)], env=clean_git_env(),
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
     def _cli(self, *args):
         return subprocess.run(
             [sys.executable, "-I", str(_VW), "change-triage",
              "--project-root", str(self.root), "--demand-source", "machine-signal",
              "--acceptance", "Observed in the scoped file", *args],
-            capture_output=True, text=True, encoding="utf-8", timeout=180)
+            env=clean_git_env(), capture_output=True, text=True, encoding="utf-8", timeout=180)
 
-    def _args(self, task_id):
-        return ("--task", task_id, "--title", "t", "--priority", "P2",
+    def _args(self, task_id, title="t"):
+        return ("--task", task_id, "--title", title, "--priority", "P2",
                 "--version", "未规划版本", "--files", "src/x.py", "--reason", "r")
 
     def test_replay_output_carries_missing_hint(self):
@@ -893,9 +895,12 @@ class TriageReplayOutputTests(unittest.TestCase):
         self.assertIn("task_row_remedy", payload)
 
     def test_replay_with_existing_row_reports_false(self):
-        first = self._cli(*self._args("FIX-101"))
+        # FIX-721 (P11): FIX-101's task-table title is "active row"; reusing the
+        # id requires the matching title (mismatched-title reuse is refused).
+        args = self._args("FIX-101", "active row")
+        first = self._cli(*args)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        replay = self._cli(*self._args("FIX-101"))
+        replay = self._cli(*args)
         self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
         payload = json.loads(replay.stdout)
         self.assertIs(payload["task_row_missing"], False)

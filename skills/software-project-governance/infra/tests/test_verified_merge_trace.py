@@ -10,9 +10,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-INFRA = Path(__file__).resolve().parents[1]
-if str(INFRA) not in sys.path:
-    sys.path.insert(0, str(INFRA))
+_HERE = Path(__file__).resolve().parent
+INFRA = _HERE.parent
+for _path in (str(_HERE), str(INFRA)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+from git_env import clean_git_env  # noqa: E402
 
 from checks import commit
 
@@ -32,16 +35,14 @@ class DivergedPullRequestTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         cls.addClassCleanup(temp.cleanup)
         cls.root = Path(temp.name)
-        env = patch.dict(os.environ, {
+        cls.env = clean_git_env(extra={
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_COUNT": "0",
             "GIT_AUTHOR_NAME": "Test", "GIT_COMMITTER_NAME": "Test",
             "GIT_AUTHOR_EMAIL": "test@example.invalid", "GIT_COMMITTER_EMAIL": "test@example.invalid",
         })
+        env = patch.dict(os.environ, cls.env, clear=True)
         env.start()
         cls.addClassCleanup(env.stop)
-        for name in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE",
-                     "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
-            os.environ.pop(name, None)
         cls.git("init", "-q")
         cls.blobs = {}
         cls.base_tree = cls.tree(cls.original)
@@ -55,7 +56,8 @@ class DivergedPullRequestTests(unittest.TestCase):
     @classmethod
     def git(cls, *args, data=None):
         return subprocess.run(
-            ["git", *args], cwd=cls.root, input=data, capture_output=True, check=True, timeout=15,
+            ["git", *args], cwd=cls.root, env=cls.env,
+            input=data, capture_output=True, check=True, timeout=15,
         ).stdout.strip().decode("ascii")
 
     @classmethod

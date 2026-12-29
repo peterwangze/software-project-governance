@@ -33,9 +33,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-INFRA = Path(__file__).resolve().parents[1]
-if str(INFRA) not in sys.path:
-    sys.path.insert(0, str(INFRA))
+_HERE = Path(__file__).resolve().parent
+INFRA = _HERE.parent
+for _path in (str(_HERE), str(INFRA)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+from git_env import clean_git_env  # noqa: E402
 
 from release.projection import (  # noqa: E402
     build_projection_plan, check_legacy_snapshots, check_projections)
@@ -58,7 +61,8 @@ def isolated_projection_root(source_root=ROOT):
     """
     source_root = Path(source_root)
     tracked = subprocess.check_output(
-        ["git", "-C", str(source_root), "ls-files", "-z"]).decode("utf-8").split("\0")
+        ["git", "-C", str(source_root), "ls-files", "-z"],
+        env=clean_git_env()).decode("utf-8").split("\0")
     with tempfile.TemporaryDirectory(prefix="projection-contract-fixture-") as td:
         root = Path(td)
         for relative in filter(None, tracked):

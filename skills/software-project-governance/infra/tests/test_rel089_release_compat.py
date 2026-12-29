@@ -45,10 +45,12 @@ _HERE = Path(__file__).resolve().parent
 _INFRA_DIR = _HERE.parent
 _PLUGIN_ROOT = _INFRA_DIR.parent          # skills/software-project-governance
 _REPO_ROOT = _PLUGIN_ROOT.parent.parent   # 仓库根（skills 的上一级）
-if str(_INFRA_DIR) not in sys.path:
-    sys.path.insert(0, str(_INFRA_DIR))
+for _path in (str(_HERE), str(_INFRA_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import verify_workflow as vw  # noqa: E402
+from git_env import clean_git_env  # noqa: E402
 import write_guard_state as wgs  # noqa: E402  (FEAT-060/064 state machine)
 import decision_repository as drepo  # noqa: E402  (FEAT-061 authority)
 
@@ -73,6 +75,7 @@ _ARTIFACTS_UNKNOWN_TO_087 = (
 def _git(*args):
     return subprocess.run(
         ["git", "-C", str(_REPO_ROOT), *args],
+        env=clean_git_env(),
         capture_output=True, text=True, encoding="utf-8",
         errors="replace", timeout=120)
 
@@ -355,7 +358,8 @@ class BackwardCompat087ViewTests(unittest.TestCase):
     def _run_087(self, script, *args):
         return subprocess.run(
             [sys.executable, "-c", script, *(str(a) for a in args)],
-            cwd=str(self._tmp087), capture_output=True, text=True,
+            cwd=str(self._tmp087), env=clean_git_env(),
+            capture_output=True, text=True,
             encoding="utf-8", errors="replace", timeout=300)
 
     # ── (a) guard 台账：0.87 加载器读 0.88 写入的状态基线 ────────────────
@@ -493,7 +497,7 @@ class BackwardCompat087ViewTests(unittest.TestCase):
             )
             proc = subprocess.run(
                 [sys.executable, "-c", script, str(infra)], cwd=str(root),
-                capture_output=True, text=True, encoding="utf-8",
+                env=clean_git_env(), capture_output=True, text=True, encoding="utf-8",
                 errors="replace", timeout=300)
             self.assertEqual(proc.returncode, 0, proc.stderr)
             out = json.loads(proc.stdout)

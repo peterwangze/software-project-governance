@@ -3206,6 +3206,32 @@ def _schema_type_name(value):
     return type(value).__name__
 
 
+def _schema_sample(value):
+    """Bounded, total value sample for schema diagnostics.
+
+    Python refuses ``repr``/``str`` for integers above the int-to-str digit
+    limit; describe such integers by bit length instead so a leaf problem
+    keeps its field path and a bounded message instead of collapsing to the
+    root through an exception.  Other samples are capped for the same
+    reason.
+    """
+    if type(value) is int:
+        try:
+            text = str(value)
+        except (ValueError, OverflowError):
+            return "<int with {0} bits>".format(value.bit_length())
+        if len(text) > 80:
+            return "<int with {0} bits>".format(value.bit_length())
+        return text
+    try:
+        text = repr(value)
+    except (ValueError, OverflowError, TypeError, RecursionError):
+        return "<{0}>".format(_schema_type_name(value))
+    if len(text) > 80:
+        return text[:80] + "...(truncated)"
+    return text
+
+
 def _schema_finite_number_ok(value, *, nonnegative):
     if type(value) not in (int, float):
         return False
@@ -3254,18 +3280,19 @@ def _schema_value_problem(value, schema, field):
         return None
     if kind == "nonnegative_int":
         if type(value) is not int or value < 0:
-            return field, "must be a non-negative integer, got {0!r}".format(
-                value)
+            return field, "must be a non-negative integer, got {0}".format(
+                _schema_sample(value))
         return None
     if kind == "finite_number":
         if not _schema_finite_number_ok(value, nonnegative=False):
-            return field, "must be a finite number, got {0!r}".format(value)
+            return field, "must be a finite number, got {0}".format(
+                _schema_sample(value))
         return None
     if kind == "nonnegative_finite_number":
         if not _schema_finite_number_ok(value, nonnegative=True):
             return field, (
-                "must be a finite non-negative number, got {0!r}".format(
-                    value))
+                "must be a finite non-negative number, got {0}".format(
+                    _schema_sample(value)))
         return None
     if kind == "boolean":
         if type(value) is not bool:
@@ -3275,8 +3302,8 @@ def _schema_value_problem(value, schema, field):
     if kind == "enum":
         values = schema.get("values") or ()
         if not isinstance(value, str) or value not in values:
-            return field, "must be one of {0}, got {1!r}".format(
-                list(values), value)
+            return field, "must be one of {0}, got {1}".format(
+                list(values), _schema_sample(value))
         return None
     if kind == "object":
         if not isinstance(value, dict):
@@ -3302,8 +3329,8 @@ def _schema_value_problem(value, schema, field):
                 _schema_type_name(value))
         for key in value:
             if not isinstance(key, str):
-                return field or "$", "map key must be a string, got {0!r}".format(
-                    key)
+                return field or "$", "map key must be a string, got {0}".format(
+                    _schema_sample(key))
         for key, item in value.items():
             child = "{0}[{1!r}]".format(field, key)
             problem = _schema_value_problem(
@@ -3399,6 +3426,38 @@ def _goal_artifact_shape_error(data, path_text):
             path_text, field, message))
 
 
+def _read_goal_artifact_files(base):
+    """Read and parse every goal artifact file once for one read-only pass.
+
+    Returns ``(directory_absent, enumeration_failure, entries)`` where
+    ``entries`` holds ``(path, parsed_data, parse_exception)`` in sorted
+    file-name order.  Per-task binding, classification and shape validation
+    stay in :func:`_scan_task_artifacts`; only the directory enumeration and
+    JSON parse are shared inside one status pass.
+    """
+    try:
+        with os.scandir(base) as found:
+            names = sorted(
+                entry.name for entry in found
+                if fnmatch.fnmatch(entry.name, "*.json"))
+    except FileNotFoundError:
+        return True, None, []
+    except OSError as exc:
+        detail = ("cannot enumerate goal-bridge state directory {0}: {1}"
+                  .format(base, exc))
+        return False, (base, ValueError(detail), "", "enumeration"), []
+    entries = []
+    for name in names:
+        path = base / name
+        try:
+            entries.append((path, json.loads(
+                path.read_text(encoding="utf-8")), None))
+        except (OSError, UnicodeDecodeError, ValueError,
+                RecursionError) as exc:
+            entries.append((path, None, exc))
+    return False, None, entries
+
+
 def _scan_task_artifacts(governance_dir, task_id, *, state_dir=None):
     """Shared goal-artifact reader for every task-bound line judgment.
 
@@ -3435,27 +3494,22 @@ def _scan_task_artifacts(governance_dir, task_id, *, state_dir=None):
         "field": "",
     }
     raw_failures = []
-    try:
-        with os.scandir(base) as entries:
-            names = sorted(
-                entry.name for entry in entries
-                if fnmatch.fnmatch(entry.name, "*.json"))
-    except FileNotFoundError:
+    from governance_readers import read_health_snapshot
+    directory_absent, enumeration_failure, file_entries = \
+        read_health_snapshot(_read_goal_artifact_files, Path(base))
+    if directory_absent:
         scan["status"] = "directory_absent"
         scan["detail"] = ("goal-bridge state directory does not exist: "
                           "{0}".format(base))
         return scan
-    except OSError as exc:
-        detail = ("cannot enumerate goal-bridge state directory {0}: {1}"
-                  .format(base, exc))
-        raw_failures.append((base, ValueError(detail), "", "enumeration"))
-        names = []
+    if enumeration_failure is not None:
+        raw_failures.append(enumeration_failure)
     else:
-        for name in names:
-            path = base / name
+        for path, data, parse_exc in file_entries:
             problem = None
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
+                if parse_exc is not None:
+                    raise parse_exc
                 if not isinstance(data, dict):
                     raise ValueError("not a JSON object")
                 task_ref = data.get("task_ref")

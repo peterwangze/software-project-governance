@@ -3,7 +3,7 @@
 # Runs BEFORE every git commit. BLOCKS commits that don't meet governance criteria.
 # Handles FILE-DEPENDENT checks only. Message-dependent checks are in commit-msg (FIX-047).
 # Design assumption: agent WILL NOT follow rules voluntarily. System MUST enforce.
-# @version: 0.103.4
+# @version: 0.103.5
 
 set -e
 
@@ -203,18 +203,53 @@ print(read_active_version(Path(sys.argv[2]).parent) or "")
 # (existing behavior, including a tracked .governance) -> parent of
 # --git-common-dir (the main worktree) -> first `git worktree list` root with
 # .governance (bounded to 8 entries).  All three hooks share this sequence.
+# FIX-710: in a linked worktree, a local .governance only owns the root when it
+# carries ledger or work-unit state files; an empty directory or only tool
+# side-effect subdirectories (e.g. .governance/incidents) falls back through
+# the same order to the main worktree's governance root.  Ordinary repositories
+# and the main worktree keep the historical directory-based ownership.
 WORK_ROOT=$(git rev-parse --show-toplevel 2>/dev/null || echo ".")
 REPO_ROOT="$WORK_ROOT"
 MAIN_WORKTREE=""
 SPG_GIT_COMMON_DIR=$(git rev-parse --path-format=absolute --git-common-dir 2>/dev/null || true)
+SPG_GIT_DIR=$(git rev-parse --path-format=absolute --git-dir 2>/dev/null || true)
+SPG_LINKED_WORKTREE=0
+if [ -n "$SPG_GIT_COMMON_DIR" ] && [ -n "$SPG_GIT_DIR" ] && [ "$SPG_GIT_DIR" != "$SPG_GIT_COMMON_DIR" ]; then
+    SPG_LINKED_WORKTREE=1
+fi
 if [ -n "$SPG_GIT_COMMON_DIR" ]; then
     MAIN_WORKTREE=$(dirname "$SPG_GIT_COMMON_DIR")
 fi
 
+has_governance_ledger() {
+    local candidate="$1"
+    local ledger
+    for ledger in plan-tracker.md evidence-log.md decision-log.md risk-log.md session-snapshot.md flow-unit-runtime.json loop-event-log.jsonl; do
+        if [ -f "$candidate/.governance/$ledger" ]; then
+            return 0
+        fi
+    done
+    return 1
+}
+
+has_tracked_governance_ledger() {
+    local ledger
+    for ledger in plan-tracker.md evidence-log.md decision-log.md risk-log.md session-snapshot.md flow-unit-runtime.json loop-event-log.jsonl; do
+        if git cat-file -e "HEAD:.governance/$ledger" 2>/dev/null; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 resolve_governance_root() {
     GOV_ROOT="$WORK_ROOT"
     GOV_SPLIT=0
-    if [ -d "$WORK_ROOT/.governance" ] || git cat-file -e HEAD:.governance 2>/dev/null; then
+    if [ "$SPG_LINKED_WORKTREE" = "1" ]; then
+        if has_governance_ledger "$WORK_ROOT" || has_tracked_governance_ledger; then
+            return 0
+        fi
+    elif [ -d "$WORK_ROOT/.governance" ] || git cat-file -e HEAD:.governance 2>/dev/null; then
         return 0
     fi
     if [ -n "$MAIN_WORKTREE" ] && [ -d "$MAIN_WORKTREE/.governance" ]; then
@@ -232,7 +267,7 @@ resolve_governance_root() {
                 if [ "$count" -gt 8 ]; then
                     break
                 fi
-                if [ -d "$path/.governance" ]; then
+                if has_governance_ledger "$path"; then
                     GOV_ROOT="$path"
                     GOV_SPLIT=1
                     return 0

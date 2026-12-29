@@ -3168,6 +3168,72 @@ _DEC_EVD_TOKEN_RE = re.compile(r"\b(?:DEC|EVD)-\d+\b")
 _V7_ADVICE = ("不问用户，出路由工作流自己补记录（登记路径记录或按线停放并"
               "写交接）")
 
+# FIX-741 — disposition of the seven known boundaries published with 0.103.4
+# (CHANGELOG FIX-690 upgrade notes / signoff 0.103.4):
+#
+# 1. Parked re-entry check narrower than the registration entry.
+#    TIGHTENED: V7d now verifies every newly cited DEC/EVD through the SAME
+#    shared verifiers the entry uses — ``goal_bridge.verify_user_decision``
+#    for DEC (existence, single row, leading 用户 decider, AND content naming
+#    this goal/task or a continue/续跑/恢复 direction) and
+#    ``GovernanceDataSource.find_row`` for EVD (hot + archived, strict id
+#    cell); a batch with any invalid new id fails, matching the entry's
+#    ``_referenced_new_information``.  ACCEPTED residual: V7d only audits a
+#    re-entry record still present in ``line_paths`` and a park/switch pair
+#    still in ``transition_history``; a segment archived by a later pass or
+#    pruned from history is skipped (the registration entry was the
+#    write-time gate, and a passed line has already exited its segment).
+#    ``trigger_id``/``trigger_review`` binding to the parked handoff and
+#    ``path_id`` uniqueness remain entry-only checks; V7b still validates
+#    record fields and idea dedupe.
+# 2. Ordering depends on transition_history and local timezone.
+#    TIGHTENED: naive timestamps are interpreted with event-date local rules
+#    (``goal_bridge._goal_local_naive_instants``) rather than the read-time
+#    host offset; ambiguous DST folds and nonexistent gap times fail closed
+#    (``_review_timestamp`` returns None → ordering is not provable → no
+#    between-park violation is reported).  ACCEPTED residual: ordering still
+#    needs the park/switch entries to remain in ``transition_history``
+#    (bounded to the last 100 entries) and a parseable ledger timestamp;
+#    cross-host naive historical timestamps do not carry the original
+#    producer timezone.
+# 3. Any unreadable goal artifact reports a global error.
+#    TIGHTENED: an artifact whose parsed ``task_ref`` is known now reports
+#    that task id (so release scope can filter it like any other finding).
+#    ACCEPTED residual: unparseable or unattributed damage cannot be mapped
+#    to a task and still reports an explicit global ERROR with task_id ""
+#    (fail-closed「没有结论」, never silently skipped).
+# 4. New information does not verify prose.
+#    TIGHTENED: DEC rows now pass the entry's content-scope rule (goal/task
+#    named or explicit continue direction).  ACCEPTED residual: the prose of
+#    a cited EVD row is not semantically judged — row-id existence in hot or
+#    archived evidence is the mechanical boundary; a coordinator-written
+#    evidence row can unpark the line (the coordinator is the trusted
+#    governance recorder; relevance judgment is outside a deterministic
+#    check).
+# 5. Goal-line and task-level parking timings differ.
+#    TIGHTENED: task-level V7d now demands the parking row as soon as the
+#    third counted switch row exists and the current segment has reached a
+#    limit (``full.latest_limit``), matching the K5 writer that appends the
+#    ``换路径-停放`` row in the SAME write as the third path row.  A legal
+#    re-entry (parking row + new-information path row) has already recorded
+#    its park since the first counted row, so it keeps the normal
+#    new-limit window.  ACCEPTED residual: goal-level keeps the bridge's
+#    timing — three accepted switches are legal until the new path reaches a
+#    limit again (or the fourth registration is refused); V7d therefore
+#    demands a park only in that at-limit state.
+# 6. One task with multiple running goals could report a gap twice.
+#    TIGHTENED: identical V7 violations (rule, task_id, reason) are
+#    deduplicated by ``_dedupe_v7_violations``; distinct lines/findings are
+#    preserved.
+# 7. A BLOCKED goal without a handoff ending in a BLOCKED review round had
+#    no rule.  ACCEPTED: V7 judges only RUNNING goals — the limit hook writes
+#    markers only for RUNNING goals, and a BLOCKED goal is stopped until an
+#    authorized resume returns it to RUNNING (when V7 judges again).  Target
+#    handoff belongs to PARKED, not BLOCKED; there is no missing-handoff
+#    contract to enforce for a stopped goal.  Detection boundary:
+#    non-RUNNING artifacts (PARKED/DRAINING/CHECKPOINTED/BLOCKED) are out of
+#    V7 scope.
+
 
 def _goal_bridge_module():
     """FIX-690 K2 reads the goal bridge, never writes it."""
@@ -3407,21 +3473,26 @@ def _iso_day(value):
 def _review_timestamp(value):
     """Parse a ledger or artifact timestamp into an aware UTC datetime.
 
-    The authority ledger writes timezone-aware ISO timestamps;
-    ``goal_bridge`` writes local wall-clock time without an offset.  A naive
-    value is therefore read as local time, never as UTC.
+    FIX-741 boundary 2: the authority ledger writes timezone-aware ISO
+    timestamps; ``goal_bridge`` writes local wall-clock time without an
+    offset.  A naive value is read with the host's local timezone rules AT
+    THE EVENT'S OWN DATE (``goal_bridge._goal_local_naive_instants``), never
+    with the read-time offset.  A DST fold (two candidate instants) or a
+    spring-forward gap (no instant) cannot prove ordering and fails closed
+    as ``None``; callers treat that as "not provable" (no between-park
+    violation).  Cross-host naive historical values do not carry the
+    original producer timezone — accepted boundary.
     """
-    from datetime import datetime, timezone
-    text = str(value or "").strip().replace("Z", "+00:00")
-    if not text:
+    from datetime import timezone
+    parsed = _goal_bridge_module().goal_parse_time(str(value or "").strip())
+    if parsed is None:
         return None
-    try:
-        parsed = datetime.fromisoformat(text)
-    except ValueError:
+    if parsed.tzinfo is not None:
+        return parsed.astimezone(timezone.utc)
+    instants = _goal_bridge_module()._goal_local_naive_instants(parsed)
+    if len(instants) != 1:
         return None
-    if parsed.tzinfo is None:
-        parsed = parsed.replace(tzinfo=datetime.now().astimezone().tzinfo)
-    return parsed.astimezone(timezone.utc)
+    return instants[0]
 
 
 def _path_record_historical(record):
@@ -3577,48 +3648,50 @@ def _v7d_between_violation(task, line, rounds):
                                 for item in rounds))}
 
 
-def _verify_new_information(governance_dir, token):
-    """V7d: a new DEC/EVD cited by a re-registration must be real."""
+def _verify_new_information(governance_dir, token, *, goal="", task=""):
+    """V7d: a new DEC/EVD cited by a re-registration must be real.
+
+    FIX-741 boundary 1/4: uses the SAME shared verifiers as the registration
+    entry — ``goal_bridge.verify_user_decision`` for DEC (single row, leading
+    用户 decider, content naming this goal/task or a continue direction) and
+    ``GovernanceDataSource.find_row`` for EVD (hot + archived, strict id
+    cell).  EVD prose relevance is not judged — accepted boundary 4.
+    """
     if token.startswith("DEC-"):
         try:
-            from enforcement import _archive_limit_matches, _hot_limit_matches
-            hot = _hot_limit_matches(Path(governance_dir), token, 10.0)
-            archived, _disclosures = _archive_limit_matches(
-                Path(governance_dir), token)
+            verdict = _goal_bridge_module().verify_user_decision(
+                token, governance_dir=Path(governance_dir),
+                scope_token=str(goal or ""), task_ref=str(task or ""))
         except Exception as exc:  # noqa: BLE001 — fail closed, report why
             return False, "decision ledger unreadable: {0}".format(exc)
-        rows = list(hot) + list(archived)
-        if len(rows) != 1:
-            return False, ("expected exactly one decision row {0}; found {1}"
-                           .format(token, len(rows)))
-        if not _review_fuse_module()._decider_is_user(rows[0]):
-            return False, ("decision {0} is not a user decision (the decider "
-                           "must start with 用户)").format(token)
+        if not verdict.get("ok"):
+            return False, str(verdict.get("reason") or "decision rejected")
         return True, ""
     if token.startswith("EVD-"):
-        path = Path(governance_dir) / "evidence-log.md"
-        if not path.is_file():
-            return False, "evidence-log.md missing"
         try:
-            text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as exc:
-            return False, "evidence-log.md unreadable: {0}".format(exc)
-        for raw in text.splitlines():
-            line = raw.strip()
-            if not line.startswith("|"):
-                continue
-            cells = [cell.strip() for cell in line.strip("|").split("|")]
-            if cells and cells[0] == token:
-                return True, ""
-        return False, ("evidence row {0} not found in the hot evidence log"
-                       .format(token))
+            from governance_archive_data import GovernanceDataSource
+            found = GovernanceDataSource(
+                Path(governance_dir)).find_row(token)
+        except (OSError, ValueError, UnicodeError) as exc:
+            return False, "evidence ledger unreadable: {0}".format(exc)
+        if found is None:
+            return False, ("evidence row {0} not found in the hot or "
+                           "archived evidence log".format(token))
+        return True, ""
     return False, "not a DEC/EVD id"
 
 
 def _judge_line_reentry(governance_dir, task, gate, artifact, line_paths,
                         history, violations):
     """V7d: a parked line's re-registration must carry NEW information and
-    no review round may sit between the park and the re-registration."""
+    no review round may sit between the park and the re-registration.
+
+    FIX-741 accepted residual (boundary 1/2): only park/switch pairs still
+    present in ``transition_history`` (bounded history) and a re-entry
+    record still present in ``line_paths`` are audited; archived/pruned
+    segments and records are skipped.  The registration entry remains the
+    write-time gate.
+    """
     line_key = "{0}:{1}".format(task, gate)
     entries = artifact.get("transition_history")
     if not isinstance(entries, list):
@@ -3640,9 +3713,10 @@ def _judge_line_reentry(governance_dir, task, gate, artifact, line_paths,
             _judge_rounds_after_park(governance_dir, task, gate, line_key,
                                      park, None, violations)
             continue
-        _judge_one_reentry(governance_dir, task, gate, line_key, park,
-                           entries[switch_at], line_paths, history,
-                           violations)
+        _judge_one_reentry(
+            governance_dir, task, gate, line_key, park, entries[switch_at],
+            line_paths, history, violations,
+            goal=str(artifact.get("goal_id") or ""))
 
 
 def _judge_rounds_after_park(governance_dir, task, gate, line_key, park,
@@ -3667,7 +3741,7 @@ def _judge_rounds_after_park(governance_dir, task, gate, line_key, park,
 
 
 def _judge_one_reentry(governance_dir, task, gate, line_key, park, switch,
-                       line_paths, history, violations):
+                       line_paths, history, violations, *, goal=""):
     token = str(switch.get("trigger_id") or "")
     record = next((item for item in line_paths
                    if str(item.get("trigger_id") or "") == token), None)
@@ -3684,13 +3758,16 @@ def _judge_one_reentry(governance_dir, task, gate, line_key, park, switch,
             task, line_key,
             "该次再登记的停滞证据没有引用任何既有 DEC/EVD 之外的新编号"))
     else:
+        # FIX-741 boundary 1: every new DEC/EVD must verify, matching the
+        # entry's ``_referenced_new_information`` (one valid id cannot mask
+        # another invalid citation).
         failures = []
         for candidate in candidates:
-            ok, detail = _verify_new_information(governance_dir, candidate)
-            if ok:
-                break
-            failures.append("{0}: {1}".format(candidate, detail))
-        else:
+            ok, detail = _verify_new_information(
+                governance_dir, candidate, goal=goal, task=task)
+            if not ok:
+                failures.append("{0}: {1}".format(candidate, detail))
+        if failures:
             violations.append(_v7d_new_info_violation(
                 task, line_key, "；".join(failures)))
     _judge_rounds_after_park(governance_dir, task, gate, line_key, park,
@@ -3802,6 +3879,14 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
 
     The marker carries no ``idea`` (design §3.8), so the idea-dedupe arm is
     line-level only; every other V7b field is checked here too.
+
+    FIX-741 boundary 5: the task-level writer parks in the SAME write as the
+    third path row, so V7d demands the parking row once the third counted
+    row exists and the current segment has reached a limit; a park already
+    recorded since the first counted row (legal new-information re-entry)
+    keeps the normal new-limit window.  The goal-level line keeps the bridge
+    timing (three accepted switches are legal until the next limit or the
+    refused fourth registration) — accepted boundary.
     """
     rf = _review_fuse_module()
     gb = _goal_bridge_module()
@@ -3879,6 +3964,7 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
         return False
     menu = {item["id"] for item in gb.SWITCH_MENU}
     valid_rows = []
+    valid_row_ids = []
     for index, (row, (fields, problems)) in enumerate(parsed_rows):
         if _path_record_historical({"recorded_at": row["date"]}):
             disclosures.append({
@@ -3891,6 +3977,7 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
                 "decision": "", "non_user_decisions": [], "sheets": []})
             if fields is not None:
                 valid_rows.append(fields)
+                valid_row_ids.append(row["id"])
             continue
         shared_field = rejected_by_id.get(row["id"])
         if shared_field and shared_field.get("category") == "field":
@@ -3948,6 +4035,7 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
             # guard refuses the denied first review; V7b above and the V7d
             # count below stay live.
             valid_rows.append(fields)
+            valid_row_ids.append(row["id"])
             continue
         sent, detail = _first_review_after(governance_dir, task, "",
                                            trigger_review)
@@ -3963,6 +4051,7 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
                           .format(task, row["id"], trigger_review or "-")})
             continue
         valid_rows.append(fields)
+        valid_row_ids.append(row["id"])
     limit = window.get("latest_limit")
     if limit is not None and not parked:
         # N-5 (same dead-branch reasoning as the goal line): a row that
@@ -3990,19 +4079,38 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
                                             "APPROVED_WITH_NOTES")),
                     default=None)
     counted = []
-    for item in valid_rows:
+    counted_ids = []
+    for item, row_id in zip(valid_rows, valid_row_ids):
         parsed = gb._review_round_number(
             str(item.get("trigger_review") or ""))
         if last_pass is None or (parsed is not None and parsed > last_pass):
             counted.append(item)
+            counted_ids.append(row_id)
     used = [str(item.get("switch_type") or "") for item in counted]
     exhausted = len(counted) >= gb.LINE_PARK_AFTER_SWITCHES \
         or (bool(used) and set(used) >= menu)
-    # K2R must fix 1: the parking is written by the bridge only when the
-    # line reaches a limit again (or the next registration is refused) —
-    # three accepted switches alone are a legal state.  Require the window
-    # to carry a latest limit round before V7d demands a parking record.
-    if exhausted and not parked and window.get("latest_limit") is not None:
+    # FIX-741 boundary 5: the task-level writer appends the 换路径-停放 row
+    # in the SAME write as the third path row (K5), while the goal bridge
+    # parks only when the new path reaches a limit again.  ``full`` is the
+    # task line's window without path boundaries, so its latest_limit is the
+    # current segment's limit; demanding the park there matches the writer's
+    # third-row timing (the boundary-started ``window`` is still empty of a
+    # later limit right after the third accepted row).  A legal re-entry
+    # (parking row + new-information path row) already recorded its park
+    # since the first counted row, so it stays judged by the normal window
+    # (a new limit is still required) instead of demanding a second park.
+    row_positions = {row["id"]: pos for pos, row in enumerate(rows)}
+    park_since_counted = (
+        bool(counted_ids)
+        and any(row["type"] == "换路径-停放"
+                and row_positions[row["id"]] > min(
+                    row_positions[item] for item in counted_ids)
+                for row in rows))
+    demand_park = exhausted and not parked and (
+        window.get("latest_limit") is not None
+        or (full.get("latest_limit") is not None
+            and not park_since_counted))
+    if demand_park:
         violations.append(_v7d_count_violation(task, "-", len(counted), used))
     # V7d re-entry: a switch row after a parked row must carry new info.
     park_seen = False
@@ -4029,16 +4137,34 @@ def _judge_task_level_line(governance_dir, task, rows, violations,
         else:
             failures = []
             for candidate in candidates:
-                ok, detail = _verify_new_information(governance_dir, candidate)
-                if ok:
-                    break
-                failures.append("{0}: {1}".format(candidate, detail))
-            else:
+                ok, detail = _verify_new_information(
+                    governance_dir, candidate, goal="", task=task)
+                if not ok:
+                    failures.append("{0}: {1}".format(candidate, detail))
+            if failures:
                 violations.append(_v7d_new_info_violation(
                     task, "-", "；".join(failures)))
         earlier_text.append(_row_text(row))
         park_seen = False
     return bool(valid_rows or parked or accepted)
+
+
+def _dedupe_v7_violations(violations):
+    """FIX-741 boundary 6: drop identical V7 findings, keep first order.
+
+    Multiple RUNNING goal artifacts bound to one task can independently
+    produce the same gap (same rule/task/reason).  Deduplication is exact:
+    distinct lines or findings carry different reason text and stay.
+    """
+    seen = set()
+    unique = []
+    for item in violations:
+        key = (item.get("rule"), item.get("task_id"), item.get("reason"))
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(item)
+    return unique
 
 
 def _review_limit_path_face(governance_dir, *, task_ids=None):
@@ -4052,12 +4178,21 @@ def _review_limit_path_face(governance_dir, *, task_ids=None):
     ERROR「没有结论」 — never "no violation" (N-26); an unreadable entry
     with a reliable out-of-scope attribution is excluded by ``task_ids``
     (MG1-F2), while unattributed/unparseable entries always report ERROR.
+    FIX-741 boundary 3: an unreadable entry whose parsed ``task_ref`` is
+    known carries that task id (scope-filterable / attributable); only
+    unattributed or unparseable damage keeps the global ``task_id=""``.
 
     K2R must fix 2: the judged line set is the artifact's line keys UNION
     the ledger-attributed lines (``goal_bridge.line_review_coverage``) —
     the limit hook is best-effort, so a line with no marker must still be
     judged.  A non-RUNNING artifact is skipped (the hook does not write
-    markers there; coordinator ruling on the K2 review).
+    markers there; coordinator ruling on the K2 review).  FIX-741 accepted
+    boundary 7: this includes a BLOCKED goal without a handoff whose review
+    line ends in a BLOCKED round — a stopped goal is outside V7 until an
+    authorized resume returns it to RUNNING.
+
+    FIX-741 boundary 6: identical violations from multiple RUNNING goals
+    of one task are deduplicated before returning.
     """
     governance_dir = Path(governance_dir)
     violations, disclosures, suppressed = [], [], set()
@@ -4067,7 +4202,7 @@ def _review_limit_path_face(governance_dir, *, task_ids=None):
         if task_ids is not None and task_ref and task_ref not in task_ids:
             continue  # MG1-F2: attributable out-of-scope damage is excluded
         violations.append({
-            "rule": "V7", "task_id": "",
+            "rule": "V7", "task_id": task_ref or "",
             "reason": "[ERROR] goal-bridge artifact {0} unreadable ({1}) — "
                       "没有结论（no conclusion）；修复或移除该工件后重跑 "
                       "Check 30".format(path, exc)})
@@ -4080,7 +4215,9 @@ def _review_limit_path_face(governance_dir, *, task_ids=None):
         if str(artifact.get("state") or "") != "RUNNING":
             # The limit hook only writes markers for RUNNING goals (design
             # §1.2 step 5); the coordinator ruled a non-RUNNING goal is not
-            # judged by V7.
+            # judged by V7.  FIX-741 accepted boundary 7: a BLOCKED goal
+            # without a handoff is stopped (no RUNNING workflow to command);
+            # authorized resume returns it to RUNNING and V7 judges again.
             continue
         path_state = artifact.get("path_state")
         if not isinstance(path_state, dict):
@@ -4125,7 +4262,7 @@ def _review_limit_path_face(governance_dir, *, task_ids=None):
             if _judge_task_level_line(governance_dir, task, rows.get(task, []),
                                       violations, disclosures):
                 suppressed.add(task)
-    return violations, disclosures, suppressed
+    return _dedupe_v7_violations(violations), disclosures, suppressed
 
 
 def _prefix_tree_pin_matches_text(text, record):
@@ -4162,7 +4299,7 @@ def _verified_gate_sequence(governance_dir, task, entries, missing):
     from loop_event_log import _forward_gate_options
     from loop_revalidation import exit_issue, owner_for
     from loop_workflow import _payload, _unfinished, runtime_path
-    from review_record import closed_history_pruned
+    from review_record import closed_history_pruned, path_window_only_trust_conflict
 
     if (not entries or any("registered_round" not in entry for entry in entries)
             or _sources.plan_path() != governance_dir / "plan-tracker.md"
@@ -4221,7 +4358,8 @@ def _verified_gate_sequence(governance_dir, task, entries, missing):
                 if trust["verdict"] == "PRUNED":
                     if not closed_history_pruned(trust, unit):
                         return None
-                elif trust["verdict"] != "CLEAN":
+                elif (trust["verdict"] != "CLEAN"
+                      and not path_window_only_trust_conflict(trust)):
                     return None
                 if record["verdict"] == "APPROVED_WITH_NOTES":
                     facts = entry["blocker_evidence"]

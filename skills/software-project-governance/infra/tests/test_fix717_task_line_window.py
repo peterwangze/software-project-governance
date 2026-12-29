@@ -3646,6 +3646,29 @@ class Round1ReworkTests(Fix717TestCase):
             line for line in text.splitlines()
             if not line.startswith("- path_window: ")) + "\n"
         record_path.write_text(stripped, encoding="utf-8")
+        # FIX-720: emulate the pre-FIX-720 ledger shape (no path_window
+        # anchor copy) so this remains a genuinely legacy receipt.
+        import authority_ledger as _al
+        ledger_path = self.root / ".governance/authority-ledger/events.jsonl"
+        events = [json.loads(line) for line in
+                  ledger_path.read_text(encoding="utf-8").splitlines()
+                  if line.strip()]
+        for event in events:
+            payload = event.get("payload")
+            if (event.get("kind") == "review_recorded"
+                    and isinstance(payload, dict)):
+                payload.pop("path_window", None)
+        previous = _al.GENESIS_HASH
+        for event in events:
+            event["prev_hash"] = previous
+            event["hash"] = _al._event_hash(event)
+            previous = event["hash"]
+        ledger_path.write_text(
+            "".join(_al._canonical_event(event) + "\n" for event in events),
+            encoding="utf-8")
+        snapshot = ledger_path.with_name("snapshot.json")
+        if snapshot.exists():
+            snapshot.unlink()
         before = record_path.read_bytes()
         plugin_home = self.root / "plugin-home"
         (plugin_home / "core").mkdir(parents=True)
@@ -4815,8 +4838,13 @@ class Round2ReworkTests(Fix717TestCase):
                     self.assertNotIn("error", replay, replay)
                     window = replay["path_window"]
                     if case == "numeric":
-                        self.assertEqual(99, window.get("nc"), window)
-                        self.assertNotIn("replay", window)
+                        # FIX-720 (P11 adaptation of the DEC-656 baseline):
+                        # the ledger anchor now detects a shape-valid altered
+                        # value; replay discloses it instead of returning 99.
+                        self.assertEqual("stored_mismatch",
+                                         window.get("replay"), window)
+                        self.assertTrue(window.get("replay_reason"), window)
+                        self.assertEqual(1, window.get("nc"), window)
                     elif case in ("empty-object", "broken-json"):
                         self.assertEqual("stored_invalid",
                                          window.get("replay"), window)
@@ -4824,14 +4852,21 @@ class Round2ReworkTests(Fix717TestCase):
                         self.assertEqual("ok", window.get("state"), window)
                         self.assertEqual(1, window.get("nc"), window)
                     else:
-                        self.assertEqual("recomputed",
+                        # FIX-720: an anchored deleted line is a mismatch;
+                        # legacy no-anchor receipts keep DEC-656 recomputed.
+                        self.assertEqual("stored_mismatch",
                                          window.get("replay"), window)
+                        self.assertTrue(window.get("replay_reason"), window)
                         self.assertEqual(1, window.get("nc"), window)
                 self.assertEqual(record_before, record_path.read_bytes())
                 self.assertEqual(ledger_before, ledger_path.read_bytes())
                 trust = review_record.verify_review_trust(
                     record_path, repo_root=root)
-                self.assertEqual("CLEAN", trust.get("verdict"), trust)
+                self.assertEqual("CONFLICT", trust.get("verdict"), trust)
+                self.assertTrue(any(
+                    item.get("check") == "path_window_anchor"
+                    and item.get("state") == "mismatch"
+                    for item in trust.get("checks", [])), trust)
                 # Next registration's window comes from the ledger, not from
                 # the tampered display field (nc must be 2, never 100).
                 next_summary = _register(root, round_n=1, gate_id="G6",
@@ -5253,8 +5288,12 @@ class Round3ReworkTests(Fix717TestCase):
         replay = _register(legal_root, round_n=0, gate_id="G6",
                            unit_id=TASK, reviewer="Code Reviewer")
         self.assertNotIn("error", replay, replay)
-        self.assertEqual(99, replay["path_window"].get("nc"))
-        self.assertNotIn("replay", replay["path_window"])
+        # FIX-720 (P11 adaptation of the DEC-656 baseline): a shape-valid
+        # altered value is anchored in the ledger; replay shows the anchored
+        # first-registration fact with the stored_mismatch disclosure.
+        self.assertEqual(1, replay["path_window"].get("nc"))
+        self.assertEqual("stored_mismatch",
+                         replay["path_window"].get("replay"))
 
     def _set_path_window_lines(self, record_path, raw_lines):
         lines = record_path.read_text(encoding="utf-8").splitlines()

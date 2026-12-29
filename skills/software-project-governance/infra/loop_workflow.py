@@ -1530,7 +1530,8 @@ def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None
                     published_scan=None, expected_delta_base=None, purpose="authorize", disclosures=None):
     """Match the machine record to its committed review transaction and pinned report."""
     from checks.loop_receipts import checked_review_ledger, formal_review, health_receipt_scan
-    from review_record import closed_history_pruned, verify_review_trust, _path_window_field_lines
+    from review_record import (closed_history_pruned, path_window_only_trust_conflict,
+                               verify_review_trust, _path_window_field_lines)
     if not REVIEW_ID.fullmatch(review_id):
         raise ValueError("expected a recorded review id")
     effective_purpose = "history" if purpose == "history" else "authorize"
@@ -1613,6 +1614,12 @@ def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None
             else:
                 from checks.loop_receipts import merge_receipt_disclosures
                 merge_receipt_disclosures([item])
+        elif path_window_only_trust_conflict(trust):
+            # DEC-656: the display-only path_window line is not an
+            # authorization input.  The trust face discloses an anchor
+            # mismatch on its own; gate consumption keeps the pinned
+            # report/tree/commit/binding decision.
+            pass
         else:
             raise ValueError(f"review evidence {trust['verdict']}: {trust['reason']}")
     return name, binding, receipt

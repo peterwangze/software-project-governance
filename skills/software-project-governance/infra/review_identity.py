@@ -30,9 +30,14 @@ _FILE_BINDING_EVENT_FIELDS = frozenset({
 
 
 def _legacy_file_binding_payload(entry):
-    """True for the pre-native payload shape, with or without FIX-686 line markers."""
+    """True for the pre-native payload shape, with or without FIX-686 line markers.
+
+    FIX-720 adds an optional ``path_window`` anchor to new review_recorded
+    payloads; its presence does not change the legacy file-binding shape
+    compatibility of the remaining keys.
+    """
     from review_record import LINE_MARKER_FIELDS, RECORD_ONLY_LINE_KIND
-    keys = entry.keys()
+    keys = set(entry.keys()) - {"path_window"}
     return keys == _FILE_BINDING_EVENT_FIELDS or (
         keys == _FILE_BINDING_EVENT_FIELDS | frozenset(LINE_MARKER_FIELDS)
         and entry.get("line_kind") == RECORD_ONLY_LINE_KIND)

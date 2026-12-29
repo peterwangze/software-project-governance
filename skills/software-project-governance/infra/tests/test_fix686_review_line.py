@@ -395,10 +395,12 @@ class Fix686ObligationLineTests(_Fix686Base):
                          ["review_recorded", "recheck_obligation_registered"])
         recorded = events[0]["payload"]
         registered = events[1]["payload"]
+        # FIX-720 adds the optional path_window anchor copy to the payload;
+        # the previous gate-bound fields stay unchanged.
         self.assertEqual(set(recorded), {
             "review_id", "task_id", "round", "verdict", "reviewer",
             "report_path", "report_sha256", "commit", "worktree",
-            "bindings", "scope", "loop_binding"})
+            "bindings", "scope", "loop_binding", "path_window"})
         self.assertEqual(set(registered), {
             "obligation_id", "task_id", "round", "created_by", "gate_scope",
             "prev_report", "prev_report_sha256", "commit"})

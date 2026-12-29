@@ -109,6 +109,7 @@ Usage::
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -132,6 +133,8 @@ __version__ = "0.77.0"
 # Record layout (relative to .governance/).
 TRIAGE_SUBDIR = "change-triage"
 TRIAGE_SCHEMA_VERSION = 1
+TRIAGE_WITHDRAWAL_SUFFIX = ".withdrawals.jsonl"
+TRIAGE_WITHDRAWN_MATERIAL_SUBDIR = "withdrawn-triage"
 PRIORITIES = ("P0", "P1", "P2", "P3")
 UNVERSIONED_MARKERS = ("未规划版本", "未定版本", "—", "-", "")
 
@@ -2299,6 +2302,25 @@ def archived_task_origin(governance_dir, task_id: str, *, skip_own_intake=False)
     return None
 
 
+def _planned_title_conflict(plan_tracker_text, task_id, title):
+    """Return (existing_title, declared_title) when the task table already
+    owns ``task_id`` with a different title (FIX-721)."""
+    from plan_status import parse_task_table_rows
+
+    try:
+        rows = parse_task_table_rows(plan_tracker_text, plan_path=Path("plan-tracker.md"))
+    except Exception:  # noqa: BLE001 — parse failure is handled by other readers
+        return None
+    declared = str(title or "").strip()
+    for row in rows:
+        if row.get("id") != task_id:
+            continue
+        existing = str(row.get("title") or "").strip()
+        if existing and existing != declared:
+            return existing, declared
+    return None
+
+
 def planned_task_matches(plan_tracker_text, task_id, title, acceptance) -> bool:
     """Recognize an already registered open task with the same declared scope."""
     from plan_status import (
@@ -2562,6 +2584,21 @@ def _prepare_triage(*, task_id: str, title: str = "", priority: str,
         if origin and not planned_task_matches(plan_tracker_text, task_id, title, acceptance):
             return refused(f"{task_id} already belongs to archived work in {origin}. "
                              "Use an unused task ID or resume the original task.")
+
+    conflict = _planned_title_conflict(plan_tracker_text, task_id, title)
+    if conflict:
+        existing_title, declared_title = conflict
+        return refused(
+            "task_id {0} 已被任务表里标题不同的行占用（该编号现属任务「{1}」，"
+            "本次申报标题为「{2}」）——同号不同标题不能受理；请另取一个未占用的"
+            "编号后重试".format(task_id, existing_title, declared_title),
+            cause_key="task_id_title_conflict",
+            remedy=(
+                "核对任务表：{0} 现属「{1}」；给本事项另取编号（例如 {2}-<下一个"
+                "未用序号>）后重新运行 change-triage（本次零写入）".format(
+                    task_id, existing_title, task_id.split("-", 1)[0])),
+            details={"task_id": task_id, "existing_title": existing_title,
+                     "declared_title": declared_title})
 
     record_tasks = parse_task_dependencies(plan_tracker_text)
     live_task_ids = frozenset(t.task_id for t in record_tasks)
@@ -2876,6 +2913,303 @@ def _require_intake_row(governance_dir, task, record):
     return rows[0][0]
 
 
+def _write_exclusive_file(path: Path, data: bytes):
+    """Create ``path`` with exact ``data`` bytes, refusing to overwrite."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        with path.open("xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except FileExistsError:
+        raise
+    except BaseException:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+    if path.read_bytes() != data:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise OSError("archived copy verification failed: {0}".format(path))
+
+
+def _event_log_other_units(path: Path, removed_ids):
+    """Return unit ids other than ``removed_ids`` in an event log (fail-closed)."""
+    other = set()
+    for index, raw in enumerate(path.read_bytes().splitlines(), 1):
+        if not raw.strip():
+            continue
+        try:
+            event = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ValueError("cannot parse {0} line {1}: {2}".format(path, index, exc)) from exc
+        if not isinstance(event, dict):
+            raise ValueError("{0} line {1} is not an object".format(path, index))
+        unit = event.get("unit_id")
+        if isinstance(unit, str) and unit and unit not in removed_ids:
+            other.add(unit)
+    return other
+
+
+def withdraw_triage(*, task_id: str, reason: str = "", actor: str = "change-triage",
+                    governance_dir, records_dir=None, runtime_path=None,
+                    archive_dir=None, now=None) -> dict:
+    """Withdraw an already-written triage record (FIX-721).
+
+    The immutable original record is moved unchanged out of the active
+    ``change-triage/`` directory into event material, an append-only
+    withdrawal event row is written, and the loop unit created by that intake
+    is removed from ``flow-unit-runtime.json``.  Evidence-log rows, task rows
+    and the loop event log are preserved untouched.
+
+    Returns a summary dict, or a refusal envelope (``{"error": ...}``) with
+    zero writes on validation failure.  Never raises.
+    """
+    task_id = str(task_id or "").strip()
+    if not _TASK_ID_RE.fullmatch(task_id):
+        return refused("task_id must match PREFIX-NNN (e.g. FIX-241)")
+    from ledger_identifiers import control_character_refusal
+
+    raw_reason, raw_actor = str(reason or ""), str(actor or "")
+    refusal = control_character_refusal(("--reason", raw_reason), ("--actor", raw_actor))
+    if refusal:
+        return refusal.envelope()
+    reason = raw_reason.strip() or "operator withdrawal"
+    actor = raw_actor.strip() or "change-triage --withdraw"
+
+    gov = Path(governance_dir)
+    if records_dir is None:
+        records_dir = gov / TRIAGE_SUBDIR
+    records_dir = Path(records_dir)
+    record_path = records_dir / "{0}.json".format(task_id)
+    try:
+        from delivery_acceptance import _regular_stat
+
+        _regular_stat(record_path)
+    except FileNotFoundError:
+        return refused(
+            "task {0} has no active triage record to withdraw".format(task_id),
+            cause_key="withdrawal_without_intake",
+            remedy=(
+                "确认编号：只有仍在 change-triage/{0}.json 的受理记录才能撤回；"
+                "已撤回或从未受理的编号无需撤回").format(task_id))
+    except (OSError, ValueError) as exc:
+        return refused("cannot read triage record {0}: {1}".format(record_path, exc))
+    try:
+        original_bytes = record_path.read_bytes()
+        record = json.loads(original_bytes.decode("utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError) as exc:
+        return refused("cannot parse triage record {0}: {1}".format(task_id, exc))
+    if not isinstance(record, dict) or record.get("task_id") != task_id:
+        return refused("triage record {0} does not belong to {1}".format(record_path, task_id))
+    digest = hashlib.sha256(original_bytes).hexdigest()
+
+    from checks.flow_unit_runtime_v2 import validate_native_loop_payload
+    from loop_event_log import _cross_process_lock
+    from loop_paro_engine import _atomic_replace_bytes, _commit_lock, _serialize
+    from loop_workflow import _payload
+
+    runtime = Path(runtime_path) if runtime_path is not None else gov / "flow-unit-runtime.json"
+    archive_dir = (Path(archive_dir) if archive_dir is not None
+                   else gov / "materials" / TRIAGE_WITHDRAWN_MATERIAL_SUBDIR)
+    moment = now if now is not None else datetime.now()
+    stamp = moment.strftime("%Y%m%dT%H%M%S%f")
+    target = archive_dir / "{0}-{1}.json".format(task_id, stamp)
+    suffix = 1
+    while target.exists():
+        suffix += 1
+        target = archive_dir / "{0}-{1}-{2}.json".format(task_id, stamp, suffix)
+
+    try:
+        with _cross_process_lock(runtime), _commit_lock(runtime):
+            if not record_path.is_file():
+                return refused("triage record {0} disappeared during withdrawal".format(task_id))
+            if record_path.read_bytes() != original_bytes:
+                return refused("triage record {0} changed during withdrawal; retry".format(task_id))
+            state = _payload(runtime)
+            units = state["flow_units"]
+            intake = record.get("loop_intake") if isinstance(record.get("loop_intake"), dict) else {}
+            unit_id = str(intake.get("unit_id") or task_id)
+            matching = []
+            for unit in units:
+                uid = unit.get("flow_unit_id")
+                if not isinstance(uid, str) or uid.casefold() != unit_id.casefold():
+                    continue
+                if str(unit.get("task_id", "")).casefold() != task_id.casefold():
+                    return refused(
+                        "unit {0} belongs to task {1}, not {2}; resolve manually".format(
+                            uid, unit.get("task_id"), task_id))
+                matching.append(unit)
+            removed_ids = [unit["flow_unit_id"] for unit in matching]
+            remaining = [unit for unit in units if unit not in matching]
+            runtime_action = None
+            new_runtime_bytes = None
+            if matching:
+                removed_set = set(removed_ids)
+                for unit in remaining:
+                    refs = set(unit.get("dependencies") or ())
+                    for key in ("parent_unit_id", "previous_unit_id",
+                                "continues_contract", "continues_scope"):
+                        value = unit.get(key)
+                        if isinstance(value, str):
+                            refs.add(value)
+                    if refs & removed_set:
+                        return refused(
+                            "cannot remove unit {0} while {1} still references it".format(
+                                removed_ids[0], unit.get("flow_unit_id")),
+                            remedy="先处理引用该单元的工作单元（依赖/子单元/续接），再撤回")
+                if remaining:
+                    new_state = dict(state)
+                    new_state["flow_units"] = remaining
+                    issues = validate_native_loop_payload(new_state)
+                    if issues:
+                        return refused(
+                            "cannot produce a valid runtime ledger after withdrawal: "
+                            + "; ".join(issues))
+                    runtime_action = "replace"
+                    new_runtime_bytes = _serialize(new_state)
+                else:
+                    runtime_action = "delete"
+
+            event_log_path = runtime.with_name("loop-event-log.jsonl")
+            event_log_bytes = None
+            delete_event_log = False
+            if runtime_action == "delete" and event_log_path.is_file():
+                others = _event_log_other_units(event_log_path, set(removed_ids))
+                if others:
+                    return refused(
+                        "cannot remove the only unit {0} while the event log records "
+                        "other units: {1}; resolve manually".format(
+                            removed_ids[0], ", ".join(sorted(others))))
+                event_log_bytes = event_log_path.read_bytes()
+                delete_event_log = True
+
+            events_path = records_dir / "{0}{1}".format(task_id, TRIAGE_WITHDRAWAL_SUFFIX)
+            sequence = 1
+            if events_path.is_file():
+                for raw in events_path.read_text(encoding="utf-8").splitlines():
+                    try:
+                        existing = json.loads(raw)
+                    except ValueError:
+                        continue
+                    if isinstance(existing, dict) and existing.get("task_id") == task_id:
+                        sequence += 1
+            event_id = "CTW-{0}-{1:03d}".format(task_id, sequence)
+            try:
+                archived_ref = target.relative_to(gov.parent).as_posix()
+            except ValueError:
+                archived_ref = str(target)
+            event = {
+                "event_id": event_id,
+                "kind": "triage_withdrawn",
+                "task_id": task_id,
+                "reason": reason,
+                "actor": actor,
+                "withdrawn_at": moment.replace(microsecond=0).isoformat(),
+                "record_path": "{0}/{1}.json".format(TRIAGE_SUBDIR, task_id),
+                "archived_record_path": archived_ref,
+                "record_sha256": digest,
+                "unit_id": unit_id,
+                "removed_units": removed_ids,
+                "evidence_preserved": True,
+            }
+
+            created_paths = []
+            events_created = not events_path.exists()
+            prior_event_size = 0 if events_created else events_path.stat().st_size
+            old_runtime_bytes = runtime.read_bytes() if runtime.is_file() else None
+            runtime_replaced = False
+            runtime_deleted = False
+            event_log_deleted = False
+            try:
+                _write_exclusive_file(target, original_bytes)
+                created_paths.append(target)
+                if runtime_action == "delete":
+                    if old_runtime_bytes is not None:
+                        runtime_archive = archive_dir / "{0}-{1}.flow-unit-runtime.json".format(
+                            task_id, stamp)
+                        _write_exclusive_file(runtime_archive, old_runtime_bytes)
+                        created_paths.append(runtime_archive)
+                    if event_log_bytes is not None:
+                        log_archive = archive_dir / "{0}-{1}.loop-event-log.jsonl".format(
+                            task_id, stamp)
+                        _write_exclusive_file(log_archive, event_log_bytes)
+                        created_paths.append(log_archive)
+                with events_path.open("a", encoding="utf-8") as stream:
+                    stream.write(json.dumps(event, ensure_ascii=False) + "\n")
+                    stream.flush()
+                    os.fsync(stream.fileno())
+                if runtime_action == "replace":
+                    _atomic_replace_bytes(runtime, new_runtime_bytes)
+                    runtime_replaced = True
+                elif runtime_action == "delete":
+                    if runtime.is_file():
+                        runtime.unlink()
+                        runtime_deleted = True
+                    if delete_event_log:
+                        event_log_path.unlink()
+                        event_log_deleted = True
+                record_path.unlink()
+            except (OSError, ValueError) as exc:
+                rollback_errors = []
+                if runtime_replaced or runtime_deleted:
+                    try:
+                        _atomic_replace_bytes(runtime, old_runtime_bytes)
+                    except (OSError, ValueError) as rollback:
+                        rollback_errors.append(str(rollback))
+                if event_log_deleted:
+                    try:
+                        _atomic_replace_bytes(event_log_path, event_log_bytes)
+                    except (OSError, ValueError) as rollback:
+                        rollback_errors.append(str(rollback))
+                try:
+                    if events_created:
+                        if events_path.exists():
+                            events_path.unlink()
+                    elif events_path.exists():
+                        with events_path.open("r+b") as stream:
+                            stream.truncate(prior_event_size)
+                except OSError as rollback:
+                    rollback_errors.append(str(rollback))
+                for path in created_paths:
+                    try:
+                        path.unlink(missing_ok=True)
+                    except OSError as rollback:
+                        rollback_errors.append(str(rollback))
+                message = "withdrawal failed: {0}".format(exc)
+                if rollback_errors:
+                    message += "; rollback incomplete: " + "; ".join(rollback_errors)
+                return refused(
+                    message,
+                    remedy="核对变更后重试；若留下归档副本请先人工核对再处理")
+
+            return {
+                "withdrawn": True,
+                "task_id": task_id,
+                "reason": reason,
+                "actor": actor,
+                "record_path": str(record_path),
+                "archived_record_path": str(target),
+                "archived_record_ref": archived_ref,
+                "record_sha256": digest,
+                "withdrawal_event_id": event_id,
+                "withdrawal_event_path": str(events_path),
+                "unit_id": unit_id,
+                "unit_removed": bool(removed_ids),
+                "removed_units": removed_ids,
+                "runtime_updated": runtime_action == "replace",
+                "runtime_removed": runtime_deleted,
+                "loop_event_log_preserved": not event_log_deleted,
+                "evidence_preserved": True,
+            }
+    except (OSError, ValueError) as exc:
+        return refused("withdrawal failed: {0}".format(exc))
+
+
 def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_rows, check_write, output_json):
     """Thin entry — change-triage CLI (FIX-237.4 / ADR-017 §4.4).
 
@@ -2931,6 +3265,41 @@ def cmd_change_triage(args, *, host_root, governance_dir, plan_path, read_task_r
     root = Path(host_root)
     path = runtime_path(root)
     gov = Path(governance_dir)
+
+    withdraw_flag = getattr(args, "withdraw", None)
+    if withdraw_flag is not None:
+        task_from_flag = withdraw_flag.strip() if isinstance(withdraw_flag, str) else ""
+        task_from_task = str(getattr(args, "task", "") or "").strip()
+        if task_from_task and task_from_flag and task_from_task != task_from_flag:
+            result = refused(
+                "--task and --withdraw name different tasks: {0} != {1}".format(
+                    task_from_task, task_from_flag),
+                remedy="只保留一个任务编号后重试 change-triage --withdraw <任务编号>")
+        else:
+            result = withdraw_triage(
+                task_id=task_from_flag or task_from_task,
+                reason=str(getattr(args, "reason", "") or ""),
+                governance_dir=gov)
+        if result.get("error"):
+            output_json(result)
+            sys.exit(2)
+        output_json(result)
+        return
+
+    missing = [flag for flag, present in (
+        ("--task", getattr(args, "task", None)),
+        ("--priority", getattr(args, "priority", None)),
+        ("--demand-source", getattr(args, "demand_source", None)),
+        ("--files", getattr(args, "files", None)),
+    ) if present is None]
+    if missing:
+        result = refused(
+            "missing required argument(s): " + ", ".join(missing),
+            remedy=("按 `cause` 补全必填参数后重试；撤回已写受理记录用 "
+                    "`change-triage --withdraw <任务编号> --reason <原因>`"))
+        output_json(result)
+        sys.exit(2)
+    args.task = str(args.task).strip()
     record_path = gov / TRIAGE_SUBDIR / (args.task + ".json")
     evidence_path = gov / "evidence-log.md"
     declared_side_effects = str(getattr(args, "side_effects", "") or "").strip()

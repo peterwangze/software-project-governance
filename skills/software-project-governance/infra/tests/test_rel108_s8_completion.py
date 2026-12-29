@@ -880,8 +880,8 @@ class TriageReplayOutputTests(unittest.TestCase):
              "--acceptance", "Observed in the scoped file", *args],
             env=clean_git_env(), capture_output=True, text=True, encoding="utf-8", timeout=180)
 
-    def _args(self, task_id):
-        return ("--task", task_id, "--title", "t", "--priority", "P2",
+    def _args(self, task_id, title="t"):
+        return ("--task", task_id, "--title", title, "--priority", "P2",
                 "--version", "未规划版本", "--files", "src/x.py", "--reason", "r")
 
     def test_replay_output_carries_missing_hint(self):
@@ -895,9 +895,12 @@ class TriageReplayOutputTests(unittest.TestCase):
         self.assertIn("task_row_remedy", payload)
 
     def test_replay_with_existing_row_reports_false(self):
-        first = self._cli(*self._args("FIX-101"))
+        # FIX-721 (P11): FIX-101's task-table title is "active row"; reusing the
+        # id requires the matching title (mismatched-title reuse is refused).
+        args = self._args("FIX-101", "active row")
+        first = self._cli(*args)
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
-        replay = self._cli(*self._args("FIX-101"))
+        replay = self._cli(*args)
         self.assertEqual(replay.returncode, 0, replay.stdout + replay.stderr)
         payload = json.loads(replay.stdout)
         self.assertIs(payload["task_row_missing"], False)

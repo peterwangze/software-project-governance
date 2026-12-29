@@ -330,28 +330,33 @@ def register_change_requests(subparsers):
         help="Run the mandatory 5-step triage (dependency/priority/conflict/"
              "version/side-effect) for a new product-code task (FIX-237/FIX-271)",
     )
-    ctri_p.add_argument("--task", required=True,
-                        help="New task id (PREFIX-NNN, e.g. FIX-241)")
+    ctri_p.add_argument("--task", default=None,
+                        help="New task id (PREFIX-NNN, e.g. FIX-241); "
+                             "required for intake, optional when --withdraw names the task")
+    ctri_p.add_argument("--withdraw", nargs="?", const="", default=None, metavar="TASK",
+                        help="Withdraw an existing triage record: move the original "
+                             "unchanged into event material, append a withdrawal event, "
+                             "and remove its mistakenly created loop unit")
     ctri_p.add_argument("--title", default="",
                         help="One-line task title")
     ctri_p.add_argument("--tier", choices=("setup", "inner", "middle", "outer"), default="inner")
     ctri_p.add_argument("--gate")
     ctri_p.add_argument("--parent")
-    ctri_p.add_argument("--priority", required=True,
+    ctri_p.add_argument("--priority", default=None,
                         choices=["P0", "P1", "P2", "P3"],
                         help="Proposed priority (determined with in-flight + "
                              "version-chain context)")
     # FEAT-080 / ADR-021 §2.2.1 写路径窗口关闭 (DEC-290(5)): the B2-era
     # conservative machine-signal default could not be passed through the
-    # locked CLI; required=True closes the window — a missing flag exits 2
-    # upstream and the library-level default path becomes unreachable from
-    # this CLI (user-named additionally requires --demand-basis and defaults
-    # to P1 per DEC-286(7), library-side enforcement).
-    ctri_p.add_argument("--demand-source", required=True, dest="demand_source",
+    # locked CLI; the intake entry validates presence and exits 2 — a missing
+    # flag is refused and the library-level default path stays unreachable
+    # from this CLI (user-named additionally requires --demand-basis and
+    # defaults to P1 per DEC-286(7), library-side enforcement).
+    ctri_p.add_argument("--demand-source", dest="demand_source",
                         choices=["user-named", "active-defect", "machine-signal"],
                         help="Demand provenance (ADR-021 §2.2.1 three-value "
-                             "enum; REQUIRED — the intake window default is "
-                             "closed, FEAT-080)")
+                             "enum; REQUIRED for intake — the intake window "
+                             "default is closed, FEAT-080)")
     ctri_p.add_argument("--demand-basis", default="", dest="demand_basis",
                         help="Traceability basis REQUIRED for user-named "
                              "(user quote / DEC ref / session-record anchor; "
@@ -370,7 +375,7 @@ def register_change_requests(subparsers):
                              "Non-task references such as RISK-/DEC- are listed as hints. Other text is checked for task IDs; "
                              "unmatched or partial entries are reported as hints.")
     from cli_diagnostics import FILES_ARGUMENT_HELP
-    ctri_p.add_argument("--files", required=True, help=FILES_ARGUMENT_HELP)
+    ctri_p.add_argument("--files", default=None, help=FILES_ARGUMENT_HELP)
     ctri_p.add_argument("--reason", default="",
                         help="Triage rationale (priority determination)")
     ctri_p.add_argument("--acceptance", default="",

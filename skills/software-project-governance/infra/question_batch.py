@@ -17,6 +17,7 @@ from question_shapes import (
     RETIRED_SHAPE_NOTICE,
     RETIRED_SHAPE_REFUSAL,
     WAIT,
+    answer_option_issue,
     check_sheet,
     review_receipt_issues,
     review_registration,
@@ -33,14 +34,15 @@ _CONCLUSIONS = {"通过": "review_pass", "属技术取法": "review_technical", 
 
 
 class _Refusal(ValueError):
-    def __init__(self, key, message, **details):
+    def __init__(self, key, message, *, remedy=None, **details):
         super().__init__(message)
         self.key = key
+        self.remedy = remedy
         self.details = details
 
 
-def _fail(key, message, **details):
-    raise _Refusal(key, message, **details)
+def _fail(key, message, *, remedy=None, **details):
+    raise _Refusal(key, message, remedy=remedy, **details)
 
 
 def _json(value):
@@ -482,14 +484,26 @@ def _answers(item, args):
     for key, value in results.items():
         if value is None or isinstance(value, dict) and value.get("outcome") == "unanswered":
             unanswered = True
-        elif isinstance(value, str) and value.strip():
-            answered[str(key)] = value
+            continue
+        if isinstance(value, str) and value.strip():
+            recorded = value
         elif isinstance(value, dict) and any(
             isinstance(value.get(f), str) and value[f].strip() for f in ("selected", "free_text")
         ):
-            answered[str(key)] = deepcopy(value)
+            recorded = deepcopy(value)
         else:
             _fail("question_answers_invalid", f"第 {key} 问的选择或自填文字无效")
+        # FIX-714: check the selected label against the frozen options of the
+        # actual question, not only inside the deleted F-02 conflict matcher.
+        question = item["questions"][int(str(key)) - 1]
+        issue = answer_option_issue(key, question, value)
+        if issue:
+            _fail(
+                "question_answers_invalid",
+                issue,
+                remedy="从登记时送出的选项里重新选择标签；自填答复改用 free_text 或保留原文。",
+            )
+        answered[str(key)] = recorded
     return answered, unanswered
 
 
@@ -671,7 +685,9 @@ def question_batch(project_root, operation, *, now=None, **arguments):
             _atomic_write_bytes(path, _json(_persisted(data)) + b"\n")
         return 0, result
     except _Refusal as exc:
-        return 2, refused(str(exc), cause_key=exc.key, details=exc.details)
+        return 2, refused(
+            str(exc), cause_key=exc.key, details=exc.details, remedy=exc.remedy
+        )
     except StoreError as exc:
         return 2, refused(
             exc.payload.get("detail", str(exc)),

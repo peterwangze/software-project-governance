@@ -607,6 +607,38 @@ def check_sheet(sheet, allowed_terms=(), *, allow_retired_shape=False):
     return issues
 
 
+def answer_option_issue(index, question, answer):
+    """Return an actionable issue when a selected label was not offered.
+
+    FIX-714: the frozen-option membership check that used to live only in the
+    deleted F-02 conflict matcher applies to every question shape.  The
+    existing answer conventions stay unchanged: a plain string or a
+    ``free_text`` entry is the self-filled form and needs no option match;
+    an explicit ``selected`` without ``free_text`` must uniquely name one of
+    the question's frozen options (the ones actually sent by ``ask``).
+    """
+    selected = answer.get("selected") if isinstance(answer, dict) else answer
+    labels = [
+        option.get("label")
+        for option in question.get("options") or []
+        if isinstance(option, dict)
+    ]
+    if selected in labels and labels.count(selected) == 1:
+        return None
+    if isinstance(answer, dict) and selected is not None and not answer.get("free_text"):
+        if selected in labels:
+            detail = "在送出的选项里有重复标签，无法唯一对应"
+        else:
+            offered = "、".join(f"「{label}」" for label in labels) or "无"
+            detail = f"不属于登记时送出的选项（送出的选项：{offered}）"
+        return (
+            f"第 {index} 问选中的标签「{selected}」{detail}；"
+            "选择须唯一对应实际问出的选项，请从送出的选项里重选，"
+            "或把自填答复保留为 free_text 原文"
+        )
+    return None
+
+
 def trim_why_user(why_user, count):
     """Keep the ``"1"``..``"count"`` keys and drop everything else.
 

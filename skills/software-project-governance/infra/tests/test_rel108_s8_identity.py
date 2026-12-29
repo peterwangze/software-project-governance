@@ -792,8 +792,10 @@ class ExactDependencyEntryTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return json.loads(result.stdout)
 
-    def accept(self, task, entry):
-        result = _cli(self.root, "--task", task, "--priority", "P2",
+    def accept(self, task, entry, title="t"):
+        # FIX-721 (P11): reusing an id that already has a task-table row
+        # requires the row's title; mismatched-title reuse is refused.
+        result = _cli(self.root, "--task", task, "--title", title, "--priority", "P2",
                       "--version", "未规划版本", "--reason", "Observe dependency acceptance",
                       "--files", "src/a.py", "--depends-on", entry)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -851,7 +853,8 @@ class ExactDependencyEntryTests(unittest.TestCase):
              "--unit", sibling],
             capture_output=True, text=True, encoding="utf-8", timeout=180)
         self.assertEqual(checked.returncode, 0, checked.stdout + checked.stderr)
-        summary, saved = self.accept("UX-002", sibling)
+        # FIX-721 (P11): UX-002's task-table title is 单元号不等于任务号.
+        summary, saved = self.accept("UX-002", sibling, title="单元号不等于任务号")
         dependency = summary["analysis"]["dependency"]
         self.assertEqual(dependency["blocked_by"], [])
         self.assertFalse(dependency["new_task_cycle"])
@@ -873,19 +876,22 @@ class ExactDependencyEntryTests(unittest.TestCase):
                 self.start(request, "--task", "UX-002", *extras)
                 units = json.loads((self.gov / "flow-unit-runtime.json").read_bytes())["flow_units"]
                 self.assertEqual({unit["flow_unit_id"]: unit["runtime_status"] for unit in units}[request], status)
-                self.assert_cycle_refusal("UX-002", request)
+                # FIX-721 (P11): use the task-table titles so the cycle guard
+                # itself is still reached instead of the title-conflict refusal.
+                self.assert_cycle_refusal("UX-002", request, title="单元号不等于任务号")
 
         self.root, self.gov = _cli_root(self)
         self.start("UX-001")
-        self.assert_cycle_refusal("DATA-002", "UX-001")
+        self.assert_cycle_refusal("DATA-002", "UX-001", title="自创前缀依赖")
 
         self.root, self.gov = _cli_root(self)
         self.start("UX-002")
-        self.assert_cycle_refusal("UX-002", "UX-002")
+        self.assert_cycle_refusal("UX-002", "UX-002", title="单元号不等于任务号")
 
-    def assert_cycle_refusal(self, task, dependency):
+    def assert_cycle_refusal(self, task, dependency, title=None):
         before = _tree(self.root)
-        result = _cli(self.root, "--task", task, "--priority", "P2",
+        title_args = ("--title", title) if title is not None else ()
+        result = _cli(self.root, "--task", task, *title_args, "--priority", "P2",
                       "--version", "未规划版本", "--reason", "Check the actual cycle guard",
                       "--files", "src/a.py", "--depends-on", dependency)
         self.assertEqual(result.returncode, 2, result.stdout + result.stderr)

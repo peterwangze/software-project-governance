@@ -1,6 +1,6 @@
 # 0.103.5 版本计划（缺口收口与治理收敛补丁）
 
-DOC-032 依用户 2026-12-29 指示（`DEC-677`）与项目质量原则 P-v8 / P13（`DEC-678`）规划 0.103.5 缺陷补丁版，作为进入下个大版本 0.104.0 之前的收口版本。当前状态：候选 C1（提交 `a3fc43cd`）在正式候选门中发现 FIX-742 性能回归并按 `DEC-689` 重新冻结为候选 C2；候选 C2 的 CI、候选包、回退演练、QA 验收、FIX-733 复跑、G9 签核与正式候选门进行中（2026-12-29，`DEC-680` 授权发布）。
+DOC-032 依用户 2026-12-29 指示（`DEC-677`）与项目质量原则 P-v8 / P13（`DEC-678`）规划 0.103.5 缺陷补丁版，作为进入下个大版本 0.104.0 之前的收口版本。当前状态：候选 C1（提交 `a3fc43cd`）在正式候选门中发现 FIX-742 性能回归并按 `DEC-689`/`DEC-690` 重新冻结为候选 C3；候选 C3 的 CI、候选包、回退演练、QA 验收、FIX-733 复跑、G9 签核与正式候选门进行中（2026-12-29，`DEC-680` 授权发布）。
 
 ## 一、目的与原则
 
@@ -86,7 +86,7 @@ C1/C2 各项的完整验收读数以各任务原受理记录（`.governance/chan
 | `FIX-741` 审查熔断检查（检查 30 V7）七条已知边界收紧 | P2 | 七条边界逐条评估；能收紧的收紧并补用例，接受的写明理由与检测边界 |
 | `FIX-742` 修复 FIX-720 path_window 锚点核对在 loop_state 中重复读取权威账本导致的性能回归 | P1 | 单次只读投影共享权威账本读取与索引，不引入跨调用缓存；status 快速路径 `project` 段不再 `budget_exhausted`，状态入口 ≤10 秒；FIX-720 语义不变；先红后绿回归；双平台 CI 通过 |
 
-**候选 C1 失败与重新冻结（`DEC-689`）**：候选 C1（`a3fc43cd`，树 `2b58afd9`）的正式候选门 `check-release` 退出 1，`execution gate: e2e check` 的 `/governance-status` 因 FIX-720 `path_window` 核对对 343 条审查记录逐条重读权威账本、`status` 快速路径 `project` 段 `budget_exhausted` 而失败。缺陷受理为 `FIX-742`（P1，0.103.5），修复提交 `0bd05bfa`；独立审查 R0 `NEEDS_CHANGE` → R1 `APPROVED_WITH_NOTES`（0 阻断、1 非阻断备注）。按 `DEC-673`/`DEC-674` 先例重新冻结为候选 C2：C1 的 CI、候选包、回退演练、QA 验收、FIX-733 复跑与 G9 签核证据只作历史；C2 上全部重取，T 以 C2 为唯一直接父提交并在清单直接写 C2 提交号。
+**候选 C1/C2 失败与重新冻结（`DEC-689`、`DEC-690`）**：候选 C1（`a3fc43cd`，树 `2b58afd9`）的正式候选门 `check-release` 退出 1，`execution gate: e2e check` 的 `/governance-status` 因 FIX-720 `path_window` 核对对 343 条审查记录逐条重读权威账本、`status` 快速路径 `project` 段 `budget_exhausted` 而失败。缺陷受理为 `FIX-742`（P1，0.103.5），修复提交 `0bd05bfa`；独立审查 R0 `NEEDS_CHANGE` → R1 `APPROVED_WITH_NOTES`（0 阻断、1 非阻断备注），重新冻结为候选 C2。候选 C2（`b224d560`，树 `73f87a97`）在 CI 运行 52534115736 的 `verify` 作业失败 3 项（`test_cli_diagnostics.RendererBypassGuardTest` 命中新索引的 `error` 字典两处；`test_fix717_task_line_window` 的 Round9/Round10 静态守护命中 `_build_goal_artifact_index` 的未授权 `task_ref` 访问）；FIX-742 的 CI 守护修复提交 `7d3a9162`（树 `ddd0fedc`，独立审查 R2 `APPROVED_WITH_NOTES`、`REVIEW-FIX-742-R2`，0 阻断、1 非阻断备注，`test_cli_diagnostics.py` 60 tests OK、`test_fix717_task_line_window.py` 172 tests OK、`test_fix742` 8 tests OK）。按 `DEC-673`/`DEC-674` 先例重新冻结为候选 C3：C1/C2 的 CI、候选包、回退演练、QA 验收、FIX-733 复跑与签核证据只作历史；C3 上全部重取，T 以 C3 为唯一直接父提交并在清单直接写 C3 提交号。
 
 ### 移入与并入的既有任务
 

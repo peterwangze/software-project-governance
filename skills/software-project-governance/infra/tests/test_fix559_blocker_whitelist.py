@@ -26,10 +26,12 @@ from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
 _INFRA_DIR = _HERE.parent
-if str(_INFRA_DIR) not in sys.path:
-    sys.path.insert(0, str(_INFRA_DIR))
+for _path in (str(_HERE), str(_INFRA_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import verify_workflow as vw  # noqa: E402
+from git_env import clean_git_env  # noqa: E402
 from checks import review_domain as rd  # noqa: E402
 import review_record as rr  # noqa: E402
 from review_facts import _record  # noqa: E402
@@ -531,7 +533,8 @@ def _review_repository(root):
     for args in (("init", "--quiet"),
                  ("add", "subject.txt", ".gitignore"),
                  ("commit", "--quiet", "-m", "Create reviewed fixture revision")):
-        subprocess.run([*git, *args], check=True, capture_output=True)
+        subprocess.run([*git, *args], env=clean_git_env(),
+                       check=True, capture_output=True)
     report = root / "report.md"
     report.write_text("**APPROVED_WITH_NOTES**\n", encoding="utf-8")
     return report

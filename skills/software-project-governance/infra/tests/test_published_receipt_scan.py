@@ -6,7 +6,11 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+_HERE = Path(__file__).resolve().parent
+for _path in (str(_HERE), str(_HERE.parent)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+from git_env import clean_git_env  # noqa: E402
 import loop_workflow
 import review_record
 from checks import loop_receipts
@@ -20,7 +24,8 @@ class PublishedReceiptScanTests(unittest.TestCase):
         self.root = Path(workspace.name)
         self.commit = _prepare_review_repository(self.root)
         self.tree = subprocess.check_output(
-            ["git", "-C", str(self.root), "rev-parse", "HEAD^{tree}"], text=True).strip()
+            ["git", "-C", str(self.root), "rev-parse", "HEAD^{tree}"],
+            env=clean_git_env(), text=True).strip()
 
     def start(self, task, tier="inner", **kwargs):
         loop_workflow.start(self.root, unit_id=task, tier=tier, goal=task,

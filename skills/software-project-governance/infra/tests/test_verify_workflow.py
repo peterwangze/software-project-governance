@@ -43,6 +43,7 @@ if str(_HERE) not in sys.path:
 import verify_workflow as vw
 import cleanup as cleanup_mod
 import archive as archive_mod
+from git_env import clean_git_env
 from test_projection_legacy_snapshots import isolated_projection_root
 
 
@@ -702,7 +703,8 @@ class VersionConsistencyBootstrapMarkerTests(unittest.TestCase):
 
     @staticmethod
     def _git(*args: str) -> None:
-        subprocess.run(["git", *args], capture_output=True, check=False)
+        subprocess.run(["git", *args], env=clean_git_env(),
+                       capture_output=True, check=False)
 
     def test_stale_marker_in_tracked_entry_file_fails(self):
         with tempfile.TemporaryDirectory() as td:
@@ -926,16 +928,33 @@ class ArchitectureFactSourceTests(unittest.TestCase):
             self.assertEqual(vw.check_architecture_fact_source(*paths), [])
 
     def test_architecture_fact_source_external_paths_do_not_call_is_relative_to(self):
+        """Project path resolution must work without Path.is_relative_to.
+
+        The project supports Python 3.11 (CI) as well as 3.12 and 3.14
+        (local).  Python 3.12 implementation detail: ``PurePath.relative_to``
+        delegates to ``is_relative_to``, whereas 3.11 and 3.14 do not.
+        Patching the concrete Path method therefore catches both direct
+        project calls AND pathlib's own internal call on 3.12.  Allow only
+        calls whose immediate caller belongs to pathlib, and fail on any
+        direct call from project/test code.  An explicit control below
+        proves a direct call still raises under the guard.
+        """
         with tempfile.TemporaryDirectory() as td:
             paths = self._write_fact_files(Path(td))
             concrete_path_type = type(paths[0])
-            with patch.object(
-                concrete_path_type,
-                "is_relative_to",
-                side_effect=AssertionError("Path.is_relative_to must not be called"),
-                create=True,
-            ):
+            original = concrete_path_type.is_relative_to
+
+            def reject_project_calls(path_self, other, *args, **kwargs):
+                caller_module = sys._getframe(1).f_globals.get("__name__", "")
+                if caller_module == "pathlib" or caller_module.startswith("pathlib."):
+                    return original(path_self, other, *args, **kwargs)
+                raise AssertionError("Path.is_relative_to must not be called")
+
+            with patch.object(concrete_path_type, "is_relative_to", reject_project_calls):
                 self.assertEqual(vw.check_architecture_fact_source(*paths), [])
+                with self.assertRaisesRegex(
+                        AssertionError, "Path.is_relative_to must not be called"):
+                    paths[0].is_relative_to(paths[0])
 
     def test_architecture_fact_source_rejects_legacy_agent_count(self):
         with tempfile.TemporaryDirectory() as td:
@@ -4602,22 +4621,23 @@ class ReleaseReadinessCommandTests(unittest.TestCase):
         root = Path(root)
         remote = root / "remote.git"
         work = root / "work"
-        subprocess.run(["git", "init", "--bare", str(remote)], check=True, capture_output=True)
-        subprocess.run(["git", "init", str(work)], check=True, capture_output=True)
-        subprocess.run(["git", "config", "user.email", "fix192@example.invalid"], cwd=work, check=True)
-        subprocess.run(["git", "config", "user.name", "FIX-192"], cwd=work, check=True)
+        env = clean_git_env()
+        subprocess.run(["git", "init", "--bare", str(remote)], env=env, check=True, capture_output=True)
+        subprocess.run(["git", "init", str(work)], env=env, check=True, capture_output=True)
+        subprocess.run(["git", "config", "user.email", "fix192@example.invalid"], cwd=work, env=env, check=True)
+        subprocess.run(["git", "config", "user.name", "FIX-192"], cwd=work, env=env, check=True)
         (work / "release.txt").write_text("first\n", encoding="utf-8")
-        subprocess.run(["git", "add", "release.txt"], cwd=work, check=True)
-        subprocess.run(["git", "commit", "-m", "first"], cwd=work, check=True, capture_output=True)
+        subprocess.run(["git", "add", "release.txt"], cwd=work, env=env, check=True)
+        subprocess.run(["git", "commit", "-m", "first"], cwd=work, env=env, check=True, capture_output=True)
         first = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=work, check=True, capture_output=True, text=True
+            ["git", "rev-parse", "HEAD"], cwd=work, env=env, check=True, capture_output=True, text=True
         ).stdout.strip()
         (work / "release.txt").write_text("second\n", encoding="utf-8")
-        subprocess.run(["git", "commit", "-am", "second"], cwd=work, check=True, capture_output=True)
+        subprocess.run(["git", "commit", "-am", "second"], cwd=work, env=env, check=True, capture_output=True)
         second = subprocess.run(
-            ["git", "rev-parse", "HEAD"], cwd=work, check=True, capture_output=True, text=True
+            ["git", "rev-parse", "HEAD"], cwd=work, env=env, check=True, capture_output=True, text=True
         ).stdout.strip()
-        subprocess.run(["git", "remote", "add", "origin", str(remote)], cwd=work, check=True)
+        subprocess.run(["git", "remote", "add", "origin", str(remote)], cwd=work, env=env, check=True)
         return work, first, second
 
     def test_release_lineage_candidate_mode_does_not_require_precreated_tag(self):
@@ -4635,7 +4655,7 @@ class ReleaseReadinessCommandTests(unittest.TestCase):
     def test_release_lineage_released_mode_rejects_wrong_local_tag_commit(self):
         with tempfile.TemporaryDirectory() as td:
             work, first, second = self._init_lineage_repo(td)
-            subprocess.run(["git", "tag", "v0.65.3", first], cwd=work, check=True)
+            subprocess.run(["git", "tag", "v0.65.3", first], cwd=work, env=clean_git_env(), check=True)
             result = vw.check_release_lineage("0.65.3", mode="released", release_commit=second, root=work)
         self.assertFalse(result["pass"])
         self.assertTrue(any("local tag `v0.65.3` points to" in issue for issue in result["issues"]))
@@ -4643,7 +4663,7 @@ class ReleaseReadinessCommandTests(unittest.TestCase):
     def test_release_lineage_released_mode_requires_remote_tag(self):
         with tempfile.TemporaryDirectory() as td:
             work, _first, second = self._init_lineage_repo(td)
-            subprocess.run(["git", "tag", "v0.65.3", second], cwd=work, check=True)
+            subprocess.run(["git", "tag", "v0.65.3", second], cwd=work, env=clean_git_env(), check=True)
             result = vw.check_release_lineage("0.65.3", mode="released", release_commit=second, root=work)
         self.assertFalse(result["pass"])
         self.assertTrue(any("remote `origin` is missing tag `v0.65.3`" in issue for issue in result["issues"]))
@@ -4654,10 +4674,11 @@ class ReleaseReadinessCommandTests(unittest.TestCase):
             subprocess.run(
                 ["git", "push", "origin", f"{first}:refs/tags/v0.65.3"],
                 cwd=work,
+                env=clean_git_env(),
                 check=True,
                 capture_output=True,
             )
-            subprocess.run(["git", "tag", "v0.65.3", second], cwd=work, check=True)
+            subprocess.run(["git", "tag", "v0.65.3", second], cwd=work, env=clean_git_env(), check=True)
             result = vw.check_release_lineage("0.65.3", mode="released", release_commit=second, root=work)
         self.assertFalse(result["pass"])
         self.assertTrue(any("remote tag `origin/v0.65.3` points to" in issue for issue in result["issues"]))
@@ -4665,16 +4686,16 @@ class ReleaseReadinessCommandTests(unittest.TestCase):
     def test_release_lineage_released_mode_accepts_matching_local_and_remote_tag(self):
         with tempfile.TemporaryDirectory() as td:
             work, _first, second = self._init_lineage_repo(td)
-            subprocess.run(["git", "tag", "v0.65.3", second], cwd=work, check=True)
-            subprocess.run(["git", "push", "origin", "v0.65.3"], cwd=work, check=True, capture_output=True)
+            subprocess.run(["git", "tag", "v0.65.3", second], cwd=work, env=clean_git_env(), check=True)
+            subprocess.run(["git", "push", "origin", "v0.65.3"], cwd=work, env=clean_git_env(), check=True, capture_output=True)
             result = vw.check_release_lineage("0.65.3", mode="released", release_commit=second, root=work)
         self.assertTrue(result["pass"])
 
     def test_release_lineage_defaults_to_host_project_root_not_plugin_root(self):
         with tempfile.TemporaryDirectory() as td:
             work, _first, second = self._init_lineage_repo(td)
-            subprocess.run(["git", "tag", "v0.65.3", second], cwd=work, check=True)
-            subprocess.run(["git", "push", "origin", "v0.65.3"], cwd=work, check=True, capture_output=True)
+            subprocess.run(["git", "tag", "v0.65.3", second], cwd=work, env=clean_git_env(), check=True)
+            subprocess.run(["git", "push", "origin", "v0.65.3"], cwd=work, env=clean_git_env(), check=True, capture_output=True)
             plugin_root = Path(td) / "installed-plugin-cache"
             plugin_root.mkdir()
             with patch.object(vw, "ROOT", plugin_root), patch.object(vw, "HOST_PROJECT_ROOT", work):
@@ -4739,7 +4760,7 @@ class ReleaseReadinessCommandTests(unittest.TestCase):
     def test_release_lineage_rejects_unknown_configured_remote_name(self):
         with tempfile.TemporaryDirectory() as td:
             work, _first, second = self._init_lineage_repo(td)
-            subprocess.run(["git", "tag", "v0.65.3", second], cwd=work, check=True)
+            subprocess.run(["git", "tag", "v0.65.3", second], cwd=work, env=clean_git_env(), check=True)
             result = vw.check_release_lineage(
                 "0.65.3", mode="released", release_commit=second, remote="unknown-safe-name", root=work
             )
@@ -6274,7 +6295,8 @@ class ProjectionSyncTests(unittest.TestCase):
             root = Path(td)
             self._write_projection_fixture(root, version="0.37.0")
             shutil.rmtree(root / "project/e2e-test-project/agents")
-            subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True, text=True)
+            env = clean_git_env()
+            subprocess.run(["git", "init"], cwd=root, env=env, check=True, capture_output=True, text=True)
             subprocess.run(
                 [
                     "git",
@@ -6287,6 +6309,7 @@ class ProjectionSyncTests(unittest.TestCase):
                     "project/e2e-test-project/GEMINI.md",
                 ],
                 cwd=root,
+                env=env,
                 check=True,
                 capture_output=True,
                 text=True,
@@ -8359,7 +8382,7 @@ class ExternalProjectValidationHarnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             target = Path(td) / "target"
             target.mkdir()
-            subprocess.run(["git", "init"], cwd=target, check=True, capture_output=True, text=True)
+            subprocess.run(["git", "init"], cwd=target, env=clean_git_env(), check=True, capture_output=True, text=True)
             (target / "AGENTS.md").write_text(
                 "Run python skills/software-project-governance/infra/verify_workflow.py verify\n"
                 "Install with cp skills/software-project-governance/infra/hooks/pre-commit .git/hooks/pre-commit\n",
@@ -8400,7 +8423,7 @@ class ExternalProjectValidationHarnessTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as td:
             target = Path(td) / "target"
             target.mkdir()
-            subprocess.run(["git", "init"], cwd=target, check=True, capture_output=True, text=True)
+            subprocess.run(["git", "init"], cwd=target, env=clean_git_env(), check=True, capture_output=True, text=True)
             (target / "AGENTS.md").write_text(
                 "Use WORKFLOW_HOME to locate the installed governance runtime.\n",
                 encoding="utf-8",
@@ -9282,6 +9305,25 @@ class Fix295Check10RecordDocScopeTests(unittest.TestCase):
         self.assertEqual(len(blocking), 1)
         self.assertEqual(blocking[0]["type"], "m5_inline_question_cn")
         self.assertEqual(blocking[0]["file"], "CLAUDE.md")
+
+    def test_gate_wrapper_blocks_inline_question_in_non_record_docs_without_ledger(self):
+        """FIX-705: the CI entry runs this wrapper on the real tree with no
+        .governance ledger present; an inline question in a non-record-class
+        doc stays BLOCKING (not exempted by the record whitelist)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            self._m5_gate_root(root)
+            self._write(root, "docs/other/prose.md",
+                        "# prose\n\n请直接问用户：要不要继续？\n")
+            self.assertFalse((root / ".governance").exists())
+            with patch.object(vw, "ROOT", root):
+                result = vw.check_m5_compliance_with_record_scope()
+
+        self.assertEqual(result["record_scope_exempted"], [])
+        blocking = [i for i in result["issues"] if i["severity"] == "BLOCKING"]
+        self.assertEqual(
+            [(i["file"], i["type"]) for i in blocking],
+            [("docs/other/prose.md", "m5_inline_question_cn")])
 
     def test_gate_wrapper_preserves_structural_gap_issues(self):
         """Structural M5 faces (bootstrap template / interaction-boundary /
@@ -13102,9 +13144,10 @@ class CommitMsgFactGroundingHookTests(unittest.TestCase):
     def _run_hook(self, evidence_text=None, staged_path="skills/test/file.txt"):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True, text=True)
-            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
-            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+            env = clean_git_env()
+            subprocess.run(["git", "init"], cwd=root, env=env, check=True, capture_output=True, text=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, env=env, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, env=env, check=True)
 
             from tests.test_pre_commit_review_evidence import create_fixture_commit, record_candidate
             create_fixture_commit(root)
@@ -13125,7 +13168,7 @@ class CommitMsgFactGroundingHookTests(unittest.TestCase):
             product_file = root / staged_path
             product_file.parent.mkdir(parents=True, exist_ok=True)
             product_file.write_text("product change\n", encoding="utf-8")
-            subprocess.run(["git", "add", staged_path], cwd=root, check=True)
+            subprocess.run(["git", "add", staged_path], cwd=root, env=env, check=True)
 
             record_candidate(root, "FIX-080")
             msg = root / "COMMIT_EDITMSG"
@@ -13133,7 +13176,8 @@ class CommitMsgFactGroundingHookTests(unittest.TestCase):
             hook = _INFRA_DIR / "hooks" / "commit-msg"
             return subprocess.run(
                 [self._bash(), hook.as_posix(), msg.as_posix()],
-                cwd=root, env={**os.environ, "SOFTWARE_PROJECT_GOVERNANCE_HOME": str(_INFRA_DIR.parent)},
+                cwd=root, env=clean_git_env(extra={
+                    "SOFTWARE_PROJECT_GOVERNANCE_HOME": str(_INFRA_DIR.parent)}),
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -13274,14 +13318,14 @@ class CommitMessageSourceHardeningTests(unittest.TestCase):
         return shutil.which("bash") or "bash"
 
     def _env(self):
-        env = os.environ.copy()
-        env["SOFTWARE_PROJECT_GOVERNANCE_HOME"] = _INFRA_DIR.parent.as_posix()
-        return env
+        return clean_git_env(extra={
+            "SOFTWARE_PROJECT_GOVERNANCE_HOME": _INFRA_DIR.parent.as_posix()})
 
     def _git_path(self, root: Path, name: str) -> Path:
         result = subprocess.run(
             ["git", "rev-parse", "--git-path", name],
             cwd=root,
+            env=self._env(),
             check=True,
             capture_output=True,
             text=True,
@@ -13291,9 +13335,10 @@ class CommitMessageSourceHardeningTests(unittest.TestCase):
     def _init_repo(self, root: Path, *, with_evidence=True, review_status=None,
                    evidence_row_builder=_impact_evidence_row,
                    evidence_file_location="skills/test/file.txt"):
-        subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True, text=True)
-        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
-        subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+        env = self._env()
+        subprocess.run(["git", "init"], cwd=root, env=env, check=True, capture_output=True, text=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, env=env, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=root, env=env, check=True)
 
         from tests.test_pre_commit_review_evidence import create_fixture_commit
         create_fixture_commit(root)
@@ -13334,7 +13379,7 @@ class CommitMessageSourceHardeningTests(unittest.TestCase):
         product_file = root / staged_path
         product_file.parent.mkdir(parents=True, exist_ok=True)
         product_file.write_text(content, encoding="utf-8")
-        subprocess.run(["git", "add", staged_path], cwd=root, check=True)
+        subprocess.run(["git", "add", staged_path], cwd=root, env=self._env(), check=True)
         if self.review_status in ("APPROVED", "APPROVED_WITH_NOTES"):
             from tests.test_pre_commit_review_evidence import record_candidate
             record_candidate(root, "FIX-133", self.review_status)
@@ -13409,7 +13454,8 @@ class CommitMessageSourceHardeningTests(unittest.TestCase):
             self._init_repo(root, with_evidence=False)
             record_file = root / ".governance" / "notes.md"
             record_file.write_text("governance note\n", encoding="utf-8")
-            subprocess.run(["git", "add", ".governance/notes.md"], cwd=root, check=True)
+            subprocess.run(["git", "add", ".governance/notes.md"], cwd=root,
+                           env=self._env(), check=True)
             actual_msg = root / "message.txt"
             actual_msg.write_text("FIX-133: direct message fixture\n", encoding="utf-8")
 
@@ -13550,6 +13596,7 @@ class CommitMessageSourceHardeningTests(unittest.TestCase):
             subject = subprocess.run(
                 ["git", "log", "-1", "--format=%s"],
                 cwd=root,
+                env=self._env(),
                 check=True,
                 capture_output=True,
                 text=True,
@@ -13615,7 +13662,8 @@ class CommitMessageSourceHardeningTests(unittest.TestCase):
             self._install_hooks(root)
             record_file = root / ".governance" / "notes.md"
             record_file.write_text("governance note\n", encoding="utf-8")
-            subprocess.run(["git", "add", ".governance/notes.md"], cwd=root, check=True)
+            subprocess.run(["git", "add", ".governance/notes.md"], cwd=root,
+                           env=self._env(), check=True)
 
             result = subprocess.run(
                 ["git", "commit", "-m", "FIX-133: harden commit message source"],
@@ -13690,6 +13738,7 @@ class CommitMessageSourceHardeningTests(unittest.TestCase):
             subprocess.run(
                 ["git", "commit", "--allow-empty", "-m", "FIX-133: baseline", "--no-verify"],
                 cwd=root,
+                env=self._env(),
                 check=True,
                 capture_output=True,
                 text=True,
@@ -13730,9 +13779,10 @@ class PreCommitClaudeBootstrapUpgradeHookTests(unittest.TestCase):
                   stage_plan=True, change_outside_bootstrap=False):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td)
-            subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True, text=True)
-            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, check=True)
-            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, check=True)
+            env = clean_git_env()
+            subprocess.run(["git", "init"], cwd=root, env=env, check=True, capture_output=True, text=True)
+            subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=root, env=env, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=root, env=env, check=True)
 
             skill = root / "skills" / "software-project-governance" / "SKILL.md"
             skill.parent.mkdir(parents=True, exist_ok=True)
@@ -13756,9 +13806,10 @@ class PreCommitClaudeBootstrapUpgradeHookTests(unittest.TestCase):
             )
 
             subprocess.run(["git", "add", "CLAUDE.md", ".governance/plan-tracker.md",
-                            "skills/software-project-governance/SKILL.md"], cwd=root, check=True)
+                            "skills/software-project-governance/SKILL.md"], cwd=root,
+                           env=env, check=True)
             subprocess.run(["git", "commit", "-m", "INIT-001: baseline"], cwd=root,
-                           check=True, capture_output=True, text=True)
+                           env=env, check=True, capture_output=True, text=True)
 
             if change_outside_bootstrap:
                 claude.write_text(
@@ -13783,14 +13834,16 @@ class PreCommitClaudeBootstrapUpgradeHookTests(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            subprocess.run(["git", "add", "CLAUDE.md"], cwd=root, check=True)
+            subprocess.run(["git", "add", "CLAUDE.md"], cwd=root, env=env, check=True)
             if stage_plan:
-                subprocess.run(["git", "add", ".governance/plan-tracker.md"], cwd=root, check=True)
+                subprocess.run(["git", "add", ".governance/plan-tracker.md"], cwd=root,
+                               env=env, check=True)
 
             hook = _INFRA_DIR / "hooks" / "pre-commit"
             return subprocess.run(
                 [self._bash(), hook.as_posix()],
                 cwd=root,
+                env=env,
                 capture_output=True,
                 text=True,
                 encoding="utf-8",
@@ -13846,12 +13899,13 @@ class PreCommitClaudeBootstrapUpgradeHookTests(unittest.TestCase):
                 f"---\nversion: {install_version}\n---\n", encoding="utf-8")
             (install_root / "infra" / "hooks").mkdir(parents=True, exist_ok=True)
 
-            subprocess.run(["git", "init"], cwd=root, check=True,
+            git_env = clean_git_env()
+            subprocess.run(["git", "init"], cwd=root, env=git_env, check=True,
                            capture_output=True, text=True)
             subprocess.run(["git", "config", "user.email", "test@example.com"],
-                           cwd=root, check=True)
+                           cwd=root, env=git_env, check=True)
             subprocess.run(["git", "config", "user.name", "Test"],
-                           cwd=root, check=True)
+                           cwd=root, env=git_env, check=True)
 
             claude = root / "CLAUDE.md"
             claude.write_text(
@@ -13870,9 +13924,9 @@ class PreCommitClaudeBootstrapUpgradeHookTests(unittest.TestCase):
             )
 
             subprocess.run(["git", "add", "CLAUDE.md", ".governance/plan-tracker.md"],
-                           cwd=root, check=True)
+                           cwd=root, env=git_env, check=True)
             subprocess.run(["git", "commit", "-m", "INIT-001: baseline"],
-                           cwd=root, check=True, capture_output=True, text=True)
+                           cwd=root, env=git_env, check=True, capture_output=True, text=True)
 
             if change_outside_bootstrap:
                 claude.write_text(
@@ -13897,11 +13951,9 @@ class PreCommitClaudeBootstrapUpgradeHookTests(unittest.TestCase):
                 encoding="utf-8",
             )
             subprocess.run(["git", "add", "CLAUDE.md", ".governance/plan-tracker.md"],
-                           cwd=root, check=True)
+                           cwd=root, env=git_env, check=True)
 
-            env = dict(os.environ)
-            env["SPG_HOME"] = str(install_root)
-            env.pop("SOFTWARE_PROJECT_GOVERNANCE_HOME", None)
+            env = clean_git_env(extra={"SPG_HOME": str(install_root)})
             hook = _INFRA_DIR / "hooks" / "pre-commit"
             return subprocess.run(
                 [self._bash(), hook.as_posix()],
@@ -13970,12 +14022,13 @@ class PreCommitClaudeBootstrapUpgradeHookTests(unittest.TestCase):
                 f"---\nversion: {install_version}\n---\n", encoding="utf-8")
             (install_root / "infra" / "hooks").mkdir(parents=True, exist_ok=True)
 
-            subprocess.run(["git", "init"], cwd=root, check=True,
+            git_env = clean_git_env()
+            subprocess.run(["git", "init"], cwd=root, env=git_env, check=True,
                            capture_output=True, text=True)
             subprocess.run(["git", "config", "user.email", "test@example.com"],
-                           cwd=root, check=True)
+                           cwd=root, env=git_env, check=True)
             subprocess.run(["git", "config", "user.name", "Test"],
-                           cwd=root, check=True)
+                           cwd=root, env=git_env, check=True)
 
             claude = root / "CLAUDE.md"
             claude.write_text(_claude_text("old bootstrap"), encoding="utf-8")
@@ -13987,9 +14040,9 @@ class PreCommitClaudeBootstrapUpgradeHookTests(unittest.TestCase):
             )
 
             subprocess.run(["git", "add", "CLAUDE.md", ".governance/plan-tracker.md"],
-                           cwd=root, check=True)
+                           cwd=root, env=git_env, check=True)
             subprocess.run(["git", "commit", "-m", "INIT-001: baseline"],
-                           cwd=root, check=True, capture_output=True, text=True)
+                           cwd=root, env=git_env, check=True, capture_output=True, text=True)
 
             claude.write_text(
                 _claude_text("updated bootstrap",
@@ -14001,11 +14054,9 @@ class PreCommitClaudeBootstrapUpgradeHookTests(unittest.TestCase):
                 encoding="utf-8",
             )
             subprocess.run(["git", "add", "CLAUDE.md", ".governance/plan-tracker.md"],
-                           cwd=root, check=True)
+                           cwd=root, env=git_env, check=True)
 
-            env = dict(os.environ)
-            env["SPG_HOME"] = str(install_root)
-            env.pop("SOFTWARE_PROJECT_GOVERNANCE_HOME", None)
+            env = clean_git_env(extra={"SPG_HOME": str(install_root)})
             if fail_projection:
                 # Inject the failure through BASH_ENV (sourced by the
                 # non-interactive hook shell): a PATH stub cannot win, because
@@ -14090,7 +14141,8 @@ class ExternalInstalledRuntimePathResolverTests(unittest.TestCase):
 
     def _init_target_repo(self, root: Path) -> None:
         root.mkdir()
-        subprocess.run(["git", "init"], cwd=root, check=True, capture_output=True, text=True)
+        subprocess.run(["git", "init"], cwd=root, env=clean_git_env(),
+                       check=True, capture_output=True, text=True)
         gov = root / ".governance"
         gov.mkdir(parents=True)
         (gov / "plan-tracker.md").write_text("## 项目配置\n- **工作流版本**: 0.50.2\n", encoding="utf-8")
@@ -21262,14 +21314,15 @@ class ReviewRecordReviewerKeyTests(unittest.TestCase):
         from commit_review import check
         from tests.test_pre_commit_review_evidence import create_fixture_commit, record_candidate
 
-        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
-        subprocess.run(["git", "config", "user.name", "Fixture reviewer"], cwd=self.root, check=True)
-        subprocess.run(["git", "config", "user.email", "fixture@example.invalid"], cwd=self.root, check=True)
+        env = clean_git_env()
+        subprocess.run(["git", "init", "-q"], cwd=self.root, env=env, check=True)
+        subprocess.run(["git", "config", "user.name", "Fixture reviewer"], cwd=self.root, env=env, check=True)
+        subprocess.run(["git", "config", "user.email", "fixture@example.invalid"], cwd=self.root, env=env, check=True)
         create_fixture_commit(self.root)
         product = self.root / "src" / "invoice.py"
         product.parent.mkdir()
         product.write_text("print(31)\n", encoding="utf-8")
-        subprocess.run(["git", "add", "--", "src/invoice.py"], cwd=self.root, check=True)
+        subprocess.run(["git", "add", "--", "src/invoice.py"], cwd=self.root, env=env, check=True)
         first = record_candidate(self.root, "FIX-314", reviewer="Design Reviewer")
         with self.assertRaises(ValueError):
             check(self.root, "FIX-314")
@@ -24664,13 +24717,14 @@ class FEAT094ReviewTrustChainTests(unittest.TestCase):
             prefix + uuid.uuid4().hex[:12])
         td.mkdir()
         (Path(td) / "seed.txt").write_text("seed\n", encoding="utf-8")
+        env = clean_git_env()
         for argv in (
             ["init", "--quiet"],
             ["add", "-A"],
             ["-c", "user.email=t@t", "-c", "user.name=t",
              "commit", "--quiet", "-m", "init"],
         ):
-            subprocess.run(["git", "-C", str(td), *argv],
+            subprocess.run(["git", "-C", str(td), *argv], env=env,
                            capture_output=True, timeout=30, check=True)
         return td
 
@@ -24715,11 +24769,11 @@ class FEAT094ReviewTrustChainTests(unittest.TestCase):
             # time (the dirty face has its own test below)
             subprocess.run(
                 ["git", "-C", str(td), "add", "report.md"],
-                capture_output=True, timeout=30, check=True)
+                env=clean_git_env(), capture_output=True, timeout=30, check=True)
             subprocess.run(
                 ["git", "-C", str(td), "-c", "user.email=t@t",
                  "-c", "user.name=t", "commit", "--quiet", "-m", "report"],
-                capture_output=True, timeout=30, check=True)
+                env=clean_git_env(), capture_output=True, timeout=30, check=True)
             summary = review_record.write_review_record(
                 task_id="FEAT-094", round_n=0, result="APPROVED",
                 report_path=str(report), reviewer="Code Reviewer",
@@ -26673,7 +26727,8 @@ class PullRequestMergeTraceabilityTests(unittest.TestCase):
 
     def git(self, *args):
         return subprocess.run(
-            ["git", *args], cwd=self.root, check=True, capture_output=True,
+            ["git", *args], cwd=self.root, env=clean_git_env(),
+            check=True, capture_output=True,
             text=True, encoding="utf-8", timeout=15,
         ).stdout.strip()
 
@@ -26715,15 +26770,16 @@ class ReleaseHookLocationTests(unittest.TestCase):
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name).resolve() / "ordinary"
         self.root.mkdir()
-        git_env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
-                   "GIT_CONFIG_COUNT": "0"}
-        env = patch.object(os, "environ", git_env)
+        self.git_env = clean_git_env(extra={
+            "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_COUNT": "0"})
+        env = patch.object(os, "environ", self.git_env)
         env.start()
         self.addCleanup(env.stop)
         self.git("init", "--quiet")
 
     def git(self, *args):
-        subprocess.run(["git", "-C", str(self.root), *args], env=os.environ,
+        subprocess.run(["git", "-C", str(self.root), *args], env=self.git_env,
                        check=True, capture_output=True)
 
     def test_ordinary_and_linked_worktree_use_gits_active_hook_path(self):

@@ -9,8 +9,12 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-INFRA = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(INFRA))
+_HERE = Path(__file__).resolve().parent
+INFRA = _HERE.parent
+for _path in (str(_HERE), str(INFRA)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+from git_env import clean_git_env  # noqa: E402
 
 from delivery_acceptance import CONTRACT, RECEIPT, evaluate_delivery_acceptance
 from loop_workflow import accept_delivery, release_issues
@@ -37,7 +41,7 @@ class OutcomeWorkflowTest(unittest.TestCase):
     def cli(self, *args, ok=True):
         proc = subprocess.run([sys.executable, "-X", "utf8", str(INFRA / "verify_workflow.py"),
                                "--project-root", str(self.root), *args], cwd=self.root,
-                              env={**os.environ, "GIT_CONFIG_COUNT": "0"},
+                              env=clean_git_env(extra={"GIT_CONFIG_COUNT": "0"}),
                               capture_output=True, encoding="utf-8", timeout=30)
         self.assertEqual(ok, proc.returncode == 0, f"exit {proc.returncode}\n{proc.stdout}{proc.stderr}")
         return json.loads(proc.stdout)
@@ -103,7 +107,7 @@ class OutcomeWorkflowTest(unittest.TestCase):
         self.assertEqual(self.status(ok=False)["learning"][0]["revalidation"]["status"], "stale")
 
     def test_windows_gbk_help_exposes_normal_intake_and_recovery(self):
-        env = {**os.environ, "PYTHONIOENCODING": "gbk:strict", "PYTHONUTF8": "0"}
+        env = clean_git_env(extra={"PYTHONIOENCODING": "gbk:strict", "PYTHONUTF8": "0"})
         for args, expected in (([], "goal-bridge"), (["loop"], "recheck"), (["loop", "start"], "--criteria")):
             proc = subprocess.run([sys.executable, str(INFRA / "verify_workflow.py"), *args, "--help"],
                                   env=env, capture_output=True, timeout=30)
@@ -338,7 +342,7 @@ class OutcomeWorkflowTest(unittest.TestCase):
 
     def _git(self, *args):
         return subprocess.run(["git", *args], cwd=self.root, check=True,
-                              env={**os.environ, "GIT_CONFIG_COUNT": "0"},
+                              env=clean_git_env(extra={"GIT_CONFIG_COUNT": "0"}),
                               capture_output=True, encoding="utf-8", timeout=30).stdout
 
     def _start_pin_review(self, *, release=True, git_snapshot=True, **review):
@@ -882,7 +886,7 @@ class OutcomeWorkflowTest(unittest.TestCase):
     def _stdin_git(self, *args, stdin_text=None):
         return subprocess.run(["git", *args], cwd=self.root, check=True, input=stdin_text,
                               capture_output=True, encoding="utf-8", timeout=30,
-                              env={**os.environ, "GIT_CONFIG_COUNT": "0"}).stdout.strip()
+                              env=clean_git_env(extra={"GIT_CONFIG_COUNT": "0"})).stdout.strip()
 
     def _use_root(self, new_root):
         original = self.root
@@ -892,7 +896,7 @@ class OutcomeWorkflowTest(unittest.TestCase):
     def _isolated_clone_with_linked_worktree(self):
         """An isolated clone hosting a main worktree and a linked worktree (V5.3/V5.9)."""
         seed = Path(tempfile.mkdtemp(prefix="v6-seed-")) / "seed"
-        env = {**os.environ, "GIT_CONFIG_COUNT": "0"}
+        env = clean_git_env(extra={"GIT_CONFIG_COUNT": "0"})
 
         def sgit(*args, cwd):
             subprocess.run(["git", *args], cwd=cwd, check=True, env=env,
@@ -935,7 +939,8 @@ class OutcomeWorkflowTest(unittest.TestCase):
         pending = self._pinned_unit()
         lock = self._orphan_index_lock()
         self.assertTrue(lock.exists())
-        blocked = subprocess.run(["git", "add", "manifest.json"], cwd=self.root, capture_output=True,
+        blocked = subprocess.run(["git", "add", "manifest.json"], cwd=self.root,
+                                 env=clean_git_env(), capture_output=True,
                                  encoding="utf-8", timeout=30)
         self.assertNotEqual(0, blocked.returncode)
         self.assertIn("index.lock", blocked.stderr)
@@ -956,7 +961,7 @@ class OutcomeWorkflowTest(unittest.TestCase):
         pending = self._pinned_unit()
         temp_index = Path(tempfile.mkdtemp(prefix="v6-hook-index-")) / "index"
         temp_index.write_bytes(b"")
-        env = {**os.environ, "GIT_INDEX_FILE": str(temp_index)}
+        env = clean_git_env(extra={"GIT_INDEX_FILE": str(temp_index)})
         # A hook-style temporary index whose CONTENT equals the reviewed tree, so
         # only the guard's identity criterion (not the pre-check tree comparison)
         # can catch the redirect.
@@ -1011,7 +1016,8 @@ class OutcomeWorkflowTest(unittest.TestCase):
             held["marker"] = lock_self.lock_path.read_text(encoding="utf-8")
             # While the guard holds the linked worktree's index, the main worktree stays writable.
             (clone / "probe.txt").write_text("main worktree write", encoding="utf-8")
-            add = subprocess.run(["git", "add", "probe.txt"], cwd=clone, capture_output=True,
+            add = subprocess.run(["git", "add", "probe.txt"], cwd=clone,
+                                 env=clean_git_env(), capture_output=True,
                                  encoding="utf-8", timeout=30)
             held["main_add_exit"] = add.returncode
             return result
@@ -1056,13 +1062,16 @@ class OutcomeWorkflowTest(unittest.TestCase):
         # The linked worktree stages its own candidate; signing that tree from
         # the main root must be refused (the main index is the candidate).
         branch = subprocess.run(["git", "rev-parse", "--abbrev-ref", "HEAD"], cwd=clone, check=True,
+                                env=clean_git_env(),
                                 capture_output=True, encoding="utf-8", timeout=30).stdout.strip()
         subprocess.run(["git", "checkout", "--detach", branch], cwd=linked, check=True,
+                       env=clean_git_env(),
                        capture_output=True, encoding="utf-8", timeout=30)
         (linked / "linked-extra.txt").write_text("staged only in the linked worktree", encoding="utf-8")
         subprocess.run(["git", "add", "linked-extra.txt"], cwd=linked, check=True,
-                       capture_output=True, encoding="utf-8", timeout=30)
-        linked_tree = subprocess.run(["git", "write-tree"], cwd=linked, check=True, capture_output=True,
+                       env=clean_git_env(), capture_output=True, encoding="utf-8", timeout=30)
+        linked_tree = subprocess.run(["git", "write-tree"], cwd=linked, check=True,
+                                     env=clean_git_env(), capture_output=True,
                                      encoding="utf-8", timeout=30).stdout.strip()
         report = "pin-review-1.md"
         self.file(report, f"Fixture review of candidate 1.2.0.\nTree: {linked_tree}\n**审查结论**: **APPROVED**\n")
@@ -1828,7 +1837,7 @@ class ReleaseCandidateGuardTest(unittest.TestCase):
 
     def git(self, *args, cwd=None):
         return subprocess.run(["git", *args], cwd=cwd or self.root, check=True,
-                              env={**os.environ, "GIT_CONFIG_COUNT": "0"},
+                              env=clean_git_env(extra={"GIT_CONFIG_COUNT": "0"}),
                               capture_output=True, encoding="utf-8", timeout=30).stdout
 
     def bind(self, **overrides):
@@ -1859,7 +1868,7 @@ class ReleaseCandidateGuardTest(unittest.TestCase):
 
         linked = Path(tempfile.mkdtemp(prefix="v6-linked-")) / "wt"
         self.addCleanup(lambda: subprocess.run(["git", "worktree", "remove", "--force", str(linked)],
-                                               cwd=self.root, capture_output=True))
+                                               cwd=self.root, env=clean_git_env(), capture_output=True))
         self.git("worktree", "add", "--quiet", str(linked), "HEAD")
         self.assertEqual(_guard_norm_path(_resolve_guard_index(linked)),
                          _guard_norm_path(self.root / ".git" / "worktrees" / linked.name / "index"))
@@ -1928,14 +1937,15 @@ class ReleaseCandidateGuardTest(unittest.TestCase):
         lock = _GuardIndexLock(_resolve_guard_index(self.root), self.magic + "\nprobe\n").acquire()
         try:
             blocked = subprocess.run(["git", "add", "a.txt"], cwd=self.root, capture_output=True,
-                                     encoding="utf-8", timeout=30, env={**os.environ, "GIT_CONFIG_COUNT": "0"})
+                                     encoding="utf-8", timeout=30,
+                                     env=clean_git_env(extra={"GIT_CONFIG_COUNT": "0"}))
             self.assertNotEqual(0, blocked.returncode)
             self.assertIn("index.lock", blocked.stderr)
         finally:
             lock.close()
         self.assertEqual(0, subprocess.run(["git", "add", "a.txt"], cwd=self.root, capture_output=True,
                                            encoding="utf-8", timeout=30,
-                                           env={**os.environ, "GIT_CONFIG_COUNT": "0"}).returncode)
+                                           env=clean_git_env(extra={"GIT_CONFIG_COUNT": "0"})).returncode)
 
     def test_lock_carries_ownership_marker_and_all_four_verdicts_clean_up(self):
         import loop_alignment

@@ -10,8 +10,12 @@ import sys
 import tempfile
 import unittest
 
-INFRA = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(INFRA))
+_HERE = Path(__file__).resolve().parent
+INFRA = _HERE.parent
+for _path in (str(_HERE), str(INFRA)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+from git_env import clean_git_env  # noqa: E402
 import loop_workflow
 from review_record import write_review_record
 
@@ -22,7 +26,8 @@ class NativeCommitReviewTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
         self.plugin = INFRA.parent
-        self.env = {**os.environ, "SOFTWARE_PROJECT_GOVERNANCE_HOME": str(self.plugin)}
+        self.env = clean_git_env(extra={
+            "SOFTWARE_PROJECT_GOVERNANCE_HOME": str(self.plugin)})
         self.git("init", "-q")
         self.git("config", "user.name", "Temporary verifier")
         self.git("config", "user.email", "test@example.invalid")

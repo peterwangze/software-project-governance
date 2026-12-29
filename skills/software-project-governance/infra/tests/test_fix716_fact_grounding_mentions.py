@@ -29,6 +29,7 @@ for _path in (str(_INFRA_DIR), str(Path(__file__).resolve().parent)):
 
 import verify_workflow as vw  # noqa: E402
 from checks import evidence_domain  # noqa: E402
+from git_env import clean_git_env  # noqa: E402
 from test_hooks import (  # noqa: E402
     _BASH,
     _BASH_PYTHON,
@@ -1468,9 +1469,7 @@ class HookIntegrationTests(unittest.TestCase):
             + "printf 'R=<%s>\\nT=<%s>\\nF=<%s>\\n' "
             + '"$FACT_SCAN_REASON" "$FACT_TOOL_CLASS" "$FACT_REF_LINES"\n'
         )
-        env = {k: v for k, v in os.environ.items()
-               if not k.upper().startswith("GIT_")}
-        env["TEST_INPUT"] = text
+        env = clean_git_env(extra={"TEST_INPUT": text})
         proc = subprocess.run(
             [_BASH, "-s"], input=script.encode("utf-8"), env=env,
             capture_output=True, timeout=30, check=False)

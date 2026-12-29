@@ -8,9 +8,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-INFRA = Path(__file__).resolve().parents[1]
-if str(INFRA) not in sys.path:
-    sys.path.insert(0, str(INFRA))
+_HERE = Path(__file__).resolve().parent
+INFRA = _HERE.parent
+for _path in (str(_HERE), str(INFRA)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+from git_env import clean_git_env  # noqa: E402
 
 import authority_ledger as ledger
 import commit_review
@@ -42,7 +45,8 @@ class ReviewEventReadTests(unittest.TestCase):
         cls.root.mkdir()
         _prepare_review_repository(cls.root)
         (cls.root / "subject.txt").write_text("changed fixture\n", encoding="utf-8")
-        subprocess.run(["git", "-C", str(cls.root), "add", "subject.txt"], check=True)
+        subprocess.run(["git", "-C", str(cls.root), "add", "subject.txt"],
+                       env=clean_git_env(), check=True)
         loops.start(cls.root, unit_id=TASK, goal="Review file", acceptance="Check behavior",
                     tier="inner", gate="G6")
         (cls.root / "report.md").write_text("Independent review\n**APPROVED**\n", encoding="utf-8")
@@ -282,8 +286,8 @@ class FormalReviewIdentityTests(unittest.TestCase):
                         acceptance="Subject verification is recorded", tier="inner", gate="G6")
 
     def git(self, *args):
-        return subprocess.run(["git", *args], cwd=self.root, capture_output=True,
-                              check=True, text=True).stdout.strip()
+        return subprocess.run(["git", *args], cwd=self.root, env=clean_git_env(),
+                              capture_output=True, check=True, text=True).stdout.strip()
 
     def sign(self, task, round_n, reviewer, *, report="review[R2;notes].md",
              result="APPROVED", **options):

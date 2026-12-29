@@ -17,10 +17,12 @@ from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
 _INFRA_DIR = _HERE.parent
-if str(_INFRA_DIR) not in sys.path:
-    sys.path.insert(0, str(_INFRA_DIR))
+for _path in (str(_HERE), str(_INFRA_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import bootstrap_aggregate as ba  # noqa: E402
+from git_env import clean_git_env  # noqa: E402
 import checks.loop_receipts as loop_receipts  # noqa: E402
 import governance_readers  # noqa: E402
 import loop_workflow  # noqa: E402
@@ -96,7 +98,7 @@ sys.exit(completed.returncode)
 
 def _git(root, *args, check=True):
     result = subprocess.run([_REAL_GIT, "-C", str(root), *args],
-                            capture_output=True, text=True)
+                            env=clean_git_env(), capture_output=True, text=True)
     if check and result.returncode:
         raise AssertionError(f"git {' '.join(args)} failed: {result.stderr}")
     return result
@@ -109,7 +111,7 @@ def _make_repo(root, *, object_format=None):
     if object_format:
         command.append("--object-format=" + object_format)
     command.append(str(root))
-    result = subprocess.run(command, capture_output=True, text=True)
+    result = subprocess.run(command, env=clean_git_env(), capture_output=True, text=True)
     if result.returncode:
         return False, result.stderr
     hooks = root / ".fixture-hooks"
@@ -987,7 +989,8 @@ class InventoryTests(_RepoCase):
             return subprocess.run(
                 [sys.executable, "-X", "utf8", str(_INFRA_DIR / "verify_workflow.py"),
                  "--project-root", str(self.root), "review-pins", *args],
-                cwd=self.root, capture_output=True, encoding="utf-8")
+                cwd=self.root, env=clean_git_env(),
+                capture_output=True, encoding="utf-8")
 
         status = cli("--status", "--format", "json")
         self.assertEqual(status.returncode, 0, status.stdout + status.stderr)
@@ -1230,7 +1233,8 @@ class InventoryTests(_RepoCase):
             trees.append(tree)
         origin = Path(tempfile.mkdtemp(dir=str(self.root.parent))) / "origin.git"
         self.addCleanup(shutil.rmtree, origin.parent, True)
-        subprocess.run([_REAL_GIT, "clone", "--bare", "--quiet", str(self.root), str(origin)], check=True)
+        subprocess.run([_REAL_GIT, "clone", "--bare", "--quiet", str(self.root), str(origin)],
+                       env=clean_git_env(), check=True)
         _git(origin, "config", "uploadpack.allowFilter", "true")
         self.git("remote", "add", "origin", origin.as_uri())
         self.git("config", "extensions.partialClone", "origin")
@@ -1277,9 +1281,11 @@ class PartialCloneFetchTests(_RepoCase):
         self.addCleanup(shutil.rmtree, folder, True)
         origin = folder / "origin.git"
         seed = folder / "seed"
-        subprocess.run([_REAL_GIT, "init", "--bare", "--quiet", str(origin)], check=True)
+        subprocess.run([_REAL_GIT, "init", "--bare", "--quiet", str(origin)],
+                       env=clean_git_env(), check=True)
         _git(origin, "config", "uploadpack.allowFilter", "true")
-        subprocess.run([_REAL_GIT, "init", "--quiet", str(seed)], check=True)
+        subprocess.run([_REAL_GIT, "init", "--quiet", str(seed)],
+                       env=clean_git_env(), check=True)
         for key, value in (("user.name", "Fixture"), ("user.email", "fixture@example.invalid"),
                            ("commit.gpgsign", "false")):
             _git(seed, "config", key, value)
@@ -1304,11 +1310,12 @@ class PartialCloneFetchTests(_RepoCase):
         subprocess.run(
             [_REAL_GIT, "clone", "--quiet", "--no-local", "--no-checkout",
              "--filter=blob:none", "--branch", "main", origin.as_uri(), str(dest)],
-            check=True)
+            env=clean_git_env(), check=True)
         wrapper_dir = folder / (name + "-uploadpack")
         wrapper_dir.mkdir()
         log = wrapper_dir / "uploadpack.log"
-        exec_path = Path(subprocess.check_output([_REAL_GIT, "--exec-path"], text=True).strip())
+        exec_path = Path(subprocess.check_output(
+            [_REAL_GIT, "--exec-path"], env=clean_git_env(), text=True).strip())
         candidate = exec_path / "git-upload-pack.exe"
         if not candidate.exists():
             candidate = exec_path / "git-upload-pack"
@@ -1344,8 +1351,7 @@ class PartialCloneFetchTests(_RepoCase):
         _late_tree, late_blob = self._push_late_commit(seed, origin)
         positive, positive_log = self._clone_work(origin, folder, "positive")
         self._filter_only(positive)
-        env = os.environ.copy()
-        env.pop("GIT_NO_LAZY_FETCH", None)
+        env = clean_git_env()
         proc = subprocess.run([_REAL_GIT, "-C", str(positive), "cat-file", "-t", late_blob],
                               capture_output=True, text=True, env=env)
         self.assertEqual(proc.returncode, 0, proc.stderr)

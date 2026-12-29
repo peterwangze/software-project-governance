@@ -6,6 +6,14 @@ import json
 import subprocess
 import sys
 import unittest
+from pathlib import Path
+
+_HERE = Path(__file__).resolve().parent
+_INFRA_DIR = _HERE.parent
+for _path in (str(_HERE), str(_INFRA_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+from git_env import clean_git_env  # noqa: E402
 
 from health_review_sections import section_41_priority_inversion
 from release_provenance import _provenance_rows_for_governance
@@ -98,6 +106,7 @@ class PriorityReportEntrypointsTests(unittest.TestCase):
                str(test_goal_planning._INFRA / "verify_workflow.py"),
                "--project-root", str(project.root)]
         subprocess.run(["git", "init", "--quiet", str(project.root)],
+                       env=clean_git_env(),
                        check=True, capture_output=True, timeout=30)
         active = read_active_version()
         self.assertTrue(active)
@@ -106,7 +115,7 @@ class PriorityReportEntrypointsTests(unittest.TestCase):
                 tracker.write_bytes(("# 参见 docs/backlog.md" + end).encode("utf-8"))
                 release = subprocess.run(
                     [*cli, "check-release", "--json", "--version", active, "--skip-execution-gates"],
-                    encoding="utf-8", capture_output=True, timeout=45,
+                    env=clean_git_env(), encoding="utf-8", capture_output=True, timeout=45,
                 )
                 self.assertTrue(release.stdout, release.stderr)
                 gate = json.loads(release.stdout)["details"]["provenance_release_gate"]

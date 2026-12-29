@@ -948,12 +948,17 @@ class CommandRegistryTests(unittest.TestCase):
             empty_bin.mkdir()
             _copy_installed_sources(root)
             entry = root / "verify_workflow.py"
+            # FIX-727: resolve modules only from the fixture copy, never from a
+            # host checkout injected through an inherited PYTHONPATH.
+            child_env = {key: value for key, value in os.environ.items()
+                         if key.upper() not in ("PYTHONPATH", "PYTHONSAFEPATH")}
+            child_env["PATH"] = str(empty_bin)
 
             def observe(expected):
                 facts = inspect_cli_registration(entry, "quality-tools", "cmd_quality_tools")
                 self.assertEqual(all(facts.values()), expected, facts)
                 result = subprocess.run([sys.executable, "-B", str(entry), "quality-tools"], cwd=root,
-                                        capture_output=True, env={**os.environ, "PATH": str(empty_bin)})
+                                        capture_output=True, env=child_env)
                 if expected:
                     self.assertEqual(result.returncode, 0, result.stderr)
                     self.assertEqual(result.stderr, b"")

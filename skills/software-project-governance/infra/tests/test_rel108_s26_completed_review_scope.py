@@ -8,8 +8,12 @@ from datetime import date
 from pathlib import Path
 from unittest.mock import patch
 
-INFRA = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(INFRA))
+_HERE = Path(__file__).resolve().parent
+INFRA = _HERE.parent
+for _path in (str(_HERE), str(INFRA)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+from git_env import clean_git_env  # noqa: E402
 
 from checks import review_domain, triage_domain
 import governance_archive_data
@@ -329,7 +333,12 @@ class ProductEvidenceWindowTests(unittest.TestCase):
         import subprocess
 
         def git(*argv, **kwargs):
-            return subprocess.run(["git", *argv], cwd=self.project, check=True, capture_output=True, **kwargs)
+            overrides = kwargs.pop("env", None)
+            env = clean_git_env()
+            if overrides:
+                env.update(overrides)
+            return subprocess.run(["git", *argv], cwd=self.project, env=env,
+                                  check=True, capture_output=True, **kwargs)
 
         git("init", "-q")
         git("config", "user.name", "Scope fixture")
@@ -341,7 +350,7 @@ class ProductEvidenceWindowTests(unittest.TestCase):
                                  + self.task("FIX-5"), encoding="utf-8")
             git("add", "--", ".governance/plan-tracker.md")
             git("commit", "-qm", "project version " + version,
-                env={**os.environ, "GIT_AUTHOR_DATE": timestamp, "GIT_COMMITTER_DATE": timestamp})
+                env={"GIT_AUTHOR_DATE": timestamp, "GIT_COMMITTER_DATE": timestamp})
         self.evd.write_text(self.evidence(2, "FIX-5", "2026-12-04"), encoding="utf-8")
         with patch.object(review_domain, "S26_RELEASE_UTC_DATE", self.start):
             self.assertEqual(self.review()["effective_date"], "2026-12-06")
@@ -372,7 +381,8 @@ class ProductEvidenceWindowTests(unittest.TestCase):
         import subprocess
 
         def git(*args):
-            return subprocess.run(["git", *args], cwd=self.project, capture_output=True, check=True).stdout
+            return subprocess.run(["git", *args], cwd=self.project, env=clean_git_env(),
+                                  capture_output=True, check=True).stdout
 
         git("-c", "init.defaultRefFormat=files", "init", "-q")
         self.plan.write_text(f"## 项目配置\n- **工作流版本**: {FIRST_S26}\n\n" + self.header
@@ -471,7 +481,12 @@ class ProductEvidenceWindowTests(unittest.TestCase):
         import time
         import bootstrap_aggregate as bootstrap
 
-        git = subprocess.run
+        real_run = subprocess.run
+
+        def git(command, **kwargs):
+            kwargs.setdefault("env", clean_git_env())
+            return real_run(command, **kwargs)
+
         git(["git", "init", "-q"], cwd=self.project, check=True, capture_output=True)
         for version in (BEFORE_S26, FIRST_S26):
             self.plan.write_text("## 项目配置\n- **工作流版本**: " + version + "\n" + self.header,
@@ -597,13 +612,13 @@ class ProductEvidenceWindowTests(unittest.TestCase):
         import time
 
         selected = Path(shutil.which("git.exe")).resolve()
-        clean_env = {k: v for k, v in os.environ.items() if k != "GIT_EXEC_PATH"}
+        clean_env = clean_git_env()
         core = Path(subprocess.check_output([selected, "--exec-path"], env=clean_env).decode().strip())
         builtin = core.parent.parent / "bin" / "git.exe"
         if not builtin.is_file() or (selected != builtin and selected.parent.parent != core.parent.parent.parent):
             self.skipTest("PATH selects another Git distribution")
 
-        subprocess.run(["git", "init", "-q"], cwd=self.project, check=True)
+        subprocess.run(["git", "init", "-q"], cwd=self.project, env=clean_git_env(), check=True)
         trace = self.project / "git-trace.jsonl"
         launched = []
         popen = subprocess.Popen
@@ -614,7 +629,8 @@ class ProductEvidenceWindowTests(unittest.TestCase):
             return process
 
         # An unrelated Git helper path must not select the executable.
-        env = {**os.environ, "GIT_TRACE2_EVENT": trace.as_posix(), "GIT_EXEC_PATH": str(self.project)}
+        env = clean_git_env(extra={"GIT_TRACE2_EVENT": trace.as_posix(),
+                                   "GIT_EXEC_PATH": str(self.project)})
         with patch.object(os, "environ", env), patch.object(subprocess, "Popen", side_effect=observe):
             token = review_domain._review_git_deadline.set(time.monotonic() + 10)
             try:
@@ -637,8 +653,9 @@ class ProductEvidenceWindowTests(unittest.TestCase):
         launcher.mkdir()
         shutil.copyfile(shutil.which("git.exe"), launcher / "git.exe")
         trace = self.project / "git-trace.jsonl"
-        env = {**os.environ, "PATH": str(launcher), "GIT_TRACE2_EVENT": trace.as_posix(),
-               "GIT_EXEC_PATH": str(self.project)}
+        env = clean_git_env(extra={
+            "PATH": str(launcher), "GIT_TRACE2_EVENT": trace.as_posix(),
+            "GIT_EXEC_PATH": str(self.project)})
         with patch.object(os, "environ", env):
             token = review_domain._review_git_deadline.set(time.monotonic() + 10)
             try:
@@ -659,7 +676,8 @@ class ProductEvidenceWindowTests(unittest.TestCase):
         source.mkdir()
 
         def git(*args, cwd=source):
-            return subprocess.check_output(["git", *args], cwd=cwd, stderr=subprocess.PIPE)
+            return subprocess.check_output(["git", *args], cwd=cwd, env=clean_git_env(),
+                                           stderr=subprocess.PIPE)
 
         git("init", "-q")
         git("config", "uploadpack.allowFilter", "true")
@@ -677,7 +695,7 @@ class ProductEvidenceWindowTests(unittest.TestCase):
 
         before = snapshot()
         trace = self.project / "bounded-git.jsonl"
-        env = {**os.environ, "GIT_TRACE2_EVENT": trace.as_posix()}
+        env = clean_git_env(extra={"GIT_TRACE2_EVENT": trace.as_posix()})
         with patch.object(os, "environ", env):
             token = review_domain._review_git_deadline.set(time.monotonic() + 10)
             try:
@@ -700,7 +718,7 @@ class ProductEvidenceWindowTests(unittest.TestCase):
         import time
 
         git = subprocess.run
-        git(["git", "init", "-q"], cwd=self.project, check=True)
+        git(["git", "init", "-q"], cwd=self.project, env=clean_git_env(), check=True)
         misleading = self.project / "separate-config"
         misleading.write_text("[extensions]\n    partialClone = example\n", encoding="utf-8")
 
@@ -716,8 +734,10 @@ class ProductEvidenceWindowTests(unittest.TestCase):
                                     ("remote.store.partialclonefilter", "blob:none", True),
                                     ("extensions.partialclone", "store", True)):
             with self.subTest(key=key, value=value):
-                git(["git", "config", key, value], cwd=self.project, check=True)
-                env = {**os.environ, "GIT_CONFIG": str(misleading), "GIT_CONFIG_GLOBAL": str(misleading)}
+                git(["git", "config", key, value], cwd=self.project,
+                    env=clean_git_env(), check=True)
+                env = clean_git_env(extra={
+                    "GIT_CONFIG": str(misleading), "GIT_CONFIG_GLOBAL": str(misleading)})
                 try:
                     with patch.object(os, "environ", env), patch.object(subprocess, "run", side_effect=legacy):
                         token = review_domain._review_git_deadline.set(time.monotonic() + 10)
@@ -731,7 +751,8 @@ class ProductEvidenceWindowTests(unittest.TestCase):
                         finally:
                             review_domain._review_git_deadline.reset(token)
                 finally:
-                    git(["git", "config", "--unset-all", key], cwd=self.project, check=True)
+                    git(["git", "config", "--unset-all", key], cwd=self.project,
+                        env=clean_git_env(), check=True)
 
     def test_bounded_git_distinguishes_no_repository_from_damaged_repository_under_shared_defaults(self):
         import os
@@ -743,8 +764,9 @@ class ProductEvidenceWindowTests(unittest.TestCase):
         included.write_text('[remote "origin"]\n    promisor = true\n', encoding="utf-8")
         global_config = self.project / "shared-config"
         global_config.write_text('[include]\n    path = remote-defaults\n', encoding="utf-8")
-        env = {**os.environ, "GIT_CONFIG_GLOBAL": str(global_config),
-               "GIT_CEILING_DIRECTORIES": str(self.project.parent)}
+        env = clean_git_env(extra={
+            "GIT_CONFIG_GLOBAL": str(global_config),
+            "GIT_CEILING_DIRECTORIES": str(self.project.parent)})
         git = subprocess.run
 
         def legacy(command, **kwargs):

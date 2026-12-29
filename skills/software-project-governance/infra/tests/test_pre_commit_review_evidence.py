@@ -7,13 +7,18 @@ import sys
 import tempfile
 import unittest
 
-INFRA = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(INFRA))
+_HERE = Path(__file__).resolve().parent
+INFRA = _HERE.parent
+for _path in (str(_HERE), str(INFRA)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
+from git_env import clean_git_env  # noqa: E402
 
 
 def create_fixture_commit(root):
     subprocess.run(["git", "-c", "core.hooksPath=" + str(root / "no-hooks"),
-                    "commit", "--allow-empty", "-m", "fixture baseline"], cwd=root, check=True, capture_output=True)
+                    "commit", "--allow-empty", "-m", "fixture baseline"], cwd=root,
+                   env=clean_git_env(), check=True, capture_output=True)
 
 
 def record_candidate(root, task, verdict="APPROVED", *, review_round=0, reviewer="Code Reviewer", files=()):
@@ -22,7 +27,8 @@ def record_candidate(root, task, verdict="APPROVED", *, review_round=0, reviewer
 
     start(root, unit_id=task, tier="inner", goal="Deliver " + task,
           acceptance="The observed staged artifact matches its specification")
-    tree = subprocess.check_output(["git", "write-tree"], cwd=root, text=True).strip()
+    tree = subprocess.check_output(["git", "write-tree"], cwd=root, text=True,
+                                   env=clean_git_env()).strip()
     report = root / ".governance" / f"observation-{reviewer}-{review_round}.md"
     body = f"Candidate {tree} reviewed.\n**审查结论**: **{verdict}**\n"
     if verdict == "APPROVED_WITH_NOTES":
@@ -42,7 +48,8 @@ class GovernedHostCommitTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.root = Path(temp.name)
-        self.env = {**os.environ, "SOFTWARE_PROJECT_GOVERNANCE_HOME": str(INFRA.parent)}
+        self.env = clean_git_env(extra={
+            "SOFTWARE_PROJECT_GOVERNANCE_HOME": str(INFRA.parent)})
         self.git("init", "-q")
         self.git("config", "user.name", "Hook verifier")
         self.git("config", "user.email", "hook@example.invalid")

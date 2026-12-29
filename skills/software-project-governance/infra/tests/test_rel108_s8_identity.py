@@ -25,10 +25,12 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 _INFRA_DIR = _HERE.parent
 _VW = _INFRA_DIR / "verify_workflow.py"
-if str(_INFRA_DIR) not in sys.path:
-    sys.path.insert(0, str(_INFRA_DIR))
+for _path in (str(_HERE), str(_INFRA_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import archive_parsing  # noqa: E402
+from git_env import clean_git_env  # noqa: E402
 import change_triage as ct  # noqa: E402
 import governance_store as gs  # noqa: E402
 import task_priority as tp  # noqa: E402
@@ -219,7 +221,7 @@ def _cli_root(case):
     gov.mkdir(parents=True)
     (gov / "plan-tracker.md").write_text(_CLI_TRACKER, encoding="utf-8")
     (gov / "evidence-log.md").write_text("# Evidence Log\n\n", encoding="utf-8")
-    subprocess.run(["git", "init", "-q", str(root)], check=True,
+    subprocess.run(["git", "init", "-q", str(root)], env=clean_git_env(), check=True,
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     return root, gov
 
@@ -231,7 +233,7 @@ def _cli(root, *args):
         argv += ["--title", "t"]
     if "--acceptance" not in args:
         argv += ["--acceptance", "Observed in the scoped file"]
-    return subprocess.run(argv + list(args), capture_output=True, text=True,
+    return subprocess.run(argv + list(args), env=clean_git_env(), capture_output=True, text=True,
                           encoding="utf-8", timeout=180)
 
 

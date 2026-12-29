@@ -26,6 +26,11 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libnss-wrapper
           npm install --prefix "$RUNNER_TEMP/dsh-oracle" --ignore-scripts --no-save --package-lock=false --no-audit --no-fund @deepseek-ai/dsh@0.2.1-rc.2
+      - name: Run adapter script tests
+        run: node --test tests/*.mjs
+      - name: Run Check 10 M5 record-scope gate
+        run: >-
+          python -c "import sys; sys.stdout.reconfigure(encoding='utf-8', errors='replace'); sys.path.insert(0, 'skills/software-project-governance/infra'); from checks.review_domain import check_m5_compliance_with_record_scope as check; result = check(); failing = [i for i in result['issues'] if i['severity'] in ('BLOCKING', 'ERROR')]; print('Check 10 record-scope: %d blocking/error, %d exempted' % (len(failing), len(result.get('record_scope_exempted', [])))); [print('%s:%s: [%s] %s' % (i.get('file'), i.get('line'), i.get('severity'), i.get('text', ''))) for i in failing]; sys.exit(1 if failing else 0)"
       - name: Verify workflow integrity
         run: python skills/software-project-governance/infra/verify_workflow.py
       - name: Verify manifest consistency
@@ -44,6 +49,14 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.13.1'
+      - name: Run adapter script tests
+        run: node --test tests/*.mjs
+      - name: Run Check 10 M5 record-scope gate
+        run: >-
+          python -c "import sys; sys.stdout.reconfigure(encoding='utf-8', errors='replace'); sys.path.insert(0, 'skills/software-project-governance/infra'); from checks.review_domain import check_m5_compliance_with_record_scope as check; result = check(); failing = [i for i in result['issues'] if i['severity'] in ('BLOCKING', 'ERROR')]; print('Check 10 record-scope: %d blocking/error, %d exempted' % (len(failing), len(result.get('record_scope_exempted', [])))); [print('%s:%s: [%s] %s' % (i.get('file'), i.get('line'), i.get('severity'), i.get('text', ''))) for i in failing]; sys.exit(1 if failing else 0)"
       - name: Run native lock, bootstrap, encoding and review binding tests
         working-directory: skills/software-project-governance/infra/tests
         run: >-

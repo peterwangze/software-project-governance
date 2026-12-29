@@ -177,12 +177,12 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 7. **并行优先派发**：独立无依赖任务 MUST 单步批量 spawn；等待期间 Start-Sleep/轮询违规，有就绪任务 MUST 继续派发（C7）。
 8. **健康检查事件化**：全量仅会话首检/推进前/异常信号触发，禁止逐轮例行全量（C8）。
 9. **热路径单源**：热数据唯一读路径 `governance-bootstrap --format json`，禁止直读热面文件（C9）。
-10. **goal 预算与停滞是换路径触发点**：到线只提醒，有成果继续，无成果/打转即 `path-switch`；空路径/换法用尽转 PARKED 交接不停会话，`handoff-note` 记用户裁决；用量未知只披露；DSH 不扣会话、同会话登记；`ruling --authorized-by DEC-<n>` 用户停改入口（决定须在台账里）；回退开关保留。
+10. **goal 预算与停滞是换路径触发点**：预算到线只提醒，有被接受成果继续，无成果/打转即登记 `path-switch`；连续空路径/本段换法类型用尽转 PARKED 写交接不停会话，PARKED 成果到达可恢复，`handoff-note` 才写用户裁决项；只对用户能裁决事项提问；用量未知只披露；DSH 不扣会话、同会话登记；`ruling --authorized-by DEC-<n>` 用户停改入口（决定须在台账里）；回退开关保留。
 11. **六边界动作级执法**：六边界动作前 MUST `enforcement-check --facts <JSON>`；非0按 remedy 处理重试，禁止造假绕行；上限核验失败本身不阻断，按默认线披露并重新核验；其他硬阻断及最终出口照常执行（C11）。
 
 ### 动作级执法（FEAT-095）——六边界分层阻断
 
-执行前 MUST 读 [执法完整细则](references/behavior-contract-details.md) §enforcement。六边界：dispatch-execute/dispatch-review/accept-completion/merge/release/goal-resume。exit 2 硬阻断（fail-closed），3 限流，4 重建提示（动作放行）。四类硬阻断 scoped；fix/re-review/forensics、WIP checkpoint 豁免优先。review-debt 默认线只披露并排期补审；用户明示上限经决定记录核验后到线才限流（两准入面）；核验失败不阻断，按默认线披露并重新核验，其他硬阻断照常。未知/异常不静默放行；GOVERNANCE_ENFORCEMENT=off 全放行、零副作用；逐次留机器记录。执法分层：dsh 宿主级 guard 已接线（隔离验证，活体未测如实披露）；其余平台协议+CLI 级。契约 goal 完成前 MUST `goal-bridge --action check-completion`。重排/续跑 MUST `next-candidates --goal <id>`（C10）。
+执行前 MUST 读 [执法完整细则](references/behavior-contract-details.md) §enforcement。六边界：dispatch-execute/dispatch-review/accept-completion/merge/release/goal-resume。exit 2 硬阻断（fail-closed），3 限流，4 重建提示（动作放行）。四类硬阻断按 task/channel scoped；白名单（fix/re-review/forensics）仅豁免相关阻塞复审，补审与修复通道不受限；WIP checkpoint 仅豁免 merge 前置。review-debt 默认线只披露并排期补审；用户明示上限经决定记录核验后到线才限流（仅执行派发/goal续跑两个准入面）；核验失败不阻断，按默认线披露并重新核验，其他硬阻断照常。未知/异常不静默放行；GOVERNANCE_ENFORCEMENT=off 全放行、零副作用；逐次留机器记录。执法分层：dsh 宿主级 guard 已接线（隔离验证，活体未测如实披露）；其余平台协议+CLI 级。契约 goal 完成前 MUST `goal-bridge --action check-completion`。重排/续跑 MUST `next-candidates --goal <id>`（C10）。
 
 ### 产品代码 vs 治理记录边界
 

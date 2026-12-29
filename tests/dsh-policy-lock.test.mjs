@@ -142,16 +142,39 @@ async function startRuntimeLockHolder(root) {
   return holder;
 }
 
-function stopProcess(child, pid) {
-  try { if (child && child.exitCode === null) child.kill("SIGKILL"); } catch { /* best effort */ }
+async function stopProcessAndWait(child, pid) {
+  if (child && child.exitCode === null && child.signalCode === null) {
+    const exited = new Promise((resolve) => { child.once("exit", resolve); });
+    try { child.kill("SIGKILL"); } catch { /* already gone */ }
+    await Promise.race([exited, delay(10_000)]);
+    if (child.exitCode === null && child.signalCode === null) {
+      throw new Error("killed child process did not exit within 10s");
+    }
+  }
   if (Number.isInteger(pid) && pid > 0) {
-    try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+    if (pidAlive(pid)) {
+      try { process.kill(pid, "SIGKILL"); } catch { /* already gone */ }
+    }
+    await waitForValue(() => !pidAlive(pid), `process ${pid} to exit`);
   }
 }
 
 function pidAlive(pid) {
   try { process.kill(pid, 0); return true; }
   catch (error) { return error?.code !== "ESRCH"; }
+}
+
+async function removeWorkspace(root) {
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      rmSync(root, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      const transient = ["EBUSY", "EMFILE", "ENFILE", "ENOTEMPTY", "EPERM"];
+      if (!transient.includes(error?.code) || attempt >= 12) throw error;
+      await delay(Math.min(300, 25 * (attempt + 1)));
+    }
+  }
 }
 
 async function waitForValue(read, what, timeoutMs = 10_000) {
@@ -167,7 +190,7 @@ async function waitForValue(read, what, timeoutMs = 10_000) {
 test("live target lock contention returns LOCK_CONTENTION instead of the old POLICY_TIMEOUT", async (t) => {
   const root = createWorkspace();
   const harness = createHarness(root);
-  t.after(() => { harness.dispose(); rmSync(root, { recursive: true, force: true }); });
+  t.after(async () => { harness.dispose(); await removeWorkspace(root); });
   const lockPath = targetLockPath(root);
   mkdirSync(path.dirname(lockPath), { recursive: true });
   writeFileSync(lockPath, String(process.pid));
@@ -188,7 +211,7 @@ test("live target lock contention returns LOCK_CONTENTION instead of the old POL
 test("completion policy waits through live contention instead of timing out the subprocess", async (t) => {
   const root = createWorkspace();
   const harness = createHarness(root);
-  t.after(() => { harness.dispose(); rmSync(root, { recursive: true, force: true }); });
+  t.after(async () => { harness.dispose(); await removeWorkspace(root); });
   const admitted = await harness.runPreStep();
   assert.equal(admitted.nextCalled, true);
   const lockPath = targetLockPath(root);
@@ -207,7 +230,7 @@ test("completion policy waits through live contention instead of timing out the 
 test("a dead-PID residual target lock is taken over and admission leaves no lock", async (t) => {
   const root = createWorkspace();
   const harness = createHarness(root);
-  t.after(() => { harness.dispose(); rmSync(root, { recursive: true, force: true }); });
+  t.after(async () => { harness.dispose(); await removeWorkspace(root); });
   const dead = spawnSync(process.execPath, ["-e", ""], { stdio: "ignore" });
   assert.ok(dead.pid > 0);
   const lockPath = targetLockPath(root);
@@ -229,11 +252,11 @@ test("dispose kills a held policy child and removes only its own target lock", a
   mkdirSync(path.dirname(otherLock), { recursive: true });
   writeFileSync(otherLock, String(process.pid));
   let policyPid = null;
-  t.after(() => {
+  t.after(async () => {
     harness.dispose();
-    stopProcess(holder, null);
-    stopProcess(null, policyPid);
-    rmSync(root, { recursive: true, force: true });
+    await stopProcessAndWait(holder, null);
+    await stopProcessAndWait(null, policyPid);
+    await removeWorkspace(root);
   });
   void harness.runPreStep().catch(() => {});
   policyPid = Number(await waitForValue(() => {
@@ -257,10 +280,10 @@ test("process exit removes the in-flight policy child's own target lock", async 
   mkdirSync(path.dirname(otherLock), { recursive: true });
   writeFileSync(otherLock, String(process.pid));
   let policyPid = null;
-  t.after(() => {
-    stopProcess(holder, null);
-    stopProcess(null, policyPid);
-    rmSync(root, { recursive: true, force: true });
+  t.after(async () => {
+    await stopProcessAndWait(holder, null);
+    await stopProcessAndWait(null, policyPid);
+    await removeWorkspace(root);
   });
   const childScript = `
 import assert from "node:assert/strict";

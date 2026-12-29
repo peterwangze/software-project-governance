@@ -37,6 +37,12 @@ def read_health_snapshot(reader, *args, inactive=_READ_FRESH):
     return snapshot[key]
 
 
+def health_snapshot_active():
+    """True inside one active read-only health pass."""
+    slot = _health_snapshot.get()
+    return slot is not None and slot[0] is not None
+
+
 def _learning_view(root, unit, *, latest_only, owner=None):
     fields = {key: unit[key] for key in ("intent", "source_learning") if unit.get(key)}
     entries = unit.get("learning") or []
@@ -269,7 +275,8 @@ def _project_loop_state(root, latest_learning_only, include_wip):
             children[unit["parent_unit_id"]].append(unit["flow_unit_id"])
     receipts = {}
     ledger = None
-    from checks.loop_receipts import PublishedReceiptScan, receipt_purpose, verify_attempt
+    from checks.loop_receipts import (PublishedReceiptScan, receipt_purpose,
+                                      shared_review_ledger, verify_attempt)
     published_scan = PublishedReceiptScan(u["gate_history"][-1]["evidence_ref"] for u in units if u.get("gate_history"))
     with receipt_purpose("history") as receipt_context:
         for unit in units:
@@ -281,8 +288,7 @@ def _project_loop_state(root, latest_learning_only, include_wip):
             receipt_verified = False
             try:
                 if ledger is None and latest["evidence_ref"].startswith("review-"):
-                    from authority_ledger import LedgerWriter
-                    ledger = LedgerWriter(path.parent)
+                    ledger = shared_review_ledger(root)
                 verify_attempt(root, unit, latest, len(history) - 1, ledger=ledger, published_scan=published_scan)
                 receipt_verified = True
                 if unit["runtime_status"] == "completed" and key not in historical:
@@ -723,6 +729,22 @@ def render_goal_parked_guidance(*, goal_id, line_key, trigger_id,
             "diagnostic": ""}
 
 
+def _review_pass_dates_index(governance_dir):
+    """Per-task pass review dates from the shared review-event rows once."""
+    from goal_bridge import _review_event_rows, _review_row_task
+    data = _review_event_rows(governance_dir)
+    if data.get("ledger_error"):
+        return {"error": data["ledger_error"]}
+    by_task = {}
+    for item in data.get("rows") or []:
+        task = _review_row_task(item)
+        if item.get("verdict") in ("APPROVED", "APPROVED_WITH_NOTES"):
+            date = str(item.get("timestamp") or "")[:10]
+            if len(date) == 10:
+                by_task.setdefault(task, []).append(date)
+    return {task: sorted(dates) for task, dates in by_task.items()}
+
+
 def _task_line_review_face(task_id, governance_dir):
     """Read-only task-level review_line face (never exits the status read)."""
     try:
@@ -733,13 +755,25 @@ def _task_line_review_face(task_id, governance_dir):
         return {"state": "unverified", "detail": str(exc)}
     try:
         events = task_line_events(governance_dir, task_id)
-        state = task_line_state(governance_dir, task_id, events=events)
+        if not events.get("ok"):
+            return {"state": "unverified",
+                    "detail": str(events.get("reason") or "task line unavailable")}
+        try:
+            passes = read_health_snapshot(
+                _review_pass_dates_index, Path(governance_dir))
+        except (AttributeError, ImportError):
+            state = task_line_state(governance_dir, task_id, events=events)
+            if not state.get("ok"):
+                return {"state": "unverified",
+                        "detail": str(state.get("reason") or "task line unavailable")}
+            parked_row = state.get("parked_row")
+        else:
+            if passes.get("error"):
+                return {"state": "unverified",
+                        "detail": str(passes["error"])}
+            parked_row = events.get("parked_row")
     except Exception as exc:  # noqa: BLE001 — never crash the status face
         return {"state": "unverified", "detail": str(exc)}
-    if not state.get("ok"):
-        return {"state": "unverified",
-                "detail": str(state.get("reason") or "task line unavailable")}
-    parked_row = state.get("parked_row")
     if not parked_row:
         return {"state": "open"}
     try:

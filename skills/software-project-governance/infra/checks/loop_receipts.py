@@ -128,15 +128,28 @@ def review_id_from_ref(ref):
     return "REVIEW-" + match[1] + (match[2] or "").upper() if match else None
 
 
+def _load_review_ledger(root):
+    from authority_ledger import LedgerWriter
+    return LedgerWriter(Path(root) / ".governance")
+
+
+def shared_review_ledger(root):
+    """One loaded authority ledger shared inside a read-only pass.
+
+    Standalone calls re-read the events file.  A verifier handed this loaded
+    ledger reuses it for the same events path instead of reading it again.
+    """
+    return read_health_snapshot(_load_review_ledger, Path(root))
+
+
 def checked_review_ledger(root):
     """Read the complete raw chain, including malformed or duplicated review facts."""
     return read_health_snapshot(_read_checked_review_ledger, Path(root))
 
 
 def _read_checked_review_ledger(root):
-    from authority_ledger import LedgerWriter
     try:
-        writer = LedgerWriter(Path(root) / ".governance")
+        writer = shared_review_ledger(root)
         if not writer.integrity["ok"]:
             raise ValueError("; ".join(writer.integrity["problems"]))
         for event in writer.events:
@@ -150,7 +163,92 @@ def _read_checked_review_ledger(root):
         raise ValueError(f"cannot verify the review ledger at {root}/.governance/authority-ledger: {exc}") from exc
 
 
+def _build_ledger_review_index(ledger):
+    """One read-only index over one loaded authority ledger."""
+    from authority_ledger import _review_payload_issue, obligation_key
+
+    events = ledger.events
+    by_review = {}
+    by_transaction = {}
+    review_complete = transaction_complete = True
+    for event in events:
+        txn = event.get("transaction_id")
+        try:
+            by_transaction.setdefault(txn, []).append(event)
+        except TypeError:
+            transaction_complete = False
+        if event.get("kind") == "review_recorded":
+            payload = event.get("payload")
+            if not isinstance(payload, dict):
+                review_complete = False
+                continue
+            review_id = payload.get("review_id")
+            try:
+                by_review.setdefault(review_id, []).append(event)
+            except TypeError:
+                review_complete = False
+
+    open_obligations = {}
+    prior_open_obligations = [()]
+    current = ()
+    broken = False
+    for event in events:
+        if not broken:
+            if _review_payload_issue(event) is not None:
+                broken = True
+            else:
+                payload = event.get("payload") or {}
+                kind = event.get("kind")
+                changed = False
+                if kind == "recheck_obligation_registered":
+                    open_obligations[obligation_key(payload)] = dict(
+                        payload, _seq=event.get("seq"))
+                    changed = True
+                elif kind == "recheck_obligation_cleared":
+                    key = obligation_key(payload)
+                    if key in open_obligations:
+                        del open_obligations[key]
+                        changed = True
+                if changed:
+                    current = tuple(sorted(
+                        open_obligations.values(),
+                        key=lambda item: item.get("_seq", 0)))
+        prior_open_obligations.append(current)
+    return {
+        "by_review": by_review,
+        "review_complete": review_complete,
+        "by_transaction": by_transaction,
+        "transaction_complete": transaction_complete,
+        "prior_open_obligations": prior_open_obligations,
+    }
+
+
+def _build_ledger_review_index_cached(ledger, _count, _first, _last_seq,
+                                      _last_hash):
+    return _build_ledger_review_index(ledger)
+
+
+def _ledger_review_index(ledger):
+    """Share one ledger index inside a read-only pass; standalone calls rebuild."""
+    events = getattr(ledger, "events", ())
+    try:
+        hash(ledger)
+    except TypeError:
+        return _build_ledger_review_index(ledger)
+    first = events[0] if events else {}
+    last = events[-1] if events else {}
+    return read_health_snapshot(
+        _build_ledger_review_index_cached, ledger, len(events),
+        first.get("hash"), last.get("seq"), last.get("hash"))
+
+
 def review_events(ledger, review_id):
+    index = _ledger_review_index(ledger)
+    if index["review_complete"]:
+        try:
+            return list(index["by_review"].get(review_id, ()))
+        except TypeError:
+            pass
     return [event for event in ledger.events if event.get("kind") == "review_recorded"
             and event["payload"].get("review_id") == review_id]
 
@@ -166,19 +264,37 @@ def _read_formal_rows(root):
     root = Path(root)
     hot = root / ".governance/evidence-log.md"
     def sources():
+        governance = None
         try:
-            archives = evidence_archive_files(_project_path(root, ".governance/archive/evidence"))
+            governance = _project_path(root, ".governance")
         except FileNotFoundError:
-            archives = []
-        signature = {}
-        for path in [hot, *archives]:
+            pass
+        archives = []
+        if governance is not None:
             try:
-                st = _regular_stat(_project_path(root, path.relative_to(root).as_posix()))
+                archive_dir = _project_path(
+                    root, ".governance/archive/evidence")
             except FileNotFoundError:
-                if path != hot:
-                    raise ValueError(f"evidence archive moved during verification: {path}; retry")
-                continue
-            signature[path] = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+                archive_dir = None
+            if archive_dir is not None:
+                archives = evidence_archive_files(archive_dir)
+        signature = {}
+        if governance is not None:
+            try:
+                st = _regular_stat(governance / "evidence-log.md")
+            except FileNotFoundError:
+                pass
+            else:
+                signature[hot] = (
+                    st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+        for path in archives:
+            try:
+                st = _regular_stat(path)
+            except FileNotFoundError:
+                raise ValueError(
+                    f"evidence archive moved during verification: {path}; retry")
+            signature[path] = (
+                st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
         return archives, signature
 
     archives, before = sources()
@@ -222,7 +338,13 @@ def _obligation_proof(ledger, event, *, awaiting_user):
     scope = f"{binding['unit']}-{binding['gate']}"
     # The original transaction owned the decision; the current snapshot may already
     # contain a later, legitimate clearance.
-    prior = fold_state(ledger.events[:event["seq"] - 1])["open_recheck_obligations"]
+    index = _ledger_review_index(ledger)
+    seq = event["seq"]
+    if (isinstance(seq, int) and 0 <= seq - 1
+            < len(index["prior_open_obligations"])):
+        prior = list(index["prior_open_obligations"][seq - 1])
+    else:
+        prior = fold_state(ledger.events[:seq - 1])["open_recheck_obligations"]
     expected = [("review_recorded", record)]
     existing = next((obligation_key(item) for item in prior if item.get("gate_scope") == scope), None)
     if not awaiting_user and existing and record["verdict"] in _OBLIGATION_DISCHARGING_RESULTS:
@@ -237,7 +359,10 @@ def _obligation_proof(ledger, event, *, awaiting_user):
                              "prev_report": record["report_path"], "prev_report_sha256": record["report_sha256"],
                              "commit": record["commit"]}))
     txn = event["transaction_id"]
-    batch = [e for e in ledger.events if e.get("transaction_id") == txn]
+    if isinstance(txn, str) and index["transaction_complete"]:
+        batch = list(index["by_transaction"].get(txn, ()))
+    else:
+        batch = [e for e in ledger.events if e.get("transaction_id") == txn]
     if (not txn or not event.get("event_id") or any(e.get("actor") != "review_record" for e in batch)
             or [(e["kind"], e["payload"]) for e in batch] != expected
             or [e["seq"] for e in batch] != list(range(event["seq"], event["seq"] + len(expected)))):

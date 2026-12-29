@@ -1600,10 +1600,10 @@ def _review_receipt(root, unit, gate, review_id, *, published=False, ledger=None
         review_objects = trust_scan.objects_for(root, writer)
     if review_objects is not None:
         trust = review_objects.verify_record(review, root, current_worktree=not published,
-                                              record_text=text)
+                                              record_text=text, ledger=writer)
     else:
         trust = verify_review_trust(review, repo_root=root, current_worktree=not published,
-                                    record_text=text)
+                                    record_text=text, ledger=writer)
     if trust["verdict"] != "CLEAN":
         if (trust["verdict"] == "PRUNED" and effective_purpose == "history"
                 and closed_history_pruned(trust, unit)):

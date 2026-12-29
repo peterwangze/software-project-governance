@@ -277,17 +277,158 @@ def _goal_line_state_dir(governance_dir) -> Path:
     return Path(governance_dir) / "goal-bridge"
 
 
-def _shared_goal_artifact_scan(governance_dir, task_id):
-    """Call the ONE shared goal-artifact reader in goal_bridge."""
+def _goal_reader_module():
+    """Resolve goal_bridge's shared artifact reader module (fake-module safe)."""
     import sys
-    module = sys.modules.get("goal_bridge")
-    scan_fn = (getattr(module, "_scan_task_artifacts", None)
-               if module is not None else None)
-    if scan_fn is None and _goal_bridge_impl is not None:
-        scan_fn = getattr(_goal_bridge_impl, "_scan_task_artifacts", None)
-    if scan_fn is None:
-        raise ImportError("goal_bridge shared artifact reader unavailable")
-    return scan_fn(governance_dir, task_id)
+    for module in (sys.modules.get("goal_bridge"), _goal_bridge_impl):
+        if module is not None and getattr(module, "_scan_task_artifacts", None):
+            return module
+    raise ImportError("goal_bridge shared artifact reader unavailable")
+
+
+def _build_goal_artifact_index(governance_dir, module):
+    """Parse and classify every goal artifact once in a read-only pass.
+
+    The per-task scan reconstructed from this index matches
+    ``goal_bridge._scan_task_artifacts``: the same file enumeration, parse
+    failures, non-string task_ref diagnostics and shape validation, in the
+    same file order.  Only the file bytes/JSON parse are shared.
+    """
+    import fnmatch
+
+    base = module._goal_state_dir(governance_dir)
+    directory = str(base)
+    try:
+        with os.scandir(base) as found:
+            names = sorted(entry.name for entry in found
+                           if fnmatch.fnmatch(entry.name, "*.json"))
+    except FileNotFoundError:
+        return {"directory": directory, "directory_absent": True}
+    except OSError as exc:
+        detail = ("cannot enumerate goal-bridge state directory {0}: {1}"
+                  .format(base, exc))
+        return {
+            "directory": directory,
+            "entries": [("failure", (
+                base, ValueError(detail), "", "enumeration"))],
+        }
+    entries = []
+    for name in names:
+        path = base / name
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("not a JSON object")
+        except (OSError, UnicodeDecodeError, ValueError,
+                RecursionError) as exc:
+            entries.append(("failure", (path, exc, "", "parse")))
+            continue
+        task_ref = data.get("task_ref")
+        if not isinstance(task_ref, str):
+            if "task_ref" in data:
+                entries.append(("failure", (
+                    path,
+                    ValueError(
+                        "goal artifact skipped: task_ref is not a string"),
+                    "", "skipped")))
+            continue
+        entries.append(("candidate", path, data, task_ref))
+    return {"directory": directory, "entries": entries}
+
+
+def _goal_scan_from_index(index, task_id, module):
+    """Reconstruct one task's scan from the shared artifact parse index."""
+    scan = {
+        "status": "no_match",
+        "directory": index["directory"],
+        "artifacts": [],
+        "unreadable": [],
+        "detail": "",
+        "path": "",
+        "field": "",
+    }
+    if index.get("directory_absent"):
+        scan["status"] = "directory_absent"
+        scan["detail"] = ("goal-bridge state directory does not exist: "
+                          "{0}".format(index["directory"]))
+        return scan
+    raw_failures = []
+    task_key = str(task_id)
+    for entry in index["entries"]:
+        if entry[0] == "failure":
+            raw_failures.append(entry[1])
+            continue
+        _kind, path, data, task_ref = entry
+        if task_ref != task_key:
+            continue
+        try:
+            problem = module._goal_artifact_shape_problem(data)
+        except (OSError, UnicodeDecodeError, ValueError,
+                RecursionError) as exc:
+            raw_failures.append((path, exc, "", "parse"))
+            continue
+        if problem is not None:
+            field, text = problem
+            exc = ValueError(
+                "goal artifact shape invalid: {0} ({1}: {2})".format(
+                    path, field, text))
+            raw_failures.append((path, exc, field, "shape"))
+        else:
+            scan["artifacts"].append((path, data))
+    parse_failures = [item for item in raw_failures if item[3] == "parse"]
+    shape_failures = [item for item in raw_failures if item[3] == "shape"]
+    enum_failures = [item for item in raw_failures
+                     if item[3] == "enumeration"]
+    for path, exc, _field, _kind in raw_failures:
+        message = str(exc)
+        if message != "not a JSON object":
+            scan["unreadable"].append(
+                {"path": str(path), "error": str(exc)})
+        else:
+            scan["unreadable"].append(
+                {"path": str(path), "error": "not a JSON object"})
+    if enum_failures:
+        path, exc, _field, _kind = enum_failures[0]
+        scan["status"] = "enumeration_failed"
+        scan["detail"] = str(exc)
+        scan["path"] = str(path)
+    elif parse_failures:
+        path, exc, _field, _kind = parse_failures[0]
+        scan["status"] = "parse_failed"
+        scan["detail"] = "goal artifact unreadable: {0} ({1})".format(
+            path, exc)
+        scan["path"] = str(path)
+    elif shape_failures:
+        path, exc, field, _kind = shape_failures[0]
+        scan["status"] = "shape_invalid"
+        scan["detail"] = str(exc)
+        scan["path"] = str(path)
+        scan["field"] = field
+    elif scan["artifacts"]:
+        scan["status"] = "ok"
+    return scan
+
+
+def _shared_goal_artifact_scan(governance_dir, task_id):
+    """Call the ONE shared goal-artifact reader in goal_bridge.
+
+    Inside one read-only health pass the artifact directory is parsed once
+    and every task reconstructs its own scan from that shared index; outside
+    the pass the original reader runs unchanged.
+    """
+    module = _goal_reader_module()
+    from governance_readers import health_snapshot_active, read_health_snapshot
+    if (health_snapshot_active()
+            and hasattr(module, "_goal_state_dir")
+            and hasattr(module, "_goal_artifact_shape_problem")):
+        try:
+            index = read_health_snapshot(
+                _build_goal_artifact_index, Path(governance_dir), module)
+        except TypeError:
+            index = None
+        if index is not None:
+            return _goal_scan_from_index(index, task_id, module)
+    return module._scan_task_artifacts(governance_dir, task_id)
 
 
 def _read_goal_line_artifacts(governance_dir, task_id):
@@ -2316,7 +2457,8 @@ class PublishedReviewObjects:
     def verify(self, review_file, root):
         return self.verify_record(review_file, root, current_worktree=False)
 
-    def verify_record(self, review_file, root, *, current_worktree, record_text=None):
+    def verify_record(self, review_file, root, *, current_worktree, record_text=None,
+                      ledger=None):
         # Only directly confirmed, matching OIDs take the fast path. Missing
         # objects (absent only for a confirmed full clone), tags, abbreviated
         # names and failed/malformed Git responses retain the individual
@@ -2326,10 +2468,12 @@ class PublishedReviewObjects:
         except (OSError, RuntimeError):
             confirmed = {}
         return _verify_review_trust(review_file, root, current_worktree=current_worktree,
-                                    confirmed=confirmed, record_text=record_text)
+                                    confirmed=confirmed, record_text=record_text,
+                                    ledger=ledger)
 
 
-def verify_review_trust(review_file, repo_root=None, *, current_worktree=True, record_text=None):
+def verify_review_trust(review_file, repo_root=None, *, current_worktree=True, record_text=None,
+                        ledger=None):
     """FEAT-094 — re-verify a record's trust pins (tamper detection face).
 
     Re-reads the pinned report bytes and re-hashes them against the
@@ -2354,7 +2498,7 @@ def verify_review_trust(review_file, repo_root=None, *, current_worktree=True, r
       deliberately NOT a conflict — assumption_record compatibility).
     """
     return _verify_review_trust(review_file, repo_root, current_worktree=current_worktree,
-                                confirmed={}, record_text=record_text)
+                                confirmed={}, record_text=record_text, ledger=ledger)
 
 
 def closed_history_pruned(trust, unit):
@@ -2757,7 +2901,8 @@ def cmd_review_pins(args, *, host_root):
         sys.exit(2)
 
 
-def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed, record_text=None):
+def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed, record_text=None,
+                         ledger=None):
     face = {
         "review_file": str(review_file),
         "verdict": "UNKNOWN",
@@ -2867,7 +3012,7 @@ def _verify_review_trust(review_file, repo_root, *, current_worktree, confirmed,
             unknown |= state == "unverified"
 
     path_window_detail = _verify_path_window_anchor(
-        review_file, root, text, face["checks"])
+        review_file, root, text, face["checks"], ledger=ledger)
     if path_window_detail is not None:
         conflict = True
 
@@ -3749,7 +3894,91 @@ def path_window_only_trust_conflict(trust):
     return flagged
 
 
-def _ledger_path_window_anchor_for_record(review_file, repo_root, text):
+def _ledger_events_for_path(ledger, events_path):
+    """The preloaded ledger's raw events when it names this exact events file."""
+    if ledger is None:
+        return None
+    ledger_path = getattr(ledger, "events_path", None)
+    if ledger_path is None:
+        return None
+    try:
+        if not _same_resolved(Path(ledger_path), Path(events_path)):
+            return None
+    except OSError:
+        return None
+    events = getattr(ledger, "events", None)
+    integrity = getattr(ledger, "integrity", None)
+    if events is None or not isinstance(integrity, dict):
+        return None
+    return events, integrity
+
+
+def _read_ledger_events_raw(events_path):
+    from authority_ledger import _read_events_raw
+    return _read_events_raw(Path(events_path))
+
+
+def _shared_ledger_events(events_path):
+    from governance_readers import read_health_snapshot
+    return read_health_snapshot(_read_ledger_events_raw, Path(events_path))
+
+
+def _path_window_anchor_value(anchor):
+    if (isinstance(anchor, dict)
+            and _path_window_invalid_reason(anchor) is None):
+        return anchor
+    return None
+
+
+def _build_ledger_path_window_index(ledger):
+    """First-reversed-match anchor lookup once per loaded ledger."""
+    exact = {}
+    any_reviewer = {}
+    complete = True
+    for event in reversed(list(getattr(ledger, "events", ()) or ())):
+        if event.get("kind") != "review_recorded":
+            continue
+        payload = event.get("payload")
+        if not isinstance(payload, dict):
+            continue
+        task = payload.get("task_id")
+        round_n = payload.get("round")
+        digest = payload.get("report_sha256")
+        try:
+            key = (task, round_n, digest)
+            if key not in any_reviewer:
+                any_reviewer[key] = _path_window_anchor_value(
+                    payload.get("path_window"))
+            exact_key = (task, round_n, digest, payload.get("reviewer"))
+            if exact_key not in exact:
+                exact[exact_key] = _path_window_anchor_value(
+                    payload.get("path_window"))
+        except TypeError:
+            complete = False
+    return {"exact": exact, "any_reviewer": any_reviewer,
+            "complete": complete}
+
+
+def _build_ledger_path_window_index_cached(ledger, _count, _first,
+                                           _last_seq, _last_hash):
+    return _build_ledger_path_window_index(ledger)
+
+
+def _ledger_path_window_index(ledger):
+    from governance_readers import read_health_snapshot
+    events = getattr(ledger, "events", ())
+    try:
+        hash(ledger)
+    except TypeError:
+        return _build_ledger_path_window_index(ledger)
+    first = events[0] if events else {}
+    last = events[-1] if events else {}
+    return read_health_snapshot(
+        _build_ledger_path_window_index_cached, ledger, len(events),
+        first.get("hash"), last.get("seq"), last.get("hash"))
+
+
+def _ledger_path_window_anchor_for_record(review_file, repo_root, text, *, ledger=None):
     """Find the anchored path_window copy for this record's ledger event."""
     tasks = re.findall(r"^- task: (.*)$", text, re.MULTILINE)
     rounds = re.findall(r"^- round: R(\d+)\s*$", text, re.MULTILINE)
@@ -3769,7 +3998,7 @@ def _ledger_path_window_anchor_for_record(review_file, repo_root, text):
         candidates.append(Path(repo_root) / ".governance")
     candidates.append(Path.cwd() / ".governance")
     seen = set()
-    from authority_ledger import _read_events_raw, ledger_paths
+    from authority_ledger import ledger_paths
     for governance_dir in candidates:
         key = str(governance_dir)
         if key in seen:
@@ -3779,11 +4008,29 @@ def _ledger_path_window_anchor_for_record(review_file, repo_root, text):
             _, events_path, _ = ledger_paths(governance_dir)
             if not events_path.is_file():
                 continue
-            events, integrity = _read_events_raw(events_path)
+            loaded = _ledger_events_for_path(ledger, events_path)
+            if loaded is not None:
+                events, integrity = loaded
+            else:
+                events, integrity = _shared_ledger_events(events_path)
         except (OSError, ValueError, UnicodeDecodeError):
             return None
         if not integrity.get("ok"):
             return None
+        from governance_readers import health_snapshot_active
+        if loaded is not None and health_snapshot_active():
+            index = _ledger_path_window_index(ledger)
+            if index["complete"]:
+                if reviewer is None:
+                    lookup = index["any_reviewer"]
+                    lookup_key = (task, round_n, digest)
+                else:
+                    lookup = index["exact"]
+                    lookup_key = (task, round_n, digest, reviewer)
+                try:
+                    return lookup.get(lookup_key)
+                except TypeError:
+                    pass
         for event in reversed(events):
             if event.get("kind") != "review_recorded":
                 continue
@@ -3805,9 +4052,10 @@ def _ledger_path_window_anchor_for_record(review_file, repo_root, text):
     return None
 
 
-def _verify_path_window_anchor(review_file, root, text, checks):
+def _verify_path_window_anchor(review_file, root, text, checks, *, ledger=None):
     """Compare the record line to its ledger anchor; return detail on mismatch."""
-    anchor = _ledger_path_window_anchor_for_record(review_file, root, text)
+    anchor = _ledger_path_window_anchor_for_record(
+        review_file, root, text, ledger=ledger)
     if anchor is None:
         return None
     stored = _stored_path_window_text(text)

@@ -4354,7 +4354,7 @@ def _verified_gate_sequence(governance_dir, task, entries, missing):
                 if not _prefix_tree_pin_matches_text(record_text, record):
                     return None
                 trust = objects.verify_record(record_path, root, current_worktree=False,
-                                              record_text=record_text)
+                                              record_text=record_text, ledger=ledger)
                 if trust["verdict"] == "PRUNED":
                     if not closed_history_pruned(trust, unit):
                         return None

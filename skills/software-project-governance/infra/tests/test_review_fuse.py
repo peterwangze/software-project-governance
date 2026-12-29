@@ -518,15 +518,31 @@ class V7PathFaceTests(unittest.TestCase):
         root, gov = _project()
         _write_reviews(gov, _seeded_limit_line(4))
         record = _line_record("path-1", "REVIEW-T1-R3", trigger_id="",
-                              switch_type="not-a-menu-id", unresolved="")
+                              switch_type="narrow-step", unresolved="")
         _write_artifact(gov, path_state=_path_state(
             line_paths={"T1:G6": [record]}))
         with _patch_path_effective(date(2026, 1, 1)):
             violations, _disclosures, _suppressed = self._face(gov)
         text = " ".join(v["reason"] for v in violations)
         self.assertIn("trigger_id missing", text)
-        self.assertIn("not in the switch menu", text)
         self.assertIn("unresolved_findings", text)
+        # FIX-723: an out-of-menu switch_type is rejected by the shared
+        # declarative schema gate (the load boundary cannot load it either),
+        # so Check 30 reports it as an unreadable artifact with the leaf
+        # location instead of judging it as a line record.  Task-level
+        # evidence rows keep their own menu check.
+        root_bad, gov_bad = _project()
+        _write_reviews(gov_bad, _seeded_limit_line(4))
+        bad_record = _line_record("path-1", "REVIEW-T1-R3",
+                                  switch_type="not-a-menu-id")
+        _write_artifact(gov_bad, path_state=_path_state(
+            line_paths={"T1:G6": [bad_record]}))
+        with _patch_path_effective(date(2026, 1, 1)):
+            bad_violations, _disclosures, _suppressed = self._face(gov_bad)
+        bad_text = " ".join(v["reason"] for v in bad_violations)
+        self.assertIn("goal artifact shape invalid", bad_text)
+        self.assertIn("line_paths['T1:G6'][0].switch_type", bad_text)
+        self.assertIn("没有结论", bad_text)
 
     def test_v7b_reports_a_trigger_that_is_not_the_limit_round(self):
         root, gov = _project()

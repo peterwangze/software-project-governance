@@ -3176,13 +3176,20 @@ def _goal_bridge_module():
 
 
 def _validate_line_path_state(path_state):
-    """N-6: the V7 face's read-side shape check.
+    """N-6: the V7 face's consumer-side shape check.
 
     A ``path_state`` that is not an object, a line collection that is not a
     mapping, a marker that is not an object or a non-integer
     ``line_switch_index`` value cannot be judged — the artifact is reported
     as unreadable (ERROR, no conclusion) instead of being silently treated
     as "no lines" or raising out of the check.
+
+    FIX-723: this is NOT the schema gate.  Every artifact also passes the
+    shared declarative ``goal_bridge._goal_artifact_shape_problem`` check
+    used by the load boundary (see ``_goal_line_artifacts``); this function
+    only keeps Check 30's consumer-specific compatibility rules for the
+    schema's consumer-validated ``line_pending`` subtree and its historical
+    error wording.
     """
     if not isinstance(path_state, dict):
         raise ValueError("path_state is not an object")
@@ -3220,11 +3227,19 @@ def _goal_line_artifacts(state_dir):
     artifact's task when the JSON object parsed and named one, otherwise
     ``""``.  A path-state validation failure keeps the attribution already
     read from the object (MG1-F2) so scope can filter out-of-scope damage.
+
+    FIX-723: after Check 30's consumer-side compatibility check every raw
+    artifact also passes the shared declarative schema gate
+    (``goal_bridge._goal_artifact_shape_problem``) that the load boundary
+    uses, so a field the bridge could never load is reported as unreadable
+    with its schema field location instead of being judged as if it were a
+    valid artifact.
     """
     base = Path(state_dir)
     artifacts, unreadable = [], []
     if not base.is_dir():
         return artifacts, unreadable
+    gb = _goal_bridge_module()
     for path in sorted(base.glob("*.json")):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
@@ -3236,13 +3251,20 @@ def _goal_line_artifacts(state_dir):
             continue
         raw_ref = data.get("task_ref")
         task_ref = raw_ref.strip() if isinstance(raw_ref, str) else ""
-        path_state = data.get("path_state")
-        if path_state is None:
-            path_state = {}
+        raw_path_state = data.get("path_state")
+        path_state = raw_path_state if raw_path_state is not None else {}
         try:
             _validate_line_path_state(path_state)
         except ValueError as exc:
             unreadable.append((path, exc, task_ref))
+            continue
+        shape_error = gb._goal_artifact_shape_error(data, str(path))
+        if shape_error is not None:
+            unreadable.append((
+                path,
+                str(shape_error.get("detail") or
+                    "goal artifact shape invalid"),
+                task_ref))
             continue
         data["path_state"] = path_state
         artifacts.append((path, data))

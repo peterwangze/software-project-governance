@@ -3206,6 +3206,32 @@ def _schema_type_name(value):
     return type(value).__name__
 
 
+def _schema_sample(value):
+    """Bounded, total value sample for schema diagnostics.
+
+    Python refuses ``repr``/``str`` for integers above the int-to-str digit
+    limit; describe such integers by bit length instead so a leaf problem
+    keeps its field path and a bounded message instead of collapsing to the
+    root through an exception.  Other samples are capped for the same
+    reason.
+    """
+    if type(value) is int:
+        try:
+            text = str(value)
+        except (ValueError, OverflowError):
+            return "<int with {0} bits>".format(value.bit_length())
+        if len(text) > 80:
+            return "<int with {0} bits>".format(value.bit_length())
+        return text
+    try:
+        text = repr(value)
+    except (ValueError, OverflowError, TypeError, RecursionError):
+        return "<{0}>".format(_schema_type_name(value))
+    if len(text) > 80:
+        return text[:80] + "...(truncated)"
+    return text
+
+
 def _schema_finite_number_ok(value, *, nonnegative):
     if type(value) not in (int, float):
         return False
@@ -3254,18 +3280,19 @@ def _schema_value_problem(value, schema, field):
         return None
     if kind == "nonnegative_int":
         if type(value) is not int or value < 0:
-            return field, "must be a non-negative integer, got {0!r}".format(
-                value)
+            return field, "must be a non-negative integer, got {0}".format(
+                _schema_sample(value))
         return None
     if kind == "finite_number":
         if not _schema_finite_number_ok(value, nonnegative=False):
-            return field, "must be a finite number, got {0!r}".format(value)
+            return field, "must be a finite number, got {0}".format(
+                _schema_sample(value))
         return None
     if kind == "nonnegative_finite_number":
         if not _schema_finite_number_ok(value, nonnegative=True):
             return field, (
-                "must be a finite non-negative number, got {0!r}".format(
-                    value))
+                "must be a finite non-negative number, got {0}".format(
+                    _schema_sample(value)))
         return None
     if kind == "boolean":
         if type(value) is not bool:
@@ -3275,8 +3302,8 @@ def _schema_value_problem(value, schema, field):
     if kind == "enum":
         values = schema.get("values") or ()
         if not isinstance(value, str) or value not in values:
-            return field, "must be one of {0}, got {1!r}".format(
-                list(values), value)
+            return field, "must be one of {0}, got {1}".format(
+                list(values), _schema_sample(value))
         return None
     if kind == "object":
         if not isinstance(value, dict):
@@ -3302,8 +3329,8 @@ def _schema_value_problem(value, schema, field):
                 _schema_type_name(value))
         for key in value:
             if not isinstance(key, str):
-                return field or "$", "map key must be a string, got {0!r}".format(
-                    key)
+                return field or "$", "map key must be a string, got {0}".format(
+                    _schema_sample(key))
         for key, item in value.items():
             child = "{0}[{1!r}]".format(field, key)
             problem = _schema_value_problem(

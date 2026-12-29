@@ -60,7 +60,7 @@
 | TOOL-057 | Governance Write Guard（直写路径守卫 + 行族对账 + 违规持久状态机 + 分族 BLOCK 姿态） | CLI check（5 面） | `infra/verify_workflow.py governance-write-guard`（`check_governance_write_shapes`；状态机实体 `infra/write_guard_state.py`） | Coordinator 直写 `.governance/` 后一次性复跑：面 1 plan-tracker 任务行形状（M1 签名）/面 2 evidence-log 机器行族列数+ID（DEC-168）/面 3 agent-locks schema（Check 26）/面 4 execution-packets 结构（Check 18c）/面 5 **受管行族对账**（FEAT-057：EVD/DEC/REVIEW 行 + 任务状态列 + `*.ops.jsonl` receipt 台账的行级变更凭 `机器写入：governance-store` 标记、task_row_update `〔op-…〕` 锚、receipt `operation_id` 对账——无机器凭证 → 响亮披露 `unattributed row change — use governance_store/task_row_update`；分族 BLOCK 机制已交付未激活——FEAT-064，出厂默认全 WARN 字节恒等）。首跑建立 `.governance/.write-guard-state.json` 状态基线（amnesty——存量行不追溯，零 WARN）；状态文件为守卫自身工件非修复（治理记录零写入零改写语义不变）；对账基线仅在 CLI 路径落盘，probe 调用（contract-matrix/测试）零写入。**FEAT-060（0.88.0 B1）**：CLI 路径检测的违规额外持久化进 `.governance/.write-guard-violations.json` 违规状态机（12 规范字段 + 六规则 + 消费权台账 + ops 可恢复消费事务；消费权闭集 = guard CLI，hook 经 CLI 消费；健康宿主零足迹）。**FEAT-064（0.88.0 D1）**：分族 BLOCK 激活机制 + break-glass 恢复通道（详见工具详情 TOOL-057 节；真实翻转时点由 Coordinator 裁定） | 全部阶段（每次直写后） | 是 |
 | TOOL-057a | 证据更正入口（`evidence-append --corrects`，FIX-665 / DEC-558） | CLI 选项（非新子命令） | `infra/verify_workflow.py evidence-append --corrects EVD-<编号>` + `infra/plan_impact.py` 读侧认定 | 补正主账里已有的缺字段失败行：目标须为同任务 10 列热账行、被检查 17 选中且当前 FAIL；更正行自身须 PASS/WARN；读侧显示 `[CORRECTED]` 或 `target-not-FAIL`/`target-not-judged`/`target-not-selected`/`target-ambiguous` WARN | 全部阶段（账本补正） | 是 |
 | TOOL-058 | 审查到限换路径接口（goal-bridge 路径线 / evidence-append 任务线，FIX-690） | CLI 选项 + 状态读数 | `infra/verify_workflow.py goal-bridge --action record --gate <Gx>`、`goal-bridge --action path-switch`（目标线 `--line-key <task>:<gate>` / 整目标 `--goal <goal-id>`）、`evidence-append --type 换路径 --path-*`、`goal-bridge --action status` 的 `line_review.reconcile` | 审查到限（T2/T4）、循环层熔断、线停放后带新信息再登记时 | 全部阶段（审查闭环） | 是 |
-| TOOL-059 | 审查快照树钉子库存与补齐（FIX-715） | CLI check（只读库存 + 保护引用） | `infra/verify_workflow.py review-pins --status／--protect` + `infra/review_record.py`（`review_pin_inventory`、`protect_review_pins`、`cmd_review_pins`）+ `infra/workflow_guard_bindings.py` | 审查记录的 `snapshot_tree` 钉子核对与补齐：按 `.governance/review-*.md`（含 `.pre-*.md`）的 `snapshot_tree` 钉子核对库存，给对象在而未受保护的树建保护引用 `refs/governance/review-trees/tree-<完整树号>`；只在完整克隆或部分克隆且 `git --no-lazy-fetch` 能力具备时查询对象 | 开发/测试/维护 | 是 |
+| TOOL-059 | 审查快照树钉子库存与补齐（FIX-715） | CLI check（只读库存 + 保护引用） | `infra/verify_workflow.py review-pins --status\|--protect` + `infra/review_record.py`（`review_pin_inventory`、`protect_review_pins`、`cmd_review_pins`）+ `infra/workflow_guard_bindings.py` | 审查记录的 `snapshot_tree` 钉子核对与补齐：按 `.governance/review-*.md`（含 `.pre-*.md`）的 `snapshot_tree` 钉子核对库存，给对象在而未受保护的树建保护引用 `refs/governance/review-trees/tree-<完整树号>`；新增库存查询只在确认的完整克隆，或部分克隆且 `git --no-lazy-fetch` 能力具备（实际带开关）时执行；其余情形不发出对象查询并披露 `complete: false`，不把未查询对象伪计为缺失 | 开发/测试/维护 | 是 |
 
 ## 工具详情
 
@@ -721,7 +721,7 @@
 | Optional Quality Tool Probe | | | | | | ● | ● | | ● | | ● |
 | 行为灰度开关（legacy 回退通道） | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | Governance Write Guard（直写守卫+行族对账） | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
-| 审查到限换路径接口（goal-bridge 路径线 / evidence-append 任务线） | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| 审查到限换路径接口（goal-bridge 路径线 / evidence-append 任务线，FIX-690） | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | 审查快照树钉子库存与补齐（FIX-715） | | | | | | ● | ● | | | | ● |
 
 > ● 主要使用者  ○ 可选用
@@ -733,5 +733,5 @@
 1. **放置位置**：与阶段强绑定的放在对应 `skills/stage-*/SKILL.md` 或专项 `skills/*/SKILL.md`；跨阶段自动化脚本放在 `skills/software-project-governance/infra/`
 2. **命名规范**：`<动词>-<对象>.md`（如 `requirement-clarification.md`）
 3. **必须包含**：触发条件、输入输出、执行步骤、独立使用说明、子工作流映射
-4. **更新本索引**：在本文件中新增工具条目和关系矩阵
+4. **更新本索引**：在本文件中新增工具条目和关系矩阵；关系矩阵行名须与工具详情标题逐字一致（去掉 `### TOOL-NNN：` 前缀，保留括号与其中的编号后缀如 `，FIX-690`）
 5. **更新校验脚本**：在 `verify_workflow.py` 中补入新工具的存在性检查；若工具是发布/门禁相关行为，优先提供可复跑子命令

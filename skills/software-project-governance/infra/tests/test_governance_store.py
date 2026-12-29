@@ -3135,17 +3135,22 @@ class StaleLockTakeoverTests(unittest.TestCase):
 
     def test_fresh_lockfile_is_never_judged_stale(self):
         lock = self._lock_path()
-        lock.write_text("424242", encoding="ascii")
+        # FIX-718 / P11: a fresh lock protects its holder only while the
+        # recorded PID is alive; use this live process's PID instead of a
+        # fabricated dead one.
+        lock.write_text(str(os.getpid()), encoding="ascii")
         holder = gs._TargetLock(self.target, timeout_seconds=0.2)
         self.assertFalse(holder._stale())
         self.assertTrue(lock.exists())  # a fresh rival's lock is untouched
 
     def test_a_stale_successor_cannot_revoke_an_active_holder(self):
-        """The takeover only fires past _LOCK_STALE_SECONDS: a lock that is
-        seconds old blocks the acquirer (lock_contention), it is never
-        silently revoked."""
+        """The takeover only fires past _LOCK_STALE_SECONDS for a live
+        holder: a lock that is seconds old blocks the acquirer
+        (lock_contention), it is never silently revoked."""
         lock = self._lock_path()
-        lock.write_text("1", encoding="ascii")
+        # FIX-718 / P11: the holder PID must exist for the 600s mtime rule
+        # to apply (a dead PID is taken over immediately).
+        lock.write_text(str(os.getpid()), encoding="ascii")
         recent = time.time() - 5  # well inside the 600s window
         os.utime(lock, (recent, recent))
         with self.assertRaises(gs.StoreError) as caught:

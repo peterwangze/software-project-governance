@@ -99,10 +99,14 @@ Namespace executor (``cmd_*``, FEAT-047 P2-1 caliber — no argv re-parse).
 Batch-2.0 disclosure obligations discharged here (review-FEAT-046-CODE-R0
 P3-2/P3-3, FEAT-055):
 
-  * **Stale-lock takeover (P3-2)** — a lockfile older than
-    ``_LOCK_STALE_SECONDS`` (600s) is unlinked and taken over by the next
-    acquirer.  Reachable only when one holder is pathologically slow (>600s
-    for a single-file atomic write); the disclosed cost is a transient
+  * **Stale-lock takeover (P3-2; FIX-718)** — a lockfile is unlinked and
+    taken over by the next acquirer when either (a) its recorded holder PID
+    no longer exists on this machine (immediate crash recovery after a
+    force-killed holder), or (b) its mtime is older than
+    ``_LOCK_STALE_SECONDS`` (600s; a live holder that is pathologically slow
+    or a PID reused by another process keeps the full 600s window).  The
+    PID probe is read-only (``/proc`` on Linux, ``OpenProcess`` on Windows)
+    and never signals the process.  The disclosed cost is a transient
     mutual-exclusion erosion (a stale holder that eventually finishes will
     not unlink its successor's lock — it no longer owns ``_acquired``).
   * **New .governance artifacts have no check coverage (P3-2)** —
@@ -138,6 +142,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -259,12 +264,17 @@ GOAL_ALIGNMENT_RE = re.compile(
 _FACT_BASIS_RE = re.compile(
     r"事实依据[:：]\s*(.+?)(?:\s*(?:目标对齐[:：]|用户影响[:：]|范围[:：]|依赖[:：]|架构影响[:：]|$))")
 _DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
-_TASK_ID_RE = re.compile(r"^[A-Z]+-\d+$")
+_TASK_ID_RE = re.compile(r"^[A-Z]+-\d+\Z")
 
 
 def is_task_id(value):
-    """FIX-717 4.4 — the ONE task-id shape predicate (current PREFIX-NNN)."""
-    return bool(_TASK_ID_RE.match(str(value or "")))
+    """FIX-717 4.4 — the ONE task-id shape predicate (current PREFIX-NNN).
+
+    FIX-726: ``fullmatch`` plus the ``\\Z`` anchor reject a trailing newline
+    (``"FIX-1\\n"``); ``$`` with ``match`` accepted it, unlike the strict
+    ``loop_workflow`` predicate this one replaced.
+    """
+    return bool(_TASK_ID_RE.fullmatch(str(value or "")))
 _GIT_OBJECT_RE = re.compile(r"^[0-9a-f]{7,40}$|^HEAD(?:~[0-9]+)?$")
 
 #: governance_id → the hot file (+ archive) whose rows carry that family.
@@ -647,6 +657,119 @@ def _inproc_mutex(key: str) -> threading.Lock:
         return lock
 
 
+_PROC_ROOT = "/proc"
+_WINDOWS_PROCESS_API = None
+
+
+def _windows_process_api():
+    """Lazily resolve and cache kernel32 signatures for the PID probe."""
+    global _WINDOWS_PROCESS_API
+    if _WINDOWS_PROCESS_API is None:
+        import ctypes
+        from ctypes import wintypes
+
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.OpenProcess.restype = wintypes.HANDLE
+        kernel32.OpenProcess.argtypes = [
+            wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        kernel32.GetExitCodeProcess.restype = wintypes.BOOL
+        kernel32.GetExitCodeProcess.argtypes = [
+            wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        kernel32.CloseHandle.restype = wintypes.BOOL
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        _WINDOWS_PROCESS_API = (ctypes, wintypes, kernel32)
+    return _WINDOWS_PROCESS_API
+
+
+def _windows_pid_exists(pid: int) -> bool:
+    try:
+        ctypes, wintypes, kernel32 = _windows_process_api()
+        handle = kernel32.OpenProcess(0x1000, False, int(pid))
+        if handle:
+            try:
+                exit_code = wintypes.DWORD()
+                if not kernel32.GetExitCodeProcess(
+                        handle, ctypes.byref(exit_code)):
+                    return True
+                # A terminated process can still be opened while a handle
+                # keeps its PID reserved; only STILL_ACTIVE (259) is live.
+                return exit_code.value == 259
+            finally:
+                kernel32.CloseHandle(handle)
+        # ERROR_INVALID_PARAMETER (87) is the documented "no such process";
+        # access denied (5) or any other error means the process still exists
+        # or liveness is unknown — keep the 600s rule.
+        return ctypes.get_last_error() != 87
+    except Exception:
+        return True
+
+
+def _proc_pid_exists(pid: int) -> bool:
+    try:
+        os.stat("%s/%s" % (_PROC_ROOT.rstrip("/"), pid))
+    except (FileNotFoundError, ProcessLookupError):
+        return False
+    except OSError:
+        # EACCES (hidepid), EIO and every other stat failure are not proof
+        # of absence — keep the 600s rule.
+        return True
+    except Exception:
+        return True
+    return True
+
+
+def _ps_pid_exists(pid: int) -> bool:
+    try:
+        probe = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "pid="],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=5, check=False)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return True
+    try:
+        if probe.returncode == 0:
+            return True
+        # ps exits 1 with empty output for "no matching process"; any other
+        # non-zero result (or unexpected output) is an execution/probe
+        # failure and stays fail-closed.
+        if probe.returncode == 1 and not (probe.stdout or b"").strip():
+            return False
+    except Exception:
+        return True
+    return True
+
+
+def _posix_pid_exists(pid: int) -> bool:
+    try:
+        proc_info = os.stat(_PROC_ROOT)
+        proc_is_dir = stat.S_ISDIR(proc_info.st_mode)
+    except FileNotFoundError:
+        proc_is_dir = False
+    except OSError:
+        return True
+    except Exception:
+        return True
+    if proc_is_dir:
+        return _proc_pid_exists(pid)
+    return _ps_pid_exists(pid)
+
+
+def _pid_exists(pid: int) -> bool:
+    """Read-only liveness probe for a local PID — never signals the process.
+
+    Windows uses ``OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION)``; Linux
+    checks ``/proc/<pid>``; other POSIX hosts fall back to ``ps`` (no
+    ``os.kill(pid, 0)``).  Only a clear "no such process" answer is False;
+    permission, I/O, unknown and probe errors report True so the
+    stale-takeover stays fail-closed (the 600s mtime rule still applies).
+    """
+    if pid <= 0:
+        return False
+    if os.name == "nt":
+        return _windows_pid_exists(pid)
+    return _posix_pid_exists(pid)
+
+
 class TargetLock:
     """O_EXCL lockfile + in-process mutex; contention is retryable.
 
@@ -654,20 +777,21 @@ class TargetLock:
     every code path acquires them in that order, so nesting cannot
     deadlock.
 
-    Stale-takeover semantics (P3-2 disclosure, batch-2.0 FEAT-055): a
-    lockfile whose mtime is older than ``_LOCK_STALE_SECONDS`` (600s) is
-    unlinked by :meth:`_stale` and the acquire loop retries, so a crashed or
-    pathologically slow holder does not wedge the target forever.  The
-    disclosed boundary (review-FEAT-046-CODE-R0 P3-2, verified): the takeover
-    keys on the lockfile PATH, not on ownership — a slow holder A that
-    resumes after its stale lock was taken over still holds
-    ``_acquired=True``, so its ``__exit__`` will unlink the SUCCESSOR's
-    active lockfile, opening a transient mutual-exclusion erosion window
-    (a third acquirer can then create a fresh lock while the successor is
-    still inside).  Unreachable by a healthy single-file atomic write
-    (<600s); the takeover exists as crash recovery, not a scheduling
-    feature, and fixing the ownership gap belongs to a lock-surface slice,
-    not to wiring.
+    Stale-takeover semantics (P3-2 disclosure, batch-2.0 FEAT-055;
+    FIX-718): a lockfile is unlinked by :meth:`_stale` and the acquire loop
+    retries when its recorded holder PID no longer exists on this machine
+    (immediate recovery after a force-killed holder) or when its mtime is
+    older than ``_LOCK_STALE_SECONDS`` (600s).  A live PID — including one
+    reused by another process — keeps the full 600s window.  The disclosed
+    boundary (review-FEAT-046-CODE-R0 P3-2, verified): the takeover keys on
+    the lockfile PATH, not on ownership — a slow holder A that resumes after
+    its stale lock was taken over still holds ``_acquired=True``, so its
+    ``__exit__`` will unlink the SUCCESSOR's active lockfile, opening a
+    transient mutual-exclusion erosion window (a third acquirer can then
+    create a fresh lock while the successor is still inside).  Unreachable
+    by a healthy single-file atomic write (<600s); the takeover exists as
+    crash recovery, not a scheduling feature, and fixing the ownership gap
+    belongs to a lock-surface slice, not to wiring.
     """
 
     @staticmethod
@@ -712,20 +836,37 @@ class TargetLock:
             self.__exit__(None, None, None)
             raise
 
+    def _owner_pid(self):
+        """The holder PID written by :meth:`__enter__`, or None if unreadable.
+
+        An empty/partial file (a concurrent holder between ``os.open`` and
+        its PID write) or a non-numeric fixture falls back to the 600s rule.
+        """
+        try:
+            raw = self.path.read_text(encoding="ascii").strip()
+        except (OSError, UnicodeDecodeError):
+            return None
+        if not raw.isdigit():
+            return None
+        pid = int(raw)
+        return pid if pid > 0 else None
+
     def _stale(self) -> bool:
         try:
             age = time.time() - self.path.stat().st_mtime
         except OSError:
             return False
-        if age > _LOCK_STALE_SECONDS:
-            try:
-                self.path.unlink()
-            except FileNotFoundError:
-                return True
-            except OSError:
+        if age <= _LOCK_STALE_SECONDS:
+            holder_pid = self._owner_pid()
+            if holder_pid is None or _pid_exists(holder_pid):
                 return False
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
             return True
-        return False
+        except OSError:
+            return False
+        return True
 
     def __exit__(self, *exc_info):
         if self._acquired:

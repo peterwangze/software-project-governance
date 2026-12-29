@@ -1802,7 +1802,9 @@ class WriteGuardViolationStateMachineTests(unittest.TestCase):
             lock_dir = gov / ".governance-store-locks"
             lock_dir.mkdir(exist_ok=True)
             lock_file = lock_dir / ".write-guard-state.json.lock"
-            lock_file.write_text("999999", encoding="utf-8")  # 他进程持锁
+            # FIX-718 / P11: 他进程持锁需要活着的 PID（已结束的 PID 会被
+            # 立即接管，不等 600 秒）。
+            lock_file.write_text(str(os.getpid()), encoding="utf-8")
             advanced, detail = wgs.advance_baseline_plain(
                 state_path, wgs.state_json_text(other), timeout_seconds=0.3)
             self.assertFalse(advanced)

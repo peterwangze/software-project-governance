@@ -889,7 +889,9 @@ class UserLimitArchiveTests(_CliTestCase):
         _write_hot(gov, [_live5()])
         lock_dir = gov / gstore.LOCK_DIR_NAME
         lock_dir.mkdir(parents=True)
-        (lock_dir / "decision-log.md.lock").write_text("999999",
+        # FIX-718 / P11: a still-held lock needs a live holder PID (a dead
+        # PID is taken over immediately instead of contending for 600s).
+        (lock_dir / "decision-log.md.lock").write_text(str(os.getpid()),
                                                        encoding="ascii")
         facts = _facts(obligations=_SIXTY)
         facts["state"].update(_limits())

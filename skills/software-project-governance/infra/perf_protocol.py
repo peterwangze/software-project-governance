@@ -300,13 +300,18 @@ def build_tolerance_table() -> Dict[str, object]:
             "wall_ms_rel_median": serial["median_rel"],
             "wall_ms_rel_p95": serial["p95_rel"],
             "abs_floor_s": serial["abs_floor_s"],
-            "import_count_max_delta": 0,
-            "probe": "python -I -B -c 'import verify_workflow' (isolated) "
-                     "— architecture-baseline.json r6_startup_budget.probe",
-            "note": "FEAT-018 initial hypothesis per §9.5 item 5; fill into "
-                    "r6_startup_budget.threshold when R6 wiring consumes "
-                    "it (advisory, never fatal in v1); calibrate on first "
-                    "comparison slices",
+            "import_count_max_delta": 12,
+            "probe": "python -I -B -c \"import sys; sys.path.insert(0, "
+                     "'<skill>/infra'); import verify_workflow; "
+                     "print(len(sys.modules))\" (isolated; infra dir prepended "
+                     "to sys.path — same caliber as "
+                     "archguard_ratchet.measure_cold_import / "
+                     "perf_protocol.probe_sys_modules)",
+            "note": "FEAT-018 initial hypothesis per §9.5 item 5; "
+                    "FIX-700/FIX-711 calibration: import_count_max_delta=12 "
+                    "matches architecture-baseline.json r6_startup_budget "
+                    "(observed spread across supported interpreters), "
+                    "aligned by FIX-740",
         },
     }
 

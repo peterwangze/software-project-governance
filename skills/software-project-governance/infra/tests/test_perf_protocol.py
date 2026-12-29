@@ -157,6 +157,16 @@ class ToleranceTests(unittest.TestCase):
             self.assertIn(key, fill)
         self.assertLessEqual(fill["wall_ms_rel_median"], 0.10)  # §9.5 item 5
         self.assertLessEqual(fill["wall_ms_rel_p95"], 0.25)
+        baseline = json.loads(
+            (_SKILL_ROOT / "core" / "architecture-baseline.json").read_text(
+                encoding="utf-8"))
+        self.assertEqual(
+            fill["import_count_max_delta"],
+            baseline["r6_startup_budget"]["import_count_max_delta"])
+        self.assertEqual(
+            pp.build_tolerance_table()["r6_threshold_fill"][
+                "import_count_max_delta"],
+            fill["import_count_max_delta"])
         status_entry = data["commands"]["status"]["loads"]["serial-exclusive"]
         self.assertAlmostEqual(status_entry["median_rel"], 0.10)
         self.assertAlmostEqual(status_entry["p95_rel"], 0.25)

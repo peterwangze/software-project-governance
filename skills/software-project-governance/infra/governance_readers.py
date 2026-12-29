@@ -734,7 +734,7 @@ def _review_pass_dates_index(governance_dir):
     from goal_bridge import _review_event_rows, _review_row_task
     data = _review_event_rows(governance_dir)
     if data.get("ledger_error"):
-        return {"error": data["ledger_error"]}
+        return {"ledger_error": data["ledger_error"]}
     by_task = {}
     for item in data.get("rows") or []:
         task = _review_row_task(item)
@@ -768,9 +768,9 @@ def _task_line_review_face(task_id, governance_dir):
                         "detail": str(state.get("reason") or "task line unavailable")}
             parked_row = state.get("parked_row")
         else:
-            if passes.get("error"):
+            if passes.get("ledger_error"):
                 return {"state": "unverified",
-                        "detail": str(passes["error"])}
+                        "detail": str(passes["ledger_error"])}
             parked_row = events.get("parked_row")
     except Exception as exc:  # noqa: BLE001 — never crash the status face
         return {"state": "unverified", "detail": str(exc)}

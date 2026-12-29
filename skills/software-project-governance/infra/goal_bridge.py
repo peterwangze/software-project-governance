@@ -3426,6 +3426,38 @@ def _goal_artifact_shape_error(data, path_text):
             path_text, field, message))
 
 
+def _read_goal_artifact_files(base):
+    """Read and parse every goal artifact file once for one read-only pass.
+
+    Returns ``(directory_absent, enumeration_failure, entries)`` where
+    ``entries`` holds ``(path, parsed_data, parse_exception)`` in sorted
+    file-name order.  Per-task binding, classification and shape validation
+    stay in :func:`_scan_task_artifacts`; only the directory enumeration and
+    JSON parse are shared inside one status pass.
+    """
+    try:
+        with os.scandir(base) as found:
+            names = sorted(
+                entry.name for entry in found
+                if fnmatch.fnmatch(entry.name, "*.json"))
+    except FileNotFoundError:
+        return True, None, []
+    except OSError as exc:
+        detail = ("cannot enumerate goal-bridge state directory {0}: {1}"
+                  .format(base, exc))
+        return False, (base, ValueError(detail), "", "enumeration"), []
+    entries = []
+    for name in names:
+        path = base / name
+        try:
+            entries.append((path, json.loads(
+                path.read_text(encoding="utf-8")), None))
+        except (OSError, UnicodeDecodeError, ValueError,
+                RecursionError) as exc:
+            entries.append((path, None, exc))
+    return False, None, entries
+
+
 def _scan_task_artifacts(governance_dir, task_id, *, state_dir=None):
     """Shared goal-artifact reader for every task-bound line judgment.
 
@@ -3462,27 +3494,22 @@ def _scan_task_artifacts(governance_dir, task_id, *, state_dir=None):
         "field": "",
     }
     raw_failures = []
-    try:
-        with os.scandir(base) as entries:
-            names = sorted(
-                entry.name for entry in entries
-                if fnmatch.fnmatch(entry.name, "*.json"))
-    except FileNotFoundError:
+    from governance_readers import read_health_snapshot
+    directory_absent, enumeration_failure, file_entries = \
+        read_health_snapshot(_read_goal_artifact_files, Path(base))
+    if directory_absent:
         scan["status"] = "directory_absent"
         scan["detail"] = ("goal-bridge state directory does not exist: "
                           "{0}".format(base))
         return scan
-    except OSError as exc:
-        detail = ("cannot enumerate goal-bridge state directory {0}: {1}"
-                  .format(base, exc))
-        raw_failures.append((base, ValueError(detail), "", "enumeration"))
-        names = []
+    if enumeration_failure is not None:
+        raw_failures.append(enumeration_failure)
     else:
-        for name in names:
-            path = base / name
+        for path, data, parse_exc in file_entries:
             problem = None
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
+                if parse_exc is not None:
+                    raise parse_exc
                 if not isinstance(data, dict):
                     raise ValueError("not a JSON object")
                 task_ref = data.get("task_ref")

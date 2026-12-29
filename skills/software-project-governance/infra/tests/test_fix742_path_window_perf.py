@@ -231,6 +231,7 @@ class Fix742PathWindowPerfTests(unittest.TestCase):
 
     def test_status_fast_path_budget_keeps_project_and_product_counts(self):
         import bootstrap_aggregate as ba
+        import goal_bridge as gb
 
         self._project(TASKS[:2])
         args = ba.build_arg_parser().parse_args(
@@ -238,15 +239,15 @@ class Fix742PathWindowPerfTests(unittest.TestCase):
         args._status_fast_path = True
         calls, ledger_patch = self._count_ledger_reads()
         index_calls = []
-        original_index = review_record._build_goal_artifact_index
+        original_index = gb._read_goal_artifact_files
 
-        def counted_index(gov_dir, module):
-            index_calls.append((gov_dir, module))
-            return original_index(gov_dir, module)
+        def counted_index(base):
+            index_calls.append(Path(base))
+            return original_index(base)
 
         buffer = io.StringIO()
         with mock.patch.object(ba.time, "monotonic", return_value=100.0), \
-                mock.patch.object(review_record, "_build_goal_artifact_index",
+                mock.patch.object(gb, "_read_goal_artifact_files",
                                   side_effect=counted_index), \
                 ledger_patch, redirect_stdout(buffer):
             ba.cmd_governance_bootstrap(args)
@@ -341,25 +342,34 @@ class Fix742PathWindowPerfTests(unittest.TestCase):
             "{not json", encoding="utf-8")
         (gov / "goal-bridge" / "array.json").write_text(
             "[]", encoding="utf-8")
-        original_index = review_record._build_goal_artifact_index
+        tasks = ("TASK-A", "TASK-B", "TASK-C", "OTHER-001")
+        expected = {task: gb._scan_task_artifacts(gov, task) for task in tasks}
+        original_index = gb._read_goal_artifact_files
         calls = []
 
-        def counted_index(gov_dir, module):
-            calls.append((gov_dir, module))
-            return original_index(gov_dir, module)
+        def counted_index(base):
+            calls.append(Path(base))
+            return original_index(base)
 
         with mock.patch.object(
-                review_record, "_build_goal_artifact_index",
-                side_effect=counted_index):
+                gb, "_read_goal_artifact_files", side_effect=counted_index):
             with governance_readers.health_snapshot():
-                for task in ("TASK-A", "TASK-B", "TASK-C", "OTHER-001"):
+                for task in tasks:
                     shared = review_record._shared_goal_artifact_scan(gov, task)
-                    expected = gb._scan_task_artifacts(gov, task)
-                    self.assertEqual(expected, shared, task)
+                    self.assertEqual(expected[task], shared, task)
                 again = review_record._shared_goal_artifact_scan(gov, "TASK-A")
-                self.assertEqual(
-                    gb._scan_task_artifacts(gov, "TASK-A"), again)
-        self.assertEqual(1, len(calls), calls)
+                self.assertEqual(expected["TASK-A"], again)
+            self.assertEqual(1, len(calls), calls)
+            calls.clear()
+            outside = review_record._shared_goal_artifact_scan(gov, "TASK-A")
+            self.assertEqual(expected["TASK-A"], outside)
+            self.assertEqual(1, len(calls), calls)
+            _write_goal_artifact(root, goal_id="goal-a", task_ref="TASK-A",
+                                 state="PAUSED")
+            changed = review_record._shared_goal_artifact_scan(gov, "TASK-A")
+            self.assertEqual(2, len(calls), calls)
+            self.assertNotEqual(outside, changed)
+            self.assertIn("PAUSED", str(changed))
 
     def test_verified_gate_sequence_uses_loaded_ledger_for_prefix_trust(self):
         from checks import loop_receipts, review_domain

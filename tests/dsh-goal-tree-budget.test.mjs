@@ -191,15 +191,23 @@ function createHarness({ withResume = true, withEdit = true, policy, roundsStart
   const watch = (outcome, overrides = {}) => budget.watch({
     agent, root, request: { ...request, ...overrides }, outcome, policy: policyCall,
   });
-  const adopt = (code, options, outcomeExtra = {}) => budget.adopt({
-    agent, root, request,
-    outcome: {
-      status: "HOLD", code, artifact_revision: options?.artifactRevision ?? 6,
-      path_state: { current_path_id: options?.pathId ?? "path-2" }, ...outcomeExtra,
-    },
-    pause: supervisionPause(code, options),
-    policy: policyCall,
-  });
+  const adopt = (code, options, outcomeExtra = {}) => {
+    // Real pauses leave the native goal paused; the harness mirrors that so
+    // recover() never resumes an active goal (FIX-734 P1).
+    if (goal.phase === "active") {
+      goal.phase = "paused";
+      goal.activation = "disarmed";
+    }
+    return budget.adopt({
+      agent, root, request,
+      outcome: {
+        status: "HOLD", code, artifact_revision: options?.artifactRevision ?? 6,
+        path_state: { current_path_id: options?.pathId ?? "path-2" }, ...outcomeExtra,
+      },
+      pause: supervisionPause(code, options),
+      policy: policyCall,
+    });
+  };
   const writeArtifact = ({ state = "RUNNING", revision, lastRecovery, pathId = "path-3",
     switchPending = false, parked = false } = {}) => {
     const pathState = { current_path_id: pathId, switch_pending: switchPending, parked };

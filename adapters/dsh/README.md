@@ -118,7 +118,7 @@ v0.100.0 从所选宿主的 `standard` 预设继承工具列表。对比 DSH 0.2
 
 **已知限制（会话内登记）**：会话内 `goal-bridge --action path-switch` 仍经宿主工具沙箱执行；在受限沙箱（例如 workspace-write）下，宿主工具调用需要用户当场批准。无人值守运行没有批准人，因此该调用会被拒绝。此时改用会话外的 `goal-bridge --action path-switch` 完成登记，或由用户批准权限提升后重试。不派生进程的会话内登记入口不在 0.103.4 范围内，登记为 0.103.5 后续项；本版未取得受限沙箱下会话内登记成功的读数。
 
-**宿主重启后的恢复步骤**：适配器从桥工件冷播种监督状态，但冷播种的扣留不拒绝目标轮，目标轮由桥判定：桥对未放行的修订号返回 `NATIVE_RESUME_REQUIRED`，适配器再暂停目标并披露恢复提示。实际恢复顺序：先在宿主里恢复目标（`/goal resume` 或界面按钮；这会提升宿主修订号）；若桥仍处于 `switch_pending`/PARKED，则先登记 `path-switch`（会话内需用户当场批准，被沙箱拒绝时改用会话外命令）；下一次 `ALLOW` 时桥写入 `resumed_revision`，适配器继续。重启后适配器不会自行调用 `goals.resume`（DEC-603），也不会把人工恢复拒绝在本地。
+**宿主重启后的恢复步骤**：目标因治理暂停时，适配器在 `.governance/goal-bridge/<goal>.adapter-recovery.json` 写入私有恢复标记（schema 1，最大 16 KiB，原子写，0600，含 `goal_id`、`session_id` 与暂停快照；桥不读取该文件，桥工件仍是唯一治理真相；该项作为新的落盘状态按 `DEC-558` 先例在版本计划、变更记录与升级说明登记破例）。宿主重启后，同一会话的适配器在 `agent/created`／冷恢复读取标记，以标记中的 `artifact_revision_at_pause`（不取当前桥工件修订号）恢复暂停监督；当桥工件的 `revision` 与 `last_recovery_revision` 都超过暂停修订号时自动调用一次 `goals.resume` 并删除标记，目标完成后同样删除。标记缺失或损坏（含字段含控制字符或缺少暂停修订号）时披露 `GOAL_RECOVERY_MARKER_INVALID`、不自动恢复，并在系统提示中给出可执行恢复流程（`goal-bridge --goal <id> --action status`、`path-switch`，再在宿主 `/goal resume`）；同时仍按桥工件里的 `tree_stop` 冷播种尾部监督，使 `tree-settle` 完成尾部后再放行 `path-switch`，且冷播种不自动调用 `goals.resume`。不同会话发现遗留标记时也在新会话给出同一流程，不跨会话自动恢复；会话或目标已消失而遗留的孤立标记本版不清理、不迁移，按原样保留（只在提示中出现，不影响桥工件）。冷播种的扣留仍不拒绝目标轮，由桥判定：桥对未放行的修订号返回 `NATIVE_RESUME_REQUIRED`，适配器再暂停目标并披露恢复提示；人工恢复顺序仍可先在宿主恢复目标（`/goal resume` 或界面按钮；这会提升宿主修订号），若桥仍处于 `switch_pending`/PARKED 则先登记 `path-switch`（会话内需用户当场批准，被沙箱拒绝时改用会话外命令）。
 
 策略进程在治理包目录启动，使用宿主 `PATH` 中项目目录之外的绝对 Python 路径，忽略 `PYTHON*` 设置和用户 site-packages。策略进程出错、超时或回复不匹配时，已启用的目标调用会报告具体阻断代码。回执及验收证据的写入由独立验收者或受保护 CI 控制。
 

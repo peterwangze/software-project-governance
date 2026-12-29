@@ -26,10 +26,12 @@ from unittest import mock
 
 _HERE = Path(__file__).resolve().parent
 _INFRA_DIR = _HERE.parent
-if str(_INFRA_DIR) not in sys.path:
-    sys.path.insert(0, str(_INFRA_DIR))
+for _path in (str(_HERE), str(_INFRA_DIR)):
+    if _path not in sys.path:
+        sys.path.insert(0, _path)
 
 import review_record  # noqa: E402
+from git_env import clean_git_env  # noqa: E402
 import verify_workflow as vw  # noqa: E402
 
 
@@ -52,13 +54,14 @@ def _prepare_review_repository(root):
            "-c", "commit.gpgsign=false"]
     for args in (("init", "--quiet"), ("add", "subject.txt", ".gitignore"),
                  ("commit", "--quiet", "-m", "Create reviewed fixture revision")):
-        subprocess.run([*git, *args], check=True, capture_output=True)
+        subprocess.run([*git, *args], env=clean_git_env(), check=True, capture_output=True)
     for name in ("report.md", "report-r1.md", "review-FIX-236-CODE-R0.md"):
         (root / name).write_text(
             "# Review source\n\nReviewed subject.txt at the fixture Git revision.\n"
             "The verdict-specific persistence and wiring are exercised by the caller.\n",
             encoding="utf-8")
-    return subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+    return subprocess.check_output([*git, "rev-parse", "HEAD"],
+                                   env=clean_git_env(), text=True).strip()
 
 
 def _git_query_counts(capture, output):
@@ -104,7 +107,8 @@ class PublishedObjectVerificationTests(unittest.TestCase):
         self.record = self.root / "review.md"
 
     def git(self, *args):
-        return subprocess.check_output(["git", "-C", str(self.root), *args], text=True).strip()
+        return subprocess.check_output(["git", "-C", str(self.root), *args],
+                                       env=clean_git_env(), text=True).strip()
 
     def write_tree_review(self, tree, files, *, round_n=0, **options):
         self.report.write_text(f"Reviewed tree {tree}.\n**APPROVED**\n", encoding="utf-8")
@@ -560,7 +564,8 @@ class PublishedObjectVerificationTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as other:
             root = Path(other)
             (root / "report.md").write_bytes(self.report.read_bytes())
-            subprocess.run(["git", "-C", str(root), "init", "--quiet"], check=True)
+            subprocess.run(["git", "-C", str(root), "init", "--quiet"],
+                           env=clean_git_env(), check=True)
             individual = review_record.verify_review_trust(self.record, root, current_worktree=False)
             self.assertEqual(individual["verdict"], "UNKNOWN")
             self.assertEqual(objects.verify(self.record, root), individual)
@@ -664,7 +669,7 @@ class ReviewRecordPersistenceTests(unittest.TestCase):
         report = self.root / "report.md"
         (self.root / "subject.txt").write_text("Staged artifact under review.\n", encoding="utf-8")
         subprocess.run(["git", "-C", str(self.root), "add", "subject.txt"],
-                       check=True, capture_output=True)
+                       env=clean_git_env(), check=True, capture_output=True)
 
         def options(task):
             start(self.root, unit_id=task, tier="inner", goal="Review the artifact",
@@ -1878,7 +1883,11 @@ class ReviewLineGovernanceTests(unittest.TestCase):
         self.assertEqual(allowed["line"], {
             "task": self.TASK, "unit": None, "gate": "G6",
             "source": "implicit"})
-        self.assertIn("| G6 |", (self.root / ".governance/evidence-log.md")
+        # P11 (FIX-706/FIX-719): this record-only BLOCKED row has no native
+        # gate binding in its ledger transaction, so the shared writer/checker
+        # rule expects — in the gate cell (the old fixture encoded pre-fix G6).
+        self.assertIn("| — | BLOCKED |",
+                      (self.root / ".governance/evidence-log.md")
                       .read_text(encoding="utf-8"))
 
         self._append_gate_event(2, gate="G7")
@@ -1937,7 +1946,12 @@ class ReviewLineGovernanceTests(unittest.TestCase):
         self.assertNotIn("error", allowed, allowed)
         self.assertEqual(allowed["line"]["gate"], "G6")
         self.assertEqual(allowed["line"]["source"], "unit")
-        self.assertIn("| G6 |", (self.root / ".governance/evidence-log.md")
+        # P11 (FIX-706/FIX-719): the record-only BLOCKED registration above
+        # has no native gate binding in its ledger transaction, so the shared
+        # writer/checker rule expects — in the gate cell (pre-fix G6 was the
+        # old fixture's assumption).
+        self.assertIn("| — | BLOCKED |",
+                      (self.root / ".governance/evidence-log.md")
                       .read_text(encoding="utf-8"))
 
     def test_existing_record_refused_before_the_line_hooks(self):

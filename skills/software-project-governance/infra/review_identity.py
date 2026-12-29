@@ -319,16 +319,15 @@ def _pre_native_file_binding(candidate, record_date):
 
 
 def _matching_rows(ref, candidate, verdict, record_date, rows, *, allow_identical=False):
-    from review_record import _evidence_pins, _evidence_row
+    from review_record import _evidence_pins, _evidence_row, review_native_gate
 
     if candidate.issue:
         raise ValueError(f"{ref}: {candidate.issue} ({candidate.describe()})")
     identity = candidate.identity
     entry = candidate.payload
-    binding = entry.get("loop_binding") or {}
     commit = entry["commit"] if _OID.fullmatch(entry.get("commit") or "") else None
     pins = _evidence_pins(entry["report_sha256"], commit, [candidate.obligation] if candidate.obligation else ())
-    gate = binding.get("gate")
+    gate = review_native_gate(entry)
     def render(display_gate):
         row, _ = _evidence_row(
             identity.task, identity.round, verdict, identity.reviewer, entry["report_path"],

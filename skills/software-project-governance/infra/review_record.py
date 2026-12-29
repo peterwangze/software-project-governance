@@ -2962,6 +2962,28 @@ def _evidence_pins(report_sha256, commit, obligations=()):
     return f"{pins}; obligation={','.join(obligations)}" if obligations else pins
 
 
+EVIDENCE_GATE_PLACEHOLDER = "—"
+
+
+def evidence_gate_cell(gate_id):
+    """FIX-706/FIX-719: the single rule for the evidence-row gate cell.
+
+    A machine-written review row shows the gate its ledger transaction
+    natively binds (``loop_binding.gate``); without a native gate binding
+    the cell is the placeholder ``—``. Writers render through this rule and
+    checkers expect the same value (``review_native_gate`` reads the
+    binding side of the same rule).
+    """
+    return str(gate_id) if gate_id else EVIDENCE_GATE_PLACEHOLDER
+
+
+def review_native_gate(entry):
+    """The gate label a review_recorded payload natively binds, or None."""
+    binding = entry.get("loop_binding") if isinstance(entry, dict) else None
+    gate = binding.get("gate") if isinstance(binding, dict) else None
+    return str(gate) if gate else None
+
+
 def _evidence_row(task_id, round_n, result, reviewer, report_path,
                   review_file_name, date_str, review_id=None, pins=None,
                   gate_id=None):
@@ -2988,7 +3010,7 @@ def _evidence_row(task_id, round_n, result, reviewer, report_path,
         "{0}; {1}".format(report_path, review_file_name),
         reviewer or "unknown",
         date_str,
-        gate_id or "—",
+        evidence_gate_cell(gate_id),
         result,
     ]
     if pins:
@@ -3059,7 +3081,7 @@ def _death_handoff_targets(task_id, round_n, reviewer, open_items, reviews):
 def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
                                result_norm, review_id, reviewer,
                                report_path, report_sha256, binding,
-                               scope_norm, review_file_name, today, gate_id,
+                               scope_norm, review_file_name, today,
                                native_binding=None, observed_loop=None,
                                awaiting_user=False, record_only=False):
     """FEAT-094 steps 3+4 — the ATOMIC ledger core of the review
@@ -3202,7 +3224,7 @@ def _prepare_review_ledger(evidence_dir, *, task_id, round_n,
     row, cells = _evidence_row(
         task_id, round_n, result_norm, reviewer, report_path,
         review_file_name, today, review_id=review_id, pins=pins,
-        gate_id=native_binding["gate"] if native_binding else gate_id)
+        gate_id=review_native_gate(review_payload))
     from governance_store import validate_machine_evidence_row
     validate_machine_evidence_row(row, with_notes=result_norm == "APPROVED_WITH_NOTES",
                                   source_cells=cells)
@@ -4261,7 +4283,6 @@ def write_review_record(
             "review with --gate <Gx>".format(", ".join(sorted(gate_lines))),
             "line_unbound")
     line_gate = line.get("gate")
-    record_only_gate = None
     if record_only and result_norm == "BLOCKED":
         if unit_id:
             if not line_gate:
@@ -4270,7 +4291,6 @@ def write_review_record(
                     "has no current or recorded gate; bind an open unit or "
                     "register a gate review".format(unit_id),
                     "record_only_unbound")
-            record_only_gate = line_gate
         else:
             if (not any(str(raw).strip() for raw in (bind_files or ()))
                     or len(gate_lines) != 1):
@@ -4281,7 +4301,6 @@ def write_review_record(
                     "record for review coverage and the machine trail.",
                     "record_only_unbound")
             line_gate = next(iter(gate_lines))
-            record_only_gate = line_gate
             line = {"task": task_id, "unit": None, "gate": line_gate,
                     "source": "implicit"}
     # FIX-690 §3.1 (RD-K2-M-7): a parked review line refuses every new
@@ -4375,7 +4394,7 @@ def write_review_record(
             result_norm=result_norm, review_id=review_id, reviewer=reviewer,
             report_path=report_path, report_sha256=report_sha256,
             binding=binding, scope_norm=scope_norm, review_file_name=review_file.name,
-            today=today, gate_id=record_only_gate,
+            today=today,
             native_binding=native_binding, observed_loop=observed_loop,
             awaiting_user=awaiting_user, record_only=record_only)
     except Refusal as exc:

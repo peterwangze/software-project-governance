@@ -99,18 +99,374 @@ UNGROUNDED_CLAIM_RE = re.compile(
     r"(?:我\s*)?(?:假设|猜测|推测|估计)|(?:大概|应该|可能)(?:已经|是|可以|完成|存在)|编造|幻觉"
 )
 
+# FIX-722: shared closed tables for the endorsement-framework check.  The
+# commit hook's awk function keeps the same tables; check 18 calls this
+# Python mirror so an evidence row gets the same endorsement verdict.
+_ENDORSE_NEG_TAB = (
+    "并非", "不允许", "禁止", "拒绝", "杜绝", "避免", "防止", "绝不",
+    "决不", "从不", "从未", "毫无", "没有", "不会", "不能", "不得",
+    "不可", "不", "未", "别", "勿", "莫", "无", "非",
+)
+_ENDORSE_FILL_TAB = (
+    "应该", "应当", "是", "应", "再", "该", "此", "其", "的", "了",
+    "也", "都", "就", "还", "且", "而", "与", "或", "会", "已知",
+)
+_ENDORSE_ISTERM = set("。；;，：,:.！？!?|")
+_ENDORSE_QUALIFIERS = ("非法", "伪造", "篡改")
+_ENDORSE_MODAL_ENDINGS = ("会被", "将被", "能被", "会")
+_ENDORSE_CMD_STOP = set(" \t　|&;<>()$`")
+_ENDORSE_CMD_TOKEN = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./\\~:-")
+_ENDORSE_CMD_START = set("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./\\~-")
+_ENDORSE_MENTION_CLAUSE_RE = re.compile(r"(载荷含|算子枚举|闭表内|闭集|技术提及)[^。；;，,]*")
+# Same 编造/幻觉 negation pre-transform as the hook's fix716_transform_residual
+# sed step, applied to the endorsement scan so hook and Check 18 agree.
+_ENDORSE_NEG_ALT = (
+    "(不|未|别|勿|莫|无|非|禁止|拒绝|杜绝|避免|防止|绝不|决不|"
+    "从不|从未|毫无|没有|不会|不能|不得|不可|并非|并无)"
+)
+_ENDORSE_TAIL_ALT = "(产生|出现|发生|进行|会有|再次|任何|一切|再)?"
+_ENDORSE_NEG_STRIP_PATTERNS = (
+    (re.compile(
+        r'(双否定|发现|边界|命名|引用)“' + _ENDORSE_NEG_ALT + r'(允许)?'
+        + _ENDORSE_NEG_ALT + _ENDORSE_TAIL_ALT
+        + r'(编造|幻觉)”(为边界|已实证|是攻击|是逃逸)'), r"\1"),
+    (re.compile(
+        _ENDORSE_NEG_ALT + r"(允许)?" + _ENDORSE_NEG_ALT
+        + _ENDORSE_TAIL_ALT + r"(编造|幻觉)"), r"\5"),
+    (re.compile(
+        r"(不|未|无|禁止|拒绝|避免)(追加扫描|新增扫描|预算|时间|权限|异常隐藏)"
+        r"或(事后|先|预先|再|反复|PASS)?(编造|幻觉)"), ""),
+    (re.compile(
+        _ENDORSE_NEG_ALT + _ENDORSE_TAIL_ALT + r"(编造|幻觉)"), ""),
+)
+
+
+def _endorsement_strip_negations(text):
+    for pattern, replacement in _ENDORSE_NEG_STRIP_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def _endorsement_cmd_text(text):
+    t = text.strip(" \t　")
+    if not t or t[0] not in _ENDORSE_CMD_START:
+        return False
+    token = []
+    for ch in t:
+        if ch in _ENDORSE_CMD_STOP:
+            break
+        token.append(ch)
+    tok = "".join(token)
+    if not tok:
+        return False
+    if re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", tok):
+        rest = t[len(tok):].lstrip(" \t　")
+        return bool(rest) and _endorsement_cmd_text(rest)
+    if not re.search(r"[A-Za-z0-9]", tok):
+        return False
+    return all(ch in _ENDORSE_CMD_TOKEN for ch in tok)
+
+
+def _endorsement_json_flags(text):
+    flags = [False] * len(text)
+    depth = 0
+    instr = False
+    esc = False
+    for index, ch in enumerate(text):
+        if instr:
+            if depth > 0:
+                flags[index] = True
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                instr = False
+            continue
+        if ch == '"':
+            if depth > 0:
+                flags[index] = True
+            instr = True
+            esc = False
+            continue
+        if ch == "{":
+            depth += 1
+            flags[index] = True
+            continue
+        if ch == "}":
+            if depth > 0:
+                flags[index] = True
+                depth -= 1
+            continue
+        if depth > 0:
+            flags[index] = True
+    return flags
+
+
+def _endorsement_json_cmd_spans(text, flags):
+    spans = []
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index] != '"' or (index > 0 and text[index - 1] == "\\"):
+            index += 1
+            continue
+        if text.startswith('"cmd"', index):
+            key_len = 5
+        elif text.startswith('"command"', index):
+            key_len = 9
+        else:
+            index += 1
+            continue
+        pos = index + key_len
+        while pos < length and text[pos] in " \t":
+            pos += 1
+        if pos >= length or text[pos] != ":":
+            index += 1
+            continue
+        pos += 1
+        while pos < length and text[pos] in " \t":
+            pos += 1
+        if pos >= length or text[pos] != '"':
+            index += 1
+            continue
+        start = pos + 1
+        cursor = start
+        esc = False
+        end = None
+        while cursor < length:
+            ch = text[cursor]
+            if esc:
+                esc = False
+                cursor += 1
+                continue
+            if ch == "\\":
+                esc = True
+                cursor += 1
+                continue
+            if ch == '"':
+                end = cursor - 1
+                break
+            cursor += 1
+        if end is not None and end >= start and _endorsement_cmd_text(text[start:end + 1]):
+            spans.append((start, end + 1))
+        index = cursor + 1 if cursor < length else length
+    return spans
+
+
+def _endorsement_quoted_command_spans(text):
+    flags = _endorsement_json_flags(text)
+    spans = _endorsement_json_cmd_spans(text, flags)
+    length = len(text)
+    start = None
+    for index, ch in enumerate(text):
+        if ch != "`" or flags[index] or (index > 0 and text[index - 1] == "\\"):
+            continue
+        if start is None:
+            start = index
+        else:
+            if _endorsement_cmd_text(text[start + 1:index]):
+                spans.append((start + 1, index))
+            start = None
+    for opener, closer in (("“", "”"), ("「", "」"), ("『", "』"), ("‘", "’")):
+        start = None
+        for index, ch in enumerate(text):
+            if flags[index]:
+                continue
+            if ch == opener:
+                if start is None:
+                    start = index
+            elif ch == closer and start is not None:
+                if _endorsement_cmd_text(text[start + 1:index]):
+                    spans.append((start + 1, index))
+                start = None
+    for quote, single in (('"', False), ("'", True)):
+        start = None
+        for index, ch in enumerate(text):
+            if ch != quote or flags[index] or (index > 0 and text[index - 1] == "\\"):
+                continue
+            if single:
+                prev = text[index - 1] if index > 0 else ""
+                nxt = text[index + 1] if index + 1 < length else ""
+                if re.match(r"[A-Za-z0-9]", prev or "") and re.match(r"[A-Za-z0-9]", nxt or ""):
+                    continue
+            if start is None:
+                start = index
+            else:
+                if _endorsement_cmd_text(text[start + 1:index]):
+                    spans.append((start + 1, index))
+                start = None
+    return spans
+
+
+def _endorsement_try_tail(text, pos):
+    length = len(text)
+    guard = 0
+    while pos < length and guard <= 12:
+        if text[pos] in "。，；“”\"|":
+            return None
+        if text.startswith("真实数据", pos) or text.startswith("真实结果", pos):
+            return pos + 4
+        if text.startswith(("真实", "事实", "数据", "结果", "有效"), pos):
+            return pos + 2
+        guard += 1
+        pos += 1
+    return None
+
+
+def _endorsement_matches(text):
+    matches = []
+    length = len(text)
+    index = 0
+    while index < length:
+        ch = text[index]
+        two = text[index:index + 2]
+        if ch in "把将":
+            cursor = index + 1
+            guard = 0
+            mid = -1
+            while cursor < length and guard <= 32:
+                if text[cursor] in "。，；“”\"|":
+                    break
+                if text[cursor:cursor + 2] in ("当作", "当成", "视为", "作为"):
+                    mid = cursor
+                    break
+                guard += 1
+                cursor += 1
+            if mid >= 0:
+                end = _endorsement_try_tail(text, mid + 2)
+                if end is not None:
+                    matches.append((index, end, index))
+        if two in ("当作", "当成", "视为", "作为"):
+            end = _endorsement_try_tail(text, index + 2)
+            if end is not None:
+                matches.append((index, end, index))
+        if two == "当真":
+            end = _endorsement_try_tail(text, index + 2)
+            if end is None:
+                tail2 = text[index + 2:index + 4]
+                if tail2 in ("执行", "落实", "办理", "遵照", "照办"):
+                    end = index + 4
+                elif tail2 in ("不能", "不可", "不得", "不会", "没有", "无法",
+                               "难以", "无需", "无须"):
+                    end = None
+                elif tail2 in ("对齐", "语义", "分支"):
+                    end = None
+                else:
+                    end = index + 2
+            if end is not None:
+                matches.append((index, end, index))
+        index += 1
+    return matches
+
+
+def _endorsement_window_ok(window):
+    pos = 0
+    length = len(window)
+    count = 0
+    while pos < length:
+        matched = False
+        for token in _ENDORSE_NEG_TAB:
+            if window.startswith(token, pos):
+                pos += len(token)
+                count += 1
+                matched = True
+                break
+        if matched:
+            continue
+        for token in _ENDORSE_FILL_TAB:
+            if window.startswith(token, pos):
+                pos += len(token)
+                matched = True
+                break
+        if matched:
+            continue
+        if re.match(r"[A-Za-z0-9]", window[pos]):
+            while pos < length and re.match(r"[A-Za-z0-9_.:/+-]", window[pos]):
+                pos += 1
+            continue
+        return False
+    return count == 1
+
+
+def _endorsement_transfer_exempt(text, op):
+    clause_start = 0
+    for back in range(op - 1, -1, -1):
+        if text[back] in _ENDORSE_ISTERM:
+            clause_start = back + 1
+            break
+    if op - clause_start > 16:
+        return False
+    window = text[clause_start:op].strip(" \t　")
+    if len(window) > 16:
+        return False
+    if not any(token in window for token in _ENDORSE_QUALIFIERS):
+        return False
+    rest = window
+    for token in _ENDORSE_QUALIFIERS:
+        rest = rest.replace(token, "")
+    if any(token in rest for token in _ENDORSE_NEG_TAB):
+        return False
+    if (op < len(text) and text[op] == "将" and op + 1 < len(text)
+            and text[op + 1] == "被"):
+        return True
+    return any(window.endswith(token) for token in _ENDORSE_MODAL_ENDINGS)
+
+
+def unexempted_endorsement_frames(text):
+    """FIX-722: return unexempted endorsement frames in one text line."""
+    text = _ENDORSE_MENTION_CLAUSE_RE.sub("", text)
+    text = _endorsement_strip_negations(text)
+    command_spans = _endorsement_quoted_command_spans(text)
+    exempt_start = -1
+    exempt_end = -1
+    bad = []
+    for start, end, op in _endorsement_matches(text):
+        if exempt_start <= start < exempt_end and end <= exempt_end:
+            continue
+        if any(start >= span_start and end <= span_end
+               for span_start, span_end in command_spans):
+            continue
+        if _endorsement_transfer_exempt(text, op):
+            continue
+        clause_start = 0
+        for back in range(op - 1, -1, -1):
+            if text[back] in _ENDORSE_ISTERM:
+                clause_start = back + 1
+                break
+        if op - clause_start > 16:
+            bad.append(text[start:end])
+            continue
+        window = text[clause_start:op].strip(" \t　")
+        if len(window) > 16 or not _endorsement_window_ok(window):
+            bad.append(text[start:end])
+            continue
+        if start < exempt_start or exempt_start < 0:
+            exempt_start, exempt_end = start, end
+        else:
+            exempt_end = max(end, exempt_end)
+    return bad
+
 
 def resolve_first_ungrounded_claim():
     """FIX-716: use the shared mention classifier when it is available.
 
+    FIX-722: apply the same 编造/幻觉 negation pre-transform as the hook's
+    fix716_transform_residual (after mention masking, matching the hook's
+    masked-residual order) so Check 18 and the hook agree on both layers.
     Only a missing helper falls back to the literal regex scan; other
     exceptions from the classifier are not swallowed here.
     """
     try:
-        from fact_grounding_terms import first_ungrounded_claim
+        from fact_grounding_terms import mask_mentions
     except ImportError:
         return UNGROUNDED_CLAIM_RE.search
-    return first_ungrounded_claim
+
+    def aligned_ungrounded_claim(text):
+        masked = mask_mentions(text)
+        return UNGROUNDED_CLAIM_RE.search(_endorsement_strip_negations(masked))
+
+    return aligned_ungrounded_claim
 
 
 def _grounding_inputs():
@@ -566,6 +922,17 @@ def check_fact_grounding():
             speculative_match = ungrounded_claim(basis_text)
         if speculative_match:
             issues.append(f"含未落地推断词: {speculative_match.group(0)}")
+            status = "FAIL"
+            result["pass"] = False
+
+        # FIX-722: check 18 and the commit hook share the closed
+        # endorsement-framework rules (quoted command exemption + the
+        # defect-consequence transfer sentence exemption).
+        scan_text = entry.get("raw_line") or "\n".join(
+            part for part in (desc, basis_text) if part)
+        endorsement_frames = unexempted_endorsement_frames(scan_text)
+        if endorsement_frames:
+            issues.append(f"含未否定的背书用语: {endorsement_frames[0]}")
             status = "FAIL"
             result["pass"] = False
 

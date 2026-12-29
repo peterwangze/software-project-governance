@@ -556,7 +556,7 @@
 | `record provisional --id Q-0001` | 需同时给出 `--assumption`、`--basis`、`--reversibility`、`--validation`、`--rollback` 五个字段，可选带一个关联决定或证据编号。其他处置见 `record --help`。 |
 | `list --json` | 按首次登记时间列出事项、阻断标记及超出等待时间仍无结果的标记。用 `--state` 筛选。 |
 
-所有提问单同一套机检（结构、说明、推荐项、术语、`why_user`、维持现状降披露），在 `new`/`revise` 时执行；逐问复核已取消（DEC-640）。
+所有提问单同一套机检（结构、说明、推荐项、术语、`why_user`、维持现状降披露），在 `new`/`revise` 时执行；逐问复核不再作为发问前置（DEC-640），不带逐问依据的旧复核登记仍返回取消（`question_review_cancelled`）。需要登记设计复核回执时，用 `record` 的 `review` 子动作并附 `--bases <FILE>` 或 `--bases-json <JSON>`：逐问依据以问号键控，每问含 `decision`（去掉术语后定的是什么）与 `internal_terms`（需要内部背景才能懂的词句列表，可为空）；缺依据或格式不符的回执被拒绝（`question_review_invalid`），既有旧格式回执仍可读。机检只核对结构、字段与封闭词表，「只有用户能裁决」的实质判断没有机器保障，输出统一标 `guarantee=self_only`，不得表述为机器能判断只有用户能裁决。
 
 ### TOOL-055：注入面体积预算门禁（FEAT-039 / AUDIT-154 切片 A-8）
 

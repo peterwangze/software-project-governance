@@ -5,17 +5,20 @@ import json
 import re
 from copy import deepcopy
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from cli_diagnostics import refused
 from governance_store import StoreError, _atomic_write_bytes, _TargetLock
 from interruption_contracts import validate_assumption_record
 from question_shapes import (
+    GUARANTEE,
+    GUARANTEE_NOTE,
     PROCEED,
     RETIRED_SHAPE_NOTICE,
     RETIRED_SHAPE_REFUSAL,
     WAIT,
     check_sheet,
+    review_receipt_issues,
     review_registration,
     shape_is_retired,
     trim_why_user,
@@ -26,6 +29,7 @@ SCHEMA = "pending-questions/1"
 STATES = ("registered", "asked", "answered", "provisional", "parked", "withdrawn", "ratified")
 TERMINAL = ("answered", "withdrawn", "ratified")
 _SHEET_FIELDS = ("source", "shape", "questions", "refs", "why_user")
+_CONCLUSIONS = {"通过": "review_pass", "属技术取法": "review_technical", "需修改": "review_needs_change"}
 
 
 class _Refusal(ValueError):
@@ -146,6 +150,8 @@ def _load(path):
                 or not isinstance(review.get("sha256"), str)
             ):
                 raise ValueError("复核记录缺少本轮回执或逐问结论")
+            if review is not None and review_receipt_issues(review, len(entry["questions"])):
+                raise ValueError("复核回执缺少逐问的两项依据或格式无效")
             if not all(isinstance(event, dict) for event in entry["history"]):
                 raise ValueError("历史处置格式无效")
             if entry["awaiting_result"] and (entry["state"] != "asked" or not entry.get("last_asked_at")):
@@ -204,6 +210,8 @@ def _review_details(review):
         "issues": review["issues"],
         "disclosures": review["disclosures"],
         "trimmed_why_user_keys": review["trimmed_why_user_keys"],
+        "guarantee": review.get("guarantee", GUARANTEE),
+        "guarantee_note": review.get("guarantee_note", GUARANTEE_NOTE),
     }
 
 
@@ -242,6 +250,65 @@ def _review_copy(item):
         "allowed_terms": list(item["allowed_terms"]),
         "allowance_note": "、".join(item["allowed_terms"]) or "无",
     }
+
+
+def _receipt(root, value):
+    if (
+        not isinstance(value, str)
+        or not value.strip()
+        or PureWindowsPath(value).anchor
+        or Path(value).is_absolute()
+        or root is None
+    ):
+        _fail("question_review_invalid", "复核回执必须是项目相对文件")
+    candidate = root / value
+    if (
+        ".." in PureWindowsPath(value).parts
+        or not candidate.resolve().is_relative_to(root)
+        or not candidate.is_file()
+    ):
+        _fail("question_review_invalid", f"项目内找不到该复核回执：{value}")
+    return hashlib.sha256(candidate.read_bytes()).hexdigest()
+
+
+def _record_review(root, item, args):
+    """Record an evidence-bearing design-review receipt (FIX-702).
+
+    Per-question review is still not a prerequisite for asking (DEC-640);
+    a receipt is only recorded when it carries the two bases for every
+    question.  Calls without ``bases`` keep the existing named cancellation
+    error, so the old cancelled path never lands in the ledger.
+    """
+    if item["state"] != "registered" or item["review"] is not None:
+        _fail("question_review_invalid", f"{item['id']} 目前不能登记该轮复核")
+    source = args.get("conclusions")
+    if not isinstance(source, dict):
+        _fail("question_review_invalid", "需要逐问的结论")
+    result = {
+        str(key): _CONCLUSIONS.get(value, value)
+        for key, value in source.items()
+        if isinstance(value, str)
+    }
+    slots = {str(i) for i in range(1, len(item["questions"]) + 1)}
+    if (
+        len(source) != len(slots)
+        or set(result) != slots
+        or not all(v in _CONCLUSIONS.values() for v in result.values())
+    ):
+        _fail("question_review_invalid", f"{item['id']} 的复核须逐问覆盖 {sorted(slots)}")
+    bases = args.get("bases")
+    issues = review_receipt_issues({"bases": bases}, len(item["questions"]))
+    if issues:
+        _fail("question_review_invalid", "复核回执缺少逐问的两项依据", issues=issues)
+    path = args.get("review")
+    item["review"] = {
+        "round": item["review_round"],
+        "path": path,
+        "sha256": _receipt(root, path),
+        "conclusions": result,
+        "bases": {str(key): deepcopy(value) for key, value in bases.items()},
+    }
+    return {"item": item}
 
 
 def _list(data, args, now):
@@ -302,6 +369,8 @@ def _new(data, args, stamp):
         "item": item,
         "review_sheet": _review_copy(item),
         "trimmed_why_user_keys": trimmed,
+        "guarantee": GUARANTEE,
+        "guarantee_note": GUARANTEE_NOTE,
     }
 
 
@@ -351,6 +420,8 @@ def _revise(data, item, args):
         "review_sheet": _review_copy(item),
         "trimmed_why_user_keys": trimmed,
         "why_user_shifted_keys": shifted,
+        "guarantee": GUARANTEE,
+        "guarantee_note": GUARANTEE_NOTE,
     }
 
 
@@ -447,12 +518,14 @@ def _provisional(item, args, stamp):
     item.update(assumption=deepcopy(assumption), link=link, provisional_at=stamp, state="provisional")
 
 
-def _record(item, args, stamp):
+def _record(item, args, stamp, root=None):
     result = args.get("result")
     if item["state"] in TERMINAL:
         _fail("question_state_invalid", f"{item['id']} 已处于终态")
     if result == "review":
-        _fail("question_review_cancelled", "逐问复核已取消（DEC-640）；请直接 ask")
+        if "bases" not in args:
+            _fail("question_review_cancelled", "逐问复核已取消（DEC-640）；请直接 ask")
+        return _record_review(root, item, args)
     if result == "answered":
         # FIX-690 K4R / K-07: a retired shape is history; its answers cannot
         # be recorded anymore, but it can still be read and withdrawn.
@@ -519,7 +592,7 @@ def _record(item, args, stamp):
     return {"item": item}
 
 
-def _apply(data, op, args, now):
+def _apply(data, op, args, now, root=None):
     stamp = now.isoformat()
     if op == "list":
         return _list(data, args, now)
@@ -548,13 +621,13 @@ def _apply(data, op, args, now):
                 not in ("answered", "unanswered", "host_cannot_ask", "not_sent")
             ):
                 _fail("question_batch_invalid", f"{item['id']} 不属于本次待登记的宿主调用")
-            items.append(_record(item, {**row, "raw_reply": args["raw_reply"]}, stamp)["item"])
+            items.append(_record(item, {**row, "raw_reply": args["raw_reply"]}, stamp, root)["item"])
         return {"items": items}
     item = _lookup(data, args.get("id"))
     if op == "revise":
         return _revise(data, item, args)
     if op == "record":
-        return _record(item, args, stamp)
+        return _record(item, args, stamp, root)
     _fail("question_action_invalid", f"未知操作 {op!r}")
 
 
@@ -571,6 +644,8 @@ def question_batch(project_root, operation, *, now=None, **arguments):
                 "issues": [],
                 "disclosures": [],
                 "trimmed_why_user_keys": review["trimmed_why_user_keys"],
+                "guarantee": review.get("guarantee", GUARANTEE),
+                "guarantee_note": review.get("guarantee_note", GUARANTEE_NOTE),
             }
         root = Path(project_root).resolve()
         if not root.is_dir():
@@ -585,14 +660,14 @@ def question_batch(project_root, operation, *, now=None, **arguments):
         if clock.utcoffset() is None:
             _fail("question_time_invalid", "操作时间须含时区")
         data = _load(path)
-        result = _apply(data, operation, arguments, clock)
+        result = _apply(data, operation, arguments, clock, root)
         if operation == "list":
             return 0, result
         # Check serializability before the native target lock can create its directory.
         _json(_persisted(data))
         with _TargetLock(path):
             data = _load(path)
-            result = _apply(data, operation, arguments, clock)
+            result = _apply(data, operation, arguments, clock, root)
             _atomic_write_bytes(path, _json(_persisted(data)) + b"\n")
         return 0, result
     except _Refusal as exc:

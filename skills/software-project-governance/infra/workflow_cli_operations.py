@@ -54,7 +54,7 @@ def _register_question_actions(parser):
 
     record = actions.add_parser(
         "record",
-        help="Persist the outcome or disposition; per-question review is cancelled (DEC-640)",
+        help="Persist the outcome or disposition; per-question review is not a gate (DEC-640)",
     )
     results = record.add_subparsers(dest="result", required=True)
     # FIX-690 K4R / K-07(6): the conflict path is gone, so ``conflicting`` is
@@ -77,13 +77,24 @@ def _register_question_actions(parser):
         if result in ("unanswered", "host_cannot_ask"):
             outcome.add_argument("--error", help="Original host error text, if any")
         if result == "review":
-            # Per-question review is cancelled (DEC-640); these arguments stay
-            # only so the command can return the named cancellation error.
+            # FIX-702: per-question review is still not required to ask
+            # (DEC-640); a receipt is recorded only with --bases/--bases-json.
+            # Without either option the old call keeps the named cancellation.
             outcome.add_argument("--review", required=True,
-                                 help="Deprecated: per-question review is cancelled (DEC-640)")
+                                 help="Design-review receipt file (project-relative); "
+                                      "with --bases/--bases-json records an evidence-bearing receipt, "
+                                      "otherwise returns the DEC-640 cancellation")
             outcome.add_argument("--conclusion", dest="conclusions", required=True, action="append",
                                  metavar="N=RESULT",
-                                 help="Deprecated per-question verdict; kept only for the cancellation error")
+                                 help="Per-question verdict (通过/属技术取法/需修改 or "
+                                      "review_pass/review_technical/review_needs_change)")
+            bases = outcome.add_mutually_exclusive_group()
+            bases.add_argument("--bases", metavar="FILE",
+                               help="UTF-8 JSON object keyed by question number -> "
+                                    "{decision, internal_terms}; '-' reads stdin")
+            bases.add_argument("--bases-json", metavar="JSON",
+                               help="Inline JSON object keyed by question number -> "
+                                    "{decision, internal_terms} (alternative to --bases)")
         if result == "provisional":
             for field in ("assumption", "basis", "reversibility", "validation", "rollback"):
                 outcome.add_argument("--" + field, required=True)
@@ -92,9 +103,8 @@ def _register_question_actions(parser):
             link.add_argument("--evidence", metavar="EVD-ID")
 
 
-def _question_cli_json(root, name):
+def _question_json_parse(raw):
     import json
-    import sys
 
     def unique_fields(pairs):
         result = {}
@@ -107,8 +117,15 @@ def _question_cli_json(root, name):
     def invalid_constant(value):
         raise ValueError(f"Invalid JSON number: {value}")
 
+    text = raw.decode("utf-8") if isinstance(raw, bytes) else raw
+    return json.loads(text, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+
+
+def _question_cli_json(root, name):
+    import sys
+
     raw = sys.stdin.buffer.read() if name == "-" else (root / name).read_bytes()
-    return json.loads(raw.decode("utf-8"), object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+    return _question_json_parse(raw)
 
 
 def _question_wait_minutes(plan_path):
@@ -134,13 +151,19 @@ def run_question_batch(args, *, root, plan_path):
 
     action = args.question_action
     fields = ("id", "ids", "state", "blocking", "allowed_terms", "user_requested",
-              "result", "review", "decision", "evidence", "raw_reply", "error")
+              "result", "review", "bases", "decision", "evidence", "raw_reply", "error")
     values = {key: getattr(args, key) for key in fields if getattr(args, key, None) is not None}
     try:
         for key in ("sheet", "answers", "records"):
             name = getattr(args, key, None)
             if name is not None:
                 values[key] = _question_cli_json(root, name)
+        if getattr(args, "bases", None) is not None:
+            values["bases"] = _question_cli_json(root, args.bases)
+        if getattr(args, "bases_json", None) is not None:
+            values["bases"] = _question_json_parse(args.bases_json)
+        if "bases" in values and not isinstance(values["bases"], dict):
+            raise ValueError("逐问依据必须是按问号键控的 JSON 对象")
         if getattr(args, "raw_reply_file", None) is not None:
             values["raw_reply"] = (root / args.raw_reply_file).read_bytes().decode("utf-8")
         if getattr(args, "conclusions", None) is not None:

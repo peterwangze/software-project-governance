@@ -1,4 +1,12 @@
-"""Fixed operator question shapes and pure validation for pending-questions/1."""
+"""Fixed operator question shapes and pure validation for pending-questions/1.
+
+FIX-701 / R7 guarantee boundary: the checks in this module verify structure,
+required fields and membership in closed word lists.  They do not decide
+whether a question is semantically "only the user can decide"; every result
+therefore carries ``guarantee="self_only"`` and an explicit note instead of
+claiming machine judgement.  Paraphrases recorded in the REL-115 replay are
+normalized to their canonical term before those closed-list scans.
+"""
 
 import copy
 import re
@@ -8,6 +16,19 @@ import unicodedata
 WAIT = "wait"
 PROCEED = "proceed_by_recommendation"
 CATEGORIES = {"what", "irreversible", "risk", "authorization"}
+
+# FIX-701 / REL-115 replay A (REVIEW-AUDIT-175-R7): the closed term table is
+# only a wording check.  "Only the user can decide" remains the registrant's
+# own judgement plus independent review; the machine can check structure,
+# required fields and vocabulary membership, not that semantic property.
+# Every check output and the version docs must say so instead of implying
+# the machine has decided it.
+GUARANTEE = "self_only"
+GUARANTEE_NOTE = (
+    "「只有用户能裁决」是登记者的自述判断，没有机器保障："
+    "机检只核对结构、字段形状与封闭词表，不能判断这一问在语义上是否真的只有用户能裁决；"
+    "术语表是封闭词表，换一种说法仍可能绕过。"
+)
 
 
 def _question(
@@ -260,6 +281,14 @@ _INTERNAL_TERMS = tuple(sorted(INTERNAL_TERMS, key=len, reverse=True))
 # question, header and why_user.consequence (review R0 ruling on the §3.4
 # table). Option labels and descriptions are NOT scanned by rule 4 (DEC-599
 # (3)); only the internal-term table applies to them.
+# FIX-702 evaluation (kept as the closed decision, not expanded): scanning
+# option labels/descriptions with this closed list would still be bypassed by
+# rewordings (the REL-115 replay counterexample keeps its architecture
+# comparison in paraphrased options) and would reject legitimate quality
+# wording; the per-question receipt basis (review_receipt_issues / bases)
+# requires the reviewer to classify what the question decides after terms are
+# stripped, so hidden option comparisons are caught there instead.  Decided
+# against expanding the scan surface; DEC-599 (3) remains in force.
 # Maintenance: add a word only with its source and a regression case; keep out
 # generic computing nouns (排序, 命名, 框架, 接口, 数据库, 默认值) and
 # user-perceivable quality goals (性能, 准确率) that misfire on ordinary
@@ -345,9 +374,76 @@ _NEW_GAIN = re.compile(
 )
 
 
+# FIX-701 paraphrase normalization (REL-115 replay A; REVIEW-AUDIT-175-R7
+# recommendation 2).  Before the closed vocabulary check, the reworded
+# expressions seen in the replay are mapped back to their canonical table
+# entry, so a rewording reaches the same verdict as the original term.
+# Sources: replay-A-receipt.md counterexample and the Q-0042-3 rewrite quoted
+# by R7 section 1.  Keep the mapping one-way and literal: only the recorded
+# paraphrases, never generic plain words such as 保存 alone (the approved
+# Q-0044 plain re-registration uses them as readable language); the replay's
+# 落盘→保存 phrase is covered by its specific collocation (保存的份数由 2 份升到 3 份),
+# which does not match Q-0044's 变成 wording.
+_PARAPHRASE_TERMS = (
+    ("追加式事件日志", ("按时间追加的记录", "按时间追加的日志")),
+    ("只读检索索引", ("查找层",)),
+    ("落盘瘦身", (
+        "把大段正文移出日常账本、减少重复回执",
+        "把大段正文挪出账本、减少重复回执",
+    )),
+    ("正文外置", (
+        "把大段正文移出日常账本",
+        "把大段正文挪出热账本",
+        "把大段正文挪出账本",
+    )),
+    ("回执收敛", ("减少重复回执",)),
+    ("锁类回执", ("锁操作的每次回执", "锁操作的逐次回执")),
+    ("机器记录", ("影响很小的记录", "低后果的记录")),
+    ("热账本", (
+        "还没归档、日常在读的那几本",
+        "日常在读的那几本",
+        "日常证据账本",
+        "日常账本",
+        "还没归档",
+    )),
+    ("并存期", (
+        "新旧版本同时存在期间",
+        "新旧版本交替期间",
+        "新旧版本并存期间",
+        "新旧版本并存期",
+    )),
+    ("逐次落盘", ("逐次保存",)),
+    ("落盘", (
+        "保存的份数由 2 份升到 3 份",
+        "保存的份数由2份升到3份",
+        "每次保存",
+    )),
+    ("表结构", ("存储格式", "保存格式")),
+)
+_PARAPHRASE_PAIRS = tuple(
+    sorted(
+        ((phrase, canonical)
+         for canonical, phrases in _PARAPHRASE_TERMS
+         for phrase in phrases),
+        key=lambda pair: len(pair[0]),
+        reverse=True,
+    )
+)
+_PARAPHRASE_MAP = dict(_PARAPHRASE_PAIRS)
+_PARAPHRASE_PATTERN = re.compile(
+    "|".join(re.escape(phrase) for phrase, _ in _PARAPHRASE_PAIRS)
+) if _PARAPHRASE_PAIRS else None
+
+
 def _normal(text):
     text = "".join(ch for ch in unicodedata.normalize("NFKC", text) if unicodedata.category(ch) != "Cf")
     return re.sub(r"\*+|__([^_]+)__|~~([^~]+)~~", lambda m: m[1] or m[2] or "", text)
+
+
+def _paraphrase_normalize(surface):
+    if _PARAPHRASE_PATTERN is None:
+        return surface
+    return _PARAPHRASE_PATTERN.sub(lambda match: _PARAPHRASE_MAP[match.group(0)], surface)
 
 
 def _text(value):
@@ -533,13 +629,68 @@ def trim_why_user(why_user, count):
 
 
 def _term_in(text, vocabulary, approved_terms):
-    surface = _normal(text)
-    approved = _approved_spans(surface, approved_terms)
+    surface = _paraphrase_normalize(_normal(text))
+    normalized_terms = [_paraphrase_normalize(_normal(term)) for term in approved_terms]
+    approved = _approved_spans(surface, normalized_terms)
     for term in vocabulary:
         for match in re.finditer(re.escape(term), surface):
             if not any(left <= match.start() and match.end() <= right for left, right in approved):
                 return term
     return None
+
+
+REVIEW_RECEIPT_BASIS_FIELDS = ("decision", "internal_terms")
+
+
+def review_receipt_issues(review, question_count):
+    """Validate the per-question evidence carried by a design-review receipt.
+
+    FIX-702: a new-format receipt (one that carries a ``bases`` object) must
+    show, for every question, the two checkable bases:
+
+    * ``decision`` — what this question decides once the terminology is
+      stripped (whether that is a user-visible result or a technical choice);
+    * ``internal_terms`` — the words or phrases that need internal background
+      to understand (a list, possibly empty).
+
+    Legacy receipts (``round``/``path``/``sha256``/``conclusions`` only) stay
+    readable and are not rewritten.  The check is field presence and shape
+    only; judging the content remains a model judgement (guarantee self_only).
+    """
+    if not isinstance(review, dict) or "bases" not in review:
+        return []
+    bases = review.get("bases")
+    if not isinstance(bases, dict):
+        return ["复核回执的逐问依据须为按问号键控的对象"]
+    normalized = {str(key): value for key, value in bases.items()}
+    expected = [str(index) for index in range(1, question_count + 1)]
+    issues = []
+    missing = [key for key in expected if key not in normalized]
+    extra = sorted(key for key in normalized if key not in expected)
+    if missing:
+        issues.append(f"复核回执缺少第 {'、'.join(missing)} 问的逐问依据")
+    if extra:
+        issues.append(f"复核回执的逐问依据含超出问数的键 {'、'.join(extra)}")
+    for key in expected:
+        if key not in normalized:
+            continue
+        basis = normalized[key]
+        if not isinstance(basis, dict):
+            issues.append(f"复核回执第 {key} 问的逐问依据须为对象")
+            continue
+        decision = basis.get("decision")
+        if not isinstance(decision, str) or not decision.strip():
+            issues.append(f"复核回执第 {key} 问缺少「去掉术语后定的是什么」")
+        if "internal_terms" not in basis:
+            issues.append(f"复核回执第 {key} 问缺少「需要内部背景才能懂的词句」（可为空）")
+            continue
+        terms = basis.get("internal_terms")
+        valid_terms = isinstance(terms, list) and all(
+            isinstance(term, str) and term.strip() for term in terms
+        )
+        if not valid_terms:
+            issues.append(f"复核回执第 {key} 问的「需要内部背景才能懂的词句」须为词句列表（可为空）")
+    return issues
 
 
 def _why_user_issues(index, why_user):
@@ -670,6 +821,8 @@ def review_registration(sheet, allowed_terms=()):
         "issues": [],
         "disclosures": [],
         "trimmed_why_user_keys": [],
+        "guarantee": GUARANTEE,
+        "guarantee_note": GUARANTEE_NOTE,
     }
     structural = check_sheet(sheet, allowed_terms)
     if structural:

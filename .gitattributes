@@ -8,6 +8,10 @@
 # without renormalizing any committed content (zero commit diff — the
 # index stays LF).
 *.py text eol=lf
+# D12: CI probe helper scripts run under bash on Ubuntu and are syntax-checked
+# by test_ci_probes; a CRLF checkout on Windows would make the shell parsing
+# dependent on core.autocrlf instead of deterministic. Lock them to LF.
+skills/software-project-governance/infra/ci_probes/*.sh text eol=lf
 # Lock JSON sources to LF too (FIX-250): without this, core.autocrlf=true
 # leaves core/releases/*.json as CRLF stat noise (git reports "M" with zero
 # content diff). The index is already LF — renormalizing is zero commit diff.

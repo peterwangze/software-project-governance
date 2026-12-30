@@ -10,7 +10,10 @@ name: Governance CI
 # WAL path note: regular Ubuntu 3.11/3.9/3.10 jobs and the Windows job run in rollback
 # journal mode (their SQLite is below 3.51.3) and do not exercise the WAL path. WAL is
 # covered only by the Ubuntu self-built SQLite job below (pinned 3.51.3); Windows is not
-# added to the WAL whitelist. D1's PR adds the explicit WAL/T4 assertion in that job.
+# added to the WAL whitelist. D1 is wired into this workflow: the self-built 3.51.3
+# no-FTS5 and FTS5-enabled builds run the D1 index/T4 tests (including the explicit WAL
+# assertion), while the verify 3.9/3.10 entries and the Windows job run the D1 smoke and
+# index tests without self-built SQLite preloading.
 
 on:
   push:
@@ -25,9 +28,10 @@ jobs:
       matrix:
         # D12 first PR: add 3.9 and 3.10 to the Python matrix for the T1 SQLite probe
         # and the CI probe tests. The full Ubuntu suite stays on 3.11
-        # (markdown-it-py==4.3.0 requires >=3.10). Subsequent slices (D1/D3/D4/D11)
-        # add their new cases to the 3.9/3.10 entries in their own PRs; this PR does
-        # not name tests that do not exist yet.
+        # (markdown-it-py==4.3.0 requires >=3.10). D1 now adds its governance index
+        # and T4 tests to the 3.9/3.10 entry alongside test_ci_probes; later slices
+        # (D3/D4/D11) add their new cases to the 3.9/3.10 entry in their own PRs.
+        # This PR does not name tests that do not exist yet.
         python-version: ['3.9', '3.10', '3.11']
     runs-on: ubuntu-24.04
     steps:
@@ -47,10 +51,12 @@ jobs:
           name: t1-probe-ubuntu-py${{ matrix.python-version }}
           path: ${{ runner.temp }}/t1-probe-ubuntu-py${{ matrix.python-version }}.json
           if-no-files-found: error
-      - name: Run CI probe tests (Python 3.9/3.10)
+      - name: Run CI probe and D1 tests (Python 3.9/3.10)
         if: matrix.python-version != '3.11'
         working-directory: skills/software-project-governance/infra/tests
-        run: python -m unittest -v test_ci_probes
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python -m unittest -v test_ci_probes test_governance_index test_windows_d1
       - name: Fetch the source used by the v0.87.0 compatibility tests
         if: matrix.python-version == '3.11'
         run: git fetch --no-tags --depth=1 origin refs/tags/v0.87.0:refs/tags/v0.87.0
@@ -123,15 +129,19 @@ jobs:
           test_utf8_read_guard.Utf8ReadSimulationTests.test_bare_getcontent_reproduces_gbk_mojibake_on_gbk_codepage
           test_review_record.PublishedObjectVerificationTests.test_existing_case_alias_uses_git_path_for_comparison_and_consumption
           test_review_record.PublishedObjectVerificationTests.test_retained_case_variant_of_deletion_and_candidate_case_rename
-      - name: Run CI probe tests
+      - name: Run CI probe and D1 index tests
         working-directory: skills/software-project-governance/infra/tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
         run: >-
           python -m unittest -v
           test_ci_probes
+          test_governance_index
       # D12 Windows new-test discovery rule: subsequent slices (D1/D3/D4/D11) put
       # their new Windows cases in modules named test_windows_<slice>.py under
       # skills/software-project-governance/infra/tests; the discovery step below
-      # picks them up without editing ci.yml. Do not name tests that do not exist.
+      # picks them up without editing ci.yml. D1's test_windows_d1.py is loaded
+      # there. Do not name tests that do not exist.
       - name: Run discovered Windows slice tests
         working-directory: skills/software-project-governance/infra/tests
         run: >-
@@ -152,8 +162,10 @@ jobs:
       #   - t1_probe.py asserts sqlite_version == 3.51.3 and ENABLE_FTS5 on/off so a
       #     silently ignored preload falling back to system SQLite (3.45.1 on
       #     ubuntu-24.04) fails instead of passing
-      #   - D1's PR adds the explicit WAL assertion + T4 suite against these
-      #     preloaded 3.51.3 builds; Windows stays outside the WAL whitelist
+      #   - D1 runs its governance index tests against both preloaded 3.51.3 builds:
+      #     the no-FTS5 build exercises the FTS5-degraded path and the FTS5-enabled
+      #     build runs the explicit WAL assertion (PRAGMA journal_mode=wal) with the
+      #     full T4 suite; Windows stays outside the WAL whitelist
       - name: Build pinned SQLite shared libraries (FTS5 disabled and enabled)
         run: bash skills/software-project-governance/infra/ci_probes/build_sqlite.sh "$RUNNER_TEMP/sqlite-build"
       - name: Probe self-built SQLite (FTS5 disabled)
@@ -179,3 +191,32 @@ jobs:
             ${{ runner.temp }}/t1-probe-selfbuilt-nofts5.json
             ${{ runner.temp }}/t1-probe-selfbuilt-fts5.json
           if-no-files-found: warn
+      - name: Print self-built SQLite versions for D1 runs
+        run: |
+          LD_PRELOAD="$RUNNER_TEMP/sqlite-build/nofts5/libsqlite3.so" python -c "import sqlite3; print('nofts5 sqlite_version:', sqlite3.sqlite_version)"
+          LD_PRELOAD="$RUNNER_TEMP/sqlite-build/fts5/libsqlite3.so" python -c "import sqlite3; print('fts5 sqlite_version:', sqlite3.sqlite_version)"
+      - name: Run D1 tests against self-built SQLite (FTS5 disabled)
+        shell: bash
+        working-directory: skills/software-project-governance/infra/tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          LD_PRELOAD="$RUNNER_TEMP/sqlite-build/nofts5/libsqlite3.so" python -m unittest -v test_governance_index test_windows_d1 2>&1 | tee "$RUNNER_TEMP/d1-tests-nofts5.log"
+      - name: Run D1 tests against self-built SQLite (FTS5 enabled, WAL)
+        shell: bash
+        working-directory: skills/software-project-governance/infra/tests
+        env:
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: |
+          set -euo pipefail
+          LD_PRELOAD="$RUNNER_TEMP/sqlite-build/fts5/libsqlite3.so" python -m unittest -v test_governance_index test_windows_d1 2>&1 | tee "$RUNNER_TEMP/d1-tests-wal.log"
+      - name: Upload D1 self-built SQLite test logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: d1-tests-selfbuilt-sqlite
+          path: |
+            ${{ runner.temp }}/d1-tests-nofts5.log
+            ${{ runner.temp }}/d1-tests-wal.log
+          if-no-files-found: error

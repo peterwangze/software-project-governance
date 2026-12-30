@@ -734,7 +734,7 @@ def parse_corpus(governance_root, rel_paths=None, errors=None):
             if errors is not None:
                 errors.append({
                     "path": rel,
-                    "error": "%s: %s" % (type(exc).__name__, exc),
+                    "error_detail": "%s: %s" % (type(exc).__name__, exc),
                 })
             continue
         rows.extend(file_rows)

@@ -43,7 +43,7 @@ def _mode_try_lock(args):
             return 0
     except index_lock.LockTimeoutError as exc:
         print(json.dumps({"result": "timeout", "timeout": timeout,
-                          "error": str(exc)}))
+                          "error_detail": str(exc)}))
         return 0
 
 
@@ -109,7 +109,7 @@ def _mode_refresh_loop(args):
             ok_count += 1
         else:
             errors.append({"status": status, "reason": result.get("reason"),
-                           "error": result.get("error")})
+                           "error_detail": result.get("error_detail")})
         time.sleep(0.01)
     elapsed = time.perf_counter() - started
     print(json.dumps({

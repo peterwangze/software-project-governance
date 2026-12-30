@@ -716,7 +716,7 @@ class QueryFtsAndFallbackTests(unittest.TestCase):
         self.assertEqual(
             [item["path"] for item in result["source_errors"]],
             ["risk-log.md"])
-        self.assertIn("PermissionError", result["source_errors"][0]["error"])
+        self.assertIn("PermissionError", result["source_errors"][0]["error_detail"])
 
     def test_freshness_stale_falls_back_without_writing(self):
         index_stat = os.stat(self.idx)
@@ -1003,7 +1003,7 @@ class PendingMarkerAndLockTests(unittest.TestCase):
             self.assertFalse(result.get("ok"), result)
             self.assertEqual(result["status"], "error")
             self.assertEqual(result["reason"], "lock_error")
-            self.assertIn("PermissionError", result.get("error", ""))
+            self.assertIn("PermissionError", result.get("error_detail", ""))
         blocker = os.path.join(self.root, "blocker")
         with open(blocker, "w", encoding="utf-8") as handle:
             handle.write("x")
@@ -1012,7 +1012,7 @@ class PendingMarkerAndLockTests(unittest.TestCase):
         self.assertFalse(bad.get("ok"), bad)
         self.assertEqual(bad["status"], "error")
         self.assertEqual(bad["reason"], "io_error")
-        self.assertIn("error", bad)
+        self.assertIn("error_detail", bad)
 
     def test_lock_file_reused_and_timeout_configurable(self):
         lockfile = il.lock_path(self.gov)
@@ -1052,7 +1052,7 @@ class SourceReadRobustnessTests(unittest.TestCase):
         self.assertIn("EVD-001", [row["id"] for row in rows])
         self.assertEqual([item["path"] for item in errors],
                          ["risk-log.md"])
-        self.assertIn("FileNotFoundError", errors[0]["error"])
+        self.assertIn("FileNotFoundError", errors[0]["error_detail"])
 
     def test_refresh_retries_file_appended_during_read(self):
         ledger = os.path.join(self.gov, "evidence-log.md")

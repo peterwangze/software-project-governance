@@ -228,7 +228,7 @@ def read_pending_marker(governance_root):
         with open(marker, encoding="utf-8") as handle:
             payload = json.load(handle)
     except (OSError, ValueError) as exc:
-        return {"present": True, "invalid": True, "error": str(exc)}
+        return {"present": True, "invalid": True, "error_detail": str(exc)}
     if isinstance(payload, dict):
         payload = dict(payload)
         payload["present"] = True

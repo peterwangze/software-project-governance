@@ -52,6 +52,7 @@ import index_lock  # noqa: E402
 
 SCHEMA_VERSION = 1
 SCRIPT_VERSION = "governance_index.py@0.104.0-d1.2"
+STATUS_ERROR = 'error'
 INDEX_FILENAME = ".index.sqlite"
 DEFAULT_BUDGET_MS = 3000
 MAX_READ_BUSY_TIMEOUT_MS = 5000
@@ -642,13 +643,13 @@ def _rebuild_locked(gov, target, caps, deadline, reason, built_at, started,
             loaded = [_read_source_file(gov, rel) for rel in corpus]
         except _SourceUnstableError as exc:
             return _build_payload(
-                schema, False, "error", "source_unstable", target, gov, caps,
+                schema, False, STATUS_ERROR, "source_unstable", target, gov, caps,
                 None, built_at, started,
-                {"error": str(exc), "source_stale": True})
+                {"error_detail": str(exc), "source_stale": True})
         except OSError as exc:
             return _build_payload(
-                schema, False, "error", "source_read_error", target, gov,
-                caps, None, built_at, started, {"error": _error_message(exc)})
+                schema, False, STATUS_ERROR, "source_read_error", target, gov,
+                caps, None, built_at, started, {"error_detail": _error_message(exc)})
         fd, temp_path = tempfile.mkstemp(
             prefix=TEMP_BUILD_PREFIX, suffix=".sqlite", dir=temp_dir)
         os.close(fd)
@@ -675,7 +676,7 @@ def _rebuild_locked(gov, target, caps, deadline, reason, built_at, started,
                 try:
                     index_lock.write_pending_marker(gov, {
                         "reason": "marker_clear_failed",
-                        "error": "pending marker still present after rebuild",
+                        "error_detail": "pending marker still present after rebuild",
                         "index_path": target,
                         "script_version": SCRIPT_VERSION,
                         "built_at": built_at,
@@ -689,7 +690,7 @@ def _rebuild_locked(gov, target, caps, deadline, reason, built_at, started,
                     "replaced": True,
                     "replace_attempts": attempts,
                     "cleared": bool(cleared),
-                    "error": "pending marker still present after rebuild",
+                    "error_detail": "pending marker still present after rebuild",
                 }
                 return _build_payload(
                     schema, False, "pending_rebuild", "marker_clear_failed",
@@ -714,7 +715,7 @@ def _rebuild_locked(gov, target, caps, deadline, reason, built_at, started,
         try:
             marker = index_lock.write_pending_marker(gov, {
                 "reason": "replace_failed",
-                "error": last_error_text,
+                "error_detail": last_error_text,
                 "attempts": attempts,
                 "index_path": target,
                 "script_version": SCRIPT_VERSION,
@@ -728,7 +729,7 @@ def _rebuild_locked(gov, target, caps, deadline, reason, built_at, started,
             "source_files": built["source_files"],
             "replaced": False,
             "replace_attempts": attempts,
-            "error": last_error_text,
+            "error_detail": last_error_text,
             "pending_rebuild_marker": marker,
         }
         if marker_write_error:
@@ -738,21 +739,21 @@ def _rebuild_locked(gov, target, caps, deadline, reason, built_at, started,
             caps, built["journal_mode"], built_at, started, extra)
     except _CorruptIndexError as exc:
         return _build_payload(
-            schema, False, "error", "temp_quick_check_failed", target, gov,
-            caps, None, built_at, started, {"error": str(exc)})
+            schema, False, STATUS_ERROR, "temp_quick_check_failed", target, gov,
+            caps, None, built_at, started, {"error_detail": str(exc)})
     except _SourceUnstableError as exc:
         return _build_payload(
-            schema, False, "error", "source_unstable", target, gov, caps,
+            schema, False, STATUS_ERROR, "source_unstable", target, gov, caps,
             None, built_at, started,
-            {"error": str(exc), "source_stale": True})
+            {"error_detail": str(exc), "source_stale": True})
     except OSError as exc:
         return _build_payload(
-            schema, False, "error", "io_error", target, gov, caps, None,
-            built_at, started, {"error": _error_message(exc)})
+            schema, False, STATUS_ERROR, "io_error", target, gov, caps, None,
+            built_at, started, {"error_detail": _error_message(exc)})
     except sqlite3.Error as exc:
         return _build_payload(
-            schema, False, "error", "temp_build_failed", target, gov, caps,
-            None, built_at, started, {"error": _error_message(exc)})
+            schema, False, STATUS_ERROR, "temp_build_failed", target, gov, caps,
+            None, built_at, started, {"error_detail": _error_message(exc)})
     finally:
         if temp_path:
             for suffix in ("", "-journal", "-wal", "-shm"):
@@ -787,11 +788,11 @@ def build_index(governance_root, index_path=None, *, capabilities=None,
     except index_lock.LockTimeoutError as exc:
         return _build_payload(
             BUILD_SCHEMA, False, "busy", "lock_timeout", target, gov, caps,
-            None, built_at, started, {"error": str(exc)})
+            None, built_at, started, {"error_detail": str(exc)})
     except OSError as exc:
         return _build_payload(
-            BUILD_SCHEMA, False, "error", "lock_error", target, gov, caps,
-            None, built_at, started, {"error": _error_message(exc)})
+            BUILD_SCHEMA, False, STATUS_ERROR, "lock_error", target, gov, caps,
+            None, built_at, started, {"error_detail": _error_message(exc)})
 
 
 def _inspect_writable(target, caps, deadline):
@@ -917,7 +918,7 @@ def _incremental_refresh(gov, target, caps, deadline, updated_at, started):
         if _is_busy_error(exc):
             return _build_payload(
                 REFRESH_SCHEMA, False, "busy", "write_busy", target, gov,
-                caps, None, updated_at, started, {"error": str(exc)})
+                caps, None, updated_at, started, {"error_detail": str(exc)})
         raise _CorruptIndexError(_error_message(exc))
     except sqlite3.DatabaseError as exc:
         raise _CorruptIndexError(_error_message(exc))
@@ -996,17 +997,17 @@ def _incremental_refresh(gov, target, caps, deadline, updated_at, started):
         if _is_busy_error(exc):
             return _build_payload(
                 REFRESH_SCHEMA, False, "busy", "write_busy", target, gov,
-                caps, None, updated_at, started, {"error": str(exc)})
+                caps, None, updated_at, started, {"error_detail": str(exc)})
         raise _CorruptIndexError(_error_message(exc))
     except _SourceUnstableError as exc:
         return _build_payload(
-            REFRESH_SCHEMA, False, "error", "source_unstable", target, gov,
+            REFRESH_SCHEMA, False, STATUS_ERROR, "source_unstable", target, gov,
             caps, None, updated_at, started,
-            {"error": str(exc), "source_stale": True})
+            {"error_detail": str(exc), "source_stale": True})
     except OSError as exc:
         return _build_payload(
-            REFRESH_SCHEMA, False, "error", "source_read_error", target, gov,
-            caps, None, updated_at, started, {"error": _error_message(exc)})
+            REFRESH_SCHEMA, False, STATUS_ERROR, "source_read_error", target, gov,
+            caps, None, updated_at, started, {"error_detail": _error_message(exc)})
     finally:
         try:
             conn.close()
@@ -1044,7 +1045,7 @@ def refresh_index(governance_root, index_path=None, *, capabilities=None,
             if state == "busy":
                 return _build_payload(
                     REFRESH_SCHEMA, False, "busy", "inspect_busy", target, gov,
-                    caps, None, updated_at, started, {"error": detail})
+                    caps, None, updated_at, started, {"error_detail": detail})
             if state in ("corrupt", "schema_mismatch",
                          "capability_mismatch"):
                 return _rebuild_locked(
@@ -1063,11 +1064,11 @@ def refresh_index(governance_root, index_path=None, *, capabilities=None,
     except index_lock.LockTimeoutError as exc:
         return _build_payload(
             REFRESH_SCHEMA, False, "busy", "lock_timeout", target, gov, caps,
-            None, updated_at, started, {"error": str(exc)})
+            None, updated_at, started, {"error_detail": str(exc)})
     except OSError as exc:
         return _build_payload(
-            REFRESH_SCHEMA, False, "error", "lock_error", target, gov, caps,
-            None, updated_at, started, {"error": _error_message(exc)})
+            REFRESH_SCHEMA, False, STATUS_ERROR, "lock_error", target, gov, caps,
+            None, updated_at, started, {"error_detail": _error_message(exc)})
 
 
 def _hit_from_row(row):
@@ -1308,35 +1309,35 @@ def status_index(governance_root, index_path=None, *,
     except _WalUncheckpointedError as exc:
         return _status_payload(
             "wal_uncheckpointed", gov, target, caps,
-            {"reason": "wal_uncheckpointed", "error": str(exc),
+            {"reason": "wal_uncheckpointed", "error_detail": str(exc),
              "read_fallback": True})
     except _ReadOnlyUnavailableError as exc:
         return _status_payload(
             "readonly_unavailable", gov, target, caps,
-            {"reason": "readonly_unavailable", "error": str(exc),
+            {"reason": "readonly_unavailable", "error_detail": str(exc),
              "read_fallback": True})
     except sqlite3.OperationalError as exc:
         status = "busy" if _is_busy_error(exc) else "corrupt"
         return _status_payload(status, gov, target, caps,
-                               {"error": _error_message(exc)})
+                               {"error_detail": _error_message(exc)})
     except sqlite3.DatabaseError as exc:
         return _status_payload(
-            "corrupt", gov, target, caps, {"error": _error_message(exc)})
+            "corrupt", gov, target, caps, {"error_detail": _error_message(exc)})
     try:
         state, detail, meta = _validate_read_index(conn, caps)
         if state != "ok":
             return _status_payload(
-                state, gov, target, caps, {"error": detail, "meta": meta})
+                state, gov, target, caps, {"error_detail": detail, "meta": meta})
         try:
             checks = _quick_check(conn)
         except sqlite3.OperationalError as exc:
             status = "busy" if _is_busy_error(exc) else "corrupt"
             return _status_payload(status, gov, target, caps,
-                                   {"error": _error_message(exc)})
+                                   {"error_detail": _error_message(exc)})
         if checks != ["ok"]:
             return _status_payload(
                 "corrupt", gov, target, caps,
-                {"error": "quick_check: %s" % "; ".join(map(str, checks)),
+                {"error_detail": "quick_check: %s" % "; ".join(map(str, checks)),
                  "meta": meta})
         added, changed, removed = _fingerprint_diff(conn, gov)
         record_count = conn.execute(
@@ -1368,10 +1369,10 @@ def status_index(governance_root, index_path=None, *,
     except sqlite3.OperationalError as exc:
         status = "busy" if _is_busy_error(exc) else "corrupt"
         return _status_payload(status, gov, target, caps,
-                               {"error": _error_message(exc)})
+                               {"error_detail": _error_message(exc)})
     except sqlite3.DatabaseError as exc:
         return _status_payload(
-            "corrupt", gov, target, caps, {"error": _error_message(exc)})
+            "corrupt", gov, target, caps, {"error_detail": _error_message(exc)})
     finally:
         try:
             conn.close()

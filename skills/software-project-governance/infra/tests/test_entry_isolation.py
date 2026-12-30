@@ -30,10 +30,17 @@ from pathlib import Path
 _INFRA_DIR = Path(__file__).resolve().parents[1]
 _REPO_ROOT = _INFRA_DIR.parents[2]
 
-#: The product entries of probe-1 A: ``infra/`` 31 + ``adapters/`` 7.
+#: The product entries of probe-1 A: ``infra/`` 31 + ``adapters/`` 7, plus
+#: the six FEAT-143 D0 baseline CLIs (``infra/baseline/``) = 44.
 ENTRIES = (
     "skills/software-project-governance/infra/archive.py",
     "skills/software-project-governance/infra/authority_ledger.py",
+    "skills/software-project-governance/infra/baseline/closeout.py",
+    "skills/software-project-governance/infra/baseline/installed_versions.py",
+    "skills/software-project-governance/infra/baseline/inventory.py",
+    "skills/software-project-governance/infra/baseline/read_chain.py",
+    "skills/software-project-governance/infra/baseline/search_bench.py",
+    "skills/software-project-governance/infra/baseline/write_amp.py",
     "skills/software-project-governance/infra/baseline_metadata.py",
     "skills/software-project-governance/infra/checks/dsh_boundary.py",
     "skills/software-project-governance/infra/ci_probes/t1_probe.py",
@@ -248,10 +255,11 @@ class EntryIsolationTests(unittest.TestCase):
         )
 
     def test_entry_set_is_fully_accounted_for(self):
-        # The count pins the probe-1 A inventory (infra 31 + adapters 7); the
-        # tree scan in test_entries_match_the_tree is what actually catches an
-        # unlisted new entry.
-        self.assertEqual(len(ENTRIES), 38)
+        # The count pins the probe-1 A inventory (infra 31 + adapters 7) plus
+        # the six FEAT-143 D0 baseline CLIs = 44; the tree scan in
+        # test_entries_match_the_tree is what actually catches an unlisted
+        # new entry.
+        self.assertEqual(len(ENTRIES), 44)
         self.assertEqual(len(set(ENTRIES)), len(ENTRIES))
         self.assertEqual(set(TESTED) | set(IMPORT_ONLY_PROBES), set(ENTRIES))
         self.assertEqual(set(IMPORT_ONLY_PROBES), set(EXEMPT))

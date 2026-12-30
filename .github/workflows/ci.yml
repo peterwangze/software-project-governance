@@ -1,5 +1,17 @@
 name: Governance CI
 
+# D12 environment matrix (docs/architecture/governance-records-evolution-design.md §10.1 D12):
+# Runner images are pinned to explicit version tags, selected and recorded by DevOps, so
+# environment readings do not drift with rolling image tags:
+#   - Ubuntu jobs: ubuntu-24.04 (system SQLite 3.45.1, below the 3.51.3 WAL fix line)
+#   - Windows job: windows-2025 (setup-python's CPython build carries ENABLE_FTS5)
+# Re-baseline the archived t1_probe logs before changing either pinned runner tag.
+#
+# WAL path note: regular Ubuntu 3.11/3.9/3.10 jobs and the Windows job run in rollback
+# journal mode (their SQLite is below 3.51.3) and do not exercise the WAL path. WAL is
+# covered only by the Ubuntu self-built SQLite job below (pinned 3.51.3); Windows is not
+# added to the WAL whitelist. D1's PR adds the explicit WAL/T4 assertion in that job.
+
 on:
   push:
     branches: [master, main]
@@ -8,47 +20,91 @@ on:
 
 jobs:
   verify:
-    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        # D12 first PR: add 3.9 and 3.10 to the Python matrix for the T1 SQLite probe
+        # and the CI probe tests. The full Ubuntu suite stays on 3.11
+        # (markdown-it-py==4.3.0 requires >=3.10). Subsequent slices (D1/D3/D4/D11)
+        # add their new cases to the 3.9/3.10 entries in their own PRs; this PR does
+        # not name tests that do not exist yet.
+        python-version: ['3.9', '3.10', '3.11']
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - name: Fetch the source used by the v0.87.0 compatibility tests
-        run: git fetch --no-tags --depth=1 origin refs/tags/v0.87.0:refs/tags/v0.87.0
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
-          python-version: '3.11'
+          python-version: ${{ matrix.python-version }}
+      - name: Run T1 SQLite capability probe
+        run: >-
+          python skills/software-project-governance/infra/ci_probes/t1_probe.py
+          --output "$RUNNER_TEMP/t1-probe-ubuntu-py${{ matrix.python-version }}.json"
+      - name: Upload T1 SQLite probe log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: t1-probe-ubuntu-py${{ matrix.python-version }}
+          path: ${{ runner.temp }}/t1-probe-ubuntu-py${{ matrix.python-version }}.json
+          if-no-files-found: error
+      - name: Run CI probe tests (Python 3.9/3.10)
+        if: matrix.python-version != '3.11'
+        working-directory: skills/software-project-governance/infra/tests
+        run: python -m unittest -v test_ci_probes
+      - name: Fetch the source used by the v0.87.0 compatibility tests
+        if: matrix.python-version == '3.11'
+        run: git fetch --no-tags --depth=1 origin refs/tags/v0.87.0:refs/tags/v0.87.0
       - uses: actions/setup-node@v4
+        if: matrix.python-version == '3.11'
         with:
           node-version: '24.13.1'
       - name: Install test dependencies
+        if: matrix.python-version == '3.11'
         run: |
           python -m pip install zstandard==0.25.0 markdown-it-py==4.3.0 PyYAML==6.0.3
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends libnss-wrapper
           npm install --prefix "$RUNNER_TEMP/dsh-oracle" --ignore-scripts --no-save --package-lock=false --no-audit --no-fund @deepseek-ai/dsh@0.2.1-rc.2
       - name: Run adapter script tests
+        if: matrix.python-version == '3.11'
         run: node --test tests/*.mjs
       - name: Run Check 10 M5 record-scope gate
+        if: matrix.python-version == '3.11'
         run: >-
           python -c "import sys; sys.stdout.reconfigure(encoding='utf-8', errors='replace'); sys.path.insert(0, 'skills/software-project-governance/infra'); from checks.review_domain import check_m5_compliance_with_record_scope as check; result = check(); failing = [i for i in result['issues'] if i['severity'] in ('BLOCKING', 'ERROR')]; print('Check 10 record-scope: %d blocking/error, %d exempted' % (len(failing), len(result.get('record_scope_exempted', [])))); [print('%s:%s: [%s] %s' % (i.get('file'), i.get('line'), i.get('severity'), i.get('text', ''))) for i in failing]; sys.exit(1 if failing else 0)"
       - name: Verify workflow integrity
+        if: matrix.python-version == '3.11'
         run: python skills/software-project-governance/infra/verify_workflow.py
       - name: Verify manifest consistency
+        if: matrix.python-version == '3.11'
         run: python skills/software-project-governance/infra/verify_workflow.py check-manifest-consistency --fail-on-issues
       - name: Run unit tests
+        if: matrix.python-version == '3.11'
         env:
           SPG_TEST_DSH_INSTALL_DIR: ${{ runner.temp }}/dsh-oracle/node_modules
         run: python .github/scripts/run_ubuntu_tests.py
       - name: Verify cross-references
+        if: matrix.python-version == '3.11'
         run: python skills/software-project-governance/infra/verify_workflow.py check-cross-references
 
   windows-tests:
-    runs-on: windows-latest
+    runs-on: windows-2025
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+      - name: Run T1 SQLite capability probe
+        run: >-
+          python skills/software-project-governance/infra/ci_probes/t1_probe.py
+          --output "${{ runner.temp }}/t1-probe-windows-py3.11.json"
+      - name: Upload T1 SQLite probe log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: t1-probe-windows-py3.11
+          path: ${{ runner.temp }}/t1-probe-windows-py3.11.json
+          if-no-files-found: error
       - uses: actions/setup-node@v4
         with:
           node-version: '24.13.1'
@@ -67,3 +123,59 @@ jobs:
           test_utf8_read_guard.Utf8ReadSimulationTests.test_bare_getcontent_reproduces_gbk_mojibake_on_gbk_codepage
           test_review_record.PublishedObjectVerificationTests.test_existing_case_alias_uses_git_path_for_comparison_and_consumption
           test_review_record.PublishedObjectVerificationTests.test_retained_case_variant_of_deletion_and_candidate_case_rename
+      - name: Run CI probe tests
+        working-directory: skills/software-project-governance/infra/tests
+        run: >-
+          python -m unittest -v
+          test_ci_probes
+      # D12 Windows new-test discovery rule: subsequent slices (D1/D3/D4/D11) put
+      # their new Windows cases in modules named test_windows_<slice>.py under
+      # skills/software-project-governance/infra/tests; the discovery step below
+      # picks them up without editing ci.yml. Do not name tests that do not exist.
+      - name: Run discovered Windows slice tests
+        working-directory: skills/software-project-governance/infra/tests
+        run: >-
+          python -c "import glob, sys, unittest; names = sorted(p[:-3] for p in glob.glob('test_windows_*.py')); print('Discovered Windows slice tests:', names); suite = unittest.defaultTestLoader.loadTestsFromNames(names) if names else unittest.TestSuite(); result = unittest.TextTestRunner(verbosity=2).run(suite); sys.exit(0 if result.wasSuccessful() else 1)"
+
+  sqlite-selfbuilt-probe:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      # D12 Ubuntu self-built SQLite job:
+      #   - build_sqlite.sh downloads the pinned SQLite 3.51.3 amalgamation, checks
+      #     its SHA-256, and compiles two shared libraries: FTS5 disabled and enabled
+      #   - LD_PRELOAD makes CPython's sqlite3 extension link the built library
+      #   - t1_probe.py asserts sqlite_version == 3.51.3 and ENABLE_FTS5 on/off so a
+      #     silently ignored preload falling back to system SQLite (3.45.1 on
+      #     ubuntu-24.04) fails instead of passing
+      #   - D1's PR adds the explicit WAL assertion + T4 suite against these
+      #     preloaded 3.51.3 builds; Windows stays outside the WAL whitelist
+      - name: Build pinned SQLite shared libraries (FTS5 disabled and enabled)
+        run: bash skills/software-project-governance/infra/ci_probes/build_sqlite.sh "$RUNNER_TEMP/sqlite-build"
+      - name: Probe self-built SQLite (FTS5 disabled)
+        run: >-
+          LD_PRELOAD="$RUNNER_TEMP/sqlite-build/nofts5/libsqlite3.so"
+          python skills/software-project-governance/infra/ci_probes/t1_probe.py
+          --expect-sqlite-version 3.51.3
+          --expect-fts5 off
+          --output "$RUNNER_TEMP/t1-probe-selfbuilt-nofts5.json"
+      - name: Probe self-built SQLite (FTS5 enabled)
+        run: >-
+          LD_PRELOAD="$RUNNER_TEMP/sqlite-build/fts5/libsqlite3.so"
+          python skills/software-project-governance/infra/ci_probes/t1_probe.py
+          --expect-sqlite-version 3.51.3
+          --expect-fts5 on
+          --output "$RUNNER_TEMP/t1-probe-selfbuilt-fts5.json"
+      - name: Upload self-built SQLite probe logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: t1-probe-selfbuilt-sqlite
+          path: |
+            ${{ runner.temp }}/t1-probe-selfbuilt-nofts5.json
+            ${{ runner.temp }}/t1-probe-selfbuilt-fts5.json
+          if-no-files-found: warn

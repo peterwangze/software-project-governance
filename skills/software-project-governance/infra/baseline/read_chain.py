@@ -275,7 +275,7 @@ def _git_head(project_root):
         if head["exit_code"] == 0 else None,
         "branch": decode_output(branch["stdout"]).strip()
         if branch["exit_code"] == 0 else None,
-        "error": None if head["exit_code"] == 0 else "git rev-parse failed",
+        "git_error": None if head["exit_code"] == 0 else "git rev-parse failed",
     }
 
 
@@ -290,7 +290,7 @@ def _measure_file_step(project_root, step):
     if not os.path.isfile(abspath):
         record.update({"found": False, "bytes": 0, "chars": 0, "lines": 0,
                        "tokens_gate": 0, "tokens_host": 0, "sha256": None,
-                       "error": "file not found"})
+                       "read_error": "file not found"})
         return record
     text = read_text(abspath)
     record["found"] = True
@@ -390,7 +390,8 @@ def measure_command_chain(project_root, task_ids=None, timeout=180):
             elif step["type"] == "gov_cmd":
                 measured = _measure_cmd_step(project_root, step, timeout)
             else:
-                measured = {"type": step.get("type"), "error": "unknown step"}
+                measured = {"type": step.get("type"),
+                            "step_error": "unknown step"}
             steps.append(measured)
             for key in totals:
                 totals[key] += measured.get(key, 0) or 0

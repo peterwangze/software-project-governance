@@ -278,8 +278,8 @@ def _run_client(copy_root, argv, timeout=120):
         "json_ok": isinstance(payload, dict),
         "json_keys": (sorted(payload.keys())[:12]
                       if isinstance(payload, dict) else None),
-        "error": (payload.get("error") if isinstance(payload, dict)
-                  else None),
+        "client_error": (payload.get("error") if isinstance(payload, dict)
+                         else None),
         "_stdout": text,
     }
 
@@ -507,7 +507,7 @@ def _record_operation(copy_root, gov_dir, op_type, index, argv, timeout,
     operations[op_type].append(record)
     if not record["success"]:
         failures.append({
-            "op": op_type, "index": index, "error": run["error"],
+            "op": op_type, "index": index, "client_error": run["client_error"],
             "stderr": run["stderr_head"]})
     return after
 
@@ -544,7 +544,8 @@ def _run_evidence_phase(copy_root, gov_dir, evidence_source, today,
         if not record["success"]:
             failures.append({
                 "op": "evidence-append", "index": index + 1,
-                "error": run["error"], "stderr": run["stderr_head"]})
+                "client_error": run["client_error"],
+                "stderr": run["stderr_head"]})
         current = after
     return current
 

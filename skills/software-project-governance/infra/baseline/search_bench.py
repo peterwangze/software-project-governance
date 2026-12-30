@@ -95,7 +95,8 @@ PUBLIC_SOURCE_FAMILY_COUNTS = {
 }
 # Record id tokens (DEC-/, RISK-/, FEAT-/, EVD-/, FIX-/ ...) are forbidden in
 # rewrite/paraphrase stems so the holdout cannot be hit by a literal id.
-RECORD_ID_IN_TEXT_RE = re.compile(r"\b(?:Q|[A-Z][A-Z0-9]{1,})-[0-9]+\b")
+RECORD_ID_IN_TEXT_RE = re.compile(
+    r"(?<![A-Za-z0-9])(?:Q|[A-Z][A-Z0-9]{1,})-[0-9]+(?![A-Za-z0-9])")
 
 
 def corpus_files(corpus_dir):

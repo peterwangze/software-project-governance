@@ -41,10 +41,10 @@ def check_zstandard():
     try:
         import zstandard  # noqa: PLC0415 — lazy optional dependency
     except Exception as exc:  # noqa: BLE001
-        return {"available": False, "version": None, "error": str(exc),
+        return {"available": False, "version": None, "import_error": str(exc),
                 "module_path": None}
     version = getattr(zstandard, "__version__", None)
-    return {"available": True, "version": version, "error": None,
+    return {"available": True, "version": version, "import_error": None,
             "module_path": getattr(zstandard, "__file__", None)}
 
 
@@ -540,7 +540,7 @@ def scan_tool_return_bytes(sessions_root, workspace=None):
         import zstandard  # noqa: PLC0415 — lazy optional dependency
     except Exception as exc:  # noqa: BLE001
         return {"available": False, "reason": "zstandard_missing",
-                "error": str(exc), "root": root}
+                "scan_error": str(exc), "root": root}
     import time
 
     started = time.perf_counter()

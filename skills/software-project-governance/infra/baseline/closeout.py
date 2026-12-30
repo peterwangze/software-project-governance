@@ -14,7 +14,7 @@ Reports, without writing anything to the target tree:
   the denominator.
 
 Usage:
-    python .../baseline/closeout.py probe --project-root <repo> \
+    python .../baseline/closeout.py --project-root <repo> \
         --register <closeout-register.json> \
         --since 2026-12-30T04:37:51Z --out <closeout-probe.json>
 """

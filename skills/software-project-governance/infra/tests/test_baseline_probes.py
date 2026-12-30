@@ -39,6 +39,10 @@ from baseline import inventory as inv  # noqa: E402
 from baseline import read_chain as rc  # noqa: E402
 from baseline import search_bench as sb  # noqa: E402
 from baseline import write_amp as wa  # noqa: E402
+import resolve_entry  # noqa: E402
+
+_ACTIVE_VERSION = resolve_entry.read_active_version() or "0.0.0"
+_ACTIVE_VERSION_TOKEN = "@@ACTIVE_VERSION@@"
 
 
 def _write(path, text):
@@ -79,21 +83,23 @@ def _init_git_repo(path, filename="README.md", content="seed\n"):
 
 def _install_fake_verify(project_root):
     """Install a tiny verify_workflow.py stand-in for temp-dir smoke tests."""
-    _write(os.path.join(
-        project_root, "skills", "software-project-governance", "infra",
-        "verify_workflow.py"),
+    script = (
         "import json\n"
         "print(json.dumps({\n"
         "  'schema': 'governance-bootstrap/3',\n"
         "  'generated_at': '2026-12-30T00:00:00Z',\n"
         "  'duration_ms': 1, 'budget_ms': 3000, 'deferred': [],\n"
         "  'resolve': {'resolved_root_ok': True,\n"
-        "              'active_version': '0.103.5'},\n"
+        "              'active_version': '" + _ACTIVE_VERSION_TOKEN + "'},\n"
         "  'loops': {'units': [{'flow_unit_id': 'FEAT-137'},\n"
         "                      {'flow_unit_id': 'FEAT-143'}],\n"
         "            'summary': {'total_units': 2}, 'omitted_units': 0},\n"
         "  'flow_unit_id': 'FEAT-143', 'state': 'ready', 'items': [],\n"
         "}, ensure_ascii=False))\n")
+    script = script.replace(_ACTIVE_VERSION_TOKEN, _ACTIVE_VERSION)
+    _write(os.path.join(
+        project_root, "skills", "software-project-governance", "infra",
+        "verify_workflow.py"), script)
 
 
 def _make_command_chain_project(project_root):
@@ -375,12 +381,12 @@ class ReadChainTests(unittest.TestCase):
             observed = rc._git_head(worktree)
             self.assertEqual(observed["head"], head)
             self.assertEqual(observed["branch"], "wt-branch")
-            self.assertIsNone(observed["error"])
+            self.assertIsNone(observed["git_error"])
             plain = os.path.join(tmp, "plain")
             os.makedirs(plain)
             missing = rc._git_head(plain)
             self.assertIsNone(missing["head"])
-            self.assertEqual(missing["error"], "git rev-parse failed")
+            self.assertEqual(missing["git_error"], "git rev-parse failed")
 
     def test_measure_command_chain_temp_smoke(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -675,6 +681,13 @@ class SearchBenchTests(unittest.TestCase):
             validation = sb.validate_holdout_queries(paraphrased, rows)
             self.assertFalse(validation["ok"])
             self.assertFalse(validation["record_id_free_ok"])
+            adjacent = json.loads(json.dumps(questions))
+            target = next(q for q in adjacent if q["no"] == "h9")
+            target["q"] = "为什么DEC-21里流程收敛要点要落实"
+            validation = sb.validate_holdout_queries(adjacent, rows)
+            self.assertFalse(validation["ok"])
+            self.assertFalse(validation["record_id_free_ok"])
+            self.assertIn("DEC-21", " ".join(validation["errors"]))
 
     def test_holdout_rejects_source_family_mismatch(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1162,7 +1175,7 @@ class InstalledVersionsTests(unittest.TestCase):
             home = os.path.join(tmp, "home")
             _write(os.path.join(
                 home, ".zcode", "cli", "plugins", "cache", "spg",
-                "software-project-governance", "0.103.5", "x.txt"), "x")
+                "software-project-governance", _ACTIVE_VERSION, "x.txt"), "x")
             _write(os.path.join(
                 home, ".claude", "plugins", "cache", "spg",
                 "software-project-governance", "0.99.0", "x.txt"), "x")
@@ -1172,7 +1185,7 @@ class InstalledVersionsTests(unittest.TestCase):
                 (item["host"], item["version"])
                 for item in scan["versions"])
             self.assertEqual(versions, [("claude", "0.99.0"),
-                                        ("zcode", "0.103.5")])
+                                        ("zcode", _ACTIVE_VERSION)])
             for item in scan["versions"]:
                 self.assertIn("dir_mtime_utc", item)
                 self.assertTrue(os.path.isdir(item["path"]))

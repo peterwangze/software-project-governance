@@ -21,6 +21,13 @@ WINDOWS_TESTS = {
     "test_utf8_read_guard.Utf8ReadSimulationTests.test_bare_getcontent_reproduces_gbk_mojibake_on_gbk_codepage",
 }
 
+# D1: requires the POSIX WAL whitelist (Linux SQLite >= 3.51.3); the regular
+# Ubuntu 3.11 suite runs system SQLite 3.45.1 and skips by design. The
+# sqlite-selfbuilt-probe job runs this case against self-built SQLite 3.51.3.
+SELF_BUILT_WAL_TESTS = {
+    "test_windows_d1.WalConcurrentReaderRebuildTests.test_wal_reader_sidecars_are_not_unlinked_during_rebuild",
+}
+
 # This test needs the locally installed legacy 0.103.3 reader (SPG_LEGACY_READER_INFRA,
 # FIX-717 design addendum 6 H3). Ubuntu CI has no such install, so skipping is expected;
 # the always-on structural compatibility test covers CI.
@@ -36,7 +43,8 @@ def main():
         str(root / "skills/software-project-governance/infra/tests")
     )
     result = unittest.TextTestRunner(verbosity=2).run(suite)
-    allowed = PRIVATE_DATA_TESTS | WINDOWS_TESTS | LEGACY_READER_TESTS
+    allowed = (PRIVATE_DATA_TESTS | WINDOWS_TESTS
+               | SELF_BUILT_WAL_TESTS | LEGACY_READER_TESTS)
     unexpected = [(test.id(), reason) for test, reason in result.skipped
                   if test.id() not in allowed]
     for test_id, reason in unexpected:

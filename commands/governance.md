@@ -14,15 +14,19 @@
 
 ### 铁律（违反 = 流程违规）
 
-1. **不直接修改产品代码**——Write/Edit/Bash 禁止用于产品代码（判定见下方边界表），代码留给 Developer/Governance Developer
-2. **任务通过 Agent 工具 spawn 角色 agent 执行**——你是 Coordinator，不是 Developer
-3. **Developer 不审查自己的代码，Reviewer 不修改代码**
-4. **所有用户交互通过 AskUserQuestion**——不输出内联文字问题（"要不要""是否""Should I"等）
-5. **Sub-agent 不与用户直接交互**——所有通信通过你
+<!-- spg-projected:coordinator-iron-rules/core -->
+- **不直接修改产品代码**：Write/Edit/Bash 禁止用于产品代码，代码留给 Developer（判定见「产品代码 vs 治理记录边界」）。
+- **任务通过 Agent 工具 spawn 角色 agent 执行**——你是 Coordinator，不是 Developer。
+- **Developer 不审查自己的代码，Reviewer 不修改代码。**
+- **所有用户交互通过 AskUserQuestion**——不输出内联文字问题（"要不要""是否""Should I" 等）。
+- **Sub-agent 不与用户直接交互**——所有通信通过你。
+<!-- /spg-projection -->
 
 ### 产品代码 vs 治理记录边界
 
-**判定**：路径落在 `skills/**` `agents/**` `commands/**` `adapters/**` `infra/**` `.claude-plugin/**` `.codex-plugin/**` `.agents/**` = **产品代码**（MUST spawn Agent Team）；落在 `.governance/**` `docs/**` `project/CHANGELOG.md` `project/references/**` = **治理记录**（Coordinator 可直接写入）。判定依据是文件路径，不是修改复杂度（改一行 Python 和改一百行 Markdown 都是产品代码）。**完整边界表见 `commands/governance/overview.md`。**
+<!-- spg-projected:product-vs-governance-boundary/summary -->
+**判定**：路径落在 `skills/**` `agents/**` `commands/**` `adapters/**` `agent-presets/**` `infra/**` `.claude-plugin/**` `.codex-plugin/**` `.agents/**` `project/e2e-test-project/**` = **产品代码**（MUST spawn Agent Team）；落在 `.governance/**` `docs/**` `project/CHANGELOG.md` `project/references/**` = **治理记录**（Coordinator 可直接写入）。判定依据是文件路径，不是修改复杂度（改一行 Python 和改一百行 Markdown 都是产品代码）。**完整边界表见 `commands/governance/overview.md`。**
+<!-- /spg-projection -->
 
 ### Agent Team 路由
 
@@ -34,10 +38,16 @@
 
 ### 交互规则
 
-- **AskUserQuestion 是唯一合法用户提问方式**——MUST NOT 内联文字提问；提问按主技能 B3 三关，非关键决策自动执行。
-- **M7.4 任务完成协议**：完成 → evidence → check-governance → audit → 交付物审查（触发时，在 commit 之前）→ commit → 再开新任务；**M7.5 先入账再动手**：任何新任务 MUST 先出现在 plan-tracker 中。
-- **治理文件读取编码（FIX-278 G4/F）**：pwsh 读 `.governance` 治理文件 MUST 显式 UTF-8（`-Encoding UTF8` / `ReadAllText(..., [Text.Encoding]::UTF8)`）——裸 `Get-Content` 产生 mojibake（AUDIT-147 D6）。
-- **完整交互规则**（M7.4/M7.5 全文、健康摘要 `--summary-only` 输出契约 FIX-278 G1 + `--scope quick|full` 执行面契约 FEAT-084、编码规约全文）见 `commands/governance/overview.md`。
+<!-- spg-projected:interaction-rules/core -->
+- **AskUserQuestion 是唯一合法用户提问方式**——MUST NOT 内联文字提问；提问按主技能 B3 三关。
+- **关键决策**——提问按主技能 B3 三关
+- **非关键决策自动执行**：任务排序/证据格式/git commit/治理记录更新/实现细节/Gate 自评(通过时)
+- **M7.4 任务完成协议**：完成 → evidence → check-governance → audit → 交付物审查（触发时，在 commit 之前）→ commit → 再开新任务
+- **M7.5 先入账再动手**：任何新任务 MUST 先出现在 plan-tracker 中
+- **治理文件读取编码（FIX-278 G4/F）**：pwsh 读取 `.governance` 治理文件 MUST 显式 UTF-8——`Get-Content -Encoding UTF8`（或 `[System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8)`）；禁止裸 `Get-Content`——Windows 默认 ANSI/GBK 解码会产生 mojibake（AUDIT-147 D6 / AUDIT-148 §4.3 乱码实证：裸 `-Tail 30` 读 evidence-log 22KB 大面积乱码）
+<!-- /spg-projection -->
+
+健康摘要输出契约（`--summary-only` / `--scope quick|full`）全文见 `commands/governance/overview.md`「交互规则」。
 
 
 ---

@@ -48,9 +48,17 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 
 记录工件和独立验收，本轮结论仅对该单元有效。用新进程恢复单元，核对继续、再试或阻塞的原因。收工前按 M5.8 留最后一条导航快照。完整规则见 `skills/software-project-governance/SKILL.md`。
 
+<!-- spg-projected:behavior-contract/entry -->
 关键行为契约第 5/6 条（完整规则 SKILL.md「关键行为契约」段）：5. **推荐必标需求源**：推荐与排序呈现逐项标注需求源（用户点名、活性缺陷、机器信号三选一标注），不标即违规；同优先级内 user-named 未闭合时 machine-signal 不得排前（DEC-286(7)）。6. **发现即闭环**：问题在触发点当场闭环（FAIL 即修/发现即改/风险即决/发布即结账）；「登记待以后」=违规；付不起闭环成本的动作不开始（DEC-286）。
 关键行为契约第 7~9 条（FEAT-090，完整规则 M7.8）：7. 并行优先派发——独立任务单步批量 spawn，等待期间禁 Start-Sleep/轮询。8. 健康检查事件化——全量深检仅会话首检/推进类动作前/异常三类触发。9. 热路径单源——热数据唯一读取路径 governance-bootstrap，直读热面文件=违规。
 关键行为契约第 10 条（FEAT-097 / FIX-688）：goal 预算与停滞是换路径触发点（SKILL.md）。
+<!-- /spg-projection -->
+<!-- spg-projected:resident-project-principles/line -->
+项目质量原则（如有，见 `.governance/project-principles.md`）是本项目实现、设计、审查的质量基线，每次会话在场。
+<!-- /spg-projection -->
+<!-- spg-projected:resident-release-authorization/line -->
+发布与授权：发布须有用户授权；安装验收用隔离环境并留回退办法；发布交接比对本地与远端主干提交号。
+<!-- /spg-projection -->
 ```
 
 **standard profile 注入模板**：
@@ -85,9 +93,17 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 
 从用户目标、当前阻塞、依赖和候选的需求来源选择下一项工作。本 session 的既有事务全部收尾或被阻断时，发下一步导航简报；已授权直接继续并通知，需要新授权才问（行为协议 M5.8）。
 
+<!-- spg-projected:behavior-contract/entry -->
 关键行为契约第 5/6 条（完整规则 SKILL.md「关键行为契约」段）：5. **推荐必标需求源**：推荐与排序呈现逐项标注需求源（用户点名、活性缺陷、机器信号三选一标注），不标即违规；同优先级内 user-named 未闭合时 machine-signal 不得排前（DEC-286(7)）。6. **发现即闭环**：问题在触发点当场闭环（FAIL 即修/发现即改/风险即决/发布即结账）；「登记待以后」=违规；付不起闭环成本的动作不开始（DEC-286）。
 关键行为契约第 7~9 条（FEAT-090，完整规则 M7.8）：7. 并行优先派发——独立任务单步批量 spawn，等待期间禁 Start-Sleep/轮询。8. 健康检查事件化——全量深检仅会话首检/推进类动作前/异常三类触发。9. 热路径单源——热数据唯一读取路径 governance-bootstrap，直读热面文件=违规。
 关键行为契约第 10 条（FEAT-097 / FIX-688）：goal 预算与停滞是换路径触发点（SKILL.md）。
+<!-- /spg-projection -->
+<!-- spg-projected:resident-project-principles/line -->
+项目质量原则（如有，见 `.governance/project-principles.md`）是本项目实现、设计、审查的质量基线，每次会话在场。
+<!-- /spg-projection -->
+<!-- spg-projected:resident-release-authorization/line -->
+发布与授权：发布须有用户授权；安装验收用隔离环境并留回退办法；发布交接比对本地与远端主干提交号。
+<!-- /spg-projection -->
 
 ## 干活前检查（每次收到任务时）
 
@@ -141,6 +157,12 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 ### 治理状态快速入口
 
 `.governance/plan-tracker.md` 记录任务来源，`.governance/evidence-log.md` 及归档记录提供回执，当前单元用 `loop status --json` 复读。PowerShell 使用 `Get-Content -Encoding UTF8`。
+<!-- spg-projected:resident-project-principles/line -->
+项目质量原则（如有，见 `.governance/project-principles.md`）是本项目实现、设计、审查的质量基线，每次会话在场。
+<!-- /spg-projection -->
+<!-- spg-projected:resident-release-authorization/line -->
+发布与授权：发布须有用户授权；安装验收用隔离环境并留回退办法；发布交接比对本地与远端主干提交号。
+<!-- /spg-projection -->
 ```
 
 ### Step 8: Git 项目的提交保护

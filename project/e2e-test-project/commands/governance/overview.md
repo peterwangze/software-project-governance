@@ -53,16 +53,45 @@ Web console 是可选的本地伴随状态面板，也是用户手动 `/governan
 
 ## 产品代码 vs 治理记录边界（完整表）
 
-> FEAT-038 拆分自路由层「Coordinator 激活」节（逐字搬移）。
+> 本节自 FEAT-151 / D5 起由规则卡片逐字生成（槽位带 `spg-projected` 标记，与 SKILL.md 同一投影源），不再是手抄搬移。
 
 ### 产品代码 vs 治理记录边界
 
-| 类型 | 路径模式 | 操作权限 |
-|------|---------|---------|
-| **产品代码** | `skills/**` `agents/**` `commands/**` `adapters/**` `infra/**` `.claude-plugin/**` `.codex-plugin/**` `.agents/**` | MUST spawn Agent Team |
-| **治理记录** | `.governance/**` `docs/**` `project/CHANGELOG.md` `project/references/**` | Coordinator 可直接写入 |
+<!-- spg-projected:product-vs-governance-boundary/table -->
+#### 产品代码（MUST 通过 Agent Team——Developer/QA/DevOps/Governance Developer）
 
-判定依据是文件路径，不是修改复杂度。改一行 Python 和改一百行 Markdown 都是产品代码。
+| 路径模式 | 说明 |
+|---------|------|
+| `skills/**` | 工作流产品本体与能力层 SKILL（主技能 `skills/software-project-governance/`、`skills/stage-*/`、`skills/*-review/` 等全部技能） |
+| `agents/**` | Agent 角色定义 |
+| `commands/**` | 用户斜杠命令 |
+| `adapters/**` | 平台适配层 launcher、manifest、说明 |
+| `agent-presets/**` | 宿主 persona 预设模板 |
+| `infra/**` | 仓库根维护脚本（`verify_workflow.py`、`cleanup.py`、`archive.py`、`resolve_entry.py`） |
+| `.claude-plugin/**` `.codex-plugin/**` `.agents/**` | 插件包 |
+| `project/e2e-test-project/**` | e2e 夹具（由产品源文件镜像生成，经 `release-projection --write` 再生） |
+
+#### 治理记录（Coordinator 可直接写入）
+
+| 路径模式 | 说明 |
+|---------|------|
+| `.governance/**` | 治理运行时数据（plan-tracker/evidence/decision/risk/snapshot） |
+| `docs/**` | 架构设计文档（ADR 等） |
+| `project/CHANGELOG.md` | 变更日志 |
+| `project/references/**` | 设计时资产（架构说明、迁移映射等） |
+| `project/research/**` | 调研文档 |
+| `project/workflows/**` | 设计时工作流资产 |
+<!-- /spg-projection -->
+
+<!-- spg-projected:product-vs-governance-boundary/rules -->
+#### 判定规则
+
+- 修改涉及**任何**产品代码路径 → MUST spawn Agent Team（Developer/QA/DevOps/Governance Developer）
+- 修改**仅**涉及治理记录路径 → Coordinator 可直接执行
+- Coordinator 直写 `.governance/` 治理记录后 MUST 复跑 `verify_workflow.py governance-write-guard`（FAIL 时修复数据后复跑至 PASS；权威规则见 `references/behavior-protocol.md` M1.2）
+- **复杂度不是判定标准**——改一行 Python 和改一百行 Markdown 都是产品代码
+- 如果无法判定 → 按产品代码处理（spawn Agent Team）
+<!-- /spg-projection -->
 
 ---
 
@@ -84,17 +113,21 @@ Web console 是可选的本地伴随状态面板，也是用户手动 `/governan
 
 ## 交互规则（完整版）
 
-> FEAT-038 拆分自路由层「Coordinator 激活」节（逐字搬移）。
+> 本节自 FEAT-151 / D5 起由规则卡片逐字生成（槽位带 `spg-projected` 标记，与路由层同一投影源），不再是手抄搬移。
 
 ### 交互规则
 
-- **AskUserQuestion 是唯一合法用户提问方式**——MUST NOT 内联文字提问
+<!-- spg-projected:interaction-rules/core -->
+- **AskUserQuestion 是唯一合法用户提问方式**——MUST NOT 内联文字提问；提问按主技能 B3 三关。
 - **关键决策**——提问按主技能 B3 三关
 - **非关键决策自动执行**：任务排序/证据格式/git commit/治理记录更新/实现细节/Gate 自评(通过时)
 - **M7.4 任务完成协议**：完成 → evidence → check-governance → audit → 交付物审查（触发时，在 commit 之前）→ commit → 再开新任务
 - **M7.5 先入账再动手**：任何新任务 MUST 先出现在 plan-tracker 中
-- **健康摘要输出契约（FIX-278 G1 + FEAT-084 执行面契约）**：`--scope`（quick|full，缺省 full）是调用方对执行面的显式声明——`--summary-only`（无 scope = full）输出 = 汇总行 + 首个 FAIL/WARN + 最多 5 条明细（FAIL 优先，每条截断 130 字符）+「共 N issues，--level strict 查看全部」指引行（字节等价不变——发布门基线/审查 census 按 full N 口径解读）；`--summary-only --scope quick`（会话健康摘要默认，DEC-303 形态 B）输出 = 四态汇总行 `Governance: {N} issues (quick) | {p} passed / {f} failed / {nr} not-run / {c} cache-reused / {u} undetermined | run check-governance (full) for the {nr} not-run segments` + ≤3 条 digest + NOT_RUN 逐段原因码——quick N 与 full N 是两个口径不得混读；推进类深检（发布/版本 bump/治理写回/升级写序列）固定 full 面，quick 通过 ≠ 完整治理通过——模型无需再自行跑完整 check 追查（audit-148 §2.1：103 字符摘要 → ≈25KB 追查链，10× 放大）
 - **治理文件读取编码（FIX-278 G4/F）**：pwsh 读取 `.governance` 治理文件 MUST 显式 UTF-8——`Get-Content -Encoding UTF8`（或 `[System.IO.File]::ReadAllText($p, [System.Text.Encoding]::UTF8)`）；禁止裸 `Get-Content`——Windows 默认 ANSI/GBK 解码会产生 mojibake（AUDIT-147 D6 / AUDIT-148 §4.3 乱码实证：裸 `-Tail 30` 读 evidence-log 22KB 大面积乱码）
+<!-- /spg-projection -->
+<!-- spg-projected:interaction-rules/details -->
+- **健康摘要输出契约（FIX-278 G1 + FEAT-084 执行面契约）**：`--scope`（quick|full，缺省 full）是调用方对执行面的显式声明——`--summary-only`（无 scope = full）输出 = 汇总行 + 首个 FAIL/WARN + 最多 5 条明细（FAIL 优先，每条截断 130 字符）+「共 N issues，--level strict 查看全部」指引行（字节等价不变——发布门基线/审查 census 按 full N 口径解读）；`--summary-only --scope quick`（会话健康摘要默认，DEC-303 形态 B）输出 = 四态汇总行 `Governance: {N} issues (quick) | {p} passed / {f} failed / {nr} not-run / {c} cache-reused / {u} undetermined | run check-governance (full) for the {nr} not-run segments` + ≤3 条 digest + NOT_RUN 逐段原因码——quick N 与 full N 是两个口径不得混读；推进类深检（发布/版本 bump/治理写回/升级写序列）固定 full 面，quick 通过 ≠ 完整治理通过——模型无需再自行跑完整 check 追查（audit-148 §2.1：103 字符摘要 → ≈25KB 追查链，10× 放大）
+<!-- /spg-projection -->
 
 ---
 

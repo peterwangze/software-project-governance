@@ -75,7 +75,14 @@ INJECTION_CONTRACT_ANCHORS = {
         "服务目标：", "解决问题：", "方案要点：",
     ],
     "adapters/dsh/AGENTS.md.template": ["关键行为契约"],
-    "commands/governance-init.md": ["下一步导航"],
+    # FEAT-151 / D5 (design §7.3): the canonical entry source also carries
+    # the resident-checklist anchors K-1 / K-2 / K-4 (常驻不可裁剪清单) —
+    # asserted against EVERY rendered Step 7 template (lightweight, standard,
+    # strict, secondary-thin) via _rendered_entry_contract below.
+    #   K-2  resolved_root_ok        — bootstrap fail-stop (already in every template)
+    #   K-1  项目质量原则             — projected from core/rules/resident-project-principles.md
+    #   K-4  发布须有用户授权         — projected from core/rules/resident-release-authorization.md
+    "commands/governance-init.md": ["下一步导航", "resolved_root_ok", "项目质量原则", "发布须有用户授权"],
 }
 
 
@@ -253,6 +260,9 @@ def check_injection_contract(root=None, *, package_root=None, injection_contract
     the shipped preset can never silently drift from the release authority
     (FIX-250 precedent). Unresolvable authority → explicit FAIL (fail-closed:
     useless to report a missing keyword when the version source is broken).
+
+    FEAT-151 / D5: the rule-card projection consistency check
+    (``sync_rule_projection``) rides along — see the tail of this function.
     """
     from sync_entry_projection import CANONICAL_SOURCE
 
@@ -327,6 +337,14 @@ def check_injection_contract(root=None, *, package_root=None, injection_contract
          if not state["active"] else
          f"staged {stage}: active, {state['anchors_checked']} anchors guarded")
         for stage, state in sorted(staged.items()))
+    # FEAT-151 / D5 (design §7.3 author workflow): anchor existence and
+    # projection consistency ride the same check — every rule-card slot in
+    # the injection surfaces must be a verbatim copy of its card anchor, and
+    # no block line may survive as a hand copy outside a slot (E2). Issues
+    # merge into the same list so the CLI and Check 33 both fail closed.
+    from sync_rule_projection import rule_projection_status
+    rule_projection = rule_projection_status(root)
+    issues.extend(f"rule projection: {issue}" for issue in rule_projection["issues"])
     return {
         "issues": issues,
         "files_checked": files_checked,
@@ -335,6 +353,7 @@ def check_injection_contract(root=None, *, package_root=None, injection_contract
         "staged_summary": staged_summary,
         "rendered_entry_staged": entry_staged,
         "entry_regeneration_hints": entry_hints,
+        "rule_projection": rule_projection,
     }
 
 
@@ -423,6 +442,17 @@ def cmd_check_injection_contract(args, *, check_injection_contract):
         print(f"  Rendered entries ({stage}): {states}")
     for hint in result.get("entry_regeneration_hints", ()):
         print(f"  Projection hint: {hint}")
+    # FEAT-151 / D5: rule-card projection consistency (verbatim slot == card anchor)
+    rule_projection = result.get("rule_projection") or {}
+    if rule_projection.get("skipped"):
+        print(f"  Rule projection: skipped — {rule_projection['skipped']}")
+    elif rule_projection:
+        # The hand-copy scan size is printed on purpose: it is the E2 surface
+        # (manifest targets + the product tree), so a narrowed scan is visible.
+        print(f"  Rule projection: {rule_projection.get('cards', 0)} cards; "
+              f"{rule_projection.get('projections_checked', 0)} slots checked; "
+              f"hand-copy scan: {rule_projection.get('scanned_files', 0)} files, "
+              f"{len(rule_projection.get('hand_copies', ()))} hand cop{'y' if len(rule_projection.get('hand_copies', ())) == 1 else 'ies'}")
     if result["issues"]:
         print(f"\n  Result: FAILED — {len(result['issues'])} issue(s)")
         for issue in result["issues"][:20]:

@@ -11,6 +11,8 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 **加载后的第一步。** 若宿主已完成本项目的 `governance-bootstrap` 判根，直接用同次回执；否则先按 §B1 判根。匹配用户请求与 `loops.units[]` 中的单元，读该单元的 `acceptance`、`root_contract` 和已有裁决。原文已说明尚需用户选择的交付结果、待授予的权限或待接受的风险时，立即用 AskUserQuestion 给出选项与影响，等用户决定。已有授权且方向明确则沿现有门禁执行。恢复或交付若依赖未定的版本选择，直接用上述单元记录与 `migration` 中的项目版、安装版说明保留或升级的影响和回退办法。已能判断即停止查阅。缺证时沿 bootstrap 的 `materials_if_needed` 入口，用当前单元和具体问题词查摘要。仍需核验原件时按返回的 `--ref` 定位，定向读取与判据有关的片段（§B1）。后文的活动规程在相应动作前加载。
 
+本文件是地图：铁律、行为契约与产品代码边界由 `core/rules/` 规则卡片生成（槽位带 `spg-projected` 标记，不得手改），各节只留触发器与一层链接，细则在链接的文件里。
+
 ## 六层架构
 
 本工作流按六层架构组织：
@@ -50,15 +52,19 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 ### 你的铁律（违反 = 流程违规）
 
-- 不直接修改产品代码（Write/Edit/Bash 禁止用于产品代码——代码留给 Developer）（具体边界见下方"产品代码 vs 治理记录边界"）
-- 任务通过 Agent 工具 spawn 角色 agent 执行
-- Developer 不审查自己的代码，Reviewer 不修改代码
-- 所有用户交互通过 AskUserQuestion（不输出内联文字问题）
-- Sub-agent 不与用户直接交互——所有通信通过你
-- spawn 前 MUST 检查 `.governance/agent-locks.json` 中的 `active_tasks`（task_id 去重）和 `file_locks`（文件路径冲突检测）——详见 behavior-protocol.md M7.6a
-- 调度 Agent 前 MUST 写入锁声明到 `agent-locks.json`（active_tasks + file_locks）——Agent 完成后 MUST 释放锁
+<!-- spg-projected:coordinator-iron-rules/core -->
+- **不直接修改产品代码**：Write/Edit/Bash 禁止用于产品代码，代码留给 Developer（判定见「产品代码 vs 治理记录边界」）。
+- **任务通过 Agent 工具 spawn 角色 agent 执行**——你是 Coordinator，不是 Developer。
+- **Developer 不审查自己的代码，Reviewer 不修改代码。**
+- **所有用户交互通过 AskUserQuestion**——不输出内联文字问题（"要不要""是否""Should I" 等）。
+- **Sub-agent 不与用户直接交互**——所有通信通过你。
+<!-- /spg-projection -->
+<!-- spg-projected:coordinator-iron-rules/extended -->
+- spawn 前 MUST 检查 `.governance/agent-locks.json` 中的 `active_tasks`（task_id 去重）和 `file_locks`（文件路径冲突检测）——详见 behavior-protocol.md M7.6a。
+- 调度 Agent 前 MUST 写入锁声明到 `agent-locks.json`（active_tasks + file_locks）——Agent 完成后 MUST 释放锁。
 - 在当前成品、发布或提交契约要求独立审查时 MUST 派发相应 Reviewer；修复与自测不得代替该裁决。
 - 若宿主无法提供真实 sub-agent/Reviewer 分离，MUST 显式进入 degraded mode：只能记录包含 `不构成独立审查`、`不得计入审查通过`、`不得解锁产品代码交付` 的降级证据；不得把 Coordinator/Developer 自审写成已通过审查，`check-governance` 会将降级证据和自审从审查覆盖率中排除。
+<!-- /spg-projection -->
 
 ### 每会话 bootstrap 健康摘要（REQ-145.1, A3）
 
@@ -70,64 +76,26 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 ## Bootstrap 规程明细（FEAT-041 契约 v2 承接面——触发器 ↔ 明细锚）
 
-> entry 模板（`commands/governance-init.md` Step 7）自 0.85.0 起为「触发器行内 + 明细按需」契约（DEC-218）：模板行内保留节标题、一行触发器（做什么/何时）与安全边界（fail-closed、Step 1 fallback 降级最小集、SELF-CHECK/FEAT-035 等硬约束的触发器形式）；规程明细正文迁至本节，由 skill 层按需加载（本节不在 resident 注入面）。模板中「§Bx」即本节对应小节，触发器 ↔ 明细一一对应，迁移零丢失。
+> entry 模板（`commands/governance-init.md` Step 7）为「触发器行内 + 明细按需」契约（DEC-218）：模板行内保留节标题、一行触发器与安全边界；本节各小节同样是触发器——B0、B1、B2 的正文在 [Bootstrap 规程细则](references/bootstrap-protocol-details.md)（FEAT-151 起由 skill 层一层链接承接），B3、B4、B5 正文仍在本节。模板与本节中的「§Bx」即对应小节，触发器 ↔ 明细一一对应。
 
 ### B0 SELF-CHECK 全文 / 模式确认句式 / 治理开关映射 / Agent Team 激活（§B0）
 
-**SELF-CHECK 全文（任何输出之前）**：
-1. 我是否已取得本次工作区可信的 `resolve` 和 plan-tracker 热面？否 → **立即停止，先按 §B1 定位**。
-2. 我是否知道本次受理的目标、工作单元、循环层与验收条件？从 `loops` 读取。外部接收者要求交接包时，再核对该包。
-3. 从同次单元摘要识别轮次、待验动作、父子依赖和最近回执。实际恢复交接工作前再核对快照。
-4. **我即将输出的文本是否包含向用户提问的问句？** 检查关键词：`吗？`、`？`、`要不要`、`是否`、`需要我`、`你想`、`Should I`、`Do you want`。如果是 → **立即删除问句，改用 AskUserQuestion 工具**。M5.1 违规不是"建议"——是流程违规。
-5. **是否存在过 B3 三关后仍需用户裁决的事项？** 先读 `loop status` 的最新裁决与 `.governance/decision-log.md` 中与当前事项相关的用户决定；已有覆盖则照裁决办。
-6. **我即将写入的修改/审查/证据是否都有事实依据？** 没有文件、命令、测试、日志、用户明确输入或外部文档支撑 → **不得写成事实**。标为 `BLOCKED` / `待验证` / `未知`，禁止假设、猜测、推测或编造。
-如果你已经回答了用户的任务请求但没有执行以上检查 → **停下来补执行。**
-
-**模式确认（每次会话一句，模式自适应）**：
-- **always-on**：`Governance: {trigger_mode} x {permission_mode} | {unit}: {goal}, {tier} R{round} | {next_action}`
-- **on-demand**：`Governance: on-demand x {permission_mode}`（仅在用户显式调用时展开完整状态）
-- **silent-track**：不输出（MUST NOT 输出治理面板/风险统计/任务进度表）
-
-**治理开关完整触发语句映射（用户随时动态切换，均须同步更新 plan-tracker `## 项目配置`）**：
-- "切换到最高权限模式" / "开启最高权限" / "maximum autonomy" → permission_mode = maximum-autonomy
-- "切换到默认确认模式" / "开启确认模式" / "default confirm" → permission_mode = default-confirm
-- "切换到始终在线" / "切换到按需调用" / "切换到静默跟踪" → trigger_mode 对应切换
-- "当前模式" / "现在什么模式" → 输出当前 trigger_mode × permission_mode
-
-**Agent Team 何时激活**：按当前单元的产出和契约选择执行者。可复验的小修由一名 Developer 处理；需要独立审查、交付成品或受保护提交时再交相应的独立角色。并行工作先约定接口与父单元联合验收。
+任何输出之前先过六问 SELF-CHECK：①我是否已取得本次工作区可信的 `resolve` 和 plan-tracker 热面？否 → **立即停止，先按 §B1 定位**。②我是否知道本次受理的目标、工作单元、循环层与验收条件？从 `loops` 读取。③轮次、待验动作、父子依赖和最近回执是否读过？④**我即将输出的文本是否包含向用户提问的问句？** 检查 `吗？`、`？`、`要不要`、`是否`、`需要我`、`你想`、`Should I`、`Do you want`——有 → **立即删除问句，改用 AskUserQuestion 工具**，M5.1 违规不是"建议"而是流程违规。⑤**是否存在过 B3 三关后仍需用户裁决的事项？** 先读 `loop status` 的最新裁决与 `.governance/decision-log.md` 中相关的用户决定，已有覆盖则照裁决办。⑥**我即将写入的修改/审查/证据是否都有事实依据？** 没有文件、命令、测试、日志、用户明确输入或外部文档支撑 → **不得写成事实**，标为 `BLOCKED` / `待验证` / `未知`，禁止假设、猜测、推测或编造。回答了用户的任务请求却没有执行以上检查 → **停下来补执行**。随后按模式输出一句确认（always-on / on-demand / silent-track）；用户切换触发模式或权限模式时同步更新 plan-tracker `## 项目配置`。三种模式的确认句式、开关触发语句映射与 Agent Team 激活条件，执行前 MUST 读 [B0 细则](references/bootstrap-protocol-details.md) §b0。
 
 ### B1 Step 1 规程明细（读 plan-tracker + 跨会话恢复）
 
-**1. 读取运行状态。** `<plugin_home>` 取本次宿主技能清单中本技能 `SKILL.md` 的父目录。仅给插件包根时取其 `skills/software-project-governance` 子目录。核实技能名和脚本存在，将绝对路径代入并保持用户项目根为工作目录，运行 `python "<plugin_home>/infra/verify_workflow.py" governance-bootstrap --format json`。同次启动复用已验证的结果。退出失败、JSON 无效、`resolve.resolved_root_ok` 不为 true 时停止并展示诊断。按 `loops` 恢复目标、单元、层级、当前轮次、最新判定与待办。数据缺失时按[多层循环](core/lifecycle.md)登记第一项实际工作，内容损坏时保留原件。`loop status --unit <id> --json` 可独立复读同一状态。
-
-从 `root_contract` 核对用户原话、来源及原验收，子项的 `acceptance` 只描述本地操作。旧单元读取既有 `intent` 和来源。成品任务用 `--criteria` 登记用户能复验的结果，待契约就绪后用 `loop bind-product` 绑定。已有可复现失败时先从用户入口重现，直接验证能解决问题的最小修改；同一制品的既有证据在输入、判据和证据仍有效时可复用。只有新观察会改变取舍时，才用 `loop learn --kind decision` 登记候选、受影响判据与复验方法，一般观察可用 `--kind note`。交付时汇报成品通过和未通过的操作、证据及代价。把有依据的后续方向与成功条件记为 `opportunity`，选定后在授权范围内开后继单元。工作流自身的改动也用真实失败任务和正常对照重放。[参数及实测示例](core/lifecycle.md)
-
-首次交互沿本页开头的单元判定执行。恢复、升级和推进类写入仍须在各自动作前按 §B2 核验。
-
-**2. 任务短包**。按本文件「AI Execution Packet」读取当前任务的范围、证据和完成条件。
-
-**3. 按当前问题查阅与留存材料**。计划、证据、决策和风险继续由原有记录承载。单元状态和裁决由 bootstrap 与 `loop status` 提供。当前事实不足时，从宿主项目根运行 `python "<plugin_home>/infra/verify_workflow.py" loop materials --unit <id>`。已有具体判据或问题词可直接加 `--query "<问题词>"`，从命中摘要选择与本次判断相关的一条，另一次查询改用 `--ref "<返回的标识>"` 定位原件。摘要无法回答时，只在这一个文本原件上按判据、标题或问题词定位，例如 `rg -n -F -C 2 --max-count 2 -- "<词>" "<原件>"`，再读命中附近的必要片段。二进制原件沿用该类型的验证工具或已登记的实测摘要。未命中就说明缺哪条证据，不扩大为目录遍历或整账加载。任务共享的材料仅提供背景。判断某一单元能否过门时须核对属于该单元和轮次的正式回执。
-
-材料能支撑判断或需要复验时，在产生它的既有 `loop learn`、`loop revise`、`review-record` 或 `evidence-append` 记录中注明所属单元或任务、能回答的具体问题、简短结果与稳定原件位置。单行足以说明的结果直接记录。独立材料可按任务自选格式，新建独立材料默认放在 `.governance/materials/<单元ID>/`。草稿与临时运行目录留在工作区，多项任务需要同一原件时复用原位置。签核或绑定摘要后保留原路径和内容。后续修订另存并从新记录关联原裁决。收口时显式运行 `loop materials --unit <id> --check`，对照该单元已登记的引用和托管目录，补记需留存的原件或修复失效位置。再按本次判据复核关键原件。正式审查正文与放行回执分别按各自用途引用。
-
-**4. 会话恢复**。快照须含 `session_date` 与 `carry_over_tasks`。24 小时内可继续，超过 24 小时但在 7 天内先标注快照年龄，与计划核对后仍可继续，超过 7 天或缺必要字段则展示当前状态。首次交互呈现恢复选项，实际修改前按 §B2 核对遗留任务、待确认决策和 Gate，到期风险立即升级。完整安装的[会话恢复规程](../../commands/governance/scenario-d.md)提供面板。上次复盘超过七天、有新提交且计划未更新时提醒检查。根据同次 `resolve.hooks_installed` 提示缺失的 hook 和 `<plugin_home>/infra/hooks/` 安装位置，由用户安装。
+前四步（读取运行状态、任务短包、查阅与留存材料、会话恢复）的逐条规程，执行前 MUST 读 [B1 细则](references/bootstrap-protocol-details.md) §b1：先判根 `<plugin_home>` 取本次宿主技能清单中本技能 `SKILL.md` 的父目录。仅给插件包根时取其 `skills/software-project-governance` 子目录。`python "<plugin_home>/infra/verify_workflow.py" governance-bootstrap --format json`，`resolve.resolved_root_ok` 不为 true 即停并出示诊断；按 `loops` 恢复目标、单元、轮次、裁决与待办，从 `root_contract` 核对用户原话与原验收；事实不足时 `loop materials --unit <id> --query "<问题词>"`，按 `--ref` 定位原件；会话恢复先核对快照年龄。完整安装的会话恢复规程：`../../commands/governance/scenario-d.md`。
 
 **5. 工作流升级**。`migration.required` 表示安装版本高于项目固定版本。只读查询直接答复；与本次版本及范围匹配的已有裁决沿用。若恢复或交付取决于尚未授权的版本选择，直接用 AskUserQuestion 列出保留项目版本和升级到安装版本两种结果，说明当前单元已知的变化、写入目标与回滚方式。只在这些事实有实质缺口时，定向核对本项目或已解析安装根内的原件（如 CHANGELOG）；仍缺则询问该事实。用户选择暂缓或尚未确认时保持待升级状态，零升级写入。获准后先完成 full 深检及 §B2 交叉验证，再执行：
 - 仅将平台入口的受管段更新为所选 profile 的新模板，保留用户正文。版本或模板无法核实时停止迁移并展示诊断。
 - 补全计划中缺少的权限、版本规划、需求和变更控制字段。仅对本插件独占的安装根运行 `python "<plugin_home>/infra/cleanup.py" --target "<plugin_root>" --dry-run`，单独确认该清单后才清理同一目标。从本次安装信息确认 `<plugin_root>`，勿从宿主工作目录或共享技能父目录推定。无法确认归属、拒绝或跳过清理，均可继续其余步骤。
 - 更新计划中的工作流版本。在已确认的宿主根运行 `python "<plugin_home>/infra/archive.py" migrate --auto --dry-run` 取得实际归档清单；有候选就直接去掉 `--dry-run` 执行，dry-run 报告留存并随升级摘要并列清单通知；再运行 `python "<plugin_home>/infra/verify_workflow.py" check-archive-integrity`。校验失败记录风险并阻断发布或版本收尾。
 
-完整安装的[升级规程](../../commands/governance/scenario-c.md)列出模板字段、归档触发条件和交付摘要。以上路径相对于当前安装的技能，项目事实从已确认的宿主根读取。
+完整安装的升级规程：`../../commands/governance/scenario-c.md`。以上路径相对于当前安装的技能，项目事实从已确认的宿主根读取。
 
 ### B2 交叉验证与优先级（entry 模板 Step 2 / Step 4 承接）
 
-**Step 2: 交叉验证（3 项强制检查——FEAT-034 起为后置深检）**：时序——本步骤属深检，在首次交互（Step 1 首次交互前置 ask）之后按需执行，不前置于首次 ask；用户选择推进类动作（发布/版本 bump/治理写回/恢复遗留任务的实际修改）时 MUST 先完成本步骤再继续；健康面未完成时显示「待检查」而非绿色通过。对照 `.governance/plan-tracker.md` 和 `.governance/evidence-log.md`：
-1. **证据完整性**：a. plan-tracker 热数据中标记为"已完成"的任务 → 先查 evidence-log.md 热数据；b. 缺失 → 查 `.governance/archive/index.md`（如存在）→ 定位归档文件；c. 归档文件中存在 = 有效证据——不标记为缺失；d. 热文件 + 归档文件中均缺失 → **检查 profile**。
-2. **Gate 一致性**：当前工作单元的 Gate、轮次和审查回执是否匹配？通过声明缺同轮依据时报告并保留未决。
-3. **风险过期**：risk-log 中活跃风险超过 7 天未更新？是 = 标记为过期风险，告知用户。
-任一检查失败 → 列出差距 → 程序性缺口立即修；实质性缺口按验收契约返工；只有接受风险、绕过 Gate、改范围才按 B3 问。
-
-**优先级确认**。从当前用户目标、受阻的父子单元和已受理的 P0 中确定下一步；核实原目标的授权与范围。
+推进类动作（发布/版本 bump/治理写回/恢复遗留任务的实际修改）前 MUST 完成三项交叉验证——证据完整性（热账 → 归档索引 → 归档文件 → profile）、Gate 一致性（同轮回执）、风险过期（活跃风险超 7 天）——再从用户目标、受阻父子单元和已受理的 P0 确认优先级。任一检查失败 → 列出差距 → 程序性缺口立即修；实质性缺口按验收契约返工；只有接受风险、绕过 Gate、改范围才按 B3 问。检查顺序与处置见 [B2 细则](references/bootstrap-protocol-details.md) §b2。
 
 ### B3 何时问用户（唯一口径）
 
@@ -166,6 +134,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 ### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）
 
+<!-- spg-projected:behavior-contract/items -->
 十一条均为强制。触发时须先读[对应 C1–C11 完整细则](references/behavior-contract-details.md)，细则不可读即停止。
 
 1. **复审必达**：NEEDS_CHANGE 且段内退改≤3 → 立即同一 Reviewer 复审，不跳过、不询问；第 4 次 NEEDS_CHANGE 或 BLOCKED（无待用户事项）→ 登记换路径继续，不发升级提问单；超限通过算通过。仅 APPROVED 或 APPROVED_WITH_NOTES 且 unresolved_blockers=0 通过（C1）。
@@ -179,6 +148,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 9. **热路径单源**：热数据唯一读路径 `governance-bootstrap --format json`，禁止直读热面文件（C9）。
 10. **goal 预算与停滞是换路径触发点**：预算到线只提醒，有被接受成果继续，无成果/打转即登记 `path-switch`；连续空路径/本段换法类型用尽转 PARKED 写交接不停会话，PARKED 成果到达可恢复，`handoff-note` 才写用户裁决项；只对用户能裁决事项提问；用量未知只披露；DSH 不扣会话、同会话登记；`ruling --authorized-by DEC-<n>` 用户停改入口（决定须在台账里）；回退开关保留。
 11. **六边界动作级执法**：六边界动作前 MUST `enforcement-check --facts <JSON>`；非0按 remedy 处理重试，禁止造假绕行；上限核验失败本身不阻断，按默认线披露并重新核验；其他硬阻断及最终出口照常执行（C11）。
+<!-- /spg-projection -->
 
 ### 动作级执法（FEAT-095）——六边界分层阻断
 
@@ -188,21 +158,19 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 Coordinator 铁律第 1 条"不直接修改产品代码"的具体判定标准。**判定依据是文件路径，不是修改复杂度。**
 
+<!-- spg-projected:product-vs-governance-boundary/table -->
 #### 产品代码（MUST 通过 Agent Team——Developer/QA/DevOps/Governance Developer）
 
 | 路径模式 | 说明 |
 |---------|------|
-| `skills/software-project-governance/**` | 工作流产品本体（入口、核心、基础设施、参考知识） |
+| `skills/**` | 工作流产品本体与能力层 SKILL（主技能 `skills/software-project-governance/`、`skills/stage-*/`、`skills/*-review/` 等全部技能） |
 | `agents/**` | Agent 角色定义 |
-| `skills/stage-*/**` | 阶段子工作流 SKILL |
-| `skills/*-review/**` | 审查 SKILL |
-| `skills/code-review/**` `skills/design-review/**` 等专项 skill | 能力层 SKILL |
 | `commands/**` | 用户斜杠命令 |
 | `adapters/**` | 平台适配层 launcher、manifest、说明 |
-| `infra/verify_workflow.py` | 校验脚本 |
-| `infra/cleanup.py` | 清理脚本 |
-| `infra/hooks/**` | Git hooks |
+| `agent-presets/**` | 宿主 persona 预设模板 |
+| `infra/**` | 仓库根维护脚本（`verify_workflow.py`、`cleanup.py`、`archive.py`、`resolve_entry.py`） |
 | `.claude-plugin/**` `.codex-plugin/**` `.agents/**` | 插件包 |
+| `project/e2e-test-project/**` | e2e 夹具（由产品源文件镜像生成，经 `release-projection --write` 再生） |
 
 #### 治理记录（Coordinator 可直接写入）
 
@@ -214,7 +182,9 @@ Coordinator 铁律第 1 条"不直接修改产品代码"的具体判定标准。
 | `project/references/**` | 设计时资产（架构说明、迁移映射等） |
 | `project/research/**` | 调研文档 |
 | `project/workflows/**` | 设计时工作流资产 |
+<!-- /spg-projection -->
 
+<!-- spg-projected:product-vs-governance-boundary/rules -->
 #### 判定规则
 
 - 修改涉及**任何**产品代码路径 → MUST spawn Agent Team（Developer/QA/DevOps/Governance Developer）
@@ -222,6 +192,7 @@ Coordinator 铁律第 1 条"不直接修改产品代码"的具体判定标准。
 - Coordinator 直写 `.governance/` 治理记录后 MUST 复跑 `verify_workflow.py governance-write-guard`（FAIL 时修复数据后复跑至 PASS；权威规则见 `references/behavior-protocol.md` M1.2）
 - **复杂度不是判定标准**——改一行 Python 和改一百行 Markdown 都是产品代码
 - 如果无法判定 → 按产品代码处理（spawn Agent Team）
+<!-- /spg-projection -->
 
 ## 自动化能力分级声明（plugin-contract.md L114）
 
@@ -280,12 +251,15 @@ Coordinator 执行行为约束，详见 `references/behavior-protocol.md`（M0-M
 | `core/audit-framework.md` | 审计框架 |
 | `core/task-gate-model.md` | Task-Gate 模型定义 |
 | `core/VERSIONING.md` | 版本管理策略 |
+| `core/rules/` | 规则卡片（铁律、边界、交互规则、关键行为契约、常驻清单锚点行）与本文件各槽位的投影清单 `core/rules/projections.json` |
 
 ### 参考知识
 
 | 文件 | 用途 |
 |------|------|
 | `references/behavior-protocol.md` | M0-M10 强制性行为协议 |
+| `references/behavior-contract-details.md` | 关键行为契约 C1–C11、执法、健康摘要、自动化分级细则 |
+| `references/bootstrap-protocol-details.md` | Bootstrap 规程 B0、B1、B2 细则 |
 | `references/methodology-routing.md` | 任务类型→执行方法与证据要求映射 |
 | `references/agent-failure-modes.md` | Agent 异常排查指南 |
 | `references/interaction-boundary.md` | 交互边界规则 |
@@ -324,7 +298,7 @@ Coordinator 执行行为约束，详见 `references/behavior-protocol.md`（M0-M
 
   | 本文件正文示例 | pi 等价 |
   |---|---|
-  | AskUserQuestion（第 38/53/189 行等） | `ask_user_question` extension 桥（tui/rpc 经 dialog 渲染；headless 报 `GOV_ASK_USER_HEADLESS` 走外宿主会话） |
+  | AskUserQuestion（B0 六问第 4 条、铁律第 4 条） | `ask_user_question` extension 桥（tui/rpc 经 dialog 渲染；headless 报 `GOV_ASK_USER_HEADLESS` 走外宿主会话） |
   | Write / Edit / Bash（铁律第 1 条） | `write` / `edit` / `bash`（Windows 原生 `powershell`；读取用 `read`/`grep`/`find`/`ls`） |
   | Agent 工具 spawn（见「Sub-agent 调度」） | `dispatch_agent` extension 桥——prompt = 角色定义路径 + 任务规范路径 + 调度模板填充（`references/agent-dispatch-template.md`）；嵌套 pi 子进程默认 `--exclude-tools ask_user_question,dispatch_agent` 阻断递归派发（review F-3） |
   | `isolation: "worktree"`（行为协议 M7.6） | pi `dispatch_agent` 无此参数 → 同文件并发冲突时 MUST 串行化，或手工创建独立工作树 |

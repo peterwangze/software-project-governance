@@ -17,3 +17,9 @@
 ### 治理状态快速入口
 
 `.governance/plan-tracker.md` 记录任务来源，`.governance/evidence-log.md` 及归档记录提供回执，当前单元用 `loop status --json` 复读。PowerShell 使用 `Get-Content -Encoding UTF8`。
+<!-- spg-projected:resident-project-principles/line -->
+项目质量原则（如有，见 `.governance/project-principles.md`）是本项目实现、设计、审查的质量基线，每次会话在场。
+<!-- /spg-projection -->
+<!-- spg-projected:resident-release-authorization/line -->
+发布与授权：发布须有用户授权；安装验收用隔离环境并留回退办法；发布交接比对本地与远端主干提交号。
+<!-- /spg-projection -->

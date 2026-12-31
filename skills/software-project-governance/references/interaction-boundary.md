@@ -189,30 +189,4 @@ AskUserQuestion 选项无法承载图片/附件/长自由文本。Coordinator �
 
 ## 产品代码修改权限
 
-Coordinator 铁律第 1 条"不直接修改产品代码"对应的文件路径分类表。**判定依据是文件路径，不是修改复杂度。**
-
-### 产品代码（MUST 通过 Agent Team——Developer/QA/DevOps）
-
-| 路径模式 | 说明 |
-|---------|------|
-| `skills/software-project-governance/**` | 工作流产品本体（入口、核心、基础设施、参考知识） |
-| `agents/**` | Agent 角色定义 |
-| `skills/stage-*/**` | 阶段子工作流 SKILL |
-| `skills/*-review/**` | 审查 SKILL |
-| `skills/code-review/**` `skills/design-review/**` 等专项 skill | 能力层 SKILL |
-| `commands/**` | 用户斜杠命令 |
-| `infra/verify_workflow.py` | 校验脚本 |
-| `infra/cleanup.py` | 清理脚本 |
-| `infra/hooks/**` | Git hooks |
-| `.claude-plugin/**` `.codex-plugin/**` `.agents/**` | 插件包 |
-
-### 治理记录（Coordinator 可直接写入）
-
-| 路径模式 | 说明 |
-|---------|------|
-| `.governance/**` | 治理运行时数据（plan-tracker/evidence/decision/risk/snapshot） |
-| `docs/**` | 架构设计文档（ADR 等） |
-| `project/CHANGELOG.md` | 变更日志 |
-| `project/references/**` | 设计时资产（架构说明、迁移映射等） |
-| `project/research/**` | 调研文档 |
-| `project/workflows/**` | 设计时工作流资产 |
+Coordinator 铁律第 1 条「不直接修改产品代码」的判定标准自 FEAT-151 / D5 起以规则卡片「产品代码 vs 治理记录边界」为唯一权威源（卡片在主技能 `core/rules/` 目录，文件名 product-vs-governance-boundary）；本文件不再保存路径分类表，改判定标准只改卡片。判定时读卡片的生成投影：完整边界表与判定规则见 `skills/software-project-governance/SKILL.md`「产品代码 vs 治理记录边界」节，路由层与治理总览的同名节是同一投影。卡片任一行出现在投影槽位之外（含本文件）即 `check-injection-contract` FAIL。

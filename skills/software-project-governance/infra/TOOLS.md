@@ -61,6 +61,7 @@
 | TOOL-057a | 证据更正入口（`evidence-append --corrects`，FIX-665 / DEC-558） | CLI 选项（非新子命令） | `infra/verify_workflow.py evidence-append --corrects EVD-<编号>` + `infra/plan_impact.py` 读侧认定 | 补正主账里已有的缺字段失败行：目标须为同任务 10 列热账行、被检查 17 选中且当前 FAIL；更正行自身须 PASS/WARN；读侧显示 `[CORRECTED]` 或 `target-not-FAIL`/`target-not-judged`/`target-not-selected`/`target-ambiguous` WARN | 全部阶段（账本补正） | 是 |
 | TOOL-058 | 审查到限换路径接口（goal-bridge 路径线 / evidence-append 任务线，FIX-690） | CLI 选项 + 状态读数 | `infra/verify_workflow.py goal-bridge --action record --gate <Gx>`、`goal-bridge --action path-switch`（目标线 `--line-key <task>:<gate>` / 整目标 `--goal <goal-id>`）、`evidence-append --type 换路径 --path-*`、`goal-bridge --action status` 的 `line_review.reconcile` | 审查到限（T2/T4）、循环层熔断、线停放后带新信息再登记时 | 全部阶段（审查闭环） | 是 |
 | TOOL-059 | 审查快照树钉子库存与补齐（FIX-715） | CLI check（只读库存 + 保护引用） | `infra/verify_workflow.py review-pins --status\|--protect` + `infra/review_record.py`（`review_pin_inventory`、`protect_review_pins`、`cmd_review_pins`）+ `infra/workflow_guard_bindings.py` | 审查记录的 `snapshot_tree` 钉子核对与补齐：按 `.governance/review-*.md`（含 `.pre-*.md`）的 `snapshot_tree` 钉子核对库存，给对象在而未受保护的树建保护引用 `refs/governance/review-trees/tree-<完整树号>`；新增库存查询只在确认的完整克隆，或部分克隆且 `git --no-lazy-fetch` 能力具备（实际带开关）时执行；其余情形不发出对象查询并披露 `complete: false`，不把未查询对象伪计为缺失 | 开发/测试/维护 | 是 |
+| TOOL-060 | 只读进度面（governance-progress，FEAT-147） | CLI report（只读） | `infra/governance_progress.py` + `infra/verify_workflow.py governance-progress [--unit <id>] [--format json\|text] [--budget-ms N]` | 0.104.0 D4 只读进度面：一屏呈现目标（goal：当前/活跃单元 root contract goal/acceptance 与项目目标）、完成（completed：单元/任务计数 + 少量近期示例）、在途（in_progress：活跃单元含状态/阶段/Gate/阻塞/指针，按「本会话单元、待裁决、其余按优先级」排序）、待决（pending：待裁决/待回答问题/阻塞/待审查项）、下一步（next：当前单元 next_action 或下一可执行动作）；活跃单元 = flow-unit-runtime 当前门状态未到终态（passed/completed/closed/done/withdrawn 为终态）+ plan-tracker 未开始/进行中/待审查/开发中/triaged 任务所属单元 + 本会话绑定单元；零 .governance 写入、零 git 写入、零子进程、零库重建/刷新；数据只取源投影，索引只读状态报告（`mode=read_only_status`、`data_source=source_projection`、`index_used_for_data=false`，无索引仍可用并报告 missing/fresh/stale/corrupt/busy/pending_rebuild 等且不泄漏绝对路径）；治理目录缺失返回结构化 `governance_missing` 与处置提示；JSON 原始 stdout ≤8,192 B（payload ≤8,190 B，预留 LF 1 B / Windows CRLF 2 B 换行），超预算先压缩待决行/待裁决行、再截断（多会话绑定单元也先压 id+标题+session 标记，仍超按预算截多余会话单元并至少保留最早/选中会话单元，披露 `truncated/total/omitted`、`omitted_pending_verdict`/`omitted_session_count`，含 `unit_not_found` 等所有返回路径最终回落最小载荷）；text ≤40 行；`--budget-ms`（默认 3000）阶段间协作式检查 + 已完成部分 fail-safe（`deferred`），单个慢阶段不可中断为残余风险 | 全部阶段 | 是 |
 
 ## 工具详情
 
@@ -672,6 +673,19 @@
 - **审查信任结论**：`CLEAN`（全部钉子复验通过）、`PRUNED`（git 可用而钉住的快照树对象已不在对象库，记录/报告/其余钉子复验通过，被审快照本身无法复验）、`CONFLICT`（钉子不一致或类型错误）、`UNKNOWN`（当前无法完整复验，优先级高于 `PRUNED`）、`UNPINNED`（旧式无钉子记录）。已闭合单元的历史回读只披露 `PRUNED`；提交授权、当前发布候选与门操作仍拒绝。
 - **被以下子工作流使用**：开发（development）、测试（testing）、维护（maintenance）
 
+### TOOL-060：只读进度面（governance-progress，FEAT-147）
+
+- **文件**：`infra/governance_progress.py`（`build_progress_payload`、`format_text`、`map_index_status`、`cmd_governance_progress`）+ `infra/workflow_cli_operations.py`（parser）+ `infra/registry.py`（handler）
+- **子命令**：`verify_workflow.py governance-progress [--unit <id>] [--format json|text] [--budget-ms N]`；默认 `--format text`（一屏 ≤40 行），JSON 面 schema `governance-progress/1`（原始 stdout 字节 ≤8,192 B：`print()` 在 POSIX 追加 LF、在 Windows 文本模式将 `\n` 转成 CRLF，故 `PAYLOAD_BYTES_LIMIT=8190=MAX_JSON_BYTES-2` 预留 2 B；payload ≤8,190 B）；`--unit` 缺省选本会话绑定单元，其次待裁决单元，其余按优先级；显式 `--unit` 未找到退出 2（结构化 `unit_not_found`）
+- **输入**：`.governance/flow-unit-runtime.json`（记录态单元投影）、`.governance/plan-tracker.md`（流式扫描项目配置/任务行，按 256 行检查阶段预算，不返回或嵌入热账本全文）、`.governance/agent-locks.json`（只读 session-bound 任务）、`.governance/pending-questions.json`（只读问题汇总，不暴露题面文本）、`.governance/session-snapshot.md`（下一步兜底）、只读 D1 `status_index`（仅 `governance_index.status_index`，不触发 build/refresh；`index` 字段只报告状态，不代表 D4 从索引取数）
+- **输出**：`schema / generated_at / budget_ms / duration_ms / status / index / goal / completed / in_progress / pending / next / deferred / notes`；`in_progress.items` 每项含 `id/status/phase/gate/gate_status/blockers/title/pointer`（有等待依赖时含 `waiting_on`；另带 `flags` 标注 `session/needs_verdict/blocked/review`）；`pending` 含 `questions` 汇总与 `items`（`kind/id/title/detail`）；`index` 为稳定映射 `{status, index_exists, pending_rebuild, degraded, mode, data_source, index_used_for_data, ...}`：`mode="read_only_status"`、`data_source="source_projection"`、`index_used_for_data=false`（无论索引 fresh 与否，D4 的 goal/completed/in_progress/pending/next 都来自源投影，索引仅报告状态），`status` 覆盖 `missing/fresh/stale/corrupt/busy/pending_rebuild/schema_mismatch/capability_mismatch/wal_uncheckpointed/unavailable`，不泄漏绝对路径/索引库路径；异常 `detail` 经 `_sanitize_index_text` 脱敏
+- **预算与截断**：JSON 超预算时按序披露处理：①压 `in_progress` 待裁决行（id+标题）与 `pending` 行（去 `detail`）；②从尾部截断非会话行（会话/待裁决优先）；③多会话绑定行合计仍超时把 session 行压成 `id+title+compact+session`；④仍超则从尾部按预算截断多余 session 行（至少保留最早/选中的第一个 session 单元），写 `truncated/total/omitted`，并按需写 `omitted_pending_verdict`/`omitted_session_count`；⑤再裁 `pending`/`available_units`/`completed.recent_units` 与紧急字符串裁剪；⑥仍超则回落最小必需载荷（保留 schema/status/计数/首个会话紧凑项与披露）；`governance_missing`、`unit_not_found`、`host_root_unavailable` 等所有返回路径都经同一上限约束（payload 上限 8,190 B，原始 stdout 含 LF/CRLF 均 ≤8,192 B）；text 超过 40 行时截成 39 行 + 披露行
+- **预算边界**：`--budget-ms`（默认 3000）是阶段间的协作式检查，并在 `plan-tracker` 流式扫描中按行检查；超时返回已完成部分 + `deferred` 列出剩余阶段（`reason: budget_exhausted`），不猜测通过。单个慢阶段（`status_index` 指纹比对、`flow-unit-runtime.json`/`pending-questions.json` JSON 解析）不可中断，墙钟可能超出预算至该阶段完成——这是残余风险，不是硬实时中断
+- **降级**：`.governance/` 缺失返回 `status: governance_missing` + `remedy`（在维护工作区运行或读取只读导出包）；无索引返回 `index.status: missing` 且其余各面照常可用；`status_index` 失败或状态异常仅披露 `index.detail`（已脱敏），不阻塞进度面
+- **只读边界**：零 `.governance` 写入、零 git 写入、零子进程、零索引重建/刷新；无索引/索引陈旧无需重建即可输出；不整读热账本全文（仅投影）
+- **实现约束**：`governance_progress.py` 不设 `__main__` 入口（避免新增入口隔离项）；Python 3.9 兼容（生产与新增测试仅用 3.9 可用语法/标准库 API；本机只在 3.14 实跑，3.9/3.10 由 CI 实跑验证）；`registry.py` 加载白名单登记 `governance_progress`
+- **被以下子工作流使用**：立项（initiation）、架构（architecture）、开发（development）、测试（testing）、发布（release）、运营（operations）、维护（maintenance）
+
 ## 工具与子工作流的关系矩阵
 
 | 工具 | 立项 | 调研 | 选型 | 环境 | 架构 | 开发 | 测试 | CI/CD | 发布 | 运营 | 维护 |
@@ -723,6 +737,7 @@
 | Governance Write Guard（直写守卫+行族对账） | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | 审查到限换路径接口（goal-bridge 路径线 / evidence-append 任务线，FIX-690） | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | 审查快照树钉子库存与补齐（FIX-715） | | | | | | ● | ● | | | | ● |
+| 只读进度面（governance-progress，FEAT-147） | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 
 > ● 主要使用者  ○ 可选用
 

@@ -34,7 +34,11 @@ from contract_matrix import generator as cmg  # noqa: E402
 # 108: DEC-653 — FIX-715 (commit abc9d617) added the read-only `review-pins`
 # command; contract_matrix/snapshots.json faces.cli_dispatch.key_count was
 # regenerated to 108 (test_keys_match_snapshot proves runtime == snapshot).
-FROZEN_CLI_KEY_COUNT = 108
+# 109: FEAT-147 (0.104.0 D4) added the read-only `governance-progress`
+# command; snapshots.json was regenerated via generator.py --regen
+# (key_count 109, handler_count 107, keys updated; alias_groups unchanged;
+# the same test_keys_match_snapshot proves runtime == snapshot).
+FROZEN_CLI_KEY_COUNT = 109
 FROZEN_CHECK_SEGMENT_COUNT = 72
 
 

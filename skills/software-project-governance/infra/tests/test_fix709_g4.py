@@ -586,8 +586,12 @@ class BootstrapReleaseScopeTests(unittest.TestCase):
         payload = {"loops": {"state": "ready", "omitted_units": 3,
                              "issues": ["x" * 400],
                              "units": [unit("REL-1"), unit("REL-2")]}}
+        # P11 (FEAT-146 D3): at limit=64 D3's emergency minimal projection
+        # drops loops entirely (no units/omitted_units to inspect); 512 is a
+        # budget where the staged trim keeps loops with units=[] and
+        # omitted_units=5, so the accumulation contract stays verified.
         result = bootstrap_aggregate._enforce_projection_budget(
-            payload, limit=64)
+            payload, limit=512)
         self.assertEqual(result["loops"]["units"], [])
         self.assertEqual(result["loops"]["omitted_units"], 5)
 

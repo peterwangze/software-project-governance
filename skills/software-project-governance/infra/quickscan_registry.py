@@ -159,6 +159,9 @@ EXCLUSION_REASON_CODES = {
     "HOST_QUESTION_FULL_ONLY": (
         "宿主待裁决事项与决定台账的完整核验只接正式 full 检查"
     ),
+    "HOST_CITATION_FULL_ONLY": (
+        "宿主账本引用原件校验（DEC/REVIEW/收尾 EVD 新行）只接正式 full 检查"
+    ),
 }
 
 # ── 常量表：守卫/回退原因代码（非排除政策；§2.4 四态契约 not-run/undetermined）──
@@ -632,6 +635,16 @@ SEGMENTS = (
         "host:governance:.governance/plan-tracker.md",
         "host:repo:**",
     ), _excluded("HOST_QUESTION_FULL_ONLY")),
+    # FEAT-145 (0.104.0 D2): Check 44 Citation Origin — host ledger citation
+    # origin validation (DEC / REVIEW / closeout EVD new rows), WARN-only full
+    # check; excluded from quick with its own reason code.
+    SegmentSpec("44", "citation", (
+        "host:governance:.governance/decision-log.md",
+        "host:governance:.governance/evidence-log.md",
+        "host:governance:.governance/archive/decisions/**",
+        "host:governance:.governance/archive/evidence/**",
+        "host:governance:.governance/materials/**",
+    ), _excluded("HOST_CITATION_FULL_ONLY")),
 )
 
 # ── C3 逐段裁决（FX-195 §136 C3 行 + 代码核验；默认保留 quick 面）──────────

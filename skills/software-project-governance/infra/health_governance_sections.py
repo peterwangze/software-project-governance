@@ -636,3 +636,43 @@ def section_43_question_channel(root, args):
         print("│  [PASS] 待裁决事项及决定回指符合检查条件")
     print("└──────────────────────────────────────────────────────┘")
     return release_scope.finalise("43", issue_count)
+
+def section_44_citation_origin(root, args):
+    print()
+    print("┌─ Check 44: Citation Origin ──────────────────────────┐")
+    from checks.citation_domain import (
+        CITATION_ISSUE_COUNT, check_citation_origin)
+
+    if getattr(args, "quick", False):
+        print("│  [SKIP] Check 44 仅在完整检查运行")
+        print("└──────────────────────────────────────────────────────┘")
+        return release_scope.finalise("44", CITATION_ISSUE_COUNT)
+
+    result = check_citation_origin(root)
+    stats = result["stats"]
+    severity = result.get("severity", "WARN")
+    print(f"│  posture: {result['posture']} | new rows: {stats['new_rows']} | "
+          f"references: {stats['references']} | passed: {stats['passed']} | "
+          f"WARN: {stats['warnings']} | historical skipped: "
+          f"{stats['skipped_historical']} | no-date skipped: "
+          f"{stats['skipped_no_date']}")
+    findings = result.get("findings") or []
+    if findings:
+        emit_health_issue(
+            "44", severity,
+            f"{stats['warnings']} citation origin warning(s) "
+            f"(posture={result['posture']}, non-blocking):")
+        for finding in findings[:8]:
+            fingerprint = finding.get("fingerprint") or "-"
+            token = finding.get("token")
+            suffix = f" token={token}" if token else ""
+            print(f"│    - {finding['path']}:{finding['line']} "
+                  f"[{finding['reason']}] {finding['target']} "
+                  f"sha256={fingerprint}{suffix}")
+        if stats.get("findings_omitted"):
+            print(f"│    ... and {stats['findings_omitted']} more")
+    else:
+        print("│  [PASS] 新增行引用原件均符合引用文法与指纹校验")
+    print(f"│  {result.get('boundary', '')}")
+    print("└──────────────────────────────────────────────────────┘")
+    return release_scope.finalise("44", CITATION_ISSUE_COUNT)

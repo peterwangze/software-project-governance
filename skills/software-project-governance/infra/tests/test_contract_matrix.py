@@ -38,8 +38,13 @@ from contract_matrix import generator as cmg  # noqa: E402
 # command; snapshots.json was regenerated via generator.py --regen
 # (key_count 109, handler_count 107, keys updated; alias_groups unchanged;
 # the same test_keys_match_snapshot proves runtime == snapshot).
-FROZEN_CLI_KEY_COUNT = 109
-FROZEN_CHECK_SEGMENT_COUNT = 72
+# 110: FEAT-145 (0.104.0 D2) added `governance-search`; regenerated via
+# generator.py --regen (key_count 110, handler_count 108, keys updated;
+# alias_groups unchanged) and Check 44 (Citation Origin, WARN-only) raised
+# check_segments count 73 -> 74 (FROZEN_CHECK_SEGMENT_COUNT 72 -> 73 below
+# keeps the historical +1 shape for the last segment).
+FROZEN_CLI_KEY_COUNT = 110
+FROZEN_CHECK_SEGMENT_COUNT = 73
 
 
 @lru_cache(maxsize=1)
@@ -296,9 +301,11 @@ class CheckSegmentsFaceTests(unittest.TestCase):
     def test_freeze_point_count(self):
         stored = _stored_snapshot()["faces"]["check_segments"]
         self.assertEqual(stored["count"], FROZEN_CHECK_SEGMENT_COUNT + 1)
-        self.assertEqual(stored["ids"][-1], "43")
+        self.assertEqual(stored["ids"][-1], "44")
+        self.assertEqual(stored["ids"][-2], "43")
         self.assertEqual(len(stored["ids"][:-1]), FROZEN_CHECK_SEGMENT_COUNT)
         self.assertEqual(stored["titles"]["43"], "question_channel")
+        self.assertEqual(stored["titles"]["44"], "Citation Origin")
         self.assertEqual(stored["count"], len(stored["ids"]))
         self.assertEqual(stored["count"], len(stored["titles"]))
         self.assertEqual(len(stored["ids"]), len(set(stored["ids"])))

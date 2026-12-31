@@ -62,6 +62,7 @@
 | TOOL-058 | 审查到限换路径接口（goal-bridge 路径线 / evidence-append 任务线，FIX-690） | CLI 选项 + 状态读数 | `infra/verify_workflow.py goal-bridge --action record --gate <Gx>`、`goal-bridge --action path-switch`（目标线 `--line-key <task>:<gate>` / 整目标 `--goal <goal-id>`）、`evidence-append --type 换路径 --path-*`、`goal-bridge --action status` 的 `line_review.reconcile` | 审查到限（T2/T4）、循环层熔断、线停放后带新信息再登记时 | 全部阶段（审查闭环） | 是 |
 | TOOL-059 | 审查快照树钉子库存与补齐（FIX-715） | CLI check（只读库存 + 保护引用） | `infra/verify_workflow.py review-pins --status\|--protect` + `infra/review_record.py`（`review_pin_inventory`、`protect_review_pins`、`cmd_review_pins`）+ `infra/workflow_guard_bindings.py` | 审查记录的 `snapshot_tree` 钉子核对与补齐：按 `.governance/review-*.md`（含 `.pre-*.md`）的 `snapshot_tree` 钉子核对库存，给对象在而未受保护的树建保护引用 `refs/governance/review-trees/tree-<完整树号>`；新增库存查询只在确认的完整克隆，或部分克隆且 `git --no-lazy-fetch` 能力具备（实际带开关）时执行；其余情形不发出对象查询并披露 `complete: false`，不把未查询对象伪计为缺失 | 开发/测试/维护 | 是 |
 | TOOL-060 | 只读进度面（governance-progress，FEAT-147） | CLI report（只读） | `infra/governance_progress.py` + `infra/verify_workflow.py governance-progress [--unit <id>] [--format json\|text] [--budget-ms N]` | 0.104.0 D4 只读进度面：一屏呈现目标（goal：当前/活跃单元 root contract goal/acceptance 与项目目标）、完成（completed：单元/任务计数 + 少量近期示例）、在途（in_progress：活跃单元含状态/阶段/Gate/阻塞/指针，按「本会话单元、待裁决、其余按优先级」排序）、待决（pending：待裁决/待回答问题/阻塞/待审查项）、下一步（next：当前单元 next_action 或下一可执行动作）；活跃单元 = flow-unit-runtime 当前门状态未到终态（passed/completed/closed/done/withdrawn 为终态）+ plan-tracker 未开始/进行中/待审查/开发中/triaged 任务所属单元 + 本会话绑定单元；零 .governance 写入、零 git 写入、零子进程、零库重建/刷新；数据只取源投影，索引只读状态报告（`mode=read_only_status`、`data_source=source_projection`、`index_used_for_data=false`，无索引仍可用并报告 missing/fresh/stale/corrupt/busy/pending_rebuild 等且不泄漏绝对路径）；治理目录缺失返回结构化 `governance_missing` 与处置提示；JSON 原始 stdout ≤8,192 B（payload ≤8,190 B，预留 LF 1 B / Windows CRLF 2 B 换行），超预算先压缩待决行/待裁决行、再截断（多会话绑定单元也先压 id+标题+session 标记，仍超按预算截多余会话单元并至少保留最早/选中会话单元，披露 `truncated/total/omitted`、`omitted_pending_verdict`/`omitted_session_count`，含 `unit_not_found` 等所有返回路径最终回落最小载荷）；text ≤40 行；`--budget-ms`（默认 3000）阶段间协作式检查 + 已完成部分 fail-safe（`deferred`），单个慢阶段不可中断为残余风险 | 全部阶段 | 是 |
+| TOOL-061 | 索引检索入口（governance-search，FEAT-145） | CLI report（默认只读；`--refresh` 显式写） | `infra/governance_search.py` + `infra/verify_workflow.py governance-search <query> [--limit N] [--format json\|text] [--governance-dir DIR] [--index PATH] [--budget-ms N] [--refresh]` | 0.104.0 D2 检索入口：默认只读调用 D1 `query_index`（缺失/陈旧/损坏/忙/待重建/能力或 WAL 不符走源解析回退并在 `index` 披露 status/mode/fallback_reason/degraded）；关系追溯 `trace`（`mode=relations`、`seed`、有序 `path` 命中行；fresh 索引走 D1 schema SQL，陈旧等走 `parse_corpus` + `extract_relations`；q7 口径 `EVD-2254 → DEC-396`）；补充排序在包装层对全部 `records`（含 `kind='ref'` 归档正文行）做 IDF 词项重叠评分并把命中的 ref 行归一到规范记录行（`kind!='ref'`，优先 `title`），与 D1 结果按 RRF（k=60）融合；JSON schema `governance-search/1`，命中行字段 `id/kind/family/task/date/path/line/row_sha256/brief/drift`；`governance_missing` 结构化状态 + 处置提示退出 0；空查询退出 2；宿主根不可用/顶层 I/O 失败退出 1；JSON 原始 stdout ≤4,096 B（payload ≤4,094 B，预留 CRLF 2 B）与 text ≤4,096 B（CRLF 最坏计法），所有返回路径统一预算（截 query → 去可选字段 → 从尾部弹 hits 保首位 → 压缩字段 → 截 `trace.path` 保 seed → 最小载荷）；`index.status` 额外使用文档化补充词汇 `not_queried`（`invalid_query`/`host_root_unavailable` 未查索引时）；ASCII 子串匹配边界（如 `v1` 可能命中 `v10`）由 IDF 缓解但保留；`--refresh` 显式写授权：D1 `refresh_index` 后查询，`index.refresh` 仅白名单字段（attempted/ok/status/reason/added/changed/removed/records/relations/seconds/journal_mode，不含绝对 `index_path`/`governance_root`），刷新失败仍回退查询 | 全部阶段 | 是 |
 
 ## 工具详情
 
@@ -544,7 +545,7 @@
 
 #### question-batch 提问单
 
-`governance-bootstrap --format json` 汇总待裁决事项。`check-governance --scope full` 中的 Check 43 检查冻结题面、等待时限、暂行假设和决定回指。
+`governance-bootstrap --format json` 汇总待裁决事项。`check-governance --scope full` 中的 Check 43 检查冻结题面、等待时限、暂行假设和决定回指。Check 44（Citation Origin）检查新增 DEC / REVIEW / 收尾 EVD 账本行的引用原件文法与指纹（WARN-only；`--quick` 跳过）。D6 翻 FAIL 需同步改 `citation_domain` 的 POSTURE/POSTURE_SEVERITY/CITATION_ISSUE_COUNT、`registry.ADVISORY_SEGMENTS`、`release_gate_classes` 的 44 分类与 health section 接线，不是单常量修改，并须为 WARN 期新行计划迁移/范围决定。
 
 以项目为根运行 `verify_workflow.py --project-root <项目> question-batch <动作>`。输出为 JSON；成功退出 0，拒绝退出 2。提问单草稿是 UTF-8 JSON，用 `--sheet <文件>` 指定，省略或传 `-` 时读标准输入。相对文件路径从项目根解析。
 
@@ -686,6 +687,19 @@
 - **实现约束**：`governance_progress.py` 不设 `__main__` 入口（避免新增入口隔离项）；Python 3.9 兼容（生产与新增测试仅用 3.9 可用语法/标准库 API；本机只在 3.14 实跑，3.9/3.10 由 CI 实跑验证）；`registry.py` 加载白名单登记 `governance_progress`
 - **被以下子工作流使用**：立项（initiation）、架构（architecture）、开发（development）、测试（testing）、发布（release）、运营（operations）、维护（maintenance）
 
+### TOOL-061：索引检索入口（governance-search，FEAT-145）
+
+- **文件**：`infra/governance_search.py`（`build_search_payload`、`format_text`、`add_arguments`、`cmd_governance_search`）+ `infra/workflow_cli_operations.py`（parser）+ `infra/registry.py`（handler）
+- **子命令**：`verify_workflow.py governance-search <query> [--limit N] [--format json|text] [--governance-dir DIR] [--index PATH] [--budget-ms N] [--refresh]`；`--limit` 默认 5，由 D2 强制 1–10（`<1` 回落 5，`>10` 截到 10）；`--format` 默认 `json`（`governance-search/1`），`text` 为人工摘要；`--governance-dir` 覆盖 `--project-root`；`--budget-ms` 默认 3000；`--refresh` 默认关闭
+- **输入**：默认只读 D1 `query_index`（`governance_index`）+ fresh 索引的只读 SQL（`records`/`relations`）或源解析回退（`index_corpus.parse_corpus` + `extract_relations`）；`--refresh` 调用 D1 `refresh_index`（显式写授权，`.index.lock` 与预算内）
+- **输出**：`schema / query / status / index{status,mode,fallback_reason,degraded,refresh} / hits[] / trace / count / limit / truncated / omitted / elapsed_ms / budget_ms / script_version`（预算裁剪时省略可选字段）；命中行字段 `id/kind/family/task/date/path/line/row_sha256/brief/drift`；`trace` 为 `{mode:"relations", seed, path:[命中行...]}`（无关系链为 null；截断披露 `trace_truncated`/`trace_omitted`）；`index.refresh` 仅白名单字段（attempted/ok/status/reason/added/changed/removed/records/relations/seconds/journal_mode），绝不透传绝对 `index_path`/`governance_root`；无绝对路径、无 `error` 键
+- **关系追溯**：fresh 索引 SQL 用 `kind!='ref' AND id LIKE 'EVD-%' AND family IN ('evidence','archive-evidence') AND (task_id=? OR unit_id=?) AND instr(text,'refs[governance_id:')>0` 取首行，再按 `relations.rel_type='refs'` 取 `decision`/`archive-decisions` 行；stale/busy/corrupt/pending/WAL/能力不符等一律源回退；trace 不改 hits 排序；`trace.path` 最多 6 行（seed + 决策行），超出披露
+- **补充排序**：D1 排除 `kind='ref'` 行，但归档引用行携带完整记录正文；包装层对全部 `records` 行做通用词项重叠评分（版本/数字 ASCII token 权重 2 + CJK bigram，IDF 加权），命中 ref 行归一到规范记录行（`kind!='ref'`，优先同路径 `title`，同 id），与 D1 排序做 RRF（k=60）融合；exact-ID 查询与 ID 形查询不重排；输出 hit 始终为规范 title/row 行。边界：ASCII token 匹配按子串（如 `v1` 可能命中 `v10`），IDF 降低常见子串权重但不消除该边界
+- **预算与退出码**：JSON 原始 stdout ≤4,096 B（payload ≤4,094 B，预留 CRLF 2 B）；text ≤4,096 B（CRLF 最坏计法）；所有返回路径（含 `invalid_query`/`governance_missing`/刷新失败）统一经预算函数：截 query 200 字 → 去可选字段 → 从尾部弹 hits 保留首位 → 压缩字段（brief 截短/空值省略）→ 截 `trace.path` 保留 seed → 最小载荷；`governance_missing` 返回结构化状态 + 处置提示退出 0；空/空白 query 退出 2；宿主根不可用或顶层 I/O 失败退出 1；刷新失败不使查询失败；`index.status` 词汇额外含 `not_queried`（`invalid_query`/`host_root_unavailable` 未查索引时）
+- **只读边界**：默认路径零 `.governance`/`.index*` 写入、无锁/刷新；索引缺失/陈旧/损坏/忙/待重建等回退源解析并披露 `degraded=true`；`--refresh` 是唯一显式写入入口（只读角色代理不得传入）
+- **实现约束**：`governance_search.py` 不设 `__main__` 入口；Python 3.9 兼容；顶层仅标准库，D1 模块函数内延迟导入；`registry.py` 加载白名单登记 `governance_search`
+- **被以下子工作流使用**：立项（initiation）、架构（architecture）、开发（development）、测试（testing）、发布（release）、运营（operations）、维护（maintenance）
+
 ## 工具与子工作流的关系矩阵
 
 | 工具 | 立项 | 调研 | 选型 | 环境 | 架构 | 开发 | 测试 | CI/CD | 发布 | 运营 | 维护 |
@@ -738,6 +752,7 @@
 | 审查到限换路径接口（goal-bridge 路径线 / evidence-append 任务线，FIX-690） | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 | 审查快照树钉子库存与补齐（FIX-715） | | | | | | ● | ● | | | | ● |
 | 只读进度面（governance-progress，FEAT-147） | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
+| 索引检索入口（governance-search，FEAT-145） | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● | ● |
 
 > ● 主要使用者  ○ 可选用
 

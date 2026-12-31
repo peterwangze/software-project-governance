@@ -48,7 +48,7 @@ Caliber decisions (each anchored to a measurement, not to preference):
      deliberately not used.
   2. **``severity_floor`` mirrors the engine's gate face**, machine-derived:
      ``WARN`` for the segments whose section performs no ``all_issues``
-     increment (advisory disclosure only — the 7 rows in
+     increment (advisory disclosure only — the 8 rows in
      ``ADVISORY_SEGMENTS``), ``BLOCKING`` otherwise (their findings count
      toward the gate). Segment 28o increments ``all_issues`` conditionally
      (``fatal_on_error``, default false in ``core/architecture-health.json``)
@@ -153,19 +153,23 @@ CONTRACT_MODE_VOCABULARY: Tuple[str, ...] = ("full", "quick")
 """Mirror of §3.6's literal mode tokens (``domain:<name>`` is a selector)."""
 
 ADVISORY_SEGMENTS: Tuple[str, ...] = (
-    "28p", "28q", "28r", "28s", "28t", "39", "42",
+    "28p", "28q", "28r", "28s", "28t", "39", "42", "44",
 )
 """Segments whose engine section never increments ``all_issues``.
 
 Measured, not assumed: an AST pass over ``_run_full_engine_checks`` finds the
-``all_issues`` AugAssign nodes inside each ``# ── <id>. `` section; these 7
+``all_issues`` AugAssign nodes inside each ``# ── <id>. `` section; these 8
 sections have none (comments mentioning the counter do not count), so their
 findings are advisory disclosures — ``28p`` prints ``(advisory)``, ``28s`` /
 ``28t`` cite ``gate_integration.fatal_on_error=false``, ``39`` declares the
 DEC-159 gradual-WARN convention, and ``28q`` / ``28r`` print findings
 without touching the counter; ``42`` carries the ADR-021 §3.2.3
 observation-window WARN posture (渐进 FAIL 翻转经 decision-log 入账,
-never silently). Re-judged by ``tests/test_registry.py::CheckRegistryTests``.
+never silently); ``44`` is the 0.104.0 D2 Citation Origin WARN-only face
+(D6 flip requires coordinated changes to citation_domain posture/severity/
+issue-count constants, this ADVISORY_SEGMENTS membership,
+release_gate_classes CHECK_CLASSES and the health section wiring).
+Re-judged by ``tests/test_registry.py::CheckRegistryTests``.
 
 FEAT-089 / DEC-146 ②: ``30c`` left this set — its escalation batch
 delivered the WARN→FAIL flip (violations increment ``all_issues`` since
@@ -205,6 +209,7 @@ LOADER_WHITELIST: Tuple[str, ...] = (
     "workspace_checks",
     "archguard_ratchet",
     "checks.capability_registry",
+    "checks.citation_domain",
     "checks.ci_domain",
     "checks.dsh_boundary",
     "checks.evidence_domain",
@@ -243,6 +248,10 @@ LOADER_WHITELIST: Tuple[str, ...] = (
     # self-contained module, engine wires dispatch only (bootstrap_aggregate
     # pattern); stdlib-only at import time; zero writes / zero subprocess.
     "governance_progress",
+    # FEAT-145 (0.104.0 D2): index-backed search entry handler — read-only by
+    # default over D1 governance_index/index_corpus, explicit --refresh opt-in;
+    # wired by the engine only (D4 pattern), stdlib-only at import time.
+    "governance_search",
     # FEAT-055 (0.86.0 batch 2.0): governed writer family — three
     # self-contained batch-1 modules whose dispatch the engine wires
     # (governance_cost pattern); stdlib-only at import time, each exposes an
@@ -401,6 +410,7 @@ _COMMANDS: Tuple[Tuple[CommandKey, str], ...] = (
     ("governance-context", "workflow_context_bindings.cmd_governance_context"),
     ("governance-cost-report", "governance_cost.cmd_governance_cost_report"),
     ("governance-progress", "governance_progress.cmd_governance_progress"),
+    ("governance-search", "governance_search.cmd_governance_search"),
     ("governance-write-guard", "workflow_guard_bindings.cmd_governance_write_guard"),
     ("goal-bridge", "workflow_guard_bindings.cmd_goal_bridge_engine"),
     ("isolation-capability",
@@ -522,12 +532,13 @@ _SEGMENT_LOADERS: Tuple[Tuple[str, str], ...] = (
     ("41", "checks.provenance_domain.check_priority_inversion"),
     ("42", "checks.provenance_domain.session_closure_rate"),
     ("43", "checks.question_checks.check_question_channel"),
+    ("44", "checks.citation_domain.check_citation_origin"),
 )
-"""73 segments ↔ the entry point the engine's section actually calls.
+"""74 segments ↔ the entry point the engine's section actually calls.
 
 Machine-derived in two passes: the section's single check-entry call name
 (``check_*`` / ``scan_*``) cross-referenced with that symbol's defining infra
-module. 71 of 73 resolve uniquely; ``24`` / ``28b`` name the implementing
+module. 72 of 74 resolve uniquely; ``24`` / ``28b`` name the implementing
 domain module behind an engine delegating wrapper (``DELEGATED_LOADERS``).
 
 Segment ``40`` (``verify_workflow.check_dsh_skills_manifest``) was removed with

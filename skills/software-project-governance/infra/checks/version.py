@@ -526,6 +526,99 @@ STATIC_PIN_EXEMPTIONS = {
     "skills/software-project-governance/infra/tests/test_fix687_question_authority.py": [
         # pins register op-53eeaedf2ed74d31a7627384d762f6ba (FIX-462): machine-written exemption for a live scan hit
         (82, "0.103.3", "历史提问原文的逐字引用（待裁决账本 Q-0040 第 1 问，2026-12-14 登记；按 2026-12-16 的登记处导出件逐字引用）作为规则 5 的测试夹具输入；版本号是引文里的场景内容，从不与当前版本比较；引文位置变化时用 pins re-anchor 迁移。", "<module>", "\"前一道已随 0.103.3 的发布完成，现在只差授权这一项。\""),
+        # pins register op-1e497b7d2a004a4c97546aed1af86adc (FIX-462): machine-written exemption for a live scan hit
+        (87, "0.104.0", "Historical question/roadmap quotation fixture (verbatim scenario text); version numbers are quoted content, never compared to the active release version; migrate via pins re-anchor if quotation lines shift.", "<module>", "\"（新增字节能压下多少，要到 0.104.0 实测才定）。\""),
+        # pins register op-728bc3387dce49cbbe984abff157a4f5 (FIX-462): machine-written exemption for a live scan hit
+        (94, "0.104.0", "Historical question/roadmap quotation fixture (verbatim scenario text); version numbers are quoted content, never compared to the active release version; migrate via pins re-anchor if quotation lines shift.", "<module>", "\"0.104.0、0.105.0、0.106.0 三个版本？题面和选项里的版本号、版本数按建议的排法写；\""),
+        # pins register op-e4a90d5ddb734d0082c1ea0bf99bd1a6 (FIX-462): machine-written exemption for a live scan hit
+        (96, "0.104.0", "Historical question/roadmap quotation fixture (verbatim scenario text); version numbers are quoted content, never compared to the active release version; migrate via pins re-anchor if quotation lines shift.", "<module>", "\"原路线图给 0.104.0 设了两道前提：补丁成品回验完成、另行取得开工授权。\""),
+        # pins register op-02550d25a65141c3980ce8b8cb610f80 (FIX-462): machine-written exemption for a live scan hit
+        (128, "0.104.0", "Historical question/roadmap quotation fixture (verbatim scenario text); version numbers are quoted content, never compared to the active release version; migrate via pins re-anchor if quotation lines shift.", "<module>", "\"原定 0.104.0 及之后的版本计划怎么让位？建议这次演进占 0.104.0、0.105.0、0.106.0 \""),
+        # pins register op-e546a179fa8e48aeaec3d5da6dfe91c6 (FIX-462): machine-written exemption for a live scan hit
+        (129, "0.104.0", "Historical question/roadmap quotation fixture (verbatim scenario text); version numbers are quoted content, never compared to the active release version; migrate via pins re-anchor if quotation lines shift.", "<module>", "\"三个版本：0.104.0 先立度量基线，再做只读检索索引、更紧凑的状态输出、\""),
+        # pins register op-c1a04e5d467b44e7b5d9ef30d2925333 (FIX-462): machine-written exemption for a live scan hit
+        (135, "0.104.0", "Historical question/roadmap quotation fixture (verbatim scenario text); version numbers are quoted content, never compared to the active release version; migrate via pins re-anchor if quotation lines shift.", "<module>", "\"原计划的 0.104.0、0.105.0、0.106.0 及以后三批各自整体后移三个版本位，\""),
+        # pins register op-64e1e351a2994954be6045f300f70a98 (FIX-462): machine-written exemption for a live scan hit
+        (144, "0.104.0", "Historical question/roadmap quotation fixture (verbatim scenario text); version numbers are quoted content, never compared to the active release version; migrate via pins re-anchor if quotation lines shift.", "<module>", "\"排法定了不等于开工：0.104.0 的开工授权另有一问。不答复就停在规划阶段。怎么排？\""),
+        # pins register op-4551fffe5462481cb8ab7c9e54f97416 (FIX-462): machine-written exemption for a live scan hit
+        (151, "0.104.0", "Historical question/roadmap quotation fixture (verbatim scenario text); version numbers are quoted content, never compared to the active release version; migrate via pins re-anchor if quotation lines shift.", "<module>", "\"建议里有一处例外要说明：从 0.104.0 起，两类低后果的机器记录不再逐次落盘——\""),
+        # pins register op-ef0daf7562c14925a6580b0889f9136a (FIX-462): machine-written exemption for a live scan hit
+        (1157, "0.104.0", "Historical question/roadmap quotation fixture (verbatim scenario text); version numbers are quoted content, never compared to the active release version; migrate via pins re-anchor if quotation lines shift.", "QuestionAuthorityTests.nine_question_sheets", "\"只授权 0.104.0\","),
+        # pins register op-d34f506e4a2c4676abfa4016d2313c03 (FIX-462): machine-written exemption for a live scan hit
+        (1233, "0.104.0", "Historical question/roadmap quotation fixture (verbatim scenario text); version numbers are quoted content, never compared to the active release version; migrate via pins re-anchor if quotation lines shift.", "QuestionAuthorityTests.nine_question_sheets", "\"原 0.104.0 那一批里让各宿主平台能力整齐对齐的部分，要晚三个版本才交付。\","),
+        # pins register op-5fed696956f348a180891d395eae65a7 (FIX-462): machine-written exemption for a live scan hit
+        (1274, "0.104.0", "Historical question/roadmap quotation fixture (verbatim scenario text); version numbers are quoted content, never compared to the active release version; migrate via pins re-anchor if quotation lines shift.", "QuestionAuthorityTests.nine_question_sheets", "\"上述两类机器记录不再有逐次历史——这来自 0.104.0 的落盘瘦身，选本项或备选一都会带上。\","),
+        # pins register op-e0df97ad65254637af2d9f6153f1961c (FIX-462): machine-written exemption for a live scan hit
+        (1414, "0.104.0", "Historical question/roadmap quotation fixture (verbatim scenario text); version numbers are quoted content, never compared to the active release version; migrate via pins re-anchor if quotation lines shift.", "QuestionAuthorityTests.test_rewritten_plain_questions_pass", "\"0.104.0、0.105.0、0.106.0 三个版本？授权后从包含已核验补丁的远端主干取基线，\""),
+        # pins register op-21184e219ee544da948c52860678398c (FIX-462): machine-written exemption for a live scan hit
+        (1426, "0.104.0", "Historical question/roadmap quotation fixture (verbatim scenario text); version numbers are quoted content, never compared to the active release version; migrate via pins re-anchor if quotation lines shift.", "QuestionAuthorityTests.test_rewritten_plain_questions_pass", "\"只授权 0.104.0\","),
+    ],
+    # pins register op-7efd3e37db4a4c6792ed3d4d10f3f6ca (FIX-462): new file-key block — the file had no exemptions yet
+    "skills/software-project-governance/infra/tests/test_baseline_probes.py": [
+        # pins register op-7efd3e37db4a4c6792ed3d4d10f3f6ca (FIX-462): machine-written exemption for a live scan hit
+        (128, "0.104.0", "D0 baseline probe instrument version fixture (package version 0.104.0-d0.1), not the active release version; bump-time double signal; re-audit if the probe version changes.", "HelperTests.test_package_envelope_helpers", "self.assertTrue(PACKAGE_VERSION.startswith(\"0.104.0\"))"),
+        # pins register op-6410f51d85474e7889ca55893e2c73e9 (FIX-462): machine-written exemption for a live scan hit
+        (1129, "0.104.0", "D0 closeout/register probe fixture version (synthetic register payload), not the active release version; bump-time double signal; re-audit if the probe fixture changes.", "CloseoutTests.test_closeout_register_cli_and_version_start", "\"version\": \"0.104.0\","),
+        # pins register op-8e41a7059e3147139c82815cc9739036 (FIX-462): machine-written exemption for a live scan hit
+        (1141, "0.104.0", "D0 closeout/register probe fixture version (synthetic register payload), not the active release version; bump-time double signal; re-audit if the probe fixture changes.", "CloseoutTests.test_closeout_register_cli_and_version_start", "self.assertEqual(report[\"register\"][\"version\"], \"0.104.0\")"),
+        # pins register op-41441529c86c4c91b047737951f961d6 (FIX-462): machine-written exemption for a live scan hit
+        (1165, "0.104.0", "D0 closeout/register probe fixture version (synthetic register payload), not the active release version; bump-time double signal; re-audit if the probe fixture changes.", "CloseoutTests.test_closeout_register_cli_and_version_start", "self.assertEqual(payload[\"register\"][\"version\"], \"0.104.0\")"),
+    ],
+    # pins register op-14cf122e80164e37b019f6f3d8872f46 (FIX-462): new file-key block — the file had no exemptions yet
+    "skills/software-project-governance/infra/tests/test_bootstrap_compact_index.py": [
+        # pins register op-14cf122e80164e37b019f6f3d8872f46 (FIX-462): machine-written exemption for a live scan hit
+        (106, "0.104.0", "D3 fixture plan-tracker header version line; scenario fixture payload for compact-index tests, never compared to the active release version.", "_plan_text", "\"- **工作流版本**: 0.104.0\","),
+        # pins register op-31f33061e06e423483a4519bbe5e6c96 (FIX-462): machine-written exemption for a live scan hit
+        (114, "0.104.0", "Fixture task-table row version column (synthetic plan-tracker scenario payload); never compared to the active release version.", "_plan_text", "lines.append(\"| %s | %s | %s | TRIAGE | 0.104.0 | 验收要求 | %s |\" % ("),
+    ],
+    # pins register op-79b4d8c113e94d338db5a96cc0698f6b (FIX-462): new file-key block — the file had no exemptions yet
+    "skills/software-project-governance/infra/tests/test_governance_progress.py": [
+        # pins register op-79b4d8c113e94d338db5a96cc0698f6b (FIX-462): machine-written exemption for a live scan hit
+        (88, "0.104.0", "D4 fixture plan-tracker header version line; scenario fixture payload for progress tests, never compared to the active release version.", "_plan_text", "\"- **工作流版本**: 0.104.0\","),
+        # pins register op-e1efbeddcb5f4b8194ea9230199348f1 (FIX-462): machine-written exemption for a live scan hit
+        (96, "0.104.0", "Fixture task-table row version column (synthetic plan-tracker scenario payload); never compared to the active release version.", "_plan_text", "lines.append(\"| %s | %s | %s | TRIAGE | 0.104.0 | 验收要求 | %s |\" % ("),
+    ],
+    # pins register op-daf6e0b3e80148179804e3b9adea5cc2 (FIX-462): new file-key block — the file had no exemptions yet
+    "skills/software-project-governance/infra/tests/test_loop_status_brief.py": [
+        # pins register op-daf6e0b3e80148179804e3b9adea5cc2 (FIX-462): machine-written exemption for a live scan hit
+        (106, "0.104.0", "D3 fixture plan-tracker header version line; scenario fixture payload for brief tests, never compared to the active release version.", "_plan_text", "\"- **工作流版本**: 0.104.0\","),
+        # pins register op-a35b55cd1bc04a5ab5db45894beaf7e7 (FIX-462): machine-written exemption for a live scan hit
+        (114, "0.104.0", "Fixture task-table row version column (synthetic plan-tracker scenario payload); never compared to the active release version.", "_plan_text", "lines.append(\"| %s | %s | %s | TRIAGE | 0.104.0 | 验收要求 | %s |\" % ("),
+    ],
+    # pins register op-fa08eb71106044d49231bc3961ab47a9 (FIX-462): new file-key block — the file had no exemptions yet
+    "skills/software-project-governance/infra/tests/test_windows_d3.py": [
+        # pins register op-fa08eb71106044d49231bc3961ab47a9 (FIX-462): machine-written exemption for a live scan hit
+        (98, "0.104.0", "D3 Windows fixture plan-tracker header version line; scenario fixture payload, never compared to the active release version.", "_make_project", "\"- **工作流版本**: 0.104.0\", \"\","),
+        # pins register op-9ad47daed6ed4bf4970cd9049c3d1040 (FIX-462): machine-written exemption for a live scan hit
+        (104, "0.104.0", "Fixture task-table row version column (synthetic plan-tracker scenario payload); never compared to the active release version.", "_make_project", "lines.append(\"| %s | %s | %s | TRIAGE | 0.104.0 | 验收要求 | %s |\" % ("),
+    ],
+    # pins register op-3f72b1e3d1c74d4c9748cd8d1c379cef (FIX-462): new file-key block — the file had no exemptions yet
+    "skills/software-project-governance/infra/tests/test_windows_d4.py": [
+        # pins register op-3f72b1e3d1c74d4c9748cd8d1c379cef (FIX-462): machine-written exemption for a live scan hit
+        (82, "0.104.0", "D4 Windows fixture plan-tracker header version line; scenario fixture payload, never compared to the active release version.", "_make_project", "\"- **工作流版本**: 0.104.0\", \"\","),
+        # pins register op-2219fcbf00f64a31b0d3487e3993a66d (FIX-462): machine-written exemption for a live scan hit
+        (88, "0.104.0", "Fixture task-table row version column (synthetic plan-tracker scenario payload); never compared to the active release version.", "_make_project", "lines.append(\"| %s | %s | %s | TRIAGE | 0.104.0 | 验收要求 | %s |\" % ("),
+    ],
+    # pins register op-dc5cab0c585b4624bab924aea0898516 (FIX-462): new file-key block — the file had no exemptions yet
+    "skills/software-project-governance/infra/tests/test_governance_index.py": [
+        # pins register op-dc5cab0c585b4624bab924aea0898516 (FIX-462): machine-written exemption for a live scan hit
+        (56, "0.104.0", "Fixture task-table row version column (synthetic plan-tracker scenario payload); never compared to the active release version.", "_make_governance", "\"| P1 | FEAT-001 | 索引测试任务 Alpha | 测试 | 0.104.0 | 实现索引 | 进行中 |\\n\""),
+        # pins register op-cf833fe567124c7ca1b58d82cc6a38db (FIX-462): machine-written exemption for a live scan hit
+        (57, "0.104.0", "Fixture task-table row version column (synthetic plan-tracker scenario payload); never compared to the active release version.", "_make_governance", "\"| **P2** | FIX-002 | 修复测试任务 Beta | 测试 | 0.104.0 | 修复缺陷 | 完成 |\\n\""),
+    ],
+    # pins register op-ac4da1a039714a099a7bed5a82857780 (FIX-462): new file-key block — the file had no exemptions yet
+    "skills/software-project-governance/infra/tests/test_governance_search.py": [
+        # pins register op-ac4da1a039714a099a7bed5a82857780 (FIX-462): machine-written exemption for a live scan hit
+        (73, "0.104.0", "Fixture task-table row version column (synthetic plan-tracker scenario payload); never compared to the active release version.", "<module>", "| P1 | FEAT-121 | 普通工单瘦身与资源试用 | TRIAGE | 0.104.0 | 验收 | 进行中 |"),
+        # pins register op-72e01e4500204cc08563f2f5897b5db7 (FIX-462): machine-written exemption for a live scan hit
+        (74, "0.104.0", "Fixture task-table row version column (synthetic plan-tracker scenario payload); never compared to the active release version.", "<module>", "| P1 | FIX-504 | 续办单笔事务夹具 | TRIAGE | 0.104.0 | 验收 | 进行中 |"),
+        # pins register op-cbde6cf05d404182bd995a5d6aea2e23 (FIX-462): machine-written exemption for a live scan hit
+        (75, "0.104.0", "Fixture task-table row version column (synthetic plan-tracker scenario payload); never compared to the active release version.", "<module>", "| P2 | FEAT-200 | 归档证据任务 | TRIAGE | 0.104.0 | 验收 | 进行中 |"),
+    ],
+    # pins register op-00c7e7eec8134790b7ad91eb51c5ce6b (FIX-462): new file-key block — the file had no exemptions yet
+    "skills/software-project-governance/infra/tests/test_fix701_question_paraphrase.py": [
+        # pins register op-00c7e7eec8134790b7ad91eb51c5ce6b (FIX-462): machine-written exemption for a live scan hit
+        (89, "0.104.0", "Historical question/roadmap quotation fixture (verbatim scenario text); version number is quoted content, never compared to the active release version; migrate via pins re-anchor if quotation lines shift.", "ParaphraseNormalizationTests.test_replay_q0042_rewrite_keeps_the_original_rule_verdict", "\"建议里有一处例外要说明：从 0.104.0 起，两类影响很小的记录不再每次保存——\""),
     ],
 }
 

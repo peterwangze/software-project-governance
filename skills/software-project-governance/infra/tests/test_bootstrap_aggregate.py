@@ -356,9 +356,53 @@ class AggregateFieldCompletenessTests(unittest.TestCase):
         cls._tmp.cleanup()
 
     def test_schema_and_budget_faces(self):
-        self.assertEqual(self.payload["schema"], "governance-bootstrap/3")
+        self.assertEqual(self.payload["schema"], "governance-bootstrap/4")
         self.assertEqual(self.payload["budget_ms"], ba.DEFAULT_BUDGET_MS)
         self.assertEqual(self.payload["deferred"], [])
+
+    def test_d3_additive_faces_and_compact_payload_unit(self):
+        # FEAT-146 D3 (design §2/§4.6): schema /4 is additive only — the
+        # three new top-level faces appear while every old face stays.
+        self.assertEqual(ba.REPORT_SCHEMA, "governance-bootstrap/4")
+        self.assertEqual(ba.MAX_JSON_BYTES, 8192)
+        self.assertEqual(ba.PAYLOAD_BYTES_LIMIT, 8190)
+        self.assertEqual(ba._payload_bytes({"a": 1, "b": 2}),
+                         len(b'{"a":1,"b":2}'))
+        self.assertEqual(self.payload["governance"],
+                         {"present": True, "status": "ok"})
+        active = self.payload["active_index"]
+        self.assertEqual(active["state"], "ok")
+        self.assertEqual(active["pointer_template"],
+                         "loop status --unit <id> --json")
+        self.assertEqual(active["shown"], len(active["items"]))
+        self.assertIn("index", self.payload)
+        self.assertEqual(self.payload["index"]["mode"], "read_only_status")
+        self.assertEqual(self.payload["index"]["data_source"],
+                         "source_projection")
+        self.assertFalse(self.payload["index"]["index_used_for_data"])
+        for key in ("resolve", "materials_if_needed", "loops", "project",
+                    "tasks", "candidates", "risks", "recent", "migration",
+                    "health", "behavior", "pending_questions",
+                    "next_actions", "deferred", "duration_ms"):
+            self.assertIn(key, self.payload)
+
+    def test_status_fast_path_inherits_v4_and_new_faces(self):
+        import status_cli
+        with tempfile.TemporaryDirectory() as tmp:
+            _make_fixture(tmp)
+            args = ba.build_arg_parser().parse_args(
+                ["--project-root", tmp, "--format", "json"])
+            args.json = True
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                status_cli.cmd_status(args, host_root=Path(tmp))
+            payload = json.loads(buf.getvalue())
+        self.assertEqual(payload["schema"], "governance-bootstrap/4")
+        self.assertEqual(payload["governance"]["status"], "ok")
+        self.assertIn("active_index", payload)
+        self.assertIn("index", payload)
+        self.assertIn("loops", payload)
+        self.assertNotIn("session_closure", payload["behavior"])
 
     def test_resolve_face_reuses_resolve_entry_envelope(self):
         resolve = self.payload["resolve"]

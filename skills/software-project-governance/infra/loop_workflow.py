@@ -1155,6 +1155,10 @@ def add_arguments(parser):
     materials.add_argument("--offset", type=int, help="Start at this zero-based location in the selected --ref")
     read.add_argument("--unit", help="Show only the named work unit")
     read.add_argument("--json", action="store_true", help="Print the status as JSON (default)")
+    read.add_argument(
+        "--brief", action="store_true",
+        help="Optional compact status (text, or compact JSON with --json/"
+             "--format json; ≤2,500 bytes); default output unchanged")
     phase = actions.add_parser("step", help="Record an executor observation")
     phase.add_argument("--unit", required=True, help="Work unit taking this step")
     phase.add_argument("--phase", required=True, choices=("act", "observe", "reflect"), help="Next execution phase for this work unit")
@@ -1224,6 +1228,32 @@ def _run(root, args):
         return gate_review(root, args.unit, args.gate, args.review)
     from governance_readers import loop_state
     from task_row_mutations import status_task_row_hints
+    if getattr(args, "brief", False):
+        # FEAT-146 D3 (design §3): optional compact status.  Governance
+        # directory missing short-circuits BEFORE loop_state (exit 0), ahead
+        # of unknown-unit/empty; the default path below is untouched.
+        import loop_status_brief
+        json_mode = loop_status_brief.json_requested(args)
+        gov_dir = Path(root) / ".governance"
+        if not gov_dir.is_dir():
+            return loop_status_brief.build_governance_missing_brief(
+                root, json_mode=json_mode)
+        report = loop_state(root, include_wip=True)
+        release_version = getattr(args, "release_scope", None)
+        if release_version:
+            import release_scope
+            report = release_scope.scope_units_view(
+                report, release_version, governance_dir=gov_dir)
+        selected = None
+        if args.unit and report.get("state") != "invalid":
+            selected = loop_status_brief.match_unit(
+                report.get("units") or [], args.unit)
+            if selected is None:
+                if report.get("message"):
+                    raise ValueError(report["message"])
+                raise _unknown_unit(args.unit)
+        return loop_status_brief.build_status_brief(
+            root, report, selected=selected, json_mode=json_mode)
     report = loop_state(root, include_wip=True)
     # FIX-709 (design 6.6): the internal --release-scope option limits the
     # status view to this release's work-unit closure and discloses it.

@@ -79,10 +79,19 @@ from risk_rows import (iter_active_risks, iter_positional_tables as _iter_positi
 import resolve_entry  # peer leaf — the dual-root authority (DEC-096)
 import task_priority  # peer leaf — pure dependency analysis (FIX-226)
 
-REPORT_SCHEMA = "governance-bootstrap/3"
+# FEAT-146 D3 (0.104.0): compact active-unit index + shared read-only index
+# status view (both engine-free peer leaves, stdlib-only at import time).
+import bootstrap_compact_index
+import index_status_view
+
+REPORT_SCHEMA = "governance-bootstrap/4"
 
 DEFAULT_BUDGET_MS = 3000
 MAX_JSON_BYTES = 8192
+#: print() appends "\n" (LF 1 B on POSIX, CRLF 2 B on Windows): payload limit
+#: reserves both bytes so raw stdout stays ≤ MAX_JSON_BYTES on either platform.
+PAYLOAD_BYTES_LIMIT = MAX_JSON_BYTES - 2
+TEXT_MAX_LINES = 40
 MATERIALS_IF_NEEDED = "loop materials --unit <id> [--query <terms> | --ref <ref>]"
 
 
@@ -578,6 +587,17 @@ def _build_payload(
     }
 
     gov_dir = host_root / ".governance"
+    gov_present = gov_dir.is_dir()
+    payload["governance"] = {
+        "present": gov_present,
+        "status": "ok" if gov_present else "governance_missing",
+    }
+    if not gov_present:
+        # Missing .governance/ is a legal first run (scenario A/B): explicit
+        # structured status + remedy, never an empty silent set.  next_actions
+        # keeps its original slots (design §2.1).
+        payload["governance"]["message"] = index_status_view.GOVERNANCE_MISSING_MESSAGE
+        payload["governance"]["remedy"] = index_status_view.GOVERNANCE_MISSING_REMEDY
     plan_path = gov_dir / "plan-tracker.md"
     builder = _Builder(deadline=started + budget_ms / 1000.0)
 
@@ -589,7 +609,35 @@ def _build_payload(
         plan_text = _read_text(plan_path)
 
     try:
+        # Cold-import warm-up BEFORE the first budget checkpoint (same
+        # contract as the pre-D3 code where these imports preceded the
+        # first check): module import cost must not consume the wall-clock
+        # budget of the build phases.
         from governance_readers import loop_state, project_name
+        import governance_progress  # noqa: F401 (warm-up)
+        if gov_present:
+            try:
+                import governance_index  # noqa: F401 (warm-up)
+            except Exception:
+                pass
+        # FEAT-146 D3 (design §2.2): active_index + index sit BEFORE the
+        # expensive loops receipt validation so the compact index survives
+        # budget pressure; both are read-only source projections / status
+        # reads (never build or refresh an index).
+        builder.check_budget("active_index")
+        payload["active_index"] = bootstrap_compact_index.active_index_section(
+            host_root, gov_dir, governance_missing=not gov_present,
+            check=lambda _section: builder.check_budget("active_index"))
+        builder.check_budget("index")
+        if gov_present:
+            remaining_ms = max(
+                0, int((builder.deadline - time.monotonic()) * 1000))
+            payload["index"] = index_status_view.index_section(
+                gov_dir, remaining_ms,
+                max_budget_ms=index_status_view.INDEX_STATUS_DEFAULT_MAX_BUDGET_MS)
+        else:
+            payload["index"] = index_status_view.map_index_status(
+                {"status": "governance_missing"})
         builder.check_budget("loops")
         loops = loop_state(host_root, latest_learning_only=True, include_wip=include_wip)
         if include_review_pins:
@@ -654,7 +702,12 @@ def _build_payload(
             }
 
     except _BudgetExhausted:
-        pass
+        # If the very first D3 phase (active_index) was deferred, index never
+        # ran either: disclose it in deferred too (fail-safe, design §1.4).
+        if (builder.deferred
+                and builder.deferred[-1].get("section") == "active_index"):
+            builder.deferred.append(
+                {"section": "index", "reason": "budget_exhausted"})
 
     payload["health"] = _health_face()
     payload["behavior"] = _behavior().behavior_face(
@@ -787,8 +840,8 @@ _PROJECTION_CLAMP_NOTE = (
 
 
 def _payload_bytes(payload):
-    """Serialized size of the JSON face (the ≤8KB promise's unit)."""
-    return len(json.dumps(payload, ensure_ascii=False).encode("utf-8"))
+    """Compact serialized size of the JSON face (the ≤8KB promise's unit)."""
+    return bootstrap_compact_index.payload_bytes(payload)
 
 
 def _clamp_strings(node, limit=_EMERGENCY_CLIP):
@@ -851,7 +904,20 @@ def _unit_preview(unit):
     return preview
 
 
-def _enforce_projection_budget(payload, limit=MAX_JSON_BYTES):
+def _trim_unit_preview(preview):
+    """Second-pass trim when the single kept unit still overflows the budget."""
+    for key in ("previous_review", "intent", "last_review"):
+        if preview.get(key):
+            preview[key] = _clamp_strings(preview[key], 32)
+    if preview.get("learning"):
+        preview["learning"] = [
+            {key: item[key] for key in ("id", "kind", "action", "evidence_issue", "revalidation") if key in item}
+            for item in preview["learning"]
+        ]
+    return preview
+
+
+def _enforce_projection_budget(payload, limit=PAYLOAD_BYTES_LIMIT):
     """Hard output-side clamp behind the ≤8KB projection promise (R0 P2-3).
 
     The build phases cap list lengths but not cell sizes: live overview rows
@@ -862,12 +928,18 @@ def _enforce_projection_budget(payload, limit=MAX_JSON_BYTES):
       ① ``resolve.diagnostic`` clipped to 200 chars;
       ② the ``project.overview`` row dropped (the live bloat source);
       ③ candidate items trimmed to the first;
-      ④ emergency per-string clip (``_clamp_strings``) — bounds the payload
-         unconditionally, so the function always terminates under the
-         budget for any input shape.
+      ④ pending_questions / disclosures / review_pins / loops.units trims
+         (bootstrap legacy faces, at least one recoverable unit kept);
+      ⑤ D3 active_index staged compression/truncation (design §1.3 steps 2–5:
+         pending-verdict rows compressed to id+title, then tail truncation,
+         session-first pending-verdict omission, extra session omission —
+         total/omitted/truncated/omitted_* always disclosed);
+      ⑥ emergency per-string clip (``_clamp_strings``);
+      ⑦ D3 minimal payload keeping the active_index summary + priority rows.
 
     Idempotent: only content decides (never the clock) — two runs over an
-    unchanged tree make the same trim decisions.
+    unchanged tree make the same trim decisions.  ``limit`` defaults to
+    ``MAX_JSON_BYTES - 2`` (LF/CRLF trailing newline reserved).
     """
     if _payload_bytes(payload) <= limit:
         return payload
@@ -932,6 +1004,7 @@ def _enforce_projection_budget(payload, limit=MAX_JSON_BYTES):
         return payload
 
     units = loops.get("units") or []
+    ordered_units = []
     if units:
         if len(loops.get("issues", [])) > 1:
             loops["issues"] = loops["issues"][:1]
@@ -943,21 +1016,15 @@ def _enforce_projection_budget(payload, limit=MAX_JSON_BYTES):
         loops["omitted_units"] = (loops.get("omitted_units") or 0) + original_count
         loops["units"] = []
         disclose("work unit text and lists shortened; use loop status --unit <id> --json for the selected unit")
-        for unit in sorted(units, key=_unit_recovery_order):
+        ordered_units = sorted(units, key=_unit_recovery_order)
+        for unit in ordered_units:
             preview = _unit_preview(unit)
             loops["units"].append(preview)
             loops["omitted_units"] -= 1
             if over() and len(loops["units"]) == 1:
                 # Keep an actionable first unit even when its history or references
                 # would otherwise displace the unit itself from a full bootstrap.
-                for key in ("previous_review", "intent", "last_review"):
-                    if preview.get(key):
-                        preview[key] = _clamp_strings(preview[key], 32)
-                if preview.get("learning"):
-                    preview["learning"] = [
-                        {key: item[key] for key in ("id", "kind", "action", "evidence_issue", "revalidation") if key in item}
-                        for item in preview["learning"]
-                    ]
+                _trim_unit_preview(preview)
             if over():
                 loops["units"].pop()
                 loops["omitted_units"] += 1
@@ -967,6 +1034,38 @@ def _enforce_projection_budget(payload, limit=MAX_JSON_BYTES):
     if loops.get("issues"):
         loops["issues"] = loops["issues"][:1]
 
+    # Step 1 invariant (design §1.3): keep at least one recoverable unit.
+    # When the loops preview was cleared because the base payload (including
+    # active_index) was over budget, restore the best recovery-order unit
+    # BEFORE the active_index stages so steps 2–5 make room for it.
+    restored_unit = False
+    active_section = payload.get("active_index")
+    if (ordered_units and not loops.get("units")
+            and isinstance(active_section, dict) and active_section.get("items")):
+        preview = _trim_unit_preview(_unit_preview(ordered_units[0]))
+        loops["units"] = [preview]
+        loops["omitted_units"] = max(
+            0, int(loops.get("omitted_units") or 0) - 1)
+        restored_unit = True
+
+    # ⑤ D3 active_index compression/truncation stages (design §1.3 steps
+    # 2–5).  Notes are appended verbatim (no clamp prefix) so the disclosed
+    # texts match the design contract.
+    def disclose_active(detail):
+        if detail not in notes:
+            notes.append(detail)
+        payload["notes"] = notes
+
+    bootstrap_compact_index.enforce_active_index_budget(
+        payload, limit, disclose=disclose_active)
+    if restored_unit and over():
+        # Even after the active_index stages the restored unit does not fit:
+        # drop it back and keep the disclosed omission count consistent.
+        loops["units"] = []
+        loops["omitted_units"] = int(loops.get("omitted_units") or 0) + 1
+    if not over():
+        return payload
+
     saved_notes = list(notes)
     payload.pop("notes", None)
     trimmed = _clamp_strings(payload)
@@ -974,7 +1073,9 @@ def _enforce_projection_budget(payload, limit=MAX_JSON_BYTES):
     payload.update(trimmed)
     notes = saved_notes
     disclose("emergency per-string clip applied")
-    return payload
+    if not over():
+        return payload
+    return bootstrap_compact_index.minimal_payload(payload, limit)
 
 
 # ── rendering ────────────────────────────────────────────────────────────────
@@ -1097,8 +1198,7 @@ def format_loop_lines(loops, *, limit=None):
     return lines
 
 
-def format_text(payload):
-    """≤40-line human summary (the --format text face)."""
+def _text_lines(payload, active_rows_limit=bootstrap_compact_index.MAX_TEXT_ROWS):
     resolve = payload.get("resolve") or {}
     project = payload.get("project") or {}
     loops = payload.get("loops") or {}
@@ -1106,6 +1206,7 @@ def format_text(payload):
     risks = payload.get("risks") or {}
     candidates = payload.get("candidates") or {}
     migration = payload.get("migration") or {}
+    governance = payload.get("governance") or {}
     lines = [
         "=== Governance Bootstrap (FEAT-033 — schema %s) ==="
         % REPORT_SCHEMA,
@@ -1122,6 +1223,18 @@ def format_text(payload):
             project[_IN_SCOPE], project[_OUT_OF_SCOPE])
     if payload.get("materials_if_needed"):
         lines.append("materials if needed: " + payload["materials_if_needed"])
+    if governance.get("status") == "governance_missing":
+        lines.append("governance: governance_missing — %s"
+                     % _clip(governance.get("message"), 160))
+    active_index = payload.get("active_index")
+    if isinstance(active_index, dict):
+        lines.extend(bootstrap_compact_index.format_lines(
+            active_index, active_rows_limit))
+    index = payload.get("index")
+    if isinstance(index, dict):
+        lines.append(bootstrap_compact_index.format_index_line(index))
+    else:
+        lines.append("index: deferred (budget_exhausted)")
     lines.extend(format_loop_lines(loops, limit=6))
     # Review R11 N-7: the --format text face discloses the same scope the
     # JSON face carries (the loops-level message is the detailed one,
@@ -1176,6 +1289,10 @@ def format_text(payload):
         lines.append("next:")
         for i, action in enumerate(next_actions, 1):
             lines.append("  %d. %s" % (i, action))
+    if governance.get("status") == "governance_missing" and governance.get("remedy"):
+        if not next_actions:
+            lines.append("next:")
+        lines.append("  remedy: %s" % _clip(governance.get("remedy"), 200))
     deferred = payload.get("deferred") or []
     lines.append("duration: %sms | budget: %sms | deferred: %d section(s)"
                  % (payload.get("duration_ms"), payload.get("budget_ms"),
@@ -1183,6 +1300,23 @@ def format_text(payload):
     for entry in deferred:
         lines.append("  deferred: %s (%s)"
                      % (entry["section"], entry["reason"]))
+    return lines
+
+
+def format_text(payload):
+    """≤40-line human summary (the --format text face).
+
+    Over the line budget the active_index detail rows shrink first (design
+    §2.2); summary lines and disclosures stay.
+    """
+    limit = bootstrap_compact_index.MAX_TEXT_ROWS
+    lines = _text_lines(payload, limit)
+    while len(lines) > TEXT_MAX_LINES and limit > 0:
+        limit -= 1
+        lines = _text_lines(payload, limit)
+    if len(lines) > TEXT_MAX_LINES:
+        lines = lines[:TEXT_MAX_LINES - 1] + [
+            "… text truncated to %d lines; use --format json" % TEXT_MAX_LINES]
     return "\n".join(lines)
 
 

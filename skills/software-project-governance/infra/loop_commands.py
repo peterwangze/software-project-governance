@@ -85,13 +85,21 @@ def cmd_loop(args, *, host_root, write_json):
         from loop_wip_budget import format_budget_json
 
         sys.stdout.write(format_budget_json(result))
+    elif args.action == "status" and getattr(args, "brief", False):
+        # FEAT-146 D3: compact brief face (text or compact JSON).  The
+        # default status path below keeps write_json(indent=2) byte-identical.
+        from loop_status_brief import format_payload, json_requested
+        sys.stdout.write(format_payload(result, json_requested(args)) + "\n")
     else:
         if args.action == "start" and args.task:
             from task_row_mutations import start_task_row_hints
 
             result = start_task_row_hints(host_root, result, args.task)
         write_json(result, indent=2)
-    if result.get("state") == "invalid" or (args.action in ("verify", "accept") and result["decision"] in ("iterate", "escalate")):
+    brief_invalid = (args.action == "status" and getattr(args, "brief", False)
+                     and result.get("status") == "invalid")
+    if (result.get("state") == "invalid" or brief_invalid
+            or (args.action in ("verify", "accept") and result["decision"] in ("iterate", "escalate"))):
         sys.exit(2)
 
 

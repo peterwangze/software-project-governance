@@ -2,7 +2,9 @@
 
 Design: ``.governance/materials/REL-108/design-0.102.1.md`` §S10 — the
 ``task`` key that was always ``FEAT-033`` is deleted and ``REPORT_SCHEMA``
-becomes ``governance-bootstrap/3``.
+becomes ``governance-bootstrap/3``.  FEAT-146 D3 (0.104.0) bumps the schema
+to ``governance-bootstrap/4`` (additive faces only, design §4.6/§10.1); the
+same no-``task`` guard applies to the live schema.
 
 Both payload sites the slice names are covered: the normal aggregate and the
 DEC-080 fail-closed refusal face. The refusal face is a separate literal
@@ -34,7 +36,7 @@ if str(_INFRA_DIR) not in sys.path:
 
 import bootstrap_aggregate as ba  # noqa: E402
 
-_NEW_SCHEMA = "governance-bootstrap/3"
+_NEW_SCHEMA = "governance-bootstrap/4"
 
 
 def _run(project_root):
@@ -48,7 +50,7 @@ def _run(project_root):
 
 
 class PayloadFaceTests(unittest.TestCase):
-    """The normal aggregate: no ``task`` key, schema at /3."""
+    """The normal aggregate: no ``task`` key, schema at /4 (D3 bump)."""
 
     @classmethod
     def setUpClass(cls):
@@ -65,12 +67,12 @@ class PayloadFaceTests(unittest.TestCase):
 
     def test_schema_bumped_to_version_3(self):
         self.assertEqual(self.payload["schema"], _NEW_SCHEMA)
-        self.assertTrue(self.payload["schema"].endswith("/3"))
+        self.assertTrue(self.payload["schema"].endswith("/4"))
 
     def test_text_face_carries_the_bumped_schema(self):
         text = ba.format_text(self.payload)
         self.assertIn(_NEW_SCHEMA, text)
-        self.assertNotIn("governance-bootstrap/2", text)
+        self.assertNotIn("governance-bootstrap/3", text)
 
 
 class FailClosedFaceTests(unittest.TestCase):

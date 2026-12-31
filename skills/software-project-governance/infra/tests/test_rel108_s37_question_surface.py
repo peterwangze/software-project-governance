@@ -96,7 +96,9 @@ class QuestionSurfaceTests(unittest.TestCase):
     def _bootstrap(self, *args):
         raw = self._run("governance-bootstrap", "--format", "json", *args)
         payload = json.loads(raw)
-        self.assertEqual(payload["schema"], "governance-bootstrap/3")
+        # FEAT-146 D3 (design §4.6/§10.1): report schema bumps /3 → /4
+        # (additive faces only; old fields unchanged).
+        self.assertEqual(payload["schema"], "governance-bootstrap/4")
         self.assertLessEqual(len(raw.rstrip("\n").encode()), MAX_JSON_BYTES)
         self.assertLessEqual(_payload_bytes(payload["pending_questions"]), 480)
         return payload

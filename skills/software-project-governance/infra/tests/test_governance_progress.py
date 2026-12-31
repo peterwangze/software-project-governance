@@ -830,9 +830,13 @@ class Python39AndEntryTests(unittest.TestCase):
         tree = ast.parse((_INFRA_DIR / "governance_progress.py").read_text(encoding="utf-8"))
         # task_priority is the local pure dependency/status peer (stdlib-only
         # imports, no I/O) holding the REL-108 S25 single completion predicate.
+        # P11 (FEAT-146 D3): index_status_view is the shared read-only
+        # index-status leaf extracted from this module (design §5); importing
+        # it keeps D4 output/behaviour byte-identical while bootstrap and
+        # `loop status --brief` reuse the same mapping (stdlib-only leaf).
         stdlib = {
             "__future__", "datetime", "json", "re", "sys", "time", "pathlib",
-            "task_priority",
+            "task_priority", "index_status_view",
         }
         for node in tree.body:
             if isinstance(node, ast.Import):

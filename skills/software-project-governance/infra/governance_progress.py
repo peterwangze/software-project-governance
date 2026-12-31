@@ -42,6 +42,21 @@ from pathlib import Path
 
 import task_priority
 
+# FEAT-146 D3 (P11, design §5): the read-only index-status mapping/sanitizer
+# is a shared leaf so bootstrap and `loop status --brief` reuse ONE status
+# contract; these imports keep D4's names/exports and output byte-identical.
+from index_status_view import (
+    GOVERNANCE_MISSING_MESSAGE,
+    GOVERNANCE_MISSING_REMEDY,
+    HOST_ROOT_UNAVAILABLE_MESSAGE,
+    HOST_ROOT_UNAVAILABLE_REMEDY,
+    SESSION_DETAIL_POINTER,
+    UNIT_NOT_FOUND_REMEDY,
+    index_section as _index_section,
+    map_index_status,
+    sanitize_index_text as _sanitize_index_text,
+)
+
 REPORT_SCHEMA = "governance-progress/1"
 DEFAULT_BUDGET_MS = 3000
 #: Raw stdout JSON cap incl. print()'s trailing newline. Windows text mode
@@ -51,22 +66,10 @@ MAX_JSON_BYTES = 8192
 PAYLOAD_BYTES_LIMIT = MAX_JSON_BYTES - 2
 MAX_TEXT_LINES = 40
 
-GOVERNANCE_MISSING_MESSAGE = "治理目录缺失：当前项目根下没有 .governance/ 目录。"
-GOVERNANCE_MISSING_REMEDY = (
-    "在维护工作区运行（含 .governance/ 的项目根），或读取只读导出包；"
-    "本命令不创建治理目录。")
-HOST_ROOT_UNAVAILABLE_MESSAGE = "HOST_PROJECT_ROOT 无法解析：未获得可用项目根。"
-HOST_ROOT_UNAVAILABLE_REMEDY = (
-    "用 --project-root <目录> 指定包含 .governance/ 的项目根后重试。")
-UNIT_NOT_FOUND_REMEDY = (
-    "用 --unit <id> 从活跃单元列表选择，或运行 loop status --json 查看全部单元。")
-SESSION_DETAIL_POINTER = "loop status --unit <id> --json"
-
 _TERMINAL_GATE_STATUSES = frozenset({"passed", "completed", "closed", "done", "withdrawn"})
 _OP_ANCHOR_RE = re.compile(r"〔op-[0-9a-f]+〕")
 _TASK_ID_RE = re.compile(r"^(?:FEAT|FIX|REL|DOC|AUDIT|MAINT)-[0-9]+$")
 _TABLE_SEP_RE = re.compile(r"^\|[\s:\-|]+\|$")
-_ABS_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|/)[^\s\"'<>|]+")
 _PRIORITY_RE = re.compile(r"\bP([0-3])\b")
 
 #: Ordered build phases; exhaustion at one phase defers it and every later one.
@@ -96,85 +99,6 @@ def _clip(value, limit=120):
     if len(text) <= limit:
         return text
     return text[:limit] + "…"
-
-
-def _sanitize_index_text(value, governance_root=None):
-    """Strip absolute roots/paths from index-side diagnostics."""
-    text = str(value or "")
-    if governance_root is not None:
-        try:
-            root = Path(governance_root).resolve()
-            text = text.replace(str(root), ".governance")
-            text = text.replace(str(root.parent), "<PROJECT_ROOT>")
-        except (OSError, RuntimeError, ValueError):
-            pass
-    text = _ABS_PATH_RE.sub("<path>", text)
-    return _clip(text, 160)
-
-
-def map_index_status(raw, governance_root=None):
-    """Map a D1 ``status_index`` payload to stable, path-free progress fields.
-
-    ``mode=read_only_status`` records status only: D4's goal/completed/
-    in_progress/pending/next data always comes from source projections
-    (``data_source="source_projection"``, ``index_used_for_data=False``),
-    never from index queries, whether the index is fresh or not.
-    """
-    raw = raw if isinstance(raw, dict) else {}
-    status = raw.get("status")
-    status = str(status) if status else "unknown"
-    out = {
-        "status": status,
-        "index_exists": bool(raw.get("index_exists")),
-        "pending_rebuild": bool(raw.get("pending_rebuild")),
-        "degraded": status != "fresh",
-        "mode": "read_only_status",
-        "data_source": "source_projection",
-        "index_used_for_data": False,
-    }
-    freshness = raw.get("freshness")
-    if isinstance(freshness, dict):
-        out["freshness"] = {
-            key: freshness.get(key)
-            for key in ("added_count", "changed_count", "removed_count")
-            if key in freshness
-        }
-    capabilities = raw.get("capabilities")
-    if isinstance(capabilities, dict):
-        out["capabilities"] = {
-            key: capabilities.get(key)
-            for key in ("fts5", "wal_whitelisted", "sqlite_version")
-            if key in capabilities
-        }
-    if status == "pending_rebuild" and isinstance(raw.get("pending_marker"), dict):
-        out["reason"] = _clip(
-            _sanitize_index_text(raw["pending_marker"].get("reason"), governance_root),
-            80)
-    elif raw.get("error_detail"):
-        out["detail"] = _sanitize_index_text(raw["error_detail"], governance_root)
-    elif isinstance(raw.get("reason"), str) and raw.get("reason"):
-        out["detail"] = _sanitize_index_text(raw["reason"], governance_root)
-    return out
-
-
-def _index_section(gov_dir, remaining_ms):
-    """Read-only index status (D1 ``status_index``) — never rebuild/refresh."""
-    try:
-        import governance_index
-        raw = governance_index.status_index(
-            str(gov_dir), budget_ms=max(0, int(remaining_ms)))
-    except Exception as exc:  # status disclosure only; progress still works
-        return {
-            "status": "unavailable",
-            "index_exists": False,
-            "pending_rebuild": False,
-            "degraded": True,
-            "mode": "read_only_status",
-            "data_source": "source_projection",
-            "index_used_for_data": False,
-            "detail": _sanitize_index_text(str(exc), gov_dir),
-        }
-    return map_index_status(raw, gov_dir)
 
 
 # ── plan-tracker projection (streamed; never embeds hot-ledger text) ────────
@@ -573,6 +497,38 @@ def _collect_active(records, by_id, plan_info, session_tasks, children):
         entry["priority_rank"], entry["record"]["order"],
     ))
     return entries
+
+
+def active_unit_entries(root, gov_dir=None, *, check=None):
+    """Source projection of active units shared with D3 (FEAT-146).
+
+    Public wrapper over the D4 active-unit definition (§7.4): streamed
+    plan-tracker scan + flow-unit-runtime.json + session lock table, sorted
+    session → needs_verdict → priority → source order (same as
+    ``_collect_active``).  Read-only; ``check`` (optional) is called with
+    the section name at phase boundaries and is allowed to raise to abort
+    the projection (budget exhaustion).  D4 output is unchanged.
+    """
+    root = Path(root)
+    gov_dir = Path(gov_dir) if gov_dir is not None else root / ".governance"
+    if check is not None:
+        check("plan")
+    plan_info = scan_plan_tracker(gov_dir / "plan-tracker.md", check)
+    if check is not None:
+        check("runtime")
+    raw_units, runtime_state = _load_runtime(gov_dir)
+    records, by_id, children = _build_unit_records(raw_units)
+    session_tasks = _session_tasks(root)
+    entries = _collect_active(records, by_id, plan_info, session_tasks, children)
+    return {
+        "entries": entries,
+        "records": records,
+        "by_id": by_id,
+        "children": children,
+        "plan_info": plan_info,
+        "runtime_state": runtime_state,
+        "session_tasks": session_tasks,
+    }
 
 
 def _resolve_unit(unit_arg, records, active_entries, plan_info):

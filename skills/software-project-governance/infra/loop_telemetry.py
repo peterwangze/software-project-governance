@@ -1,5 +1,7 @@
 """Report observed unit completions, rework and waits from the loop event log."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 

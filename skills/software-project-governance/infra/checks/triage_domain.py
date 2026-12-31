@@ -55,6 +55,8 @@ cells (cells[3:7]) only.
 See docs/architecture/ADR-017-loop-wiring-and-task-planning-0.73.0.md §4.4.
 """
 
+from __future__ import annotations
+
 import json
 import re
 from datetime import date

@@ -239,6 +239,10 @@ LOADER_WHITELIST: Tuple[str, ...] = (
     # pattern); imports only resolve_entry + task_priority (engine-free
     # leaves) at import time; zero writes / zero subprocess dispatch.
     "bootstrap_aggregate",
+    # FEAT-147 (0.104.0 D4): read-only progress surface handler —
+    # self-contained module, engine wires dispatch only (bootstrap_aggregate
+    # pattern); stdlib-only at import time; zero writes / zero subprocess.
+    "governance_progress",
     # FEAT-055 (0.86.0 batch 2.0): governed writer family — three
     # self-contained batch-1 modules whose dispatch the engine wires
     # (governance_cost pattern); stdlib-only at import time, each exposes an
@@ -396,6 +400,7 @@ _COMMANDS: Tuple[Tuple[CommandKey, str], ...] = (
      "bootstrap_aggregate.cmd_governance_bootstrap"),
     ("governance-context", "workflow_context_bindings.cmd_governance_context"),
     ("governance-cost-report", "governance_cost.cmd_governance_cost_report"),
+    ("governance-progress", "governance_progress.cmd_governance_progress"),
     ("governance-write-guard", "workflow_guard_bindings.cmd_governance_write_guard"),
     ("goal-bridge", "workflow_guard_bindings.cmd_goal_bridge_engine"),
     ("isolation-capability",

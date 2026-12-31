@@ -425,6 +425,7 @@ def register_change_requests(subparsers):
 def register_governance_tools(subparsers):
     import bootstrap_aggregate
     import governance_cost
+    import governance_progress
 
     # governance-cost-report (FEAT-032 / AUDIT-154 slice A-1 — governance
     # cost observability: TTFA, time-to-substantive-work, token breakdown,
@@ -452,6 +453,18 @@ def register_governance_tools(subparsers):
              "in one output (--budget-ms/--format/--profile)",
     )
     bootstrap_aggregate.add_arguments(gb_p)
+
+    # governance-progress (FEAT-147 / 0.104.0 D4 — read-only progress surface:
+    # goal / completed / in_progress / pending / next in one screen; zero
+    # writes, JSON ≤8KB, text ≤40 lines, budget fail-safe; args and handler
+    # live in governance_progress.py — the engine only wires dispatch)
+    gp_p = subparsers.add_parser(
+        "governance-progress",
+        help="Read-only progress surface (FEAT-147): goal, completed, "
+             "in-progress, pending and next in one screen (--unit/--format/"
+             "--budget-ms; zero writes; reports index status)",
+    )
+    governance_progress.add_arguments(gp_p)
 
 
 def register_write_guard(subparsers):

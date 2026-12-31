@@ -40,6 +40,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
+import task_priority
+
 REPORT_SCHEMA = "governance-progress/1"
 DEFAULT_BUDGET_MS = 3000
 #: Raw stdout JSON cap incl. print()'s trailing newline. Windows text mode
@@ -348,10 +350,9 @@ def _is_plan_blocked(status):
 
 
 def _is_plan_completed(status):
-    text = _status_without_anchor(status)
-    return ("✅" in text or "committed" in text.lower()
-            or "已完成" in text or text.startswith("完成")
-            or "已交付" in text or "已关闭" in text)
+    # REL-108 S25 single task-row completion predicate (anchored committed,
+    # ✅ completed reading, legacy exact 已完成).  No second handwritten check.
+    return task_priority.task_row_is_completed(status)
 
 
 def _priority_rank(priority):

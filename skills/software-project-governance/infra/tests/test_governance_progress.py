@@ -826,10 +826,13 @@ class Python39AndEntryTests(unittest.TestCase):
                 imported.add((node.module or "").split(".")[0])
         self.assertNotIn("verify_workflow", imported)
 
-    def test_top_level_imports_are_stdlib_only(self):
+    def test_top_level_imports_are_stdlib_and_pure_task_priority_peer(self):
         tree = ast.parse((_INFRA_DIR / "governance_progress.py").read_text(encoding="utf-8"))
+        # task_priority is the local pure dependency/status peer (stdlib-only
+        # imports, no I/O) holding the REL-108 S25 single completion predicate.
         stdlib = {
             "__future__", "datetime", "json", "re", "sys", "time", "pathlib",
+            "task_priority",
         }
         for node in tree.body:
             if isinstance(node, ast.Import):

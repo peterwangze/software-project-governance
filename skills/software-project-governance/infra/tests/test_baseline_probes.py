@@ -337,6 +337,17 @@ class ReadChainTests(unittest.TestCase):
         self.assertEqual(c1["fidelity_mismatches"], 1)
         self.assertGreater(mismatch["fidelity_mismatches"], 0)
 
+    def test_tool_event_args_match_command_regex(self):
+        taskset = rc.build_read_chain_comparison_taskset()
+        scored = rc.score_read_chain_transcript(taskset, {
+            "A1": [{"type": "tool", "name": "other",
+                    "args": {"command": "governance-bootstrap"}}],
+        })
+        a1 = next(task for task in scored["tasks"]
+                  if task["task_id"] == "A1")
+        self.assertIn("A1-1", a1["triggered_items"])
+        self.assertIn("A1-2", a1["triggered_items"])
+
     def test_subagent_tally_and_rollout(self):
         with tempfile.TemporaryDirectory() as tmp:
             tally = os.path.join(tmp, "tally.md")

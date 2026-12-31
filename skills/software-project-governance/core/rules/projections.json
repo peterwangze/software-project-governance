@@ -1,0 +1,132 @@
+{
+  "schema_version": 1,
+  "description": "FEAT-151 / D5 规则卡片投影清单：每个投影槽位 -> 卡片路径 + 锚点。卡片在 skills/software-project-governance/core/rules/<card>.md；槽位以 <!-- spg-projected:<card>/<anchor> --> 标记落在 target 文件里。本清单是槽位的完整盘点：同一 (target, card, anchor) 可出现多行（governance-init.md 每个 Step 7 模板各一槽），每行 id 唯一。改卡片后运行 python skills/software-project-governance/infra/sync_rule_projection.py --write；一致性由 check-injection-contract（Check 33）断言。",
+  "projections": [
+    {
+      "id": "router/iron-core",
+      "target": "commands/governance.md",
+      "card": "coordinator-iron-rules",
+      "anchor": "core"
+    },
+    {
+      "id": "skill/iron-core",
+      "target": "skills/software-project-governance/SKILL.md",
+      "card": "coordinator-iron-rules",
+      "anchor": "core"
+    },
+    {
+      "id": "skill/iron-extended",
+      "target": "skills/software-project-governance/SKILL.md",
+      "card": "coordinator-iron-rules",
+      "anchor": "extended"
+    },
+    {
+      "id": "overview/boundary-rules",
+      "target": "commands/governance/overview.md",
+      "card": "product-vs-governance-boundary",
+      "anchor": "rules"
+    },
+    {
+      "id": "skill/boundary-rules",
+      "target": "skills/software-project-governance/SKILL.md",
+      "card": "product-vs-governance-boundary",
+      "anchor": "rules"
+    },
+    {
+      "id": "router/boundary-summary",
+      "target": "commands/governance.md",
+      "card": "product-vs-governance-boundary",
+      "anchor": "summary"
+    },
+    {
+      "id": "overview/boundary-table",
+      "target": "commands/governance/overview.md",
+      "card": "product-vs-governance-boundary",
+      "anchor": "table"
+    },
+    {
+      "id": "skill/boundary-table",
+      "target": "skills/software-project-governance/SKILL.md",
+      "card": "product-vs-governance-boundary",
+      "anchor": "table"
+    },
+    {
+      "id": "router/interaction-core",
+      "target": "commands/governance.md",
+      "card": "interaction-rules",
+      "anchor": "core"
+    },
+    {
+      "id": "overview/interaction-core",
+      "target": "commands/governance/overview.md",
+      "card": "interaction-rules",
+      "anchor": "core"
+    },
+    {
+      "id": "overview/interaction-details",
+      "target": "commands/governance/overview.md",
+      "card": "interaction-rules",
+      "anchor": "details"
+    },
+    {
+      "id": "init-lightweight/behavior-contract-entry",
+      "target": "commands/governance-init.md",
+      "card": "behavior-contract",
+      "anchor": "entry"
+    },
+    {
+      "id": "init-standard/behavior-contract-entry",
+      "target": "commands/governance-init.md",
+      "card": "behavior-contract",
+      "anchor": "entry"
+    },
+    {
+      "id": "skill/behavior-contract-items",
+      "target": "skills/software-project-governance/SKILL.md",
+      "card": "behavior-contract",
+      "anchor": "items"
+    },
+    {
+      "id": "persona/behavior-contract",
+      "target": "agent-presets/governance/persona.md.template",
+      "card": "behavior-contract",
+      "anchor": "persona"
+    },
+    {
+      "id": "init-lightweight/k1-project-principles",
+      "target": "commands/governance-init.md",
+      "card": "resident-project-principles",
+      "anchor": "line"
+    },
+    {
+      "id": "init-standard/k1-project-principles",
+      "target": "commands/governance-init.md",
+      "card": "resident-project-principles",
+      "anchor": "line"
+    },
+    {
+      "id": "init-thin/k1-project-principles",
+      "target": "commands/governance-init.md",
+      "card": "resident-project-principles",
+      "anchor": "line"
+    },
+    {
+      "id": "init-lightweight/k4-release-authorization",
+      "target": "commands/governance-init.md",
+      "card": "resident-release-authorization",
+      "anchor": "line"
+    },
+    {
+      "id": "init-standard/k4-release-authorization",
+      "target": "commands/governance-init.md",
+      "card": "resident-release-authorization",
+      "anchor": "line"
+    },
+    {
+      "id": "init-thin/k4-release-authorization",
+      "target": "commands/governance-init.md",
+      "card": "resident-release-authorization",
+      "anchor": "line"
+    }
+  ]
+}

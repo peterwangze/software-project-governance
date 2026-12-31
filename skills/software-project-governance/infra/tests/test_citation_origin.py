@@ -1,0 +1,524 @@
+"""FEAT-145 (0.104.0 D2) Check 44 — Citation Origin tests.
+
+Covers the three citation grammars and their validation paths (numbered lookup
+across hot + archive, unnumbered indexed ledger row search, strict unindexed
+path + line hash, immutable object whole-file hash), new-row effective-date
+boundary, scope selection (DEC / REVIEW / closeout EVD third cell), WARN-only
+section posture, --quick SKIP, path traversal rejection (drive / UNC /
+symlink / reparse), detection boundary disclosure and registration/contract
+snapshot pins.  All fixtures are temporary trees.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import datetime
+import hashlib
+import io
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+
+_HERE = Path(__file__).resolve().parent
+_INFRA_DIR = _HERE.parent
+_REPO_ROOT = _INFRA_DIR.parents[2]
+for _entry in (str(_HERE), str(_INFRA_DIR)):
+    if _entry not in sys.path:
+        sys.path.insert(0, _entry)
+
+import citation_unit as cu  # noqa: E402
+import index_corpus as ic  # noqa: E402
+import quickscan_registry as qr  # noqa: E402
+import registry as reg  # noqa: E402
+from checks import citation_domain as cd  # noqa: E402
+from health_governance_sections import section_44_citation_origin  # noqa: E402
+
+FP_A = "a" * 64
+FP_B = "b" * 64
+
+DEC_HEADER = (
+    "| 编号 | 日期 | 主题 | 决策内容 |\n"
+    "| --- | --- | --- | --- |\n"
+)
+EVD_HEADER = (
+    "| 编号 | 对应任务 ID | 阶段 | 证据类型 | 证据说明 | 证据位置 | 提交人 | "
+    "提交日期 | 关联 Gate | 备注 |\n"
+    "| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |\n"
+)
+
+
+def _write(path, text):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+
+
+def _line_sha(line):
+    return ic.sha256_text(line)
+
+
+def _file_sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def _make_gov(root, *, decision_rows=(), evidence_rows=(), archive_decisions=None,
+              archive_evidence=None, materials=None, extra_archive=None):
+    gov = Path(root) / ".governance"
+    if gov.exists():
+        shutil.rmtree(gov)
+    gov.mkdir(parents=True, exist_ok=True)
+    _write(gov / "plan-tracker.md", "# 计划\n")
+    _write(gov / "risk-log.md", "# 风险\n")
+    decision_lines = [DEC_HEADER.rstrip("\n")]
+    decision_lines.extend(decision_rows)
+    _write(gov / "decision-log.md", "# 决策\n\n" + "\n".join(decision_lines) + "\n")
+    evidence_lines = [EVD_HEADER.rstrip("\n")]
+    evidence_lines.extend(evidence_rows)
+    _write(gov / "evidence-log.md", "# 证据\n\n" + "\n".join(evidence_lines) + "\n")
+    if archive_decisions is not None:
+        _write(gov / "archive" / "decisions" / "decisions-v0.1.0-0.100.0.md",
+               archive_decisions)
+    if archive_evidence is not None:
+        _write(gov / "archive" / "evidence" / "evidence-v0.1.0-0.99.0.md",
+               archive_evidence)
+    for rel, text in (materials or {}).items():
+        _write(gov.joinpath(*rel.split("/")), text)
+    for rel, text in (extra_archive or {}).items():
+        _write(gov.joinpath(*rel.split("/")), text)
+    return gov
+
+
+def _run_check(root, **kwargs):
+    return cd.check_citation_origin(str(root), **kwargs)
+
+
+class CitationGrammarTests(unittest.TestCase):
+    def test_parse_three_grammars_and_fullwidth_variants(self):
+        text = (
+            "EVD-2944（evidence-log.md，行文本 sha256 %s） "
+            "materials/x.md，行文本 sha256 %s "
+            "artifacts/x.json（文件 sha256 %s）"
+            % (FP_A, FP_B, FP_A)
+        )
+        parsed = cu.parse_citations(text, own_id="DEC-1")
+        self.assertEqual(
+            [(ref["kind"], ref["target"], ref["fingerprint"])
+             for ref in parsed["references"]],
+            [("numbered", "EVD-2944", FP_A),
+             ("unnumbered", "materials/x.md", FP_B),
+             ("object", "artifacts/x.json", FP_A)])
+        self.assertEqual(parsed["issues"], [])
+
+        half = cu.parse_citations(
+            "EVD-2944(evidence-log.md, line sha256 %s)" % FP_A)
+        self.assertEqual(len(half["references"]), 1)
+        self.assertEqual(half["references"][0]["kind"], "numbered")
+
+    def test_exclusions_own_id_refs_and_code(self):
+        text = (
+            "DEC-9001 本行自身编号；"
+            "refs[governance_id:DEC-999=resolvable]; "
+            "`EVD-1（evidence-log.md，行文本 sha256 %s）` 示例"
+            % FP_A
+        )
+        parsed = cu.parse_citations(text, own_id="DEC-9001")
+        self.assertEqual(parsed["references"], [])
+        self.assertEqual(parsed["issues"], [])
+
+    def test_bare_id_and_incomplete_fingerprint(self):
+        parsed = cu.parse_citations(
+            "参见 DEC-9001 与 EVD-2944（evidence-log.md，行文本 sha256 abc…）",
+            own_id="DEC-9002")
+        reasons = [(issue["reason"], issue["target"]) for issue in parsed["issues"]]
+        self.assertIn(("bare_id", "DEC-9001"), reasons)
+        self.assertIn(("incomplete_fingerprint", "EVD-2944"), reasons)
+        incomplete = [i for i in parsed["issues"]
+                      if i["reason"] == "incomplete_fingerprint"][0]
+        self.assertIsNone(incomplete["fingerprint"])
+        self.assertEqual(incomplete["token"], "abc…")
+
+    def test_path_chars_allow_safe_punctuation_and_spaces(self):
+        path = "materials/DOC-030/a+b%#@c d.md"
+        parsed = cu.parse_citations(path + "，行文本 sha256 " + FP_A)
+        self.assertEqual(parsed["references"][0]["path"], path)
+        prose = cu.parse_citations("见 " + path + "，行文本 sha256 " + FP_A)
+        self.assertEqual(prose["references"][0]["path"], path)
+        self.assertEqual(prose["issues"], [])
+
+
+class ValidationTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "project"
+
+    def _target_line(self, rid="DEC-9001", date="2027-01-02", body="正文内容"):
+        return "| %s | %s | 主题 | %s |" % (rid, date, body)
+
+    def test_numbered_reference_passes_after_append_and_archive_move(self):
+        target = self._target_line()
+        sha = _line_sha(target)
+        new_row = (
+            "| DEC-9002 | 2027-01-03 | 引用 | "
+            "DEC-9001（decision-log.md，行文本 sha256 %s） |" % sha)
+        gov = _make_gov(self.root, decision_rows=[target, new_row])
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["new_rows"], 2)
+        self.assertEqual(result["stats"]["references"], 1)
+        self.assertEqual(result["stats"]["passed"], 1)
+        self.assertEqual(result["stats"]["warnings"], 0, result["findings"])
+
+        # Append a later row: line text / sha of the target is unchanged.
+        with (gov / "decision-log.md").open("a", encoding="utf-8") as handle:
+            handle.write("| DEC-9003 | 2027-01-04 | 追加 | 追加正文 |\n")
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["passed"], 1)
+        self.assertEqual(result["stats"]["warnings"], 0, result["findings"])
+
+        # Archive move: the exact line moves from hot to archive.
+        decision = gov / "decision-log.md"
+        lines = decision.read_text(encoding="utf-8").splitlines()
+        moved = [line for line in lines if line == target]
+        self.assertEqual(len(moved), 1)
+        remaining = [line for line in lines if line != target]
+        decision.write_text("\n".join(remaining) + "\n", encoding="utf-8")
+        archive = gov / "archive" / "decisions" / "decisions-v0.1.0-0.100.0.md"
+        archive.parent.mkdir(parents=True, exist_ok=True)
+        archive.write_text("# 归档\n\n" + target + "\n", encoding="utf-8")
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["passed"], 1)
+        self.assertEqual(result["stats"]["warnings"], 0, result["findings"])
+
+    def test_unnumbered_indexed_ledger_row_passes_after_archive_move(self):
+        target = (
+            "| - | - | 阶段 | 类型 | 无编号账本行正文 | loc | dev | "
+            "2026-12-20 | G5 | 备注 |")
+        sha = _line_sha(target)
+        new_row = (
+            "| DEC-9002 | 2027-01-03 | 引用 | "
+            "evidence-log.md，行文本 sha256 %s |" % sha)
+        gov = _make_gov(self.root, decision_rows=[new_row],
+                        evidence_rows=[target])
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["passed"], 1)
+        self.assertEqual(result["stats"]["warnings"], 0, result["findings"])
+
+        # Move the unnumbered row to archive/evidence: hash search spans both.
+        evidence = gov / "evidence-log.md"
+        text = evidence.read_text(encoding="utf-8").replace(target + "\n", "")
+        evidence.write_text(text, encoding="utf-8")
+        _write(gov / "archive" / "evidence" / "evidence-v0.1.0-0.99.0.md",
+               "# 归档\n\n" + target + "\n")
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["passed"], 1)
+        self.assertEqual(result["stats"]["warnings"], 0, result["findings"])
+
+    def test_multiple_id_hits_pass_if_any_fingerprint_matches(self):
+        line_a = "| RISK-037 | 2026-01-01 | 风险甲 | 低 | FEAT-1 |"
+        line_b = "| RISK-037 | 2026-02-01 | 风险乙 | 低 | FEAT-1 |"
+        sha_b = _line_sha(line_b)
+        new_row = (
+            "| DEC-9002 | 2027-01-03 | 引用 | "
+            "RISK-037（archive/risks/risks-v0.1.0-0.59.0.md，行文本 sha256 %s） |"
+            % sha_b)
+        gov = _make_gov(
+            self.root, decision_rows=[new_row],
+            extra_archive={
+                "archive/risks/risks-v0.1.0-0.59.0.md":
+                    "# 风险\n\n" + line_a + "\n",
+                "archive/risks/risks-v0.1.0-0.72.0.md":
+                    "# 风险\n\n" + line_b + "\n",
+            })
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["passed"], 1)
+        self.assertEqual(result["stats"]["warnings"], 0, result["findings"])
+
+    def test_numbered_mismatch_reasons(self):
+        target = self._target_line()
+        wrong = "c" * 64
+        rows = [
+            "| DEC-9002 | 2027-01-03 | 缺号 | DEC-9999（decision-log.md，行文本 sha256 %s） |" % FP_A,
+            "| DEC-9003 | 2027-01-03 | 失配 | DEC-9001（decision-log.md，行文本 sha256 %s） |" % wrong,
+            "| DEC-9004 | 2027-01-03 | 缩写 | DEC-9001（decision-log.md，行文本 sha256 abcd…） |",
+            "| DEC-9005 | 2027-01-03 | 裸提 | 参见 DEC-9001 的结论 |",
+        ]
+        _make_gov(self.root, decision_rows=[target] + rows)
+        result = _run_check(self.root)
+        reasons = sorted(finding["reason"] for finding in result["findings"])
+        self.assertEqual(reasons, [
+            "bare_id", "id_not_found", "incomplete_fingerprint",
+            "row_sha256_mismatch"])
+        self.assertEqual(result["posture"], "warn")
+        self.assertEqual(result["stats"]["warnings"], 4)
+
+    def test_unnumbered_materials_path_strict_and_hash(self):
+        note_rel = "materials/DOC-030/artifacts/note.md"
+        note_line = "原件正文行一"
+        _make_gov(
+            self.root, materials={note_rel: note_line + "\n"},
+            decision_rows=[])
+        sha = _line_sha(note_line)
+        good = (
+            "| DEC-9002 | 2027-01-03 | 原件 | %s，行文本 sha256 %s |"
+            % (note_rel, sha))
+        _make_gov(self.root, materials={note_rel: note_line + "\n"},
+                  decision_rows=[good])
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["passed"], 1)
+        self.assertEqual(result["stats"]["warnings"], 0, result["findings"])
+
+        # Safe path punctuation + spaces still validate through strict path.
+        safe_rel = "materials/DOC-030/a+b%#@c d.md"
+        safe_line = "安全字符路径正文"
+        safe_sha = _line_sha(safe_line)
+        safe_row = (
+            "| DEC-9002 | 2027-01-03 | 原件 | %s，行文本 sha256 %s |"
+            % (safe_rel, safe_sha))
+        _make_gov(self.root, materials={safe_rel: safe_line + "\n"},
+                  decision_rows=[safe_row])
+        safe_result = _run_check(self.root)
+        self.assertEqual(safe_result["stats"]["passed"], 1)
+        self.assertEqual(safe_result["stats"]["warnings"], 0,
+                         safe_result["findings"])
+
+        # Path changed: strict path mismatch (no filename/hash guessing).
+        moved_rel = "materials/DOC-030/artifacts/moved.md"
+        _make_gov(self.root, materials={moved_rel: note_line + "\n"},
+                  decision_rows=[good])
+        result = _run_check(self.root)
+        self.assertEqual(
+            [finding["reason"] for finding in result["findings"]],
+            ["path_not_found"])
+
+        # Path exists but line fingerprint is absent.
+        wrong = (
+            "| DEC-9002 | 2027-01-03 | 原件 | %s，行文本 sha256 %s |"
+            % (moved_rel, FP_B))
+        _make_gov(self.root, materials={moved_rel: note_line + "\n"},
+                  decision_rows=[wrong])
+        result = _run_check(self.root)
+        self.assertEqual(
+            [finding["reason"] for finding in result["findings"]],
+            ["row_sha256_not_found"])
+
+    def test_immutable_object_hash_pass_mismatch_missing(self):
+        obj_rel = "materials/DOC-030/artifacts/obj.json"
+        obj_text = '{"ok": true}\n'
+        _make_gov(self.root, materials={obj_rel: obj_text},
+                  decision_rows=[])
+        obj_path = self.root / ".governance" / "materials" / "DOC-030" / "artifacts" / "obj.json"
+        good_sha = _file_sha(obj_path)
+        good = (
+            "| DEC-9002 | 2027-01-03 | 对象 | %s（文件 sha256 %s） |"
+            % (obj_rel, good_sha))
+        _make_gov(self.root, materials={obj_rel: obj_text},
+                  decision_rows=[good])
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["passed"], 1)
+        self.assertEqual(result["stats"]["warnings"], 0, result["findings"])
+
+        bad = (
+            "| DEC-9002 | 2027-01-03 | 对象 | %s（文件 sha256 %s） |"
+            % (obj_rel, FP_B))
+        _make_gov(self.root, materials={obj_rel: obj_text},
+                  decision_rows=[bad])
+        result = _run_check(self.root)
+        self.assertEqual(
+            [finding["reason"] for finding in result["findings"]],
+            ["object_hash_mismatch"])
+
+        missing = (
+            "| DEC-9002 | 2027-01-03 | 对象 | materials/missing.json"
+            "（文件 sha256 %s） |" % FP_B)
+        _make_gov(self.root, materials={obj_rel: obj_text},
+                  decision_rows=[missing])
+        result = _run_check(self.root)
+        self.assertEqual(
+            [finding["reason"] for finding in result["findings"]],
+            ["object_missing"])
+
+    def test_effective_date_boundary_and_scope_selection(self):
+        historical = "| DEC-8001 | 2026-12-30 | 历史 | 参见 DEC-9001 |"
+        same_day = "| DEC-8002 | 2026-12-31 | 同日 | 参见 DEC-9001 |"
+        new_row = "| DEC-8003 | 2027-01-01 | 新增 | 参见 DEC-9001 |"
+        closeout = (
+            "| EVD-2647 | REL-109 | 治理收尾 | 验证 | 收尾正文 | loc | dev | "
+            "2027-01-01 | G5 | 备注 |")
+        non_closeout = (
+            "| EVD-2648 | REL-109 | 实施 | 验证 | 正文含收口措辞 | loc | dev | "
+            "2027-01-01 | G5 | 备注 |")
+        review = (
+            "| REVIEW-FEAT-121-R0 | FEAT-121 | 治理记录 | review | 结论 | "
+            "loc | Code Reviewer | 2027-01-01 | G11 | APPROVED |")
+        _make_gov(self.root, decision_rows=[historical, same_day, new_row],
+                  evidence_rows=[closeout, non_closeout, review])
+        result = _run_check(self.root)
+        stats = result["stats"]
+        self.assertEqual(stats["skipped_historical"], 2)
+        self.assertEqual(stats["new_rows"], 3)  # DEC new + closeout EVD + REVIEW
+        self.assertEqual(stats["warnings"], 3)  # each new row has bare id
+        targets = sorted(finding["target"] for finding in result["findings"])
+        self.assertEqual(targets, ["DEC-9001", "FEAT-121", "REL-109"])
+
+        # Inject an earlier effective date: same-day row becomes new.
+        earlier = _run_check(self.root, effective_date="2026-12-30")
+        self.assertEqual(earlier["stats"]["skipped_historical"], 1)
+        self.assertEqual(earlier["stats"]["new_rows"], 4)
+
+        # Out-of-scope EVD (third cell lacks 收尾/收口) never appears.
+        self.assertEqual(result["stats"]["new_rows"], 3)
+
+    def test_traversal_and_symlink_rejection(self):
+        _make_gov(self.root, decision_rows=[])
+        gov = self.root / ".governance"
+        self.assertEqual(cu.normalize_rel_path("C:\\Windows\\win.ini")[1],
+                         "path_rejected")
+        self.assertEqual(cu.normalize_rel_path("\\\\server\\share\\x.md")[1],
+                         "path_rejected")
+        self.assertEqual(cu.normalize_rel_path("../outside.md")[1],
+                         "path_rejected")
+        self.assertEqual(cu.normalize_rel_path("/etc/passwd")[1],
+                         "path_rejected")
+        ref = {"kind": "unnumbered", "target": "../outside.md",
+               "path": "../outside.md", "fingerprint": FP_A}
+        ledger = {"by_id": {}, "row_hashes": set()}
+        self.assertEqual(
+            cu.validate_reference(ref, str(gov), ledger),
+            (False, "path_rejected"))
+
+        # Reparse/symlink attribute detection is synthetic and portable.
+        class _Stat(object):
+            st_mode = 0o100644
+            st_file_attributes = 0x400
+
+        self.assertTrue(cu._is_symlink_or_reparse(_Stat()))
+
+        # Real symlink escape when the platform permits creating one.
+        outside = Path(self._tmp.name) / "outside.md"
+        _write(outside, "secret\n")
+        link = gov / "materials" / "DOC-030" / "artifacts" / "link.md"
+        link.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.symlink(str(outside), str(link))
+        except (OSError, NotImplementedError):
+            return
+        full, status = cu.safe_governance_path(str(gov), "materials/DOC-030/artifacts/link.md")
+        self.assertIsNone(full)
+        self.assertEqual(status, "path_rejected")
+
+    def test_real_shaped_row_boundary_disclosure(self):
+        target = self._target_line()
+        sha = _line_sha(target)
+        row = (
+            "| DEC-9002 | 2027-01-03 | REL-113 B7 收尾 | "
+            "DEC-9001（decision-log.md，行文本 sha256 %s）；"
+            "关联 REL-113，叙述提到 DEC-9001 |" % sha)
+        _make_gov(self.root, decision_rows=[target, row])
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["passed"], 1)
+        reasons = sorted(finding["reason"] for finding in result["findings"])
+        self.assertEqual(reasons, ["bare_id", "bare_id", "bare_id"])
+        targets = {finding["target"] for finding in result["findings"]}
+        self.assertEqual(targets, {"REL-113", "DEC-9001"})
+        self.assertIn("bare_id", result["boundary"])
+        self.assertIn("收尾", result["boundary"])
+
+
+class SectionAndRegistrationTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "section project"
+
+    def test_section_warn_only_and_quick_skip(self):
+        _make_gov(self.root, decision_rows=[
+            "| DEC-9002 | 2027-01-03 | 裸提 | 参见 DEC-9001 |"])
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            count = section_44_citation_origin(
+                str(self.root), SimpleNamespace(quick=False))
+        self.assertEqual(count, 0)
+        text = output.getvalue()
+        self.assertIn("Check 44: Citation Origin", text)
+        self.assertIn("posture: warn", text)
+        self.assertIn("WARN:", text)
+        self.assertIn("bare_id", text)
+        self.assertIn("检测边界", text)
+        self.assertNotIn("[FAIL]", text)
+
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            count = section_44_citation_origin(
+                str(self.root), SimpleNamespace(quick=True))
+        self.assertEqual(count, 0)
+        self.assertIn("[SKIP] Check 44", output.getvalue())
+
+    def test_section_pass_summary_and_finding_cap(self):
+        rows = [
+            "| DEC-%04d | 2027-01-03 | 裸提 | 参见 DEC-9001 |" % (9100 + i)
+            for i in range(10)
+        ]
+        _make_gov(self.root, decision_rows=rows)
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["warnings"], 10)
+        self.assertEqual(result["stats"]["findings_omitted"], 2)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            section_44_citation_origin(str(self.root), SimpleNamespace(quick=False))
+        text = output.getvalue()
+        self.assertEqual(text.count("[bare_id]"), 8)
+        self.assertIn("and 2 more", text)
+
+    def test_registration_quickscan_and_contract_snapshot(self):
+        spec = reg.check_spec("44")
+        self.assertEqual(spec.loader, "checks.citation_domain.check_citation_origin")
+        self.assertEqual(spec.severity_floor, reg.SEVERITY_FLOOR_ADVISORY)
+        self.assertIn("44", reg.ADVISORY_SEGMENTS)
+        self.assertIn("checks.citation_domain", reg.LOADER_WHITELIST)
+        self.assertEqual(qr.exclusion_reason_code("44"), "HOST_CITATION_FULL_ONLY")
+        self.assertNotIn("quick", qr.segment("44").modes)
+        import json
+
+        snapshot = json.loads(
+            (_INFRA_DIR / "contract_matrix" / "snapshots.json")
+            .read_text(encoding="utf-8"))
+        segments = snapshot["faces"]["check_segments"]
+        self.assertEqual(segments["count"], 74)
+        self.assertEqual(segments["ids"][-1], "44")
+        self.assertEqual(segments["titles"]["44"], "Citation Origin")
+
+    def test_full_check_aggregate_issue_count_zero_under_warn_posture(self):
+        _make_gov(self.root, decision_rows=[
+            "| DEC-9002 | 2027-01-03 | 裸提 | 参见 DEC-9001 |"])
+        result = _run_check(self.root)
+        self.assertGreater(result["stats"]["warnings"], 0)
+        self.assertEqual(result["posture"], "warn")
+        self.assertEqual(result["severity"], "WARN")
+        self.assertEqual(result["issue_count"], 0)
+        self.assertEqual(cd.POSTURE_SEVERITY, "WARN")
+        self.assertEqual(cd.CITATION_ISSUE_COUNT, 0)
+        from release_gate_classes import class_of_check
+        self.assertEqual(class_of_check("44"), "C")
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            section_count = section_44_citation_origin(
+                str(self.root), SimpleNamespace(quick=False))
+        self.assertEqual(section_count, 0)
+        # Simulated full-check aggregate: Check 44 findings add zero issues.
+        self.assertEqual(7 + section_count, 7)
+
+    def test_real_governance_read_only_trial(self):
+        gov = _REPO_ROOT / ".governance"
+        if not gov.is_dir():
+            self.skipTest("local .governance not present")
+        result = cd.check_citation_origin(str(_REPO_ROOT))
+        self.assertEqual(result["stats"]["new_rows"], 0)
+        self.assertEqual(result["stats"]["warnings"], 0, result["findings"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -426,6 +426,7 @@ def register_governance_tools(subparsers):
     import bootstrap_aggregate
     import governance_cost
     import governance_progress
+    import governance_search
 
     # governance-cost-report (FEAT-032 / AUDIT-154 slice A-1 — governance
     # cost observability: TTFA, time-to-substantive-work, token breakdown,
@@ -465,6 +466,20 @@ def register_governance_tools(subparsers):
              "--budget-ms; zero writes; reports index status)",
     )
     governance_progress.add_arguments(gp_p)
+
+    # governance-search (FEAT-145 / 0.104.0 D2 — index-backed search entry:
+    # read-only by default via D1 query_index, relation trace + supplementary
+    # ranking in the wrapper, 4096 B JSON/text budget, --refresh explicit
+    # write authorization; args and handler live in governance_search.py —
+    # the engine only wires dispatch)
+    gs_p = subparsers.add_parser(
+        "governance-search",
+        help="Read-only search over governance records (FEAT-145): D1 index "
+             "query with source fallback, relation trace, JSON/text budget; "
+             "--refresh is an explicit write opt-in (--limit/--format/"
+             "--governance-dir/--index/--budget-ms/--refresh)",
+    )
+    governance_search.add_arguments(gs_p)
 
 
 def register_write_guard(subparsers):

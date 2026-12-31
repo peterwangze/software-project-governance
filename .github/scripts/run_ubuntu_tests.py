@@ -9,6 +9,8 @@ from pathlib import Path
 PRIVATE_DATA_TESTS = {
     "test_hooks.RealEvdStep12ReplayTests.test_current_real_rows_all_clean_under_real_step12",
     "test_triage_write_guard.GovernanceWriteGuardPlanTrackerTests.test_live_plan_tracker_flags_only_known_m1_rows",
+    # FEAT-145 D2: Check 44 real .governance read-only trial (new rows 0 WARN).
+    "test_citation_origin.SectionAndRegistrationTests.test_real_governance_read_only_trial",
 }
 
 # The encoding control also requires Windows PowerShell with ANSI code page 936.

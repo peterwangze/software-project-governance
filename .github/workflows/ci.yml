@@ -51,12 +51,12 @@ jobs:
           name: t1-probe-ubuntu-py${{ matrix.python-version }}
           path: ${{ runner.temp }}/t1-probe-ubuntu-py${{ matrix.python-version }}.json
           if-no-files-found: error
-      - name: Run CI probe, D1 and D4 tests (Python 3.9/3.10)
+      - name: Run CI probe, D1, D4 and D2 tests (Python 3.9/3.10)
         if: matrix.python-version != '3.11'
         working-directory: skills/software-project-governance/infra/tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m unittest -v test_ci_probes test_governance_index test_windows_d1 test_governance_progress test_windows_d4
+        run: python -m unittest -v test_ci_probes test_governance_index test_windows_d1 test_governance_progress test_windows_d4 test_governance_search test_citation_origin test_windows_d2
       - name: Fetch the source used by the v0.87.0 compatibility tests
         if: matrix.python-version == '3.11'
         run: git fetch --no-tags --depth=1 origin refs/tags/v0.87.0:refs/tags/v0.87.0
@@ -129,7 +129,7 @@ jobs:
           test_utf8_read_guard.Utf8ReadSimulationTests.test_bare_getcontent_reproduces_gbk_mojibake_on_gbk_codepage
           test_review_record.PublishedObjectVerificationTests.test_existing_case_alias_uses_git_path_for_comparison_and_consumption
           test_review_record.PublishedObjectVerificationTests.test_retained_case_variant_of_deletion_and_candidate_case_rename
-      - name: Run CI probe, D1 index and D4 progress tests
+      - name: Run CI probe, D1 index, D4 progress and D2 search/citation tests
         working-directory: skills/software-project-governance/infra/tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
@@ -138,11 +138,14 @@ jobs:
           test_ci_probes
           test_governance_index
           test_governance_progress
-      # D12 Windows new-test discovery rule: subsequent slices (D1/D3/D4/D11) put
+          test_governance_search
+          test_citation_origin
+      # D12 Windows new-test discovery rule: subsequent slices (D1/D2/D3/D4/D11) put
       # their new Windows cases in modules named test_windows_<slice>.py under
       # skills/software-project-governance/infra/tests; the discovery step below
-      # picks them up without editing ci.yml. D1's test_windows_d1.py and D4's
-      # test_windows_d4.py are loaded there. Do not name tests that do not exist.
+      # picks them up without editing ci.yml. D1's test_windows_d1.py, D2's
+      # test_windows_d2.py and D4's test_windows_d4.py are loaded there. Do not
+      # name tests that do not exist.
       - name: Run discovered Windows slice tests
         working-directory: skills/software-project-governance/infra/tests
         run: >-
@@ -196,14 +199,14 @@ jobs:
         run: |
           LD_PRELOAD="$RUNNER_TEMP/sqlite-build/nofts5/libsqlite3.so" python -c "import sqlite3; print('nofts5 sqlite_version:', sqlite3.sqlite_version)"
           LD_PRELOAD="$RUNNER_TEMP/sqlite-build/fts5/libsqlite3.so" python -c "import sqlite3; print('fts5 sqlite_version:', sqlite3.sqlite_version)"
-      - name: Run D1 tests against self-built SQLite (FTS5 disabled)
+      - name: Run D1/D2 tests against self-built SQLite (FTS5 disabled)
         shell: bash
         working-directory: skills/software-project-governance/infra/tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
         run: |
           set -euo pipefail
-          LD_PRELOAD="$RUNNER_TEMP/sqlite-build/nofts5/libsqlite3.so" python -m unittest -v test_governance_index test_windows_d1 2>&1 | tee "$RUNNER_TEMP/d1-tests-nofts5.log"
+          LD_PRELOAD="$RUNNER_TEMP/sqlite-build/nofts5/libsqlite3.so" python -m unittest -v test_governance_index test_windows_d1 test_governance_search 2>&1 | tee "$RUNNER_TEMP/d1-tests-nofts5.log"
       - name: Run D1 tests against self-built SQLite (FTS5 enabled, WAL)
         shell: bash
         working-directory: skills/software-project-governance/infra/tests

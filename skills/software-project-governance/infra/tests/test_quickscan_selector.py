@@ -151,13 +151,16 @@ class Acceptance1ShadowChannelTests(unittest.TestCase):
             fail_closed=False, undeclared=(), observed=(), untrusted="")
         self.assertTrue(any("原因代码" in v for v in qs.selection_contract_violations(bad_reason)))
 
-    def test_quick_exclusion_face_preserves_product_gates_and_the_host_only_check(self):
+    def test_quick_exclusion_face_preserves_product_gates_and_the_host_only_checks(self):
         selection = _selection()
         product_gates = set(qr.discover_product_gate_ids())
         self.assertNotIn("43", product_gates)
-        self.assertEqual(set(selection.not_quick), product_gates | {"43"})
+        self.assertNotIn("44", product_gates)
+        self.assertEqual(set(selection.not_quick), product_gates | {"43", "44"})
         self.assertEqual(selection.reasons["43"], "HOST_QUESTION_FULL_ONLY")
+        self.assertEqual(selection.reasons["44"], "HOST_CITATION_FULL_ONLY")
         self.assertNotIn("43", selection.chosen)
+        self.assertNotIn("44", selection.chosen)
 
     def test_sb_execution_shadow_passes_when_quick_equals_full(self):
         selection = _selection()

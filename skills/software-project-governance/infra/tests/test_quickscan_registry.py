@@ -709,14 +709,15 @@ class Acceptance5C3AdjudicationTests(unittest.TestCase):
 class QuickFacePolicyTests(unittest.TestCase):
     """FIX-270 product gates and the approved host full-only question check."""
 
-    def test_excluded_set_adds_only_the_question_check_to_the_engine_product_gates(self):
+    def test_excluded_set_adds_only_the_host_full_checks_to_the_engine_product_gates(self):
         product_gates = set(qr.discover_product_gate_ids())
         self.assertNotIn("43", product_gates)
-        self.assertEqual(set(qr.excluded_ids()), product_gates | {"43"})
+        self.assertNotIn("44", product_gates)
+        self.assertEqual(set(qr.excluded_ids()), product_gates | {"43", "44"})
 
     def test_historical_evaluation_exclusions_are_preserved(self):
-        self.assertEqual(set(qr.excluded_ids()) - {"43"}, set(EVAL_C1_EXCLUDED))
-        self.assertEqual(len(qr.excluded_ids()), len(EVAL_C1_EXCLUDED) + 1)
+        self.assertEqual(set(qr.excluded_ids()) - {"43", "44"}, set(EVAL_C1_EXCLUDED))
+        self.assertEqual(len(qr.excluded_ids()), len(EVAL_C1_EXCLUDED) + 2)
 
     def test_question_check_is_only_excluded_for_its_host_full_only_reason(self):
         host_full_only = {qid for qid in qr.excluded_ids()
@@ -727,6 +728,16 @@ class QuickFacePolicyTests(unittest.TestCase):
         self.assertIn(qr.MODE_FULL, spec.modes)
         self.assertNotIn(qr.MODE_QUICK, spec.modes)
         self.assertNotIn("43", qr.dual_root_disclosures())
+
+    def test_citation_check_is_only_excluded_for_its_host_full_only_reason(self):
+        citation_full_only = {qid for qid in qr.excluded_ids()
+                              if qr.exclusion_reason_code(qid) == "HOST_CITATION_FULL_ONLY"}
+        self.assertEqual(citation_full_only, {"44"})
+        spec = qr.segment("44")
+        self.assertEqual(spec.fact_source_root, qr.FACT_SOURCE_HOST)
+        self.assertIn(qr.MODE_FULL, spec.modes)
+        self.assertNotIn(qr.MODE_QUICK, spec.modes)
+        self.assertNotIn("44", qr.dual_root_disclosures())
 
     def test_engine_product_gate_parse_matches_the_live_constant(self):
         import verify_workflow as vw  # heavy import confined to this assertion
@@ -784,6 +795,7 @@ class QuickFacePolicyTests(unittest.TestCase):
                 "PLUGIN_PACKAGE_ASSET",
                 "PLUGIN_TREE_SCAN",
                 "HOST_QUESTION_FULL_ONLY",
+                "HOST_CITATION_FULL_ONLY",
             },
         )
         for code, text in qr.EXCLUSION_REASON_CODES.items():

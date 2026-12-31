@@ -31,6 +31,7 @@ from resolve_entry import read_active_version  # noqa: E402
 _ACTIVE_VERSION = read_active_version() or "0.0.0"
 
 # Design 1.1: A 27 / B 24 / C 22 (+ D2 Check 44 in C = 23), 28l classified A by design 1.3.
+# FEAT-152 / D6 (design §7.5): Check 44 flipped WARN -> FAIL and moved C -> B (A 27 / B 25 / C 22).
 EXPECTED_A = frozenset({
     "10", "11", "12", "18", "18b", "18h", "24", "28", "28b", "28c", "28d",
     "28e", "28f", "28g", "28h", "28i", "28j", "28k", "28l", "28n", "28o",
@@ -39,10 +40,11 @@ EXPECTED_A = frozenset({
 EXPECTED_B = frozenset({
     "1", "3", "4", "5", "13", "14", "16", "17", "18c", "18d", "18e", "18f",
     "18g", "18i", "19", "20", "21", "22", "25", "30", "30c", "32", "34", "36",
+    "44",
 })
 EXPECTED_C = frozenset({
     "2", "2b", "6", "7", "8", "9", "15", "23", "26", "27", "28p", "28q",
-    "28r", "28s", "28t", "29", "35", "38", "39", "41", "42", "43", "44",
+    "28r", "28s", "28t", "29", "35", "38", "39", "41", "42", "43",
 })
 
 
@@ -138,7 +140,7 @@ class CheckClassRegistryTests(unittest.TestCase):
         self.assertEqual(by_class["C"], set(EXPECTED_C))
         self.assertEqual(
             (len(by_class["A"]), len(by_class["B"]), len(by_class["C"])),
-            (27, 24, 23),
+            (27, 25, 22),
         )
 
     def test_class_of_check_returns_the_registered_class_and_fails_closed(self):
@@ -1047,6 +1049,23 @@ class ReleaseScopeAdapterMatrixTests(unittest.TestCase):
                                          ["R-4"]),
                         self.assertEqual([v["risk_id"] for v in n["unattributed"]],
                                          ["R-3", "R-6"])))
+
+        # FEAT-152 / D6: Check 44 (class B) — findings narrow to the release's
+        # tasks per window; issue_count is recomputed from kept violations.
+        case("44", {
+                "findings": [
+                    {"window": "fail", "task_id": "FIX-900", "reason": "bare_id"},
+                    {"window": "fail", "task_id": "FIX-901", "reason": "bare_id"},
+                    {"window": "fail", "task_id": "", "reason": "bare_id"},
+                    {"window": "warn", "task_id": "FIX-900", "reason": "bare_id"},
+                ],
+                "stats": {"violations": 3, "warnings": 1, "findings_total": 4},
+                "issue_count": 3,
+             },
+             lambda n: (self.assertEqual(n["issue_count"], 2),
+                        self.assertEqual([f["task_id"] for f in n["findings"]], ["FIX-901", ""]),
+                        self.assertEqual(n["stats"]["violations"], 2),
+                        self.assertEqual(n["stats"]["warnings"], 0)))
 
         self.assertEqual(set(release_scope._NARROWERS),
                          {check_id for check_id, _, _ in cases})

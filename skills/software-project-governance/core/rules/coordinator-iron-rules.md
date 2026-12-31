@@ -15,10 +15,8 @@
 <!-- /spg-rule -->
 
 <!-- spg-rule:extended -->
-- spawn 前 MUST 检查 `.governance/agent-locks.json` 中的 `active_tasks`（task_id 去重）和 `file_locks`（文件路径冲突检测）——详见 behavior-protocol.md M7.6a。
-- 调度 Agent 前 MUST 写入锁声明到 `agent-locks.json`（active_tasks + file_locks）——Agent 完成后 MUST 释放锁。
-- 在当前成品、发布或提交契约要求独立审查时 MUST 派发相应 Reviewer；修复与自测不得代替该裁决。
-- 若宿主无法提供真实 sub-agent/Reviewer 分离，MUST 显式进入 degraded mode：只能记录包含 `不构成独立审查`、`不得计入审查通过`、`不得解锁产品代码交付` 的降级证据；不得把 Coordinator/Developer 自审写成已通过审查，`check-governance` 会将降级证据和自审从审查覆盖率中排除。
+- spawn 前 MUST 查 `.governance/agent-locks.json` 的 `active_tasks`（task_id 去重）与 `file_locks`（路径冲突），调度前写锁声明、完成后释放（behavior-protocol.md M7.6a）。
+- 契约要求独立审查时 MUST 派相应 Reviewer，修复与自测不得代替；无真实 sub-agent/Reviewer 分离时 MUST 进入 degraded mode：降级证据含 `不构成独立审查`、`不得计入审查通过`、`不得解锁产品代码交付`；`check-governance` 排除降级证据与自审。
 <!-- /spg-rule -->
 
 投影槽位（哪个锚点落在哪个文件的哪一节）以清单 `core/rules/projections.json` 为准，本卡片不另抄一份。

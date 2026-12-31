@@ -1,0 +1,130 @@
+{
+  "schema_version": 1,
+  "description": "FEAT-152 / D6 场景卡片清单（设计 §7.3「卡片化与预算」）。权威源按标题层级切成互斥场景的叶节；超预算的叶节用 cuts 按行前缀再切；pins 把一段含内层标题的区间合为一张卡；ids 给无 ASCII 前导 token 的标题显式命名。生成器 infra/sync_scenario_cards.py 把每个分区逐字写进 core/cards/<id>.md（首行是 spg-card 头注释），并生成 index.json；一致性由 check-injection-budget 的 card_budget 面断言。权威文件本身不改：改规则只改权威源，然后运行生成器 --write。",
+  "budget_tokens": 2000,
+  "authorities": [
+    {
+      "path": "skills/software-project-governance/references/behavior-protocol.md",
+      "root_id": "bp",
+      "min_level": 2,
+      "max_level": 4,
+      "ids": [
+        {
+          "heading_prefix": "### 模板字段定义",
+          "id": "m3-output-fields"
+        },
+        {
+          "heading_prefix": "### 判定作用域",
+          "id": "m6-verdict-scope"
+        },
+        {
+          "heading_prefix": "### 停滞换路径",
+          "id": "m5-stall-path-switch"
+        },
+        {
+          "heading_prefix": "#### 任务 ID 前缀规则",
+          "id": "m7-5-task-id-prefix"
+        },
+        {
+          "heading_prefix": "## 运行与强度参考",
+          "id": "run-and-strength"
+        },
+        {
+          "heading_prefix": "## 替换边界",
+          "id": "replacement-boundary"
+        }
+      ],
+      "cuts": [
+        {
+          "before": "**停放怎么落**",
+          "id": "m5-6-1",
+          "title": "M5.6 停放怎么落（无应答处置第 4、5 条的落地步骤）"
+        },
+        {
+          "before": "**真选择**",
+          "id": "m5-8-1",
+          "title": "M5.8 真选择、呈现与确认（下一步导航的静止点交互）"
+        },
+        {
+          "before": "4. **交付物审查",
+          "id": "m7-4-1",
+          "title": "M7.4 步骤 4 交付物审查、4.5 审查触达检查、4.5b spawn 守卫"
+        },
+        {
+          "before": "4.6 **Review 闭环状态机",
+          "id": "m7-4-2",
+          "title": "M7.4 4.6 Review 闭环状态机图与强制条款 C1–C4"
+        },
+        {
+          "before": "(C5) 段内越过上限后",
+          "id": "m7-4-3",
+          "title": "M7.4 4.6 强制条款 C5–C8（到限通过、回执编号、round 派生、机器持久化）"
+        },
+        {
+          "before": "> **轮次计数与归属**",
+          "id": "m7-4-4",
+          "title": "M7.4 4.6 轮次计数与归属 N-1～N-11 与最小契约投影"
+        },
+        {
+          "before": "**FIX-224 确定性触发器",
+          "id": "m7-4-5",
+          "title": "M7.4 4.6 FIX-224 确定性触发器 T1–T4 与 degraded 限额"
+        },
+        {
+          "before": "换路径出口（T2/T4",
+          "id": "m7-4-6",
+          "title": "M7.4 4.6 换路径出口（目标线、整目标、任务级登记与记录约定）"
+        },
+        {
+          "before": "5. **Commit** ——",
+          "id": "m7-4-7",
+          "title": "M7.4 步骤 5 Commit（步骤 6 静止后导航在 m7-4-7-1）"
+        },
+        {
+          "before": "**跳过任何步骤",
+          "id": "m7-4-8",
+          "title": "M7.4 收尾约束、审查先于 commit 的理由与契约第 5/6 条全文"
+        },
+        {
+          "before": "**提问单**",
+          "id": "m5-3-1",
+          "title": "M5.3 提问单结构、固定形状与机检（M5.3 后半）"
+        },
+        {
+          "before": "6. **回父目标",
+          "id": "m7-4-7-1",
+          "title": "M7.4 步骤 6 回父目标、静止点导航（6a–6d）"
+        }
+      ]
+    },
+    {
+      "path": "skills/software-project-governance/infra/TOOLS.md",
+      "root_id": "tools",
+      "min_level": 3,
+      "max_level": 4,
+      "ids": [
+        {
+          "heading_prefix": "### 历史版本验收回放",
+          "id": "tools-history-replay"
+        }
+      ],
+      "cuts": [
+        {
+          "before": "- **规则卡片投影（FEAT-151",
+          "id": "tool-055-1",
+          "title": "TOOL-055 规则卡片投影一致性（FEAT-151 / D5，check-injection-contract 同块）"
+        },
+        {
+          "before": "- **违规持久状态机",
+          "id": "tool-057-1",
+          "title": "TOOL-057 违规持久状态机与 WARN→BLOCK 升级（FEAT-060 / FEAT-064）"
+        },
+        {
+          "before": "- **字段取值契约",
+          "id": "tool-058-1",
+          "title": "TOOL-058 字段取值契约（FIX-717 第 11 轮 schema 化）"
+        }
+      ]
+    }
+  ]
+}

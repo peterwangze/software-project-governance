@@ -59,6 +59,9 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 <!-- spg-projected:resident-release-authorization/line -->
 发布与授权：发布须有用户授权；安装验收用隔离环境并留回退办法；发布交接比对本地与远端主干提交号。
 <!-- /spg-projection -->
+<!-- spg-projected:resident-safety-boundary/line -->
+安全边界：真实环境操作前三选一（隔离/完整备份+校验/用户逐项授权）并逐条上报；Coordinator 不直接改产品代码，子代理不直接面对用户，用户文件不动。
+<!-- /spg-projection -->
 ```
 
 **standard profile 注入模板**：
@@ -103,6 +106,9 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 <!-- /spg-projection -->
 <!-- spg-projected:resident-release-authorization/line -->
 发布与授权：发布须有用户授权；安装验收用隔离环境并留回退办法；发布交接比对本地与远端主干提交号。
+<!-- /spg-projection -->
+<!-- spg-projected:resident-safety-boundary/line -->
+安全边界：真实环境操作前三选一（隔离/完整备份+校验/用户逐项授权）并逐条上报；Coordinator 不直接改产品代码，子代理不直接面对用户，用户文件不动。
 <!-- /spg-projection -->
 
 ## 干活前检查（每次收到任务时）
@@ -162,6 +168,9 @@ always-on 显示本次目标、工作单元、循环层、轮次及尚需的验�
 <!-- /spg-projection -->
 <!-- spg-projected:resident-release-authorization/line -->
 发布与授权：发布须有用户授权；安装验收用隔离环境并留回退办法；发布交接比对本地与远端主干提交号。
+<!-- /spg-projection -->
+<!-- spg-projected:resident-safety-boundary/line -->
+安全边界：真实环境操作前三选一（隔离/完整备份+校验/用户逐项授权）并逐条上报；Coordinator 不直接改产品代码，子代理不直接面对用户，用户文件不动。
 <!-- /spg-projection -->
 ```
 

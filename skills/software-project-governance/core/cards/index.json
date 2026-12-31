@@ -1,0 +1,2275 @@
+{
+ "schema_version": 1,
+ "budget_tokens": 2000,
+ "card_count": 127,
+ "max_card_tokens": 1923,
+ "rebased_links": 4,
+ "authorities": [
+  {
+   "path": "skills/software-project-governance/references/behavior-protocol.md",
+   "sha256_16": "c312aafe024a8c9b",
+   "line_count": 951,
+   "card_count": 63,
+   "non_carded": [
+    {
+     "start": 1,
+     "end": 4,
+     "tokens": 55
+    }
+   ],
+   "non_carded_tokens": 55
+  },
+  {
+   "path": "skills/software-project-governance/infra/TOOLS.md",
+   "sha256_16": "1c5ad1ef756b1698",
+   "line_count": 769,
+   "card_count": 64,
+   "non_carded": [
+    {
+     "start": 1,
+     "end": 68,
+     "tokens": 6970
+    },
+    {
+     "start": 705,
+     "end": 769,
+     "tokens": 1236
+    }
+   ],
+   "non_carded_tokens": 8206
+  }
+ ],
+ "cards": [
+  {
+   "id": "tool-001",
+   "title": "TOOL-001：需求澄清 checklist",
+   "path": "skills/software-project-governance/core/cards/tool-001.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    69,
+    78
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 180,
+   "bytes": 615,
+   "rebased_links": 0,
+   "sha256_16": "0a6ec07e247ccbf8"
+  },
+  {
+   "id": "tool-002",
+   "title": "TOOL-002：技术评审 checklist",
+   "path": "skills/software-project-governance/core/cards/tool-002.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    79,
+    88
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 200,
+   "bytes": 671,
+   "rebased_links": 0,
+   "sha256_16": "661992267ab51ce2"
+  },
+  {
+   "id": "tool-003",
+   "title": "TOOL-003：Code Review 规范",
+   "path": "skills/software-project-governance/core/cards/tool-003.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    89,
+    98
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 173,
+   "bytes": 594,
+   "rebased_links": 0,
+   "sha256_16": "820129bc721e64a0"
+  },
+  {
+   "id": "tool-004",
+   "title": "TOOL-004：发布 checklist",
+   "path": "skills/software-project-governance/core/cards/tool-004.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    99,
+    108
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 175,
+   "bytes": 593,
+   "rebased_links": 0,
+   "sha256_16": "2d51079527b47cc7"
+  },
+  {
+   "id": "tool-005",
+   "title": "TOOL-005：回顾会议模板",
+   "path": "skills/software-project-governance/core/cards/tool-005.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    109,
+    118
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 207,
+   "bytes": 692,
+   "rebased_links": 0,
+   "sha256_16": "5a5856f35967ab3a"
+  },
+  {
+   "id": "tool-006",
+   "title": "TOOL-006：校验脚本",
+   "path": "skills/software-project-governance/core/cards/tool-006.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    119,
+    128
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 204,
+   "bytes": 689,
+   "rebased_links": 0,
+   "sha256_16": "f467f860822bd199"
+  },
+  {
+   "id": "tool-007",
+   "title": "TOOL-007：governance-update 命令",
+   "path": "skills/software-project-governance/core/cards/tool-007.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    129,
+    138
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 178,
+   "bytes": 613,
+   "rebased_links": 0,
+   "sha256_16": "b9cdd7016cb9ce9c"
+  },
+  {
+   "id": "tool-008",
+   "title": "TOOL-008 发布就绪检查",
+   "path": "skills/software-project-governance/core/cards/tool-008.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    139,
+    142
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 197,
+   "bytes": 662,
+   "rebased_links": 0,
+   "sha256_16": "4494d0ace7b57cba"
+  },
+  {
+   "id": "tool-009",
+   "title": "TOOL-009：主流 agent adapter 检查",
+   "path": "skills/software-project-governance/core/cards/tool-009.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    143,
+    152
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 203,
+   "bytes": 727,
+   "rebased_links": 0,
+   "sha256_16": "9afee6d8b137917e"
+  },
+  {
+   "id": "tool-010",
+   "title": "TOOL-010：治理归档工具",
+   "path": "skills/software-project-governance/core/cards/tool-010.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    153,
+    162
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 283,
+   "bytes": 974,
+   "rebased_links": 0,
+   "sha256_16": "33110080befd8580"
+  },
+  {
+   "id": "tool-011",
+   "title": "TOOL-011：清理工具",
+   "path": "skills/software-project-governance/core/cards/tool-011.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    163,
+    172
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 175,
+   "bytes": 601,
+   "rebased_links": 0,
+   "sha256_16": "4bc833f0e846fcde"
+  },
+  {
+   "id": "tool-012",
+   "title": "TOOL-012：Git hooks 防护网",
+   "path": "skills/software-project-governance/core/cards/tool-012.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    173,
+    182
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 183,
+   "bytes": 657,
+   "rebased_links": 0,
+   "sha256_16": "a3a4efad00e44875"
+  },
+  {
+   "id": "tool-013",
+   "title": "TOOL-013：交叉引用检查",
+   "path": "skills/software-project-governance/core/cards/tool-013.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    183,
+    192
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 184,
+   "bytes": 652,
+   "rebased_links": 0,
+   "sha256_16": "477857c2a7622eeb"
+  },
+  {
+   "id": "tool-014",
+   "title": "TOOL-014：真实 agent runtime E2E harness",
+   "path": "skills/software-project-governance/core/cards/tool-014.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    193,
+    204
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 397,
+   "bytes": 1385,
+   "rebased_links": 0,
+   "sha256_16": "4dcf445da88b5b97"
+  },
+  {
+   "id": "tool-015",
+   "title": "TOOL-015：AI execution packet 生成与检查",
+   "path": "skills/software-project-governance/core/cards/tool-015.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    205,
+    214
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 224,
+   "bytes": 796,
+   "rebased_links": 0,
+   "sha256_16": "f0f8de8b7b968112"
+  },
+  {
+   "id": "tool-016",
+   "title": "TOOL-016：Projection sync guard",
+   "path": "skills/software-project-governance/core/cards/tool-016.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    215,
+    225
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 312,
+   "bytes": 1121,
+   "rebased_links": 1,
+   "sha256_16": "317f49ea37cb7cd6"
+  },
+  {
+   "id": "tool-017",
+   "title": "TOOL-017：Hot fact-source consistency guard",
+   "path": "skills/software-project-governance/core/cards/tool-017.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    226,
+    235
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 246,
+   "bytes": 839,
+   "rebased_links": 0,
+   "sha256_16": "a7b298b2e02d1436"
+  },
+  {
+   "id": "tool-018",
+   "title": "TOOL-018：Product Success Contract guard",
+   "path": "skills/software-project-governance/core/cards/tool-018.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    236,
+    245
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 272,
+   "bytes": 948,
+   "rebased_links": 0,
+   "sha256_16": "de2ad7d633878e13"
+  },
+  {
+   "id": "tool-019",
+   "title": "TOOL-019：Executable Acceptance Contract guard",
+   "path": "skills/software-project-governance/core/cards/tool-019.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    246,
+    255
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 264,
+   "bytes": 917,
+   "rebased_links": 0,
+   "sha256_16": "be2b1ec62458a49c"
+  },
+  {
+   "id": "tool-020",
+   "title": "TOOL-020：Quality Budget Gate",
+   "path": "skills/software-project-governance/core/cards/tool-020.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    256,
+    265
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 225,
+   "bytes": 785,
+   "rebased_links": 0,
+   "sha256_16": "3346c2e9ae0c4d90"
+  },
+  {
+   "id": "tool-021",
+   "title": "TOOL-021：Vertical Slice Delivery Packet guard",
+   "path": "skills/software-project-governance/core/cards/tool-021.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    266,
+    275
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 273,
+   "bytes": 943,
+   "rebased_links": 0,
+   "sha256_16": "2f5f044aa96da3ce"
+  },
+  {
+   "id": "tool-022",
+   "title": "TOOL-022：Weak-LLM Deterministic Scaffold generator/check",
+   "path": "skills/software-project-governance/core/cards/tool-022.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    276,
+    285
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 326,
+   "bytes": 1166,
+   "rebased_links": 0,
+   "sha256_16": "fced06c03124a451"
+  },
+  {
+   "id": "tool-023",
+   "title": "TOOL-023：User Interruption Policy v2 guard",
+   "path": "skills/software-project-governance/core/cards/tool-023.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    286,
+    295
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 317,
+   "bytes": 1121,
+   "rebased_links": 0,
+   "sha256_16": "49a3e831932583a6"
+  },
+  {
+   "id": "tool-024",
+   "title": "TOOL-024：Runtime Readiness Matrix guard",
+   "path": "skills/software-project-governance/core/cards/tool-024.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    296,
+    305
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 284,
+   "bytes": 1051,
+   "rebased_links": 0,
+   "sha256_16": "69032e24e5240253"
+  },
+  {
+   "id": "tool-025",
+   "title": "TOOL-025：First-Session Measurement guard",
+   "path": "skills/software-project-governance/core/cards/tool-025.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    306,
+    315
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 294,
+   "bytes": 1075,
+   "rebased_links": 0,
+   "sha256_16": "05a1c391febadf16"
+  },
+  {
+   "id": "tool-026",
+   "title": "TOOL-026：Governance Pack Registry guard",
+   "path": "skills/software-project-governance/core/cards/tool-026.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    316,
+    325
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 294,
+   "bytes": 1062,
+   "rebased_links": 0,
+   "sha256_16": "05a7abb674081a74"
+  },
+  {
+   "id": "tool-027",
+   "title": "TOOL-027：Governance Context Discovery",
+   "path": "skills/software-project-governance/core/cards/tool-027.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    326,
+    335
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 315,
+   "bytes": 1153,
+   "rebased_links": 0,
+   "sha256_16": "d93b062af28652fc"
+  },
+  {
+   "id": "tool-028",
+   "title": "TOOL-028：README Pack Guidance guard",
+   "path": "skills/software-project-governance/core/cards/tool-028.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    336,
+    345
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 277,
+   "bytes": 1017,
+   "rebased_links": 0,
+   "sha256_16": "cadfd7279f3d577b"
+  },
+  {
+   "id": "tool-029",
+   "title": "TOOL-029：Manifest Product Artifact guard",
+   "path": "skills/software-project-governance/core/cards/tool-029.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    346,
+    355
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 280,
+   "bytes": 1012,
+   "rebased_links": 0,
+   "sha256_16": "f1c056ea2f60e21c"
+  },
+  {
+   "id": "tool-030",
+   "title": "TOOL-030：Governance Pack Status Boundary guard",
+   "path": "skills/software-project-governance/core/cards/tool-030.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    356,
+    365
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 368,
+   "bytes": 1382,
+   "rebased_links": 0,
+   "sha256_16": "3d78314f223c99fb"
+  },
+  {
+   "id": "tool-031",
+   "title": "TOOL-031：Capability Context Selection Trace",
+   "path": "skills/software-project-governance/core/cards/tool-031.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    366,
+    376
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 452,
+   "bytes": 1651,
+   "rebased_links": 0,
+   "sha256_16": "e2f574f86c006525"
+  },
+  {
+   "id": "tool-032",
+   "title": "TOOL-032：Capability Registry guard",
+   "path": "skills/software-project-governance/core/cards/tool-032.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    377,
+    387
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 466,
+   "bytes": 1702,
+   "rebased_links": 0,
+   "sha256_16": "86b040425ee01102"
+  },
+  {
+   "id": "tool-033",
+   "title": "TOOL-033：Host Capability Context benchmark",
+   "path": "skills/software-project-governance/core/cards/tool-033.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    388,
+    398
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 476,
+   "bytes": 1751,
+   "rebased_links": 0,
+   "sha256_16": "69bf166d7863b3e0"
+  },
+  {
+   "id": "tools-history-replay",
+   "title": "历史版本验收回放",
+   "path": "skills/software-project-governance/core/cards/tools-history-replay.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    399,
+    407
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 358,
+   "bytes": 1252,
+   "rebased_links": 0,
+   "sha256_16": "0eafc1868bfd485e"
+  },
+  {
+   "id": "tool-035",
+   "title": "TOOL-035：Mainstream Agent Loading guard",
+   "path": "skills/software-project-governance/core/cards/tool-035.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    408,
+    418
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 503,
+   "bytes": 1892,
+   "rebased_links": 0,
+   "sha256_16": "0a64219dd54f4676"
+  },
+  {
+   "id": "tool-036",
+   "title": "TOOL-036：External Project Validation harness",
+   "path": "skills/software-project-governance/core/cards/tool-036.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    419,
+    429
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 363,
+   "bytes": 1304,
+   "rebased_links": 0,
+   "sha256_16": "7ac229b0e7365fde"
+  },
+  {
+   "id": "tool-037",
+   "title": "TOOL-037：生命周期登记校验",
+   "path": "skills/software-project-governance/core/cards/tool-037.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    430,
+    433
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 93,
+   "bytes": 324,
+   "rebased_links": 0,
+   "sha256_16": "23230970383e45eb"
+  },
+  {
+   "id": "tool-038",
+   "title": "TOOL-038 工作单元状态检查",
+   "path": "skills/software-project-governance/core/cards/tool-038.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    434,
+    437
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 128,
+   "bytes": 426,
+   "rebased_links": 0,
+   "sha256_16": "70beed6925128311"
+  },
+  {
+   "id": "tool-039",
+   "title": "TOOL-039：Project-Type Gate Presets guard",
+   "path": "skills/software-project-governance/core/cards/tool-039.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    438,
+    448
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 527,
+   "bytes": 1898,
+   "rebased_links": 0,
+   "sha256_16": "b6a43aeb23042ee7"
+  },
+  {
+   "id": "tool-040",
+   "title": "TOOL-040：门禁检查目录校验",
+   "path": "skills/software-project-governance/core/cards/tool-040.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    449,
+    454
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 92,
+   "bytes": 318,
+   "rebased_links": 0,
+   "sha256_16": "ce68ef4fcb064671"
+  },
+  {
+   "id": "tool-042",
+   "title": "TOOL-042：Local Web Console launcher",
+   "path": "skills/software-project-governance/core/cards/tool-042.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    455,
+    465
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 557,
+   "bytes": 1943,
+   "rebased_links": 0,
+   "sha256_16": "927d6d5f0472f9c1"
+  },
+  {
+   "id": "tool-051",
+   "title": "TOOL-051：Entry bootstrap + resolve_entry 超时兜底",
+   "path": "skills/software-project-governance/core/cards/tool-051.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    466,
+    477
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 435,
+   "bytes": 1528,
+   "rebased_links": 0,
+   "sha256_16": "aea6eb13b35a57b7"
+  },
+  {
+   "id": "tool-043",
+   "title": "TOOL-043：ArchGuard Architecture Health check",
+   "path": "skills/software-project-governance/core/cards/tool-043.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    478,
+    488
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 405,
+   "bytes": 1426,
+   "rebased_links": 0,
+   "sha256_16": "a6853c7cb9c8babb"
+  },
+  {
+   "id": "tool-047",
+   "title": "TOOL-047：Declarative Release Ledger",
+   "path": "skills/software-project-governance/core/cards/tool-047.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    489,
+    496
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 169,
+   "bytes": 617,
+   "rebased_links": 0,
+   "sha256_16": "5a8a131695401cf0"
+  },
+  {
+   "id": "tool-048",
+   "title": "TOOL-048：Artifact Projection Generator",
+   "path": "skills/software-project-governance/core/cards/tool-048.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    497,
+    505
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 216,
+   "bytes": 756,
+   "rebased_links": 1,
+   "sha256_16": "e59e9ea6ce92bcae"
+  },
+  {
+   "id": "tool-049",
+   "title": "TOOL-049：Optional Quality Tool Probe",
+   "path": "skills/software-project-governance/core/cards/tool-049.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    506,
+    512
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 126,
+   "bytes": 444,
+   "rebased_links": 0,
+   "sha256_16": "9fdcc063e168560f"
+  },
+  {
+   "id": "tool-052",
+   "title": "TOOL-052：DSH Preset Schema Compat Guard",
+   "path": "skills/software-project-governance/core/cards/tool-052.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    513,
+    522
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 641,
+   "bytes": 2235,
+   "rebased_links": 0,
+   "sha256_16": "bb2e5e4289e6b55d"
+  },
+  {
+   "id": "tool-053",
+   "title": "TOOL-053：治理成本埋点报告（FEAT-032 / AUDIT-154 切片 A-1）",
+   "path": "skills/software-project-governance/core/cards/tool-053.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    523,
+    535
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 894,
+   "bytes": 3077,
+   "rebased_links": 0,
+   "sha256_16": "33d24eeb67efb1e8"
+  },
+  {
+   "id": "tool-054",
+   "title": "TOOL-054：工作单元启动、恢复和门禁",
+   "path": "skills/software-project-governance/core/cards/tool-054.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    536,
+    545
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [
+    "question-batch"
+   ],
+   "tokens": 1229,
+   "bytes": 4122,
+   "rebased_links": 1,
+   "sha256_16": "723d330ad9930f2d"
+  },
+  {
+   "id": "question-batch",
+   "title": "question-batch 提问单",
+   "path": "skills/software-project-governance/core/cards/question-batch.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    546,
+    562
+   ],
+   "level": 4,
+   "parent": "tool-054",
+   "children": [],
+   "tokens": 920,
+   "bytes": 3036,
+   "rebased_links": 0,
+   "sha256_16": "28d7590c58365471"
+  },
+  {
+   "id": "tool-055",
+   "title": "TOOL-055：注入面体积预算门禁（FEAT-039 / AUDIT-154 切片 A-8）",
+   "path": "skills/software-project-governance/core/cards/tool-055.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    563,
+    576
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [
+    "tool-055-1"
+   ],
+   "tokens": 1717,
+   "bytes": 5934,
+   "rebased_links": 0,
+   "sha256_16": "4a9a3cd457690878"
+  },
+  {
+   "id": "tool-055-1",
+   "title": "TOOL-055 规则卡片投影一致性（FEAT-151 / D5，check-injection-contract 同块）",
+   "path": "skills/software-project-governance/core/cards/tool-055-1.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    577,
+    580
+   ],
+   "level": 3,
+   "parent": "tool-055",
+   "children": [],
+   "tokens": 1220,
+   "bytes": 4135,
+   "rebased_links": 0,
+   "sha256_16": "846ed8afecd1d789"
+  },
+  {
+   "id": "tool-056",
+   "title": "TOOL-056：行为灰度开关 / legacy 回退通道（FEAT-040 / AUDIT-154 切片 A-9）",
+   "path": "skills/software-project-governance/core/cards/tool-056.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    581,
+    593
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 853,
+   "bytes": 2936,
+   "rebased_links": 0,
+   "sha256_16": "070676ea564802e1"
+  },
+  {
+   "id": "tool-057",
+   "title": "TOOL-057：Governance Write Guard（直写路径守卫 + 行族对账 + 违规持久状态机，FEAT-011 / FEAT-057 / FEAT-060）",
+   "path": "skills/software-project-governance/core/cards/tool-057.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    594,
+    600
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [
+    "tool-057-1"
+   ],
+   "tokens": 729,
+   "bytes": 2484,
+   "rebased_links": 0,
+   "sha256_16": "68c9f2e46c514e12"
+  },
+  {
+   "id": "tool-057-1",
+   "title": "TOOL-057 违规持久状态机与 WARN→BLOCK 升级（FEAT-060 / FEAT-064）",
+   "path": "skills/software-project-governance/core/cards/tool-057-1.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    601,
+    609
+   ],
+   "level": 3,
+   "parent": "tool-057",
+   "children": [],
+   "tokens": 1842,
+   "bytes": 6209,
+   "rebased_links": 0,
+   "sha256_16": "730f03e91da92893"
+  },
+  {
+   "id": "tool-057a",
+   "title": "TOOL-057a：证据更正入口（`evidence-append --corrects`，FIX-665 / DEC-558）",
+   "path": "skills/software-project-governance/core/cards/tool-057a.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    610,
+    622
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 894,
+   "bytes": 2907,
+   "rebased_links": 0,
+   "sha256_16": "967b2124d2b32d6b"
+  },
+  {
+   "id": "tool-058",
+   "title": "TOOL-058：审查到限换路径接口（goal-bridge 路径线 / evidence-append 任务线，FIX-690）",
+   "path": "skills/software-project-governance/core/cards/tool-058.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    623,
+    631
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [
+    "tool-058-1"
+   ],
+   "tokens": 1280,
+   "bytes": 4321,
+   "rebased_links": 0,
+   "sha256_16": "64bb1ceec9e1cdd3"
+  },
+  {
+   "id": "tool-058-1",
+   "title": "TOOL-058 字段取值契约（FIX-717 第 11 轮 schema 化）",
+   "path": "skills/software-project-governance/core/cards/tool-058-1.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    632,
+    635
+   ],
+   "level": 3,
+   "parent": "tool-058",
+   "children": [],
+   "tokens": 1374,
+   "bytes": 4500,
+   "rebased_links": 0,
+   "sha256_16": "96e3800e6905b1f3"
+  },
+  {
+   "id": "tool-044",
+   "title": "TOOL-044：ArchGuard Duplicate Code check",
+   "path": "skills/software-project-governance/core/cards/tool-044.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    636,
+    646
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 349,
+   "bytes": 1241,
+   "rebased_links": 0,
+   "sha256_16": "4c318be18e744f58"
+  },
+  {
+   "id": "tool-045",
+   "title": "TOOL-045：ArchGuard Technical Debt check",
+   "path": "skills/software-project-governance/core/cards/tool-045.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    647,
+    657
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 367,
+   "bytes": 1274,
+   "rebased_links": 0,
+   "sha256_16": "11e9d9fd74057a0f"
+  },
+  {
+   "id": "tool-046",
+   "title": "TOOL-046：ArchGuard Complexity check",
+   "path": "skills/software-project-governance/core/cards/tool-046.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    658,
+    668
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 225,
+   "bytes": 801,
+   "rebased_links": 0,
+   "sha256_16": "441cf1498a2a3ccf"
+  },
+  {
+   "id": "tool-059",
+   "title": "TOOL-059：审查快照树钉子库存与补齐（FIX-715）",
+   "path": "skills/software-project-governance/core/cards/tool-059.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    669,
+    678
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 611,
+   "bytes": 2061,
+   "rebased_links": 0,
+   "sha256_16": "b5d0de732a75b915"
+  },
+  {
+   "id": "tool-060",
+   "title": "TOOL-060：只读进度面（governance-progress，FEAT-147）",
+   "path": "skills/software-project-governance/core/cards/tool-060.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    679,
+    691
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 1429,
+   "bytes": 4934,
+   "rebased_links": 0,
+   "sha256_16": "76e684fa0448f3ec"
+  },
+  {
+   "id": "tool-061",
+   "title": "TOOL-061：索引检索入口（governance-search，FEAT-145）",
+   "path": "skills/software-project-governance/core/cards/tool-061.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    692,
+    704
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 1182,
+   "bytes": 4117,
+   "rebased_links": 0,
+   "sha256_16": "a8aa5356a896888c"
+  },
+  {
+   "id": "m0",
+   "title": "M0. 合规语言",
+   "path": "skills/software-project-governance/core/cards/m0.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    5,
+    10
+   ],
+   "level": 2,
+   "parent": null,
+   "children": [],
+   "tokens": 263,
+   "bytes": 860,
+   "rebased_links": 0,
+   "sha256_16": "3b6ac76da5ce9f75"
+  },
+  {
+   "id": "m1",
+   "title": "M1. 任务匹配（何时激活）",
+   "path": "skills/software-project-governance/core/cards/m1.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    11,
+    22
+   ],
+   "level": 2,
+   "parent": null,
+   "children": [
+    "m1-1",
+    "m1-2"
+   ],
+   "tokens": 171,
+   "bytes": 571,
+   "rebased_links": 0,
+   "sha256_16": "5e5e7e12e83a2c77"
+  },
+  {
+   "id": "m1-1",
+   "title": "M1.1 Agent Team 激活 (0.10.0+)",
+   "path": "skills/software-project-governance/core/cards/m1-1.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    23,
+    47
+   ],
+   "level": 3,
+   "parent": "m1",
+   "children": [],
+   "tokens": 604,
+   "bytes": 2075,
+   "rebased_links": 0,
+   "sha256_16": "fad050f6a69d4019"
+  },
+  {
+   "id": "m1-2",
+   "title": "M1.2 简单操作快速通道 (0.28.0+)",
+   "path": "skills/software-project-governance/core/cards/m1-2.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    48,
+    78
+   ],
+   "level": 3,
+   "parent": "m1",
+   "children": [],
+   "tokens": 969,
+   "bytes": 3331,
+   "rebased_links": 0,
+   "sha256_16": "4c9f15b3610aa1b1"
+  },
+  {
+   "id": "m2",
+   "title": "M2. 预加载（MANDATORY）",
+   "path": "skills/software-project-governance/core/cards/m2.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    79,
+    87
+   ],
+   "level": 2,
+   "parent": null,
+   "children": [
+    "m2-1",
+    "m2-2",
+    "m2-2b",
+    "m2-3"
+   ],
+   "tokens": 138,
+   "bytes": 476,
+   "rebased_links": 0,
+   "sha256_16": "a3a30360d0b62417"
+  },
+  {
+   "id": "m2-1",
+   "title": "M2.1 参考文件（相对于本 SKILL.md 所在目录）",
+   "path": "skills/software-project-governance/core/cards/m2-1.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    88,
+    104
+   ],
+   "level": 3,
+   "parent": "m2",
+   "children": [],
+   "tokens": 369,
+   "bytes": 1258,
+   "rebased_links": 0,
+   "sha256_16": "6d657dafcf603846"
+  },
+  {
+   "id": "m2-2",
+   "title": "M2.2 子工作流和技能文件（位于 `skills/`，与本 SKILL.md 同目录）",
+   "path": "skills/software-project-governance/core/cards/m2-2.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    105,
+    119
+   ],
+   "level": 3,
+   "parent": "m2",
+   "children": [],
+   "tokens": 288,
+   "bytes": 985,
+   "rebased_links": 0,
+   "sha256_16": "2aff680c2699aa97"
+  },
+  {
+   "id": "m2-2b",
+   "title": "M2.2b Agent Team — prompt 模板（位于 `agents/` 目录）",
+   "path": "skills/software-project-governance/core/cards/m2-2b.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    120,
+    145
+   ],
+   "level": 3,
+   "parent": "m2",
+   "children": [],
+   "tokens": 748,
+   "bytes": 2689,
+   "rebased_links": 0,
+   "sha256_16": "0582255e8553e1b6"
+  },
+  {
+   "id": "m2-3",
+   "title": "M2.3 M5 交互信号（MANDATORY — 适用于所有子工作流执行）",
+   "path": "skills/software-project-governance/core/cards/m2-3.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    146,
+    156
+   ],
+   "level": 3,
+   "parent": "m2",
+   "children": [],
+   "tokens": 498,
+   "bytes": 1620,
+   "rebased_links": 0,
+   "sha256_16": "06ee66fbfb11207a"
+  },
+  {
+   "id": "m3",
+   "title": "M3. 输出规则（MANDATORY）",
+   "path": "skills/software-project-governance/core/cards/m3.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    157,
+    169
+   ],
+   "level": 2,
+   "parent": null,
+   "children": [
+    "m3-output-fields",
+    "m3-1"
+   ],
+   "tokens": 201,
+   "bytes": 699,
+   "rebased_links": 0,
+   "sha256_16": "db9158c147193794"
+  },
+  {
+   "id": "m3-output-fields",
+   "title": "模板字段定义",
+   "path": "skills/software-project-governance/core/cards/m3-output-fields.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    170,
+    189
+   ],
+   "level": 3,
+   "parent": "m3",
+   "children": [],
+   "tokens": 970,
+   "bytes": 3148,
+   "rebased_links": 0,
+   "sha256_16": "f20803b3e79e254f"
+  },
+  {
+   "id": "m3-1",
+   "title": "M3.1 DRI（直接负责人）规则（MANDATORY）",
+   "path": "skills/software-project-governance/core/cards/m3-1.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    190,
+    207
+   ],
+   "level": 3,
+   "parent": "m3",
+   "children": [],
+   "tokens": 351,
+   "bytes": 1164,
+   "rebased_links": 0,
+   "sha256_16": "34e67ff698cddf27"
+  },
+  {
+   "id": "m4",
+   "title": "M4. 会话生命周期（MANDATORY）",
+   "path": "skills/software-project-governance/core/cards/m4.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    208,
+    209
+   ],
+   "level": 2,
+   "parent": null,
+   "children": [
+    "m4-1",
+    "m4-2"
+   ],
+   "tokens": 41,
+   "bytes": 154,
+   "rebased_links": 0,
+   "sha256_16": "0f096a01d4038d5b"
+  },
+  {
+   "id": "m4-1",
+   "title": "M4.1 会话开始协议",
+   "path": "skills/software-project-governance/core/cards/m4-1.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    210,
+    229
+   ],
+   "level": 3,
+   "parent": "m4",
+   "children": [],
+   "tokens": 983,
+   "bytes": 3339,
+   "rebased_links": 0,
+   "sha256_16": "6955fe94f1c5132b"
+  },
+  {
+   "id": "m4-2",
+   "title": "M4.2 会话结束协议",
+   "path": "skills/software-project-governance/core/cards/m4-2.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    230,
+    297
+   ],
+   "level": 3,
+   "parent": "m4",
+   "children": [],
+   "tokens": 901,
+   "bytes": 3042,
+   "rebased_links": 0,
+   "sha256_16": "1ad572ba3e7b93e6"
+  },
+  {
+   "id": "m5",
+   "title": "M5. AskUserQuestion 协议（MANDATORY）",
+   "path": "skills/software-project-governance/core/cards/m5.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    298,
+    299
+   ],
+   "level": 2,
+   "parent": null,
+   "children": [
+    "m5-1",
+    "m5-1b",
+    "m5-1c",
+    "m5-2",
+    "m5-3",
+    "m5-4b",
+    "m5-5",
+    "m5-6",
+    "m5-7",
+    "m5-8",
+    "m5-stall-path-switch"
+   ],
+   "tokens": 41,
+   "bytes": 158,
+   "rebased_links": 0,
+   "sha256_16": "b5c06a7dca2864b6"
+  },
+  {
+   "id": "m5-1",
+   "title": "M5.1 唯一合法的提问渠道",
+   "path": "skills/software-project-governance/core/cards/m5-1.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    300,
+    309
+   ],
+   "level": 3,
+   "parent": "m5",
+   "children": [],
+   "tokens": 503,
+   "bytes": 1617,
+   "rebased_links": 0,
+   "sha256_16": "59b9d3b1b704ac3f"
+  },
+  {
+   "id": "m5-1b",
+   "title": "M5.1b 运行时确定性触发器（RUNTIME-DETERMINISTIC）",
+   "path": "skills/software-project-governance/core/cards/m5-1b.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    310,
+    335
+   ],
+   "level": 3,
+   "parent": "m5",
+   "children": [],
+   "tokens": 471,
+   "bytes": 1542,
+   "rebased_links": 0,
+   "sha256_16": "7b37e22ff140dfea"
+  },
+  {
+   "id": "m5-1c",
+   "title": "M5.1c 附件输入通道 — 固定回退选项 + 对话框应答回合合法化（FIX-396）",
+   "path": "skills/software-project-governance/core/cards/m5-1c.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    336,
+    345
+   ],
+   "level": 3,
+   "parent": "m5",
+   "children": [],
+   "tokens": 578,
+   "bytes": 1856,
+   "rebased_links": 0,
+   "sha256_16": "ca0f12066f71e048"
+  },
+  {
+   "id": "m5-2",
+   "title": "M5.2 触发映射",
+   "path": "skills/software-project-governance/core/cards/m5-2.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    346,
+    349
+   ],
+   "level": 3,
+   "parent": "m5",
+   "children": [],
+   "tokens": 77,
+   "bytes": 265,
+   "rebased_links": 0,
+   "sha256_16": "58da1341219ddeef"
+  },
+  {
+   "id": "m5-3",
+   "title": "M5.3 关键决策分类",
+   "path": "skills/software-project-governance/core/cards/m5-3.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    350,
+    357
+   ],
+   "level": 3,
+   "parent": "m5",
+   "children": [
+    "m5-3-1"
+   ],
+   "tokens": 337,
+   "bytes": 1059,
+   "rebased_links": 0,
+   "sha256_16": "29dd23520203348c"
+  },
+  {
+   "id": "m5-3-1",
+   "title": "M5.3 提问单结构、固定形状与机检（M5.3 后半）",
+   "path": "skills/software-project-governance/core/cards/m5-3-1.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    358,
+    359
+   ],
+   "level": 3,
+   "parent": "m5-3",
+   "children": [],
+   "tokens": 1537,
+   "bytes": 4740,
+   "rebased_links": 0,
+   "sha256_16": "dc9b1b8292f92b48"
+  },
+  {
+   "id": "m5-4b",
+   "title": "M5.4b \"纯通知\"的结构性定义（防滥用）",
+   "path": "skills/software-project-governance/core/cards/m5-4b.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    360,
+    374
+   ],
+   "level": 3,
+   "parent": "m5",
+   "children": [],
+   "tokens": 321,
+   "bytes": 1056,
+   "rebased_links": 0,
+   "sha256_16": "e988182b2a79ce92"
+  },
+  {
+   "id": "m5-5",
+   "title": "M5.5 首次交互前置与实质工作时间跟踪（FEAT-034 / AUDIT-154）",
+   "path": "skills/software-project-governance/core/cards/m5-5.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    375,
+    383
+   ],
+   "level": 3,
+   "parent": "m5",
+   "children": [],
+   "tokens": 832,
+   "bytes": 2684,
+   "rebased_links": 0,
+   "sha256_16": "3f2411a8e5fc703e"
+  },
+  {
+   "id": "m5-6",
+   "title": "M5.6 无应答处置",
+   "path": "skills/software-project-governance/core/cards/m5-6.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    384,
+    394
+   ],
+   "level": 3,
+   "parent": "m5",
+   "children": [
+    "m5-6-1"
+   ],
+   "tokens": 1480,
+   "bytes": 4608,
+   "rebased_links": 0,
+   "sha256_16": "4e66a2c27caad5be"
+  },
+  {
+   "id": "m5-6-1",
+   "title": "M5.6 停放怎么落（无应答处置第 4、5 条的落地步骤）",
+   "path": "skills/software-project-governance/core/cards/m5-6-1.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    395,
+    403
+   ],
+   "level": 3,
+   "parent": "m5-6",
+   "children": [],
+   "tokens": 1463,
+   "bytes": 4659,
+   "rebased_links": 0,
+   "sha256_16": "9848ed0415ca5099"
+  },
+  {
+   "id": "m5-7",
+   "title": "M5.7 进度简报",
+   "path": "skills/software-project-governance/core/cards/m5-7.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    404,
+    415
+   ],
+   "level": 3,
+   "parent": "m5",
+   "children": [],
+   "tokens": 1436,
+   "bytes": 4577,
+   "rebased_links": 0,
+   "sha256_16": "520942d6a478a919"
+  },
+  {
+   "id": "m5-8",
+   "title": "M5.8 下一步导航（静止点交互）",
+   "path": "skills/software-project-governance/core/cards/m5-8.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    416,
+    425
+   ],
+   "level": 3,
+   "parent": "m5",
+   "children": [
+    "m5-8-1"
+   ],
+   "tokens": 1618,
+   "bytes": 5003,
+   "rebased_links": 0,
+   "sha256_16": "c844fdf5018a9df6"
+  },
+  {
+   "id": "m5-8-1",
+   "title": "M5.8 真选择、呈现与确认（下一步导航的静止点交互）",
+   "path": "skills/software-project-governance/core/cards/m5-8-1.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    426,
+    433
+   ],
+   "level": 3,
+   "parent": "m5-8",
+   "children": [],
+   "tokens": 937,
+   "bytes": 2919,
+   "rebased_links": 0,
+   "sha256_16": "8ee41966df3649c9"
+  },
+  {
+   "id": "m5-stall-path-switch",
+   "title": "停滞换路径（FIX-688，DEC-587）",
+   "path": "skills/software-project-governance/core/cards/m5-stall-path-switch.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    434,
+    439
+   ],
+   "level": 3,
+   "parent": "m5",
+   "children": [],
+   "tokens": 483,
+   "bytes": 1543,
+   "rebased_links": 0,
+   "sha256_16": "41cd8e08d2cad2b8"
+  },
+  {
+   "id": "m6",
+   "title": "M6. Gate 行为（MANDATORY）",
+   "path": "skills/software-project-governance/core/cards/m6.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    440,
+    441
+   ],
+   "level": 2,
+   "parent": null,
+   "children": [
+    "m6-verdict-scope"
+   ],
+   "tokens": 38,
+   "bytes": 147,
+   "rebased_links": 0,
+   "sha256_16": "edce6860d465e9c9"
+  },
+  {
+   "id": "m6-verdict-scope",
+   "title": "判定作用域",
+   "path": "skills/software-project-governance/core/cards/m6-verdict-scope.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    442,
+    454
+   ],
+   "level": 3,
+   "parent": "m6",
+   "children": [],
+   "tokens": 389,
+   "bytes": 1237,
+   "rebased_links": 1,
+   "sha256_16": "19ad75baae25e634"
+  },
+  {
+   "id": "m7",
+   "title": "M7. 执行连续性（MANDATORY）",
+   "path": "skills/software-project-governance/core/cards/m7.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    455,
+    462
+   ],
+   "level": 2,
+   "parent": null,
+   "children": [
+    "m7-1",
+    "m7-2",
+    "m7-3",
+    "m7-4",
+    "m7-5",
+    "m7-6",
+    "m7-6a",
+    "m7-6b",
+    "m7-7",
+    "m7-8"
+   ],
+   "tokens": 129,
+   "bytes": 427,
+   "rebased_links": 0,
+   "sha256_16": "43d8864ed650426e"
+  },
+  {
+   "id": "m7-1",
+   "title": "M7.1 用户决策模式声明",
+   "path": "skills/software-project-governance/core/cards/m7-1.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    463,
+    473
+   ],
+   "level": 3,
+   "parent": "m7",
+   "children": [],
+   "tokens": 229,
+   "bytes": 771,
+   "rebased_links": 0,
+   "sha256_16": "003f62d111016c40"
+  },
+  {
+   "id": "m7-2",
+   "title": "M7.2 禁止的中断",
+   "path": "skills/software-project-governance/core/cards/m7-2.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    474,
+    483
+   ],
+   "level": 3,
+   "parent": "m7",
+   "children": [],
+   "tokens": 213,
+   "bytes": 714,
+   "rebased_links": 0,
+   "sha256_16": "10f248e17f5b2b4d"
+  },
+  {
+   "id": "m7-3",
+   "title": "M7.3 实时关闭",
+   "path": "skills/software-project-governance/core/cards/m7-3.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    484,
+    491
+   ],
+   "level": 3,
+   "parent": "m7",
+   "children": [],
+   "tokens": 289,
+   "bytes": 927,
+   "rebased_links": 0,
+   "sha256_16": "a92d5ce286c0b918"
+  },
+  {
+   "id": "m7-4",
+   "title": "M7.4 任务完成协议（MANDATORY）",
+   "path": "skills/software-project-governance/core/cards/m7-4.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    492,
+    502
+   ],
+   "level": 3,
+   "parent": "m7",
+   "children": [
+    "m7-4-1",
+    "m7-4-2",
+    "m7-4-3",
+    "m7-4-4",
+    "m7-4-5",
+    "m7-4-6",
+    "m7-4-7",
+    "m7-4-7-1",
+    "m7-4-8"
+   ],
+   "tokens": 1094,
+   "bytes": 3662,
+   "rebased_links": 0,
+   "sha256_16": "cad6b31ab7df479d"
+  },
+  {
+   "id": "m7-4-1",
+   "title": "M7.4 步骤 4 交付物审查、4.5 审查触达检查、4.5b spawn 守卫",
+   "path": "skills/software-project-governance/core/cards/m7-4-1.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    503,
+    533
+   ],
+   "level": 3,
+   "parent": "m7-4",
+   "children": [],
+   "tokens": 1418,
+   "bytes": 4730,
+   "rebased_links": 0,
+   "sha256_16": "8d3d77b0c7c968ea"
+  },
+  {
+   "id": "m7-4-2",
+   "title": "M7.4 4.6 Review 闭环状态机图与强制条款 C1–C4",
+   "path": "skills/software-project-governance/core/cards/m7-4-2.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    534,
+    564
+   ],
+   "level": 3,
+   "parent": "m7-4",
+   "children": [],
+   "tokens": 1598,
+   "bytes": 5425,
+   "rebased_links": 0,
+   "sha256_16": "86526023c32e291b"
+  },
+  {
+   "id": "m7-4-3",
+   "title": "M7.4 4.6 强制条款 C5–C8（到限通过、回执编号、round 派生、机器持久化）",
+   "path": "skills/software-project-governance/core/cards/m7-4-3.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    565,
+    570
+   ],
+   "level": 3,
+   "parent": "m7-4",
+   "children": [],
+   "tokens": 1333,
+   "bytes": 4337,
+   "rebased_links": 0,
+   "sha256_16": "6af5850e8b5cfb06"
+  },
+  {
+   "id": "m7-4-4",
+   "title": "M7.4 4.6 轮次计数与归属 N-1～N-11 与最小契约投影",
+   "path": "skills/software-project-governance/core/cards/m7-4-4.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    571,
+    588
+   ],
+   "level": 3,
+   "parent": "m7-4",
+   "children": [],
+   "tokens": 1762,
+   "bytes": 5519,
+   "rebased_links": 0,
+   "sha256_16": "794aca20d4d571f2"
+  },
+  {
+   "id": "m7-4-5",
+   "title": "M7.4 4.6 FIX-224 确定性触发器 T1–T4 与 degraded 限额",
+   "path": "skills/software-project-governance/core/cards/m7-4-5.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    589,
+    603
+   ],
+   "level": 3,
+   "parent": "m7-4",
+   "children": [],
+   "tokens": 1584,
+   "bytes": 5160,
+   "rebased_links": 0,
+   "sha256_16": "476c634b89c68b74"
+  },
+  {
+   "id": "m7-4-6",
+   "title": "M7.4 4.6 换路径出口（目标线、整目标、任务级登记与记录约定）",
+   "path": "skills/software-project-governance/core/cards/m7-4-6.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    604,
+    620
+   ],
+   "level": 3,
+   "parent": "m7-4",
+   "children": [],
+   "tokens": 1923,
+   "bytes": 6311,
+   "rebased_links": 0,
+   "sha256_16": "859b9f107a3c99b2"
+  },
+  {
+   "id": "m7-4-7",
+   "title": "M7.4 步骤 5 Commit（步骤 6 静止后导航在 m7-4-7-1）",
+   "path": "skills/software-project-governance/core/cards/m7-4-7.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    621,
+    627
+   ],
+   "level": 3,
+   "parent": "m7-4",
+   "children": [],
+   "tokens": 171,
+   "bytes": 608,
+   "rebased_links": 0,
+   "sha256_16": "c52b2e7ba527414a"
+  },
+  {
+   "id": "m7-4-7-1",
+   "title": "M7.4 步骤 6 回父目标、静止点导航（6a–6d）",
+   "path": "skills/software-project-governance/core/cards/m7-4-7-1.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    628,
+    646
+   ],
+   "level": 3,
+   "parent": "m7-4",
+   "children": [],
+   "tokens": 1803,
+   "bytes": 5729,
+   "rebased_links": 0,
+   "sha256_16": "76e11bc916a168f0"
+  },
+  {
+   "id": "m7-4-8",
+   "title": "M7.4 收尾约束、审查先于 commit 的理由与契约第 5/6 条全文",
+   "path": "skills/software-project-governance/core/cards/m7-4-8.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    647,
+    656
+   ],
+   "level": 3,
+   "parent": "m7-4",
+   "children": [],
+   "tokens": 850,
+   "bytes": 2739,
+   "rebased_links": 0,
+   "sha256_16": "e324f15e777eb713"
+  },
+  {
+   "id": "m7-5",
+   "title": "M7.5 任务前协议（MANDATORY）",
+   "path": "skills/software-project-governance/core/cards/m7-5.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    657,
+    658
+   ],
+   "level": 3,
+   "parent": "m7",
+   "children": [
+    "m7-5-task-id-prefix"
+   ],
+   "tokens": 41,
+   "bytes": 155,
+   "rebased_links": 0,
+   "sha256_16": "5e3bd7c5d5f86712"
+  },
+  {
+   "id": "m7-5-task-id-prefix",
+   "title": "任务 ID 前缀规则（ADR-009 / DEC-100）",
+   "path": "skills/software-project-governance/core/cards/m7-5-task-id-prefix.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    659,
+    716
+   ],
+   "level": 4,
+   "parent": "m7-5",
+   "children": [],
+   "tokens": 1637,
+   "bytes": 5456,
+   "rebased_links": 0,
+   "sha256_16": "f7e1b663dcf9df85"
+  },
+  {
+   "id": "m7-6",
+   "title": "M7.6 并行调度安全（MANDATORY）",
+   "path": "skills/software-project-governance/core/cards/m7-6.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    717,
+    734
+   ],
+   "level": 3,
+   "parent": "m7",
+   "children": [],
+   "tokens": 373,
+   "bytes": 1237,
+   "rebased_links": 0,
+   "sha256_16": "68c3eec1a8968ebf"
+  },
+  {
+   "id": "m7-6a",
+   "title": "M7.6a Agent 并发锁机制（FIX-056 — agent-locks.json）",
+   "path": "skills/software-project-governance/core/cards/m7-6a.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    735,
+    783
+   ],
+   "level": 3,
+   "parent": "m7",
+   "children": [],
+   "tokens": 1181,
+   "bytes": 3944,
+   "rebased_links": 0,
+   "sha256_16": "cab1fdb621e67290"
+  },
+  {
+   "id": "m7-6b",
+   "title": "M7.6b 发布候选守护的治理根边界（FIX-663 N10 — 已知限制）",
+   "path": "skills/software-project-governance/core/cards/m7-6b.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    784,
+    787
+   ],
+   "level": 3,
+   "parent": "m7",
+   "children": [],
+   "tokens": 239,
+   "bytes": 801,
+   "rebased_links": 0,
+   "sha256_16": "19407fea9d2d92db"
+  },
+  {
+   "id": "m7-7",
+   "title": "M7.7 用户真实环境操作防护（AUDIT-146 / FIX-271 — R1/R4/R5）",
+   "path": "skills/software-project-governance/core/cards/m7-7.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    788,
+    809
+   ],
+   "level": 3,
+   "parent": "m7",
+   "children": [],
+   "tokens": 1494,
+   "bytes": 4792,
+   "rebased_links": 0,
+   "sha256_16": "a46595daa38879ab"
+  },
+  {
+   "id": "m7-8",
+   "title": "M7.8 协调开销纪律（FEAT-090 — Coordinator 开销削减）",
+   "path": "skills/software-project-governance/core/cards/m7-8.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    810,
+    819
+   ],
+   "level": 3,
+   "parent": "m7",
+   "children": [],
+   "tokens": 844,
+   "bytes": 2795,
+   "rebased_links": 0,
+   "sha256_16": "c3a8fb96e6b1b312"
+  },
+  {
+   "id": "m8",
+   "title": "M8. 自检协议（MANDATORY）",
+   "path": "skills/software-project-governance/core/cards/m8.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    820,
+    842
+   ],
+   "level": 2,
+   "parent": null,
+   "children": [
+    "m8-1"
+   ],
+   "tokens": 478,
+   "bytes": 1591,
+   "rebased_links": 0,
+   "sha256_16": "b1e03d3f41dd5a4b"
+  },
+  {
+   "id": "m8-1",
+   "title": "M8.1 外部验证（双重机制）",
+   "path": "skills/software-project-governance/core/cards/m8-1.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    843,
+    870
+   ],
+   "level": 3,
+   "parent": "m8",
+   "children": [],
+   "tokens": 775,
+   "bytes": 2568,
+   "rebased_links": 0,
+   "sha256_16": "2fe4525bec7a1088"
+  },
+  {
+   "id": "m9",
+   "title": "M9. 优先级声明",
+   "path": "skills/software-project-governance/core/cards/m9.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    871,
+    886
+   ],
+   "level": 2,
+   "parent": null,
+   "children": [],
+   "tokens": 695,
+   "bytes": 2151,
+   "rebased_links": 0,
+   "sha256_16": "a7207bc4d55b493d"
+  },
+  {
+   "id": "m10",
+   "title": "M10. 主动生态探索协议（EXP-01~05）",
+   "path": "skills/software-project-governance/core/cards/m10.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    887,
+    890
+   ],
+   "level": 2,
+   "parent": null,
+   "children": [
+    "m10-1",
+    "m10-2",
+    "m10-3",
+    "m10-4"
+   ],
+   "tokens": 225,
+   "bytes": 783,
+   "rebased_links": 0,
+   "sha256_16": "699f9a6ed0c620a1"
+  },
+  {
+   "id": "m10-1",
+   "title": "M10.1 探索条款（EXP-01~05）",
+   "path": "skills/software-project-governance/core/cards/m10-1.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    891,
+    904
+   ],
+   "level": 3,
+   "parent": "m10",
+   "children": [],
+   "tokens": 851,
+   "bytes": 2719,
+   "rebased_links": 0,
+   "sha256_16": "03c539d6386f0c6b"
+  },
+  {
+   "id": "m10-2",
+   "title": "M10.2 exploration 轻量记录区块（A11——复用 evidence 载体）",
+   "path": "skills/software-project-governance/core/cards/m10-2.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    905,
+    922
+   ],
+   "level": 3,
+   "parent": "m10",
+   "children": [],
+   "tokens": 877,
+   "bytes": 2831,
+   "rebased_links": 0,
+   "sha256_16": "d44a95002b3fd301"
+  },
+  {
+   "id": "m10-3",
+   "title": "M10.3 四通道行为语义（A11——行为语义，非工具流水线）",
+   "path": "skills/software-project-governance/core/cards/m10-3.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    923,
+    935
+   ],
+   "level": 3,
+   "parent": "m10",
+   "children": [],
+   "tokens": 357,
+   "bytes": 1218,
+   "rebased_links": 0,
+   "sha256_16": "51c26889d3323505"
+  },
+  {
+   "id": "m10-4",
+   "title": "M10.4 触发入口锚（A9 / A12 / DEC-313(7)）",
+   "path": "skills/software-project-governance/core/cards/m10-4.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    936,
+    940
+   ],
+   "level": 3,
+   "parent": "m10",
+   "children": [],
+   "tokens": 229,
+   "bytes": 780,
+   "rebased_links": 0,
+   "sha256_16": "7dbcbc56b5e83c85"
+  },
+  {
+   "id": "run-and-strength",
+   "title": "运行与强度参考",
+   "path": "skills/software-project-governance/core/cards/run-and-strength.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    941,
+    944
+   ],
+   "level": 2,
+   "parent": null,
+   "children": [],
+   "tokens": 106,
+   "bytes": 361,
+   "rebased_links": 0,
+   "sha256_16": "52b79fe0fa3a3e93"
+  },
+  {
+   "id": "replacement-boundary",
+   "title": "替换边界",
+   "path": "skills/software-project-governance/core/cards/replacement-boundary.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    945,
+    951
+   ],
+   "level": 2,
+   "parent": null,
+   "children": [],
+   "tokens": 140,
+   "bytes": 508,
+   "rebased_links": 0,
+   "sha256_16": "999a37ee923a326d"
+  }
+ ]
+}

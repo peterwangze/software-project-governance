@@ -1,6 +1,153 @@
-"""Check documentation paths, reference cycles and adapter quotations."""
+"""Check documentation paths, reference cycles and adapter quotations.
+
+The reference grammar and the path resolver live at module level so that the
+scenario-card generator (``sync_scenario_cards``, FEAT-152 / D6) can rebase
+the location-dependent links of a verbatim slice with EXACTLY the resolver this
+check uses — a card is a copy of an authority region living in another
+directory, so a ``../core/x.md`` that resolves from the authority must be
+rewritten to the form that resolves to the same file from the card. Two
+resolver implementations would drift; there is one.
+"""
 from pathlib import Path
 import re
+
+# ── reference grammar (one line of Markdown, outside code blocks) ───────────
+
+# Backticked explicit paths with a directory separator.
+BACKTICKED_PATH_RE = re.compile(r"`([^`]+/[^\s`]+\.(?:md|py)(?:\.template)?)`")
+# Inline code is stripped before link / bare-path extraction.
+INLINE_CODE_RE = re.compile(r"`+[^`]*`+")
+# Markdown link [text](path).
+MARKDOWN_LINK_RE = re.compile(r"\[([^\]]*)\]\(([^)]+)\)")
+# Bare paths must include a directory separator.  A lone filename such as
+# "SKILL.md" is often prose shorthand and caused hundreds of dangling-reference
+# false positives after archive cleanup. Markdown links still cover explicit
+# same-directory references.
+BARE_PATH_RE = re.compile(
+    r'(?<!["\w/\-.])([a-zA-Z0-9_\-]+/[a-zA-Z0-9_\-/]+\.(?:md|py)(?:\.template)?)(?!\w|\.\w)')
+EXTERNAL_LINK_PREFIXES = ("http://", "https://", "#", "mailto:")
+
+# ── resolver tables ─────────────────────────────────────────────────────────
+
+ROOT_RELATIVE_PREFIXES = (
+    "skills/", "agents/", "agent-presets/", "commands/", "adapters/", "project/", "docs/",
+    ".governance/", ".github/", ".agents/", ".claude-plugin/", ".codex-plugin/",
+)
+SKILL_ROOT_RELATIVE_PREFIXES = ("core/", "infra/", "references/")
+PLACEHOLDER_PREFIXES = ("skill/", "relative/")
+PLACEHOLDER_MARKERS = ("<", ">", "{", "}", "*")
+# Runtime-generated trees: never files of this repository at the resolved
+# location (project ledgers, fixture mirrors generated at run time). All of
+# them are root-relative for the resolver, so a projection never needs to
+# rewrite them, and the dangling check never judges them.
+RUNTIME_GENERATED_PREFIXES = (
+    ".governance/",
+    "project/e2e-test-project/agents/",
+    "project/e2e-test-project/commands/",
+    "project/e2e-test-project/skills/",
+)
+
+
+def strip_inline_code(line: str):
+    """``(stripped_line, index_map)`` — ``index_map[k]`` is the position in
+    ``line`` of the k-th character of ``stripped_line`` (``len(line)`` past
+    the end), so a match on the stripped line can be located in the original."""
+    parts, index_map = [], []
+    cursor = 0
+    for match in INLINE_CODE_RE.finditer(line):
+        parts.append(line[cursor:match.start()])
+        index_map.extend(range(cursor, match.start()))
+        cursor = match.end()
+    parts.append(line[cursor:])
+    index_map.extend(range(cursor, len(line)))
+    index_map.append(len(line))
+    return "".join(parts), index_map
+
+
+def extract_line_references(line: str) -> list:
+    """Every reference one Markdown line carries, in the original line's
+    coordinates: ``[{"kind", "target", "href", "start", "end"}]``.
+
+    ``kind`` is ``backticked`` (`` `a/b.md` ``), ``link`` (``[t](href)``) or
+    ``bare``; ``start``/``end`` bracket the replaceable target text; ``href``
+    is the full link href when it carries a ``#fragment`` (else ``None``).
+    Callers skip fenced / indented code before calling.
+    """
+    found = []
+    for match in BACKTICKED_PATH_RE.finditer(line):
+        found.append({"kind": "backticked", "target": match.group(1), "href": None,
+                      "start": match.start(1), "end": match.end(1)})
+    stripped, index_map = strip_inline_code(line)
+    fragment_spans = []
+    for match in MARKDOWN_LINK_RE.finditer(stripped):
+        href = match.group(2)
+        target, separator, _ = href.partition("#")
+        if separator:
+            fragment_spans.append(match.span(2))
+        if not href.startswith(EXTERNAL_LINK_PREFIXES):
+            found.append({"kind": "link", "target": target, "href": href if separator else None,
+                          "start": index_map[match.start(2)], "end": index_map[match.end(2)]})
+    for match in BARE_PATH_RE.finditer(stripped):
+        # The explicit link already owns its destination. Fragments may themselves look like paths.
+        if any(start <= match.start() < stop for start, stop in fragment_spans):
+            continue
+        found.append({"kind": "bare", "target": match.group(1), "href": None,
+                      "start": index_map[match.start()], "end": index_map[match.end()]})
+    return found
+
+
+def normalize_ref_target(target: str) -> str:
+    target = target.strip()
+    if target.startswith("python "):
+        target = target.split(None, 1)[1]
+    if target.startswith("./"):
+        target = target[2:]
+    return target
+
+
+def is_placeholder_ref(target: str) -> bool:
+    return target.startswith(PLACEHOLDER_PREFIXES) or any(m in target for m in PLACEHOLDER_MARKERS)
+
+
+def is_runtime_generated_ref(target: str) -> bool:
+    return target.startswith(RUNTIME_GENERATED_PREFIXES)
+
+
+def source_supports_skill_root_relative(source: str) -> bool:
+    return (
+        source.startswith("skills/software-project-governance/")
+        or source.startswith("commands/")
+        or source.startswith("agents/")
+    )
+
+
+def resolve_ref(product_root, source: str, target: str):
+    """The file a reference designates, given the file that carries it."""
+    source_dir = (product_root / source).parent
+    if source.endswith(".py"):
+        return (product_root / target).resolve()
+    if target.startswith(ROOT_RELATIVE_PREFIXES):
+        return (product_root / target).resolve()
+    if (source_supports_skill_root_relative(source)
+            and target.startswith(SKILL_ROOT_RELATIVE_PREFIXES)):
+        return (product_root / "skills/software-project-governance" / target).resolve()
+    return (source_dir / target).resolve()
+
+
+def step_code_state(line: str, in_code_block: bool):
+    """Advance the code-block tracker by one Markdown line.
+
+    Returns ``(skip, in_code_block)``: ``skip`` is True for fence delimiters,
+    lines inside a fence and indented code — the lines that carry no
+    references and that a projection must leave untouched.
+    """
+    if re.match(r"^\s*(```|~~~)", line):
+        return True, not in_code_block
+    if in_code_block:
+        return True, in_code_block
+    if re.match(r"^ {4,}", line) or line.startswith("\t"):
+        return True, in_code_block
+    return False, in_code_block
 
 
 def check_cross_references(*, product_root, validator_path, quote_sync_issues, check_exploration_channels):
@@ -53,86 +200,16 @@ def check_cross_references(*, product_root, validator_path, quote_sync_issues, c
                         refs[source].append((target, i, None))
             else:
                 # ── Code block tracking: skip fenced and indented code blocks ──
-                # Fenced code blocks (``` or ~~~). Strip language tag if present.
-                if re.match(r'^\s*```', line):
-                    in_code_block = not in_code_block
+                skip, in_code_block = step_code_state(line, in_code_block)
+                if skip:
                     continue
-                if re.match(r'^\s*~~~', line):
-                    in_code_block = not in_code_block
-                    continue
-                if in_code_block:
-                    continue
-                # Indented code block (4+ spaces or 1+ tab at line start)
-                if re.match(r'^ {4,}', line) or line.startswith('\t'):
-                    continue
-
-                # Backticked explicit paths with a directory separator are
-                # intentional references and should still be validated.
-                for m in re.finditer(r"`([^`]+/[^\s`]+\.(?:md|py)(?:\.template)?)`", line):
-                    refs[source].append((m.group(1), i, None))
-
-                # ── Strip inline code (backtick-quoted) from the line ──
-                stripped_line = re.sub(r'`+[^`]*`+', '', line)
-
-                # Markdown: [text](path) — skip http/https/#/mailto links
-                fragment_hrefs = []
-                for m in re.finditer(r'\[([^\]]*)\]\(([^)]+)\)', stripped_line):
-                    href = m.group(2)
-                    target, separator, _ = href.partition("#")
-                    if separator:
-                        fragment_hrefs.append(m.span(2))
-                    if not href.startswith(("http://", "https://", "#", "mailto:")):
-                        refs[source].append((target, i, href if separator else None))
-                # Bare paths must include a directory separator.  A lone
-                # filename such as "SKILL.md" is often prose shorthand and
-                # caused hundreds of dangling-reference false positives after
-                # archive cleanup. Markdown links still cover explicit
-                # same-directory references.
-                for m in re.finditer(r'(?<!["\w/\-.])([a-zA-Z0-9_\-]+/[a-zA-Z0-9_\-/]+\.(?:md|py)(?:\.template)?)(?!\w|\.\w)', stripped_line):
-                    # The explicit link already owns its destination. Fragments may themselves look like paths.
-                    if not any(start <= m.start() < stop for start, stop in fragment_hrefs):
-                        refs[source].append((m.group(1), i, None))
+                for ref in extract_line_references(line):
+                    refs[source].append((ref["target"], i, ref["href"]))
 
     # ── Detect dangling references ──
     dangling = []
-    root_relative_prefixes = (
-        "skills/", "agents/", "agent-presets/", "commands/", "adapters/", "project/", "docs/",
-        ".governance/", ".github/", ".agents/", ".claude-plugin/", ".codex-plugin/",
-    )
-    skill_root_relative_prefixes = ("core/", "infra/", "references/")
-    placeholder_prefixes = ("skill/", "relative/")
-    placeholder_markers = ("<", ">", "{", "}", "*")
     entry_source = "skills/software-project-governance/SKILL.md"
     validator_source = "skills/software-project-governance/infra/verify_workflow.py"
-
-    def normalize_ref_target(target):
-        target = target.strip()
-        if target.startswith("python "):
-            target = target.split(None, 1)[1]
-        if target.startswith("./"):
-            target = target[2:]
-        return target
-
-    def is_placeholder_ref(target):
-        return target.startswith(placeholder_prefixes) or any(m in target for m in placeholder_markers)
-
-    def source_supports_skill_root_relative(source):
-        return (
-            source.startswith("skills/software-project-governance/")
-            or source.startswith("commands/")
-            or source.startswith("agents/")
-        )
-
-    def resolve_ref(source, target):
-        source_dir = (product_root / source).parent
-        if source.endswith(".py"):
-            return (product_root / target).resolve()
-        if target.startswith(root_relative_prefixes):
-            return (product_root / target).resolve()
-        if (source_supports_skill_root_relative(source)
-                and target.startswith(skill_root_relative_prefixes)):
-            return (product_root / "skills/software-project-governance" / target).resolve()
-        return (source_dir / target).resolve()
 
     def line_text(source, line_num):
         lines = source_lines.get(source, [])
@@ -164,13 +241,7 @@ def check_cross_references(*, product_root, validator_path, quote_sync_issues, c
 
     def is_external_or_runtime_generated_ref(source, target, line_num):
         current_line = line_text(source, line_num)
-        if target.startswith(".governance/"):
-            return True
-        if target.startswith((
-            "project/e2e-test-project/agents/",
-            "project/e2e-test-project/commands/",
-            "project/e2e-test-project/skills/",
-        )):
+        if is_runtime_generated_ref(target):
             return True
         if target == "archive/index.md" and ("不" in current_line and "自动生成" in current_line):
             return True
@@ -190,7 +261,7 @@ def check_cross_references(*, product_root, validator_path, quote_sync_issues, c
                 continue
             # Resolve target relative to the source file's directory
             try:
-                resolved = resolve_ref(source, target)
+                resolved = resolve_ref(product_root, source, target)
                 resolved.relative_to(product_root)
             except (ValueError, OSError):
                 continue  # outside project or unresolvable
@@ -232,7 +303,7 @@ def check_cross_references(*, product_root, validator_path, quote_sync_issues, c
             if should_ignore_ref(source, target, line_num):
                 continue
             try:
-                resolved = resolve_ref(source, target)
+                resolved = resolve_ref(product_root, source, target)
                 rel_target = str(resolved.relative_to(product_root)).replace("\\", "/")
             except (ValueError, OSError):
                 continue

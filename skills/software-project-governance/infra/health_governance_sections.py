@@ -638,41 +638,71 @@ def section_43_question_channel(root, args):
     return release_scope.finalise("43", issue_count)
 
 def section_44_citation_origin(root, args):
+    """Check 44 — FAIL posture since FEAT-152 / D6 (design §7.5).
+
+    Violations (rows dated after the FAIL date) are counted into the engine
+    counter; WARN-window findings (rows written while the posture was WARN) are
+    disclosed without counting. Check 44 is class B, so an active release-gate
+    scope narrows the result to this release's tasks BEFORE the stats,
+    findings and issue_count are rendered and counted (FEAT-152 R0 P1-1). The
+    single ``return`` at the end keeps the AST-measured
+    ``ADVISORY_SEGMENTS`` judgment honest: the counter is augmented
+    (``issue_count +=``) on the violation path.
+    """
     print()
     print("┌─ Check 44: Citation Origin ──────────────────────────┐")
-    from checks.citation_domain import (
-        CITATION_ISSUE_COUNT, check_citation_origin)
-
+    issue_count = 0
     if getattr(args, "quick", False):
         print("│  [SKIP] Check 44 仅在完整检查运行")
         print("└──────────────────────────────────────────────────────┘")
-        return release_scope.finalise("44", CITATION_ISSUE_COUNT)
-
-    result = check_citation_origin(root)
-    stats = result["stats"]
-    severity = result.get("severity", "WARN")
-    print(f"│  posture: {result['posture']} | new rows: {stats['new_rows']} | "
-          f"references: {stats['references']} | passed: {stats['passed']} | "
-          f"WARN: {stats['warnings']} | historical skipped: "
-          f"{stats['skipped_historical']} | no-date skipped: "
-          f"{stats['skipped_no_date']}")
-    findings = result.get("findings") or []
-    if findings:
-        emit_health_issue(
-            "44", severity,
-            f"{stats['warnings']} citation origin warning(s) "
-            f"(posture={result['posture']}, non-blocking):")
-        for finding in findings[:8]:
-            fingerprint = finding.get("fingerprint") or "-"
-            token = finding.get("token")
-            suffix = f" token={token}" if token else ""
-            print(f"│    - {finding['path']}:{finding['line']} "
-                  f"[{finding['reason']}] {finding['target']} "
-                  f"sha256={fingerprint}{suffix}")
-        if stats.get("findings_omitted"):
-            print(f"│    ... and {stats['findings_omitted']} more")
     else:
-        print("│  [PASS] 新增行引用原件均符合引用文法与指纹校验")
-    print(f"│  {result.get('boundary', '')}")
-    print("└──────────────────────────────────────────────────────┘")
-    return release_scope.finalise("44", CITATION_ISSUE_COUNT)
+        from checks.citation_domain import check_citation_origin
+        result = release_scope.narrow("44", check_citation_origin(root))
+        stats = result["stats"]
+        print(f"│  posture: {result['posture']} | FAIL window (after {result['fail_date']}): "
+              f"{stats['fail_rows']} row(s) | WARN window ({result['effective_date']} < date <= "
+              f"{result['fail_date']}): {stats['warn_window_rows']} row(s) | references: "
+              f"{stats['references']} | passed: {stats['passed']} | violations: "
+              f"{stats['violations']} | WARN-window findings: {stats['warnings']} | "
+              f"historical skipped: {stats['skipped_historical']} | no-date skipped: "
+              f"{stats['skipped_no_date']}")
+        findings = result.get("findings") or []
+        violations = [f for f in findings if f.get("window", "fail") == "fail"]
+        warnings = [f for f in findings if f.get("window") == "warn"]
+        if violations:
+            issue_count += result.get("issue_count", len(violations))
+            emit_health_issue(
+                "44", "FAIL",
+                f"{len(violations)} citation origin violation(s) — rows after "
+                f"{result['fail_date']} must cite originals by id + line fingerprint "
+                f"(design §7.5; FAIL since 0.105.0 D6):")
+            for finding in violations[:8]:
+                fingerprint = finding.get("fingerprint") or "-"
+                token = finding.get("token")
+                suffix = f" token={token}" if token else ""
+                task = f" task={finding['task_id']}" if finding.get("task_id") else ""
+                print(f"│    - {finding['path']}:{finding['line']}{task} "
+                      f"[{finding['reason']}] {finding['target']} "
+                      f"sha256={fingerprint}{suffix}")
+            if len(violations) > 8:
+                print(f"│    ... and {len(violations) - 8} more violations")
+        if warnings:
+            emit_health_issue(
+                "44", "WARN",
+                f"{len(warnings)} citation origin finding(s) in the WARN window "
+                f"(rows written up to {result['fail_date']} under the 0.104.0 WARN "
+                f"posture; disclosed, not counted):")
+            for finding in warnings[:8]:
+                fingerprint = finding.get("fingerprint") or "-"
+                token = finding.get("token")
+                suffix = f" token={token}" if token else ""
+                print(f"│    - {finding['path']}:{finding['line']} "
+                      f"[{finding['reason']}] {finding['target']} "
+                      f"sha256={fingerprint}{suffix}")
+            if len(warnings) > 8:
+                print(f"│    ... and {len(warnings) - 8} more")
+        if not findings:
+            print("│  [PASS] FAIL 窗口内新增行引用原件均符合引用文法与指纹校验")
+        print(f"│  {result.get('boundary', '')}")
+        print("└──────────────────────────────────────────────────────┘")
+    return release_scope.finalise("44", issue_count)

@@ -43,7 +43,12 @@ from contract_matrix import generator as cmg  # noqa: E402
 # alias_groups unchanged) and Check 44 (Citation Origin, WARN-only) raised
 # check_segments count 73 -> 74 (FROZEN_CHECK_SEGMENT_COUNT 72 -> 73 below
 # keeps the historical +1 shape for the last segment).
-FROZEN_CLI_KEY_COUNT = 110
+# 111: FEAT-152 (0.105.0 D6) added the read-only `governance-card` lookup
+# (design §7.3 single return ≤ 4,096 B); regenerated via generator.py --regen
+# (key_count 111, handler_count 109, keys updated; alias_groups unchanged;
+# check_segments unchanged at 74 — Check 44's WARN->FAIL posture (design
+# §7.5) kept its segment shape).
+FROZEN_CLI_KEY_COUNT = 111
 FROZEN_CHECK_SEGMENT_COUNT = 73
 
 

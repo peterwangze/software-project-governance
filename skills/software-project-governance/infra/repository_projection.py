@@ -57,6 +57,9 @@ INJECTION_CONTRACT_ANCHORS = {
         # FEAT-072 / DEC-266: three-element recommendation-card contract
         # (M7.4 step 6 projection — card prose before AskUserQuestion).
         "三要素", "推荐卡",
+        # FEAT-152 / D6 (design §7.3 常驻不可裁剪清单): K-3 — critical
+        # decisions go to the user; the resident wording is "需要新授权才问".
+        "新授权",
         VERSION_LINE_ANCHOR,
     ],
     "skills/software-project-governance/SKILL.md": [
@@ -74,7 +77,11 @@ INJECTION_CONTRACT_ANCHORS = {
     "skills/software-project-governance/references/behavior-protocol.md": [
         "服务目标：", "解决问题：", "方案要点：",
     ],
-    "adapters/dsh/AGENTS.md.template": ["关键行为契约"],
+    # FEAT-152 / D6: the DSH thin pointer also carries K-2 (fail-stop), K-3
+    # ("需要新授权才问") and the K-5 real-environment boundary keyword.
+    "adapters/dsh/AGENTS.md.template": [
+        "关键行为契约", "resolved_root_ok", "新授权", "真实环境",
+    ],
     # FEAT-151 / D5 (design §7.3): the canonical entry source also carries
     # the resident-checklist anchors K-1 / K-2 / K-4 (常驻不可裁剪清单) —
     # asserted against EVERY rendered Step 7 template (lightweight, standard,
@@ -82,7 +89,51 @@ INJECTION_CONTRACT_ANCHORS = {
     #   K-2  resolved_root_ok        — bootstrap fail-stop (already in every template)
     #   K-1  项目质量原则             — projected from core/rules/resident-project-principles.md
     #   K-4  发布须有用户授权         — projected from core/rules/resident-release-authorization.md
-    "commands/governance-init.md": ["下一步导航", "resolved_root_ok", "项目质量原则", "发布须有用户授权"],
+    # FEAT-152 / D6 adds K-3 and K-5 on the same footing:
+    #   K-3  新授权                   — "需要新授权才问" in every template
+    #   K-5  真实环境 / 逐条上报       — projected from core/rules/resident-safety-boundary.md
+    # K-6 (the existing anchor set itself) is guarded by INJECTION_CONTRACT_BASELINE_ANCHORS.
+    "commands/governance-init.md": [
+        "下一步导航", "resolved_root_ok", "项目质量原则", "发布须有用户授权",
+        "新授权", "真实环境", "逐条上报",
+    ],
+}
+
+
+#: FEAT-152 / D6 (design §7.3 K-6 "既有注入契约锚点全集…已是契约，新增清单不得
+#: 削弱"): the pre-D6 anchor registry, frozen. ``check_injection_contract``
+#: fails closed when the live registry no longer carries every (surface,
+#: anchor) recorded here — a row deleted to make a check pass is a weakened
+#: contract, whatever else the live table says. Additions stay free.
+INJECTION_CONTRACT_BASELINE_ANCHORS = {
+    "agent-presets/governance/persona.md.template": [
+        "关键行为契约", "复审必达", "NEEDS_CHANGE", "完成必推荐",
+        "task-priority-analysis", "选项必带依据",
+        "审查结论必机录", "review-record",
+        "真实环境必防护", "三选一", "逐条上报", "隔离环境安装冒烟",
+        "三要素", "推荐卡",
+        VERSION_LINE_ANCHOR,
+    ],
+    "skills/software-project-governance/SKILL.md": [
+        "关键行为契约", "复审必达", "完成必推荐",
+        "task-priority-analysis", "选项必带依据",
+        "真实环境必防护", "三选一", "逐条上报", "隔离环境安装冒烟",
+        "三要素", "推荐卡",
+    ],
+    "skills/software-project-governance/references/behavior-protocol.md": [
+        "服务目标：", "解决问题：", "方案要点：",
+    ],
+    "adapters/dsh/AGENTS.md.template": ["关键行为契约"],
+    "commands/governance-init.md": [
+        "下一步导航", "resolved_root_ok", "项目质量原则", "发布须有用户授权"],
+}
+INJECTION_CONTRACT_BASELINE_STAGED_ANCHORS = {
+    "ADR-021-B1a": {
+        "agent-presets/governance/persona.md.template": ["推荐必标需求源", "用户点名", "发现即闭环"],
+        "skills/software-project-governance/SKILL.md": ["推荐必标需求源", "发现即闭环"],
+        "skills/software-project-governance/references/behavior-protocol.md": ["推荐必标需求源", "发现即闭环"],
+        "adapters/dsh/AGENTS.md.template": ["推荐必标需求源", "发现即闭环"],
+    },
 }
 
 
@@ -337,6 +388,24 @@ def check_injection_contract(root=None, *, package_root=None, injection_contract
          if not state["active"] else
          f"staged {stage}: active, {state['anchors_checked']} anchors guarded")
         for stage, state in sorted(staged.items()))
+    # FEAT-152 / D6 (design §7.3 K-6 "既有注入契约锚点全集…新增清单不得削弱"):
+    # the frozen pre-D6 registry is a floor. A (surface, anchor) pair recorded
+    # there but absent from the live table is a weakened contract — reported
+    # as an issue and FAIL, whatever else the live table asserts. The K-6
+    # item of the resident checklist is "present" exactly when this holds.
+    baseline_weakened = []
+    for relative, anchors in sorted(INJECTION_CONTRACT_BASELINE_ANCHORS.items()):
+        live = injection_contract_anchors.get(relative, [])
+        baseline_weakened.extend(
+            f"{relative}: K-6 baseline anchor dropped: {anchor}"
+            for anchor in anchors if anchor not in live)
+    for stage, anchors_by_path in sorted(INJECTION_CONTRACT_BASELINE_STAGED_ANCHORS.items()):
+        live_stages = injection_contract_staged_anchors.get(stage, {})
+        for relative, anchors in sorted(anchors_by_path.items()):
+            baseline_weakened.extend(
+                f"{relative}: K-6 baseline staged anchor dropped ({stage}): {anchor}"
+                for anchor in anchors if anchor not in live_stages.get(relative, []))
+    issues.extend(f"K-6 (常驻不可裁剪清单): {problem}" for problem in baseline_weakened)
     # FEAT-151 / D5 (design §7.3 author workflow): anchor existence and
     # projection consistency ride the same check — every rule-card slot in
     # the injection surfaces must be a verbatim copy of its card anchor, and
@@ -345,6 +414,15 @@ def check_injection_contract(root=None, *, package_root=None, injection_contract
     from sync_rule_projection import rule_projection_status
     rule_projection = rule_projection_status(root)
     issues.extend(f"rule projection: {issue}" for issue in rule_projection["issues"])
+    # FEAT-152 / D6: which K items the contract itself asserts (K-6 = the floor holds).
+    k_anchors = {}
+    for relative, anchors in sorted(injection_contract_anchors.items()):
+        for item in _RESIDENT_CHECKLIST_IDS:
+            carried = [anchor for anchor in anchors
+                       if anchor in _K_ANCHOR_WORDS.get(item, ())]
+            if carried:
+                k_anchors.setdefault(item, []).extend(f"{relative}:{anchor}" for anchor in carried)
+    k_anchors["K-6"] = ["baseline superset holds"] if not baseline_weakened else []
     return {
         "issues": issues,
         "files_checked": files_checked,
@@ -354,7 +432,22 @@ def check_injection_contract(root=None, *, package_root=None, injection_contract
         "rendered_entry_staged": entry_staged,
         "entry_regeneration_hints": entry_hints,
         "rule_projection": rule_projection,
+        "k_anchors": k_anchors,
+        "k6_baseline_weakened": baseline_weakened,
     }
+
+
+#: The K-id → anchor words the contract layer may carry (mirrors the resident
+#: checklist of ``checks.injection_budget``; the budget prices per profile,
+#: this registry asserts keyword existence on the canonical sources).
+_RESIDENT_CHECKLIST_IDS = ("K-1", "K-2", "K-3", "K-4", "K-5")
+_K_ANCHOR_WORDS = {
+    "K-1": ("项目质量原则",),
+    "K-2": ("resolved_root_ok",),
+    "K-3": ("新授权",),
+    "K-4": ("发布须有用户授权",),
+    "K-5": ("真实环境必防护", "三选一", "逐条上报", "真实环境"),
+}
 
 
 def cmd_check_version_consistency(_args, *, check_version_consistency):
@@ -453,6 +546,15 @@ def cmd_check_injection_contract(args, *, check_injection_contract):
               f"{rule_projection.get('projections_checked', 0)} slots checked; "
               f"hand-copy scan: {rule_projection.get('scanned_files', 0)} files, "
               f"{len(rule_projection.get('hand_copies', ()))} hand cop{'y' if len(rule_projection.get('hand_copies', ())) == 1 else 'ies'}")
+    # FEAT-152 / D6: the resident checklist (K-1..K-6) as the contract asserts it.
+    k_anchors = result.get("k_anchors") or {}
+    if k_anchors:
+        missing_k = [f"K-{n}" for n in range(1, 7) if not k_anchors.get(f"K-{n}")]
+        print(f"  Resident checklist anchors (FEAT-152 / D6, design §7.3): "
+              f"{6 - len(missing_k)}/6 asserted"
+              + (f"; missing {', '.join(missing_k)}" if missing_k else ""))
+        for item, carried in sorted(k_anchors.items()):
+            print(f"    {item}: {', '.join(carried) or '-'}")
     if result["issues"]:
         print(f"\n  Result: FAILED — {len(result['issues'])} issue(s)")
         for issue in result["issues"][:20]:

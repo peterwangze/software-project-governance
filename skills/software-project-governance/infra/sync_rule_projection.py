@@ -98,6 +98,10 @@ from collections import OrderedDict
 from pathlib import Path
 
 RULES_DIR = Path("skills") / "software-project-governance" / "core" / "rules"
+#: FEAT-152 / D6: generated scenario cards (``sync_scenario_cards``) are
+#: verbatim projections of behavior-protocol.md / TOOLS.md, never hand-maintained
+#: injection surfaces — excluded from the E2 scan like the rule cards themselves.
+SCENARIO_CARDS_DIR = Path("skills") / "software-project-governance" / "core" / "cards"
 MANIFEST_NAME = "projections.json"
 MANIFEST_PATH = RULES_DIR / MANIFEST_NAME
 SCHEMA_VERSION = 1
@@ -452,6 +456,8 @@ def hand_copy_scan_files(root: Path, *, targets=()) -> list[Path]:
             relative_dir = scan_root / Path(dirpath).relative_to(base)
             if RULES_DIR.parent == relative_dir and RULES_DIR.name in dirnames:
                 dirnames.remove(RULES_DIR.name)
+            if SCENARIO_CARDS_DIR.parent == relative_dir and SCENARIO_CARDS_DIR.name in dirnames:
+                dirnames.remove(SCENARIO_CARDS_DIR.name)
             dirnames[:] = sorted(name for name in dirnames if name not in _SCAN_SKIP_DIRS)
             for name in sorted(filenames):
                 if not name.endswith(_SCAN_SUFFIXES):

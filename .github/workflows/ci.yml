@@ -28,11 +28,15 @@ jobs:
       matrix:
         # D12 first PR: add 3.9 and 3.10 to the Python matrix for the T1 SQLite probe
         # and the CI probe tests. The full Ubuntu suite stays on 3.11
-        # (markdown-it-py==4.3.0 requires >=3.10). D1, D2, D3 and D4 now add their
+        # (markdown-it-py==4.3.0 requires >=3.10). D1, D2, D3 and D4 added their
         # governance index, T4, search/citation, bootstrap/brief and progress tests
-        # to the 3.9/3.10 entry alongside test_ci_probes; later slices (D11) add their
-        # new cases to the 3.9/3.10 entry in their own PRs. This PR does not name tests
-        # that do not exist yet.
+        # to the 3.9/3.10 entry alongside test_ci_probes; FEAT-152 (D6) now wires the
+        # D5 rule-card projection tests (test_rule_projection, test_windows_d5) and the
+        # D6 scenario-card/lookup/resident-checklist/E1/Windows tests
+        # (test_scenario_cards, test_governance_card, test_d6_resident_checklist,
+        # test_e1_startup_gate, test_windows_d6) into the same entry. Later slices
+        # (D11) add their new cases in their own PRs. This entry names only modules
+        # that exist.
         python-version: ['3.9', '3.10', '3.11']
     runs-on: ubuntu-24.04
     steps:
@@ -52,12 +56,12 @@ jobs:
           name: t1-probe-ubuntu-py${{ matrix.python-version }}
           path: ${{ runner.temp }}/t1-probe-ubuntu-py${{ matrix.python-version }}.json
           if-no-files-found: error
-      - name: Run CI probe, D1, D4, D2 and D3 tests (Python 3.9/3.10)
+      - name: Run CI probe, D1, D2, D3, D4, D5 and D6 tests (Python 3.9/3.10)
         if: matrix.python-version != '3.11'
         working-directory: skills/software-project-governance/infra/tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m unittest -v test_ci_probes test_governance_index test_windows_d1 test_governance_progress test_windows_d4 test_governance_search test_citation_origin test_windows_d2 test_bootstrap_compact_index test_loop_status_brief test_windows_d3
+        run: python -m unittest -v test_ci_probes test_governance_index test_windows_d1 test_governance_progress test_windows_d4 test_governance_search test_citation_origin test_windows_d2 test_bootstrap_compact_index test_loop_status_brief test_windows_d3 test_rule_projection test_windows_d5 test_scenario_cards test_governance_card test_d6_resident_checklist test_e1_startup_gate test_windows_d6
       - name: Fetch the source used by the v0.87.0 compatibility tests
         if: matrix.python-version == '3.11'
         run: git fetch --no-tags --depth=1 origin refs/tags/v0.87.0:refs/tags/v0.87.0
@@ -143,12 +147,14 @@ jobs:
           test_citation_origin
           test_bootstrap_compact_index
           test_loop_status_brief
-      # D12 Windows new-test discovery rule: subsequent slices (D1/D2/D3/D4/D11) put
-      # their new Windows cases in modules named test_windows_<slice>.py under
+      # D12 Windows new-test discovery rule: subsequent slices (D1/D2/D3/D4/D5/D6/D11)
+      # put their new Windows cases in modules named test_windows_<slice>.py under
       # skills/software-project-governance/infra/tests; the discovery step below
       # picks them up without editing ci.yml. D1's test_windows_d1.py, D2's
-      # test_windows_d2.py, D3's test_windows_d3.py and D4's test_windows_d4.py are
-      # loaded there. Do not name tests that do not exist.
+      # test_windows_d2.py, D3's test_windows_d3.py, D4's test_windows_d4.py,
+      # D5's test_windows_d5.py and D6's test_windows_d6.py are loaded there; the
+      # non-test_windows_ D5/D6 modules run in the Ubuntu 3.11 full suite and the
+      # Ubuntu 3.9/3.10 explicit entry above. Do not name tests that do not exist.
       - name: Run discovered Windows slice tests
         working-directory: skills/software-project-governance/infra/tests
         run: >-

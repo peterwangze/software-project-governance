@@ -1,6 +1,6 @@
 # 产品代码 vs 治理记录边界
 
-<!-- FEAT-151 / D5：本卡片是「Coordinator 不直接修改产品代码」判定标准的单一权威源。`summary` 投影到 governance.md；`table` 与 `rules` 投影到 SKILL.md 与 overview.md。 -->
+<!-- FEAT-151 / D5（FEAT-152 / D6 调整槽位）：本卡片是「Coordinator 不直接修改产品代码」判定标准的单一权威源。`summary` 投影到 governance.md 与 SKILL.md（入口地图，指向 overview 的完整表）；`table` 只投影到按需读取的 overview.md；`rules` 投影到 SKILL.md 与 overview.md。 -->
 
 Coordinator 铁律第 1 条「不直接修改产品代码」的具体判定标准。**判定依据是文件路径，不是修改复杂度。**
 

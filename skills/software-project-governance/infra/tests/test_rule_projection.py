@@ -896,9 +896,15 @@ class RepositoryProjectionTests(unittest.TestCase):
         self.assertIn((skill, "coordinator-iron-rules", "extended"), by_slot)
         self.assertNotIn((router, "coordinator-iron-rules", "extended"), by_slot)
         # (2) 产品代码 vs 治理记录边界: SKILL.md ↔ governance.md ↔ overview.md
+        # FEAT-152 / D6 (P11): the D5 layout projected the full path table into
+        # SKILL.md as well; the entry-is-a-map budget (design §7.3 E1) keeps
+        # the compact summary + rules in SKILL.md and the full table in the
+        # on-demand overview.md (the summary points to it). The single
+        # authority and one-to-one slot mapping are unchanged.
         self.assertIn((router, "product-vs-governance-boundary", "summary"), by_slot)
+        self.assertIn((skill, "product-vs-governance-boundary", "summary"), by_slot)
+        self.assertIn((overview, "product-vs-governance-boundary", "table"), by_slot)
         for target in (skill, overview):
-            self.assertIn((target, "product-vs-governance-boundary", "table"), by_slot)
             self.assertIn((target, "product-vs-governance-boundary", "rules"), by_slot)
         # (3) 交互规则: governance.md ↔ overview.md — shared core on both, the
         #     two long contract bullets on overview.md only.

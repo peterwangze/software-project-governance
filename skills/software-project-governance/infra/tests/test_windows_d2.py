@@ -187,9 +187,16 @@ class WindowsD2CitationTests(unittest.TestCase):
 
     def test_closeout_selector_and_effective_date(self):
         result = cd.check_citation_origin(str(self.root))
-        self.assertEqual(result["posture"], "warn")
-        # Both 2027-01-02 rows (closeout EVD + DEC-571) are new.
+        # FEAT-152 / D6 (P11): the D2 form asserted posture "warn"; from
+        # 2027-01-02 onward Check 44 is FAIL (design §7.5), so rows dated
+        # 2027-01-02 are violations counted in issue_count.
+        self.assertEqual(result["posture"], "fail")
+        self.assertEqual(result["severity"], "FAIL")
+        # Both 2027-01-02 rows (closeout EVD + DEC-571) are in the FAIL window.
         self.assertEqual(result["stats"]["new_rows"], 2)
+        self.assertEqual(result["stats"]["violations"], 1)
+        self.assertEqual(result["stats"]["warnings"], 0)
+        self.assertEqual(result["issue_count"], 1)
         # The closeout row carries REL-109 (associated task) without a citation.
         self.assertEqual(
             [finding["target"] for finding in result["findings"]], ["REL-109"])
@@ -201,6 +208,7 @@ class WindowsD2CitationTests(unittest.TestCase):
                                             effective_date="2027-01-02")
         self.assertEqual(same_day["stats"]["new_rows"], 0)
         self.assertEqual(same_day["stats"]["warnings"], 0)
+        self.assertEqual(same_day["stats"]["violations"], 0)
 
     def test_materials_object_and_windows_traversal(self):
         obj = self.gov / "materials" / "DOC-030" / "artifacts" / "obj.json"

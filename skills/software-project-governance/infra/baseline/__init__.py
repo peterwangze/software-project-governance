@@ -43,7 +43,7 @@ import sys
 PACKAGE_VERSION = "0.104.0-d0.1"
 PROBE_SCHEMA = "baseline-probe/1"
 PROBE_VERSIONS = {
-    "read_chain": "baseline/read_chain.py@0.104.0-d0.1",
+    "read_chain": "baseline/read_chain.py@0.105.0-d6.1",
     "search_bench": "baseline/search_bench.py@0.104.0-d0.1",
     "write_amp": "baseline/write_amp.py@0.104.0-d0.1",
     "inventory": "baseline/inventory.py@0.104.0-d0.1",

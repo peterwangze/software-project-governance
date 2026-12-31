@@ -56,7 +56,7 @@ CHECK_CLASSES: dict[str, str] = {
     "30b": "A",   # loop wiring call sites
     "33": "A",    # injection contract
     "37": "A",    # release work-unit evidence
-    # ── B: task-scoped (24) ─────────────────────────────────────────────
+    # ── B: task-scoped (25) ─────────────────────────────────────────────
     "1": "B",     # evidence completeness
     "3": "B",     # gate consistency
     "4": "B",     # evidence quality
@@ -81,7 +81,8 @@ CHECK_CLASSES: dict[str, str] = {
     "32": "B",    # change-control triage
     "34": "B",    # completion recommendation
     "36": "B",    # risk mitigation closure
-    # ── C: report only (22) ─────────────────────────────────────────────
+    "44": "B",    # citation origin (FEAT-152 / D6: 0.104.0 D2 WARN-only -> 0.105.0 FAIL, design §7.5)
+    # ── C: report only (21) ─────────────────────────────────────────────
     "2": "C",     # risk staleness
     "2b": "C",    # decision premise
     "6": "C",     # tier audit completeness
@@ -104,7 +105,6 @@ CHECK_CLASSES: dict[str, str] = {
     "41": "C",    # priority inversion guard
     "42": "C",    # discovery closure rate
     "43": "C",    # question channel
-    "44": "C",    # citation origin (WARN-only 0.104.0 D2)
 }
 
 #: Faces judged by ``check_release_readiness`` (design 6.1/6.7).  Keys are

@@ -195,7 +195,7 @@ Coordinator 维护用户意图、权限边界和工作单元。14 个文件化�
 
 **核心层**：`core/lifecycle.md` · `core/stage-gates.md` · `core/profiles.md` · `core/onboarding.md` · `core/audit-framework.md` · `core/task-gate-model.md` · `core/VERSIONING.md` · `core/rules/` · `core/cards/`
 
-**参考知识**（分类见 `references/skill-index.md`）：`references/behavior-protocol.md` · `behavior-contract-details.md` · `bootstrap-protocol-details.md` · `execution-packet.md` · `interaction-boundary.md` · `agent-communication-protocol.md` · `agent-dispatch-template.md`
+**参考知识**（分类见 `references/skill-index.md`）：`references/behavior-protocol.md` · `behavior-contract-details.md` · `bootstrap-protocol-details.md` · `execution-packet.md` · `interaction-boundary.md` · `references/agent-communication-protocol.md` · `agent-dispatch-template.md`
 
 ## 治理基础设施（自动使用）【自动化分级：B 级（CLI-Enforced Automation）】
 

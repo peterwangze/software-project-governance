@@ -565,7 +565,8 @@ def apply_entry_projection(
         applied.append(write.relative_path)
         if not dry_run:
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(new_text, encoding="utf-8", newline="")
+            with open(path, "w", encoding="utf-8", newline="") as handle:
+                handle.write(new_text)
     return {
         "applied": applied,
         "unchanged": unchanged,

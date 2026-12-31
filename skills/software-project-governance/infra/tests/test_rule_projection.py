@@ -34,6 +34,7 @@ Run:
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import shutil
 import subprocess
@@ -949,6 +950,10 @@ class RepositoryProjectionTests(unittest.TestCase):
                     self.assertLessEqual(len(block.encode("utf-8")), 240)
                     self.assertEqual(len(block.splitlines()), 1)
 
+    @unittest.skipUnless(
+        importlib.util.find_spec("markdown_it") is not None,
+        "markdown-it-py is only installed in the 3.11 CI job",
+    )
     def test_skill_md_contract_section_is_still_the_pinned_eleven_clause_section(self):
         import hashlib
         import re

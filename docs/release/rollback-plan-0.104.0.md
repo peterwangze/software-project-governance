@@ -1,6 +1,6 @@
 # 0.104.0 回退到 0.103.5
 
-本回退计划以 0.104.0 候选树上的 Windows 与 Ubuntu 演练为准；候选包、演练回执路径、字节数、SHA-256、命令数与四阶段结论在候选冻结后记入[发布核对清单](release-checklist-0.104.0.md)与签核材料（当前为 `[待取得]`，不以估计值代替）。若出现以下任一情况，立即停用受影响的候选包并保留原件、日志和摘要：`governance-search` 默认路径写入治理目录或返回错误/越权内容；`governance-progress` 或 `governance-bootstrap` 出现非预期写入、泄露绝对路径或破坏默认输出；索引损坏/并发/崩溃恢复导致数据丢失或误报 fresh；`loop status --brief` 破坏默认输出；Check 44 误报或漏报导致门禁异常；发布包摘要或项目根解析不符；升级/回退改变用户文件或历史账本；D12 CI 探针静默失效或断言假通过。
+本回退计划以 0.104.0 候选树上的 Windows 与 Ubuntu 演练为准；候选包与演练回执路径、字节数、SHA-256、命令数与四阶段结论记入[发布核对清单](release-checklist-0.104.0.md)与[发布签核](signoff-0.104.0.md)（Windows `distribution/package-win.json` 38,720 B / `dff9823d…`、`rehearsal-win.json` 35,305 B / `b3ee1e1d…`；Ubuntu `package-ubuntu.json` 38,756 B / `cdc10015…`、`rehearsal-ubuntu.json` 35,046 B / `b8dc72c2…`；四阶段 0.103.5→0.104.0→0.103.5→0.104.0 PASS，Windows 54/39 命令、Ubuntu 54/39 命令，快照恢复且匹配基线，Ubuntu `permissions_preserved=true`（Windows 不适用））。若出现以下任一情况，立即停用受影响的候选包并保留原件、日志和摘要：`governance-search` 默认路径写入治理目录或返回错误/越权内容；`governance-progress` 或 `governance-bootstrap` 出现非预期写入、泄露绝对路径或破坏默认输出；索引损坏/并发/崩溃恢复导致数据丢失或误报 fresh；`loop status --brief` 破坏默认输出；Check 44 误报或漏报导致门禁异常；发布包摘要或项目根解析不符；升级/回退改变用户文件或历史账本；D12 CI 探针静默失效或断言假通过。
 
 整体顺序：停止新工作 → 备份当前现场 → 取得并核对 0.103.5 正式件 → 恢复升级前账本快照 → 重新安装 0.103.5 → 复验入口、版本与项目根 → 重放回归/读面场景 → 记录差异。
 
@@ -44,21 +44,21 @@ D0、D1、D2、D3、D4、D12 不新增「一旦被新版本写过就不能直接
 
 1. 取得 0.103.5 正式包并核对 SHA-256 `51201e927d4bcda948d0067f05cfe5b4c6a55db85b98808a7360f0b646f23df6`；备份消费项目、原安装配置、`.governance` 与用户文件。用 PowerShell 读取记录时使用 `Get-Content -Encoding UTF8`，避免编码差异。
 2. 在独立 npm 配置与缓存下，用 `npm install --prefix <隔离目录> --offline --ignore-scripts <本地包路径>` 依次安装 0.103.5 正式件、0.104.0 候选件、0.103.5 正式件，再重装候选件（每次使用独立目录）。
-3. 每次从消费项目根运行已安装的 `skills/software-project-governance/infra/verify_workflow.py`，分别执行 `governance-bootstrap --format json`、`check-archive-integrity` 和 `check-governance --fail-on-issues`。预期：bootstrap JSON 有效、`resolve.resolved_root_ok == true`、版本字段与实际安装版本一致；`check-archive-integrity` 退出码 0；`check-governance` 退出码 0 或只出现升级前已登记的警告（逐条列出）。记录每个阶段的命令输出与文件摘要；0.104.0 候选实际读数：`[待取得：distribution/package-win.json、rehearsal-win.json 字节数与 SHA-256、命令数、四阶段结论]`。
+3. 每次从消费项目根运行已安装的 `skills/software-project-governance/infra/verify_workflow.py`，分别执行 `governance-bootstrap --format json`、`check-archive-integrity` 和 `check-governance --fail-on-issues`。预期：bootstrap JSON 有效、`resolve.resolved_root_ok == true`、版本字段与实际安装版本一致；`check-archive-integrity` 退出码 0；`check-governance` 退出码 0 或只出现升级前已登记的警告（逐条列出）。记录每个阶段的命令输出与文件摘要；0.104.0 候选实际读数：`distribution/package-win.json` 38,720 B / SHA-256 `dff9823d3a44214266dde48d8ed22a5e8464506fc7082ab9f1a4d22b6a5a355b`（54 命令，PASS）与 `rehearsal-win.json` 35,305 B / SHA-256 `b3ee1e1d838c3dfc33a15e920b32f8de2f7056f7a5d82e62439267348fe5846f`（39 命令，PASS）。
 4. 在候选件上运行 `node --test tests/*.mjs`（记录 Node 版本）与 `test_goal_bridge.py`，记录通过数；核对 `governance-bootstrap/4` 新增字段与默认输出、`loop status --brief` 预算、`governance-progress` 零写入/无索引可用、`governance-search` 只读与回退、Check 44 WARN-only、索引在 Windows 上保持回滚日志模式（`wal_whitelisted=false`）。
 5. 重放回归场景：`governance-bootstrap` 默认与 `--brief`、`loop status` 默认与 `--brief`、`governance-progress` JSON/文本、`governance-search` 标识/字面/改写/缺席查询与 `--refresh`、Check 44 引用用例、索引损坏/删除重建/并发读回退；记录 0.104.0 与 0.103.5 的行为差异，不改写历史。
 6. 回到 0.103.5 后恢复升级前 `.governance` 快照；检查派生索引/锁/标记已删除或按计划保留，任务、证据、归档与用户文件摘要与升级前一致。若快照无法恢复或出现摘要差异，停止回退并保留现场。
-7. 填写回退演练回执：命令、退出码、版本读数、差异与摘要记入候选的 `.governance/materials/REL-117/distribution/package-win.json` 与 `rehearsal-win.json`（路径与 SHA-256 在候选冻结后填入）。
+7. 填写回退演练回执：命令、退出码、版本读数、差异与摘要记入候选的 `.governance/materials/REL-117/distribution/package-win.json` 与 `rehearsal-win.json`；已填入 `package-win.json` 38,720 B / SHA-256 `dff9823d3a44214266dde48d8ed22a5e8464506fc7082ab9f1a4d22b6a5a355b` 与 `rehearsal-win.json` 35,305 B / SHA-256 `b3ee1e1d838c3dfc33a15e920b32f8de2f7056f7a5d82e62439267348fe5846f`：四阶段 0.103.5→0.104.0→0.103.5→0.104.0 全部 PASS，命令数 54/39，rollback 快照恢复且匹配基线（package `after_restore_sha256=1dda350c43fecbc21f4d393bcd1fa08196ce0f0a60beb24a81a7a879f6ef248e`、rehearsal `c2dc584d325e6435185a6dda3ea23ff5c5bc8ba1e661a94d871ccb0c896508e9`），`install_matches_archive=true`，`permissions_preserved` 不适用（Windows）。
 
 ## Ubuntu（WSL）回退演练
 
 1. 同 Windows 第 1 步取得并核对 0.103.5 正式包与备份；0.103.5 正式包 SHA-256 为 `51201e927d4bcda948d0067f05cfe5b4c6a55db85b98808a7360f0b646f23df6`。
 2. 在独立 npm 配置与缓存下，用 `npm install --prefix "$ISOLATED" --offline --ignore-scripts "$PKG"` 依次安装 0.103.5 正式件、0.104.0 候选件、0.103.5 正式件，再重装候选件（每次使用独立目录）。
-3. 每次从消费项目根运行 `python3 <隔离目录>/skills/software-project-governance/infra/verify_workflow.py governance-bootstrap --format json`、`check-archive-integrity` 和 `check-governance --fail-on-issues`。预期同 Windows 第 3 步；0.104.0 候选实际读数：`[待取得：distribution/package-ubuntu.json、rehearsal-ubuntu.json 字节数与 SHA-256、命令数、四阶段结论、permissions_preserved]`。
+3. 每次从消费项目根运行 `python3 <隔离目录>/skills/software-project-governance/infra/verify_workflow.py governance-bootstrap --format json`、`check-archive-integrity` 和 `check-governance --fail-on-issues`。预期同 Windows 第 3 步；0.104.0 候选实际读数：`distribution/package-ubuntu.json` 38,756 B / SHA-256 `cdc10015ee6f8c3b7ab6780df81a1f5ab6369cfb60ae06c01c1293471bde414d`（54 命令，PASS，`permissions_preserved=true`）与 `rehearsal-ubuntu.json` 35,046 B / SHA-256 `b8dc72c2353777eed2c41fc1fd12f854490cf56f0fb4cef026dd1ee15b4ed869`（39 命令，PASS，四阶段 `permissions_preserved=true`）。
 4. 在候选件上运行 `node --test tests/*.mjs` 并记录 Node 版本与通过数；Ubuntu 必须安装 Node，不能以「node: not installed in WSL」作为读数。记录目标锁/POSIX 路径读数、索引在系统 SQLite 3.45.1 下保持回滚日志模式（白名单仅 ≥3.51.3 的 Linux 自编译构建），以及 CI 自编译 no-FTS5/FTS5 作业的读数引用。
 5. 重放场景，预期同 Windows 第 5 步；记录 0.104.0 与 0.103.5 的行为差异。
 6. 回到 0.103.5 后恢复升级前快照，预期同 Windows 第 6 步。检查文件权限、行尾与可执行位没有被回退过程改变；如发现差异，记录并停止。若在 `/mnt/c`（9p drvfs）位置演练，按既有已知限制说明 `permissions_preserved` 区分力有限。
-7. 填写回退演练回执；路径与 SHA-256 记入候选的 `.governance/materials/REL-117/distribution/package-ubuntu.json` 与 `rehearsal-ubuntu.json`（见本节开头，候选冻结后填入）。
+7. 填写回退演练回执；路径与 SHA-256 记入候选的 `.governance/materials/REL-117/distribution/package-ubuntu.json` 与 `rehearsal-ubuntu.json`：`package-ubuntu.json` 38,756 B / SHA-256 `cdc10015ee6f8c3b7ab6780df81a1f5ab6369cfb60ae06c01c1293471bde414d`（54 命令，PASS，`permissions_preserved=true`）与 `rehearsal-ubuntu.json` 35,046 B / SHA-256 `b8dc72c2353777eed2c41fc1fd12f854490cf56f0fb4cef026dd1ee15b4ed869`（39 命令，PASS，四阶段 `permissions_preserved=true`）；四阶段 0.103.5→0.104.0→0.103.5→0.104.0 全部 PASS，rollback 快照恢复且匹配基线（package `after_restore_sha256=c3e88353a496cf50ab061f0e7be3dd037f70d9bede5c84a2e4dfbe363f6719b9`、rehearsal `61d8c8daa2835405a510ab9c11bcf2b41c5977d62322bb483c32753fe8196546`），`install_matches_archive=true`。
 
 ## 发布后回退
 

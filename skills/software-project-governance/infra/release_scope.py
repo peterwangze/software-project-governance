@@ -205,6 +205,25 @@ def _narrow_review_provenance(scope, result):
             "warnings": keep(result.get("warnings"))}
 
 
+def _narrow_citation_origin(scope, result):
+    """FEAT-152 / D6: Check 44 is class B — keep this release's rows only.
+
+    Findings carry the ledger row's ``task_id``; rows without one (or belonging
+    to the release's tasks) stay. The violation count is recomputed from the
+    filtered FAIL-window findings so the narrowed ``issue_count`` is the number
+    the section totals.
+    """
+    def keep(window):
+        return [item for item in result.get("findings") or ()
+                if item.get("window", "fail") == window
+                and (not item.get("task_id") or scope.includes_task(str(item["task_id"])))]
+    violations, warnings = keep("fail"), keep("warn")
+    stats = {**(result.get("stats") or {}), "violations": len(violations), "warnings": len(warnings),
+             "findings_total": len(violations) + len(warnings)}
+    return {**result, "findings": violations + warnings, "stats": stats,
+            "issue_count": len(violations)}
+
+
 def _narrow_change_triage(scope, result):
     """Keep this release's missing-record tasks; rewrite the aggregate line.
 
@@ -294,6 +313,7 @@ _NARROWERS = {
     "32": _narrow_change_triage,
     "34": _narrow_completion_recommendation,
     "36": _narrow_risk_mitigation,
+    "44": _narrow_citation_origin,  # FEAT-152 / D6: WARN → FAIL, class B
 }
 
 #: The scope of the current release-gate run (None on the daily path).

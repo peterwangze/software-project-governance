@@ -23,6 +23,9 @@
 <!-- spg-projected:resident-release-authorization/line -->
 发布与授权：发布须有用户授权；安装验收用隔离环境并留回退办法；发布交接比对本地与远端主干提交号。
 <!-- /spg-projection -->
+<!-- spg-projected:resident-safety-boundary/line -->
+安全边界：真实环境操作前三选一（隔离/完整备份+校验/用户逐项授权）并逐条上报；Coordinator 不直接改产品代码，子代理不直接面对用户，用户文件不动。
+<!-- /spg-projection -->
 
 ## 项目质量原则（P-v8 — DEC-150 / DEC-411 / DEC-529 / DEC-532 / DEC-588 / DEC-612 / DEC-641 / DEC-677 / DEC-678）
 

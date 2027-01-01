@@ -153,23 +153,23 @@ CONTRACT_MODE_VOCABULARY: Tuple[str, ...] = ("full", "quick")
 """Mirror of §3.6's literal mode tokens (``domain:<name>`` is a selector)."""
 
 ADVISORY_SEGMENTS: Tuple[str, ...] = (
-    "28p", "28q", "28r", "28s", "28t", "39", "42", "44",
+    "28p", "28q", "28r", "28s", "28t", "39", "42",
 )
 """Segments whose engine section never increments ``all_issues``.
 
 Measured, not assumed: an AST pass over ``_run_full_engine_checks`` finds the
-``all_issues`` AugAssign nodes inside each ``# ── <id>. `` section; these 8
+``all_issues`` AugAssign nodes inside each ``# ── <id>. `` section; these 7
 sections have none (comments mentioning the counter do not count), so their
 findings are advisory disclosures — ``28p`` prints ``(advisory)``, ``28s`` /
 ``28t`` cite ``gate_integration.fatal_on_error=false``, ``39`` declares the
 DEC-159 gradual-WARN convention, and ``28q`` / ``28r`` print findings
 without touching the counter; ``42`` carries the ADR-021 §3.2.3
 observation-window WARN posture (渐进 FAIL 翻转经 decision-log 入账,
-never silently); ``44`` is the 0.104.0 D2 Citation Origin WARN-only face
-(D6 flip requires coordinated changes to citation_domain posture/severity/
-issue-count constants, this ADVISORY_SEGMENTS membership,
-release_gate_classes CHECK_CLASSES and the health section wiring).
-Re-judged by ``tests/test_registry.py::CheckRegistryTests``.
+never silently). ``44`` left this set in FEAT-152 (0.105.0 D6): the Citation
+Origin face flipped WARN → FAIL (design §7.5) — violations now increment
+``all_issues`` from the health section, with the WARN window (rows dated up to
+the FAIL date) grandfathered as disclosures. Re-judged by
+``tests/test_registry.py::CheckRegistryTests``.
 
 FEAT-089 / DEC-146 ②: ``30c`` left this set — its escalation batch
 delivered the WARN→FAIL flip (violations increment ``all_issues`` since
@@ -252,6 +252,10 @@ LOADER_WHITELIST: Tuple[str, ...] = (
     # default over D1 governance_index/index_corpus, explicit --refresh opt-in;
     # wired by the engine only (D4 pattern), stdlib-only at import time.
     "governance_search",
+    # FEAT-152 (0.105.0 D6): scenario-card lookup handler — read-only over the
+    # generated core/cards/index.json (sync_scenario_cards); 4096 B JSON/text
+    # budget; wired by the engine only (D2 pattern), stdlib-only at import time.
+    "governance_card",
     # FEAT-055 (0.86.0 batch 2.0): governed writer family — three
     # self-contained batch-1 modules whose dispatch the engine wires
     # (governance_cost pattern); stdlib-only at import time, each exposes an
@@ -411,6 +415,7 @@ _COMMANDS: Tuple[Tuple[CommandKey, str], ...] = (
     ("governance-cost-report", "governance_cost.cmd_governance_cost_report"),
     ("governance-progress", "governance_progress.cmd_governance_progress"),
     ("governance-search", "governance_search.cmd_governance_search"),
+    ("governance-card", "governance_card.cmd_governance_card"),
     ("governance-write-guard", "workflow_guard_bindings.cmd_governance_write_guard"),
     ("goal-bridge", "workflow_guard_bindings.cmd_goal_bridge_engine"),
     ("isolation-capability",

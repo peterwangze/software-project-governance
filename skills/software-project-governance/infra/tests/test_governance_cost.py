@@ -1652,11 +1652,23 @@ class Feat098CallAccountingTests(unittest.TestCase):
             self.assertIsNone(self._parse(fast)["calls"][0]["tokens"]["input_uncached"])
 
     def test_skill_contract_keeps_experience_success_separate_from_static_counts(self):
+        # FEAT-152 / D6 (design §7.3 "入口当地图": the entry keeps the trigger
+        # and a one-level link, the detail lives in the linked file): the
+        # packet detail sentences moved verbatim from SKILL.md to
+        # references/execution-packet.md. The contract itself is unchanged —
+        # experience success stays separate from static counts — so the four
+        # sentences are asserted where they now live, and the entry is asserted
+        # to carry the trigger, the distinction and the link (P11 basis: the
+        # old assertion encoded the 0.104.0 "detail in the entry" layout).
         skill = (_INFRA_DIR.parent / "SKILL.md").read_text(encoding="utf-8")
-        self.assertIn("product_success_contract.success_metrics", skill)
+        detail = (_INFRA_DIR.parent / "references" / "execution-packet.md").read_text(encoding="utf-8")
         self.assertIn("最薄 E2E 体验路径", skill)
-        self.assertIn("静态可达性、测试数量或文件生成不能单独作为体验成功", skill)
-        self.assertIn("acceptance_contract.scenario/command/expected_output/demo_evidence", skill)
+        self.assertIn("同口径调用账本", skill)
+        self.assertIn("references/execution-packet.md", skill)
+        self.assertIn("product_success_contract.success_metrics", detail)
+        self.assertIn("最薄 E2E 体验路径", detail)
+        self.assertIn("静态可达性、测试数量或文件生成不能单独作为体验成功", detail)
+        self.assertIn("acceptance_contract.scenario/command/expected_output/demo_evidence", detail)
 
     def test_persisted_baseline_is_exact_replay_and_marked_synthetic(self):
         baseline = json.loads((_INFRA_DIR.parents[2] /

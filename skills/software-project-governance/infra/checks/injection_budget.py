@@ -255,6 +255,55 @@ CONTRACT_TIERS_STAGE = "ADR-021-B1a"
 #: review/commit discipline the line feeds — the data can never quietly
 #: stop being true).
 RESIDENT_HEADROOM_FREEZE_TOKENS = 100
+#: FEAT-152 / D6 (design §7.3 "常驻不可裁剪清单"): the resident LOWER bound.
+#: Each item names the resident surfaces (``INJECTION_BUDGET_SURFACES`` names,
+#: tier ``resident``) that MUST carry its anchor keyword(s). Missing anywhere
+#: it is declared = FAIL — the 6,200 ceiling stops the resident set growing,
+#: this table stops it being trimmed below the checklist. Anchors are
+#: deliberately short keywords so the checklist "stays short in anchor form"
+#: (design); the full rule text lives in the rule cards (``core/rules/``) the
+#: anchors are projected from. Surface names follow the surfaces a host really
+#: injects: the entry templates (every host), the persona (DSH), the
+#: agent-instructions payload (DSH thin pointer). An item is declared only on
+#: the surfaces where its rule must be read before any interaction.
+RESIDENT_CHECKLIST = (
+    {
+        "id": "K-1", "title": "项目质量原则投影（P-vN 会话投影）",
+        "anchors": ("项目质量原则",),
+        "surfaces": ("entry-template", "secondary-entry-template"),
+        "why": "原则是判断依据，不是可机检的形状",
+    },
+    {
+        "id": "K-2", "title": "bootstrap 失败即停（resolved_root_ok 不为真即停并出示诊断）",
+        "anchors": ("resolved_root_ok",),
+        "surfaces": ("entry-template", "secondary-entry-template", "agent-instructions"),
+        "why": "它是所有守卫得以运行的前提",
+    },
+    {
+        "id": "K-3", "title": "关键决策须问用户（范围/用户可见行为/发布/风险接受/切换目标）",
+        "anchors": ("新授权",),
+        "surfaces": ("persona", "entry-template", "secondary-entry-template", "agent-instructions"),
+        "why": "是否属于关键决策需要判断，守卫只能兜底",
+    },
+    {
+        "id": "K-4", "title": "发布与授权规则（发布授权来源、隔离安装与回退、交接提交号比对）",
+        "anchors": ("发布须有用户授权",),
+        "surfaces": ("entry-template", "secondary-entry-template"),
+        "why": "授权边界由用户裁定，规则本身必须始终在场",
+    },
+    {
+        "id": "K-5", "title": "安全边界（真实环境三选一与逐条上报、协调者不改产品代码、子代理不直接面对用户、用户文件不动）",
+        "anchors": ("真实环境", "逐条上报"),
+        "surfaces": ("persona", "entry-template", "secondary-entry-template"),
+        "why": "后果不可逆，不能依赖触发",
+    },
+    {
+        "id": "K-6", "title": "既有注入契约锚点全集（INJECTION_CONTRACT_ANCHORS，含一对一迁移后的位置）",
+        "anchors": ("关键行为契约",),
+        "surfaces": ("persona", "entry-template", "agent-instructions"),
+        "why": "已是契约，新增清单不得削弱",
+    },
+)
 CONTRACT_TIERS_INACTIVE_NOTE = (
     "ADR-021-B1a contract clauses not injected yet — clause tier budget "
     "inactive (activation-gated; DEC-290(4) commit order: B1a text lands "
@@ -693,6 +742,45 @@ def check_contract_tier_budgets(resident_texts):
     }
 
 
+def check_resident_checklist(resident_texts, checklist=RESIDENT_CHECKLIST) -> dict:
+    """FEAT-152 / D6: the resident LOWER bound — K-1..K-6 must be present.
+
+    ``resident_texts`` maps resident surface name → resolved injected text (the
+    SAME resolutions the budget rows are priced from). For every item, every
+    declared anchor must appear on every declared surface; one miss is an
+    issue and FAILs the report (fail-closed). An unresolved surface (``""``)
+    therefore fails every item declared on it — correct: a surface that cannot
+    be priced cannot be shown to carry the checklist either.
+    """
+    items = []
+    issues = []
+    for item in checklist:
+        missing = []
+        for surface in item["surfaces"]:
+            text = resident_texts.get(surface, "")
+            for anchor in item["anchors"]:
+                if anchor not in text:
+                    missing.append(f"{surface}:{anchor}")
+        present = not missing
+        items.append({
+            "id": item["id"], "title": item["title"], "anchors": list(item["anchors"]),
+            "surfaces": list(item["surfaces"]), "why": item["why"],
+            "present": present, "missing": missing,
+        })
+        if missing:
+            issues.append(
+                f"resident checklist {item['id']} ({item['title']}): anchor missing on "
+                f"{', '.join(missing)} — 常驻不可裁剪清单 (design §7.3): the item must be "
+                f"resident on every declared surface; restore the projection slot "
+                f"(core/rules/ → commands/governance-init.md via sync_rule_projection.py)")
+    return {
+        "items": items,
+        "present": sum(1 for item in items if item["present"]),
+        "required": len(items),
+        "issues": issues,
+    }
+
+
 def check_injection_budget(root=None, profile=None, budget_tokens=None):
     """FEAT-039: price the actual injected set and verdict it against budget.
 
@@ -825,6 +913,19 @@ def check_injection_budget(root=None, profile=None, budget_tokens=None):
     contract_tiers = check_contract_tier_budgets(resident_texts)
     issues.extend(contract_tiers["issues"])
 
+    # FEAT-152 / D6 (design §7.3 "常驻不可裁剪清单"): the resident LOWER bound.
+    # The 6,200 ceiling above stops the resident set from growing; this face
+    # stops it from being trimmed below the checklist — K-1..K-6 must each be
+    # present on their declared resident surfaces, missing = FAIL.
+    resident_checklist = check_resident_checklist(resident_texts)
+    issues.extend(resident_checklist["issues"])
+
+    # FEAT-152 / D6 (design §7.3 "卡片化与预算"): the scenario-card budget —
+    # cards ≤ 2,000 tok, lookup return ≤ 4,096 B, projection consistent.
+    from checks.card_budget import check_card_budget
+    card_budget = check_card_budget(root)
+    issues.extend(card_budget["issues"])
+
     verdict = "FAIL" if issues else (
         "ADVISORY" if gated_over_budget_tiers else "PASS")
     return {
@@ -834,6 +935,8 @@ def check_injection_budget(root=None, profile=None, budget_tokens=None):
         "surfaces": rows,
         "tiers": tiers,
         "contract_tiers": contract_tiers,
+        "resident_checklist": resident_checklist,
+        "card_budget": card_budget,
         "resident_headroom_tokens": budget - (resident_tier or {}).get(
             "tokens", 0),
         "tokens": (resident_tier or {}).get("tokens", 0),
@@ -938,6 +1041,33 @@ def format_budget_report(result, indent="  ", frame=None):
             lines.append(f"{indent}  [FAIL] {issue}")
         for note in contract_tiers["notes"]:
             lines.append(f"{indent}  [note] {note}")
+    # FEAT-152 / D6: the resident checklist (lower bound) and the scenario-card
+    # budget — same report, same numbers the verdict used.
+    checklist = result.get("resident_checklist")
+    if checklist:
+        lines.append(
+            f"{indent}Resident checklist (FEAT-152 / D6 lower bound, design §7.3 K-1..K-6): "
+            f"{checklist['present']}/{checklist['required']} present")
+        for item in checklist["items"]:
+            state = "present" if item["present"] else "MISSING " + ", ".join(item["missing"])
+            lines.append(f"{indent}  {item['id']}: {state} "
+                         f"(anchors {'/'.join(item['anchors'])} on {', '.join(item['surfaces'])})")
+        for issue in checklist["issues"]:
+            lines.append(f"{indent}  [FAIL] {issue}")
+    cards = result.get("card_budget")
+    if cards:
+        if cards.get("skipped"):
+            lines.append(f"{indent}Scenario cards (FEAT-152 / D6): skipped — {cards['skipped']}")
+        else:
+            lines.append(
+                f"{indent}Scenario cards (FEAT-152 / D6, design §7.3): {cards['cards']} cards; "
+                f"largest {cards['max_card_tokens']} tok <= {cards['budget_tokens']}; "
+                f"lookup return worst json {cards['worst_return_bytes']} B / text "
+                f"{cards['worst_text_bytes']} B <= {cards['return_budget_bytes']} over "
+                f"{cards['probes']} probes; non-carded index material "
+                f"{cards['non_carded_tokens']} tok")
+            for issue in cards["issues"]:
+                lines.append(f"{indent}  [FAIL] {issue}")
     # FEAT-080 / ADR-021 §2.1 acceptance 5: the standing freeze-line face.
     headroom = result.get("resident_headroom_tokens")
     if headroom is not None and headroom < RESIDENT_HEADROOM_FREEZE_TOKENS:

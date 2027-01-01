@@ -166,8 +166,8 @@
           "check-user-interruption-policy"
         ]
       },
-      "handler_count": 108,
-      "key_count": 110,
+      "handler_count": 109,
+      "key_count": 111,
       "keys": [
         "agent-locks-acquire",
         "agent-runtime-e2e",
@@ -243,6 +243,7 @@
         "generate-deterministic-scaffold",
         "goal-bridge",
         "governance-bootstrap",
+        "governance-card",
         "governance-context",
         "governance-cost-report",
         "governance-progress",
@@ -478,14 +479,14 @@
   },
   "generated": {
     "generator_relpath": "skills/software-project-governance/infra/contract_matrix/generator.py",
-    "git_head": "72949449e029f250d89a2a516ee76f3ec75bac34",
+    "git_head": "dec3a027fc1dd1887d7d3bd4dedecda6e6ec3a66",
     "python": {
       "family": "3.14",
       "implementation": "cpython",
       "platform": "win32",
       "version": "3.14.3"
     },
-    "timestamp_utc": "2026-12-31T04:39:21+00:00"
+    "timestamp_utc": "2026-12-31T20:01:20+00:00"
   },
   "python_family_pins": [
     {

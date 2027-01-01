@@ -427,6 +427,7 @@ def register_governance_tools(subparsers):
     import governance_cost
     import governance_progress
     import governance_search
+    import governance_card
 
     # governance-cost-report (FEAT-032 / AUDIT-154 slice A-1 — governance
     # cost observability: TTFA, time-to-substantive-work, token breakdown,
@@ -480,6 +481,18 @@ def register_governance_tools(subparsers):
              "--governance-dir/--index/--budget-ms/--refresh)",
     )
     governance_search.add_arguments(gs_p)
+
+    # governance-card (FEAT-152 / 0.105.0 D6 — scenario-card lookup: which
+    # ≤2,000-token card(s) a scenario needs, returned as pointers within the
+    # 4096 B budget; read-only over the generated core/cards/index.json; args
+    # and handler live in governance_card.py — the engine only wires dispatch)
+    gc_p = subparsers.add_parser(
+        "governance-card",
+        help="Read-only scenario-card lookup (FEAT-152): section/tool id or "
+             "terms -> card pointers (id, title, path, tokens) within a 4096 B "
+             "JSON/text budget; read only the needed card(s) (--limit/--format/--root)",
+    )
+    governance_card.add_arguments(gc_p)
 
 
 def register_write_guard(subparsers):

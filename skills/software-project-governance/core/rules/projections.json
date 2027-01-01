@@ -45,10 +45,10 @@
       "anchor": "table"
     },
     {
-      "id": "skill/boundary-table",
+      "id": "skill/boundary-summary",
       "target": "skills/software-project-governance/SKILL.md",
       "card": "product-vs-governance-boundary",
-      "anchor": "table"
+      "anchor": "summary"
     },
     {
       "id": "router/interaction-core",
@@ -117,15 +117,33 @@
       "anchor": "line"
     },
     {
+      "id": "init-lightweight/k5-safety-boundary",
+      "target": "commands/governance-init.md",
+      "card": "resident-safety-boundary",
+      "anchor": "line"
+    },
+    {
       "id": "init-standard/k4-release-authorization",
       "target": "commands/governance-init.md",
       "card": "resident-release-authorization",
       "anchor": "line"
     },
     {
+      "id": "init-standard/k5-safety-boundary",
+      "target": "commands/governance-init.md",
+      "card": "resident-safety-boundary",
+      "anchor": "line"
+    },
+    {
       "id": "init-thin/k4-release-authorization",
       "target": "commands/governance-init.md",
       "card": "resident-release-authorization",
+      "anchor": "line"
+    },
+    {
+      "id": "init-thin/k5-safety-boundary",
+      "target": "commands/governance-init.md",
+      "card": "resident-safety-boundary",
       "anchor": "line"
     }
   ]

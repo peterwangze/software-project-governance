@@ -34,6 +34,7 @@ import citation_unit as cu  # noqa: E402
 import index_corpus as ic  # noqa: E402
 import quickscan_registry as qr  # noqa: E402
 import registry as reg  # noqa: E402
+import release_scope  # noqa: E402
 from checks import citation_domain as cd  # noqa: E402
 from health_governance_sections import section_44_citation_origin  # noqa: E402
 
@@ -252,8 +253,10 @@ class ValidationTests(unittest.TestCase):
         self.assertEqual(reasons, [
             "bare_id", "id_not_found", "incomplete_fingerprint",
             "row_sha256_mismatch"])
-        self.assertEqual(result["posture"], "warn")
-        self.assertEqual(result["stats"]["warnings"], 4)
+        # FEAT-152 / D6: rows dated 2027-01-03 are in the FAIL window.
+        self.assertEqual(result["posture"], "fail")
+        self.assertEqual(result["stats"]["violations"], 4)
+        self.assertEqual(result["stats"]["warnings"], 0)
 
     def test_unnumbered_materials_path_strict_and_hash(self):
         note_rel = "materials/DOC-030/artifacts/note.md"
@@ -434,21 +437,22 @@ class SectionAndRegistrationTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.root = Path(self._tmp.name) / "section project"
 
-    def test_section_warn_only_and_quick_skip(self):
+    def test_section_counts_violations_and_quick_skips(self):
+        # FEAT-152 / D6 (design §7.5): a FAIL-window violation is counted and
+        # rendered as [FAIL]; the quick path still skips with zero.
         _make_gov(self.root, decision_rows=[
             "| DEC-9002 | 2027-01-03 | 裸提 | 参见 DEC-9001 |"])
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             count = section_44_citation_origin(
                 str(self.root), SimpleNamespace(quick=False))
-        self.assertEqual(count, 0)
+        self.assertEqual(count, 1)
         text = output.getvalue()
         self.assertIn("Check 44: Citation Origin", text)
-        self.assertIn("posture: warn", text)
-        self.assertIn("WARN:", text)
+        self.assertIn("posture: fail", text)
+        self.assertIn("[FAIL]", text)
         self.assertIn("bare_id", text)
         self.assertIn("检测边界", text)
-        self.assertNotIn("[FAIL]", text)
 
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
@@ -457,6 +461,36 @@ class SectionAndRegistrationTests(unittest.TestCase):
         self.assertEqual(count, 0)
         self.assertIn("[SKIP] Check 44", output.getvalue())
 
+    def test_section_honors_active_release_scope_narrowing(self):
+        # FEAT-152 R0 P1-1: Check 44 is class B; with an active release scope
+        # the section must narrow to this release's tasks before counting and
+        # rendering (out-of-scope FIX-901 rows excluded).
+        rows = [
+            "| EVD-9101 | FIX-900 | 治理收尾 | 验证 | 参见 DEC-9001 | loc | dev | 2027-01-03 | G5 | 备注 |",
+            "| EVD-9102 | FIX-901 | 治理收尾 | 验证 | 参见 DEC-9001 | loc | dev | 2027-01-03 | G5 | 备注 |",
+        ]
+        _make_gov(self.root, evidence_rows=rows)
+        raw = _run_check(self.root)
+        self.assertEqual(raw["stats"]["violations"], 4)
+        scope = release_scope.ReleaseScope(
+            version="test", task_ids=frozenset({"FIX-900"}))
+        release_scope.activate(scope)
+        try:
+            narrowed = release_scope.narrow("44", _run_check(self.root))
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                count = section_44_citation_origin(
+                    str(self.root), SimpleNamespace(quick=False))
+        finally:
+            release_scope.activate(None)
+        text = output.getvalue()
+        self.assertEqual(narrowed["stats"]["violations"], 2)
+        self.assertEqual(count, narrowed["issue_count"])
+        self.assertEqual(count, 2)
+        self.assertIn("FIX-900", text)
+        self.assertNotIn("FIX-901", text)
+        self.assertIn("violations: 2", text)
+
     def test_section_pass_summary_and_finding_cap(self):
         rows = [
             "| DEC-%04d | 2027-01-03 | 裸提 | 参见 DEC-9001 |" % (9100 + i)
@@ -464,20 +498,23 @@ class SectionAndRegistrationTests(unittest.TestCase):
         ]
         _make_gov(self.root, decision_rows=rows)
         result = _run_check(self.root)
-        self.assertEqual(result["stats"]["warnings"], 10)
+        # FEAT-152 / D6: ten FAIL-window rows -> ten violations, display cap 8.
+        self.assertEqual(result["stats"]["violations"], 10)
         self.assertEqual(result["stats"]["findings_omitted"], 2)
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
-            section_44_citation_origin(str(self.root), SimpleNamespace(quick=False))
+            section_count = section_44_citation_origin(str(self.root), SimpleNamespace(quick=False))
         text = output.getvalue()
+        self.assertEqual(section_count, 10)
         self.assertEqual(text.count("[bare_id]"), 8)
-        self.assertIn("and 2 more", text)
+        self.assertIn("and 2 more violations", text)
 
     def test_registration_quickscan_and_contract_snapshot(self):
         spec = reg.check_spec("44")
         self.assertEqual(spec.loader, "checks.citation_domain.check_citation_origin")
-        self.assertEqual(spec.severity_floor, reg.SEVERITY_FLOOR_ADVISORY)
-        self.assertIn("44", reg.ADVISORY_SEGMENTS)
+        # FEAT-152 / D6 (design §7.5): FAIL posture — BLOCKING floor, no longer advisory.
+        self.assertEqual(spec.severity_floor, reg.SEVERITY_FLOOR_BLOCKING)
+        self.assertNotIn("44", reg.ADVISORY_SEGMENTS)
         self.assertIn("checks.citation_domain", reg.LOADER_WHITELIST)
         self.assertEqual(qr.exclusion_reason_code("44"), "HOST_CITATION_FULL_ONLY")
         self.assertNotIn("quick", qr.segment("44").modes)
@@ -491,33 +528,79 @@ class SectionAndRegistrationTests(unittest.TestCase):
         self.assertEqual(segments["ids"][-1], "44")
         self.assertEqual(segments["titles"]["44"], "Citation Origin")
 
-    def test_full_check_aggregate_issue_count_zero_under_warn_posture(self):
+    def test_fail_window_row_counts_into_the_engine_total(self):
+        # FEAT-152 / D6 (design §7.5): a row dated AFTER the FAIL date with a
+        # bare id is a violation — posture FAIL, issue_count counts it, the
+        # health section adds it to the engine counter, and the check is class B.
         _make_gov(self.root, decision_rows=[
             "| DEC-9002 | 2027-01-03 | 裸提 | 参见 DEC-9001 |"])
         result = _run_check(self.root)
-        self.assertGreater(result["stats"]["warnings"], 0)
-        self.assertEqual(result["posture"], "warn")
-        self.assertEqual(result["severity"], "WARN")
-        self.assertEqual(result["issue_count"], 0)
-        self.assertEqual(cd.POSTURE_SEVERITY, "WARN")
-        self.assertEqual(cd.CITATION_ISSUE_COUNT, 0)
+        self.assertGreater(result["stats"]["violations"], 0)
+        self.assertEqual(result["stats"]["fail_rows"], 1)
+        self.assertEqual(result["posture"], "fail")
+        self.assertEqual(result["severity"], "FAIL")
+        self.assertEqual(result["issue_count"], result["stats"]["violations"])
+        self.assertEqual(cd.POSTURE_SEVERITY, "FAIL")
+        self.assertEqual(cd.CITATION_ISSUE_COUNT, 0)  # the quick-skip path still contributes 0
         from release_gate_classes import class_of_check
-        self.assertEqual(class_of_check("44"), "C")
+        self.assertEqual(class_of_check("44"), "B")
         output = io.StringIO()
         with contextlib.redirect_stdout(output):
             section_count = section_44_citation_origin(
                 str(self.root), SimpleNamespace(quick=False))
-        self.assertEqual(section_count, 0)
-        # Simulated full-check aggregate: Check 44 findings add zero issues.
-        self.assertEqual(7 + section_count, 7)
+        self.assertEqual(section_count, result["issue_count"])
+        self.assertIn("[FAIL]", output.getvalue())
+        # Simulated full-check aggregate: violations move the total.
+        self.assertEqual(7 + section_count, 7 + result["issue_count"])
+
+    def test_warn_window_rows_are_grandfathered_and_never_counted(self):
+        # Rows written up to the FAIL date under the 0.104.0 WARN posture stay
+        # WARN: disclosed, not counted (the migration boundary design §7.5).
+        _make_gov(self.root, decision_rows=[
+            "| DEC-9003 | 2027-01-01 | 裸提 | 参见 DEC-9001 |",
+            "| DEC-9004 | 2026-12-31 | 裸提 | 参见 DEC-9001 |"])
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["warn_window_rows"], 1)
+        self.assertEqual(result["stats"]["fail_rows"], 0)
+        self.assertEqual(result["stats"]["warnings"], 1)
+        self.assertEqual(result["stats"]["violations"], 0)
+        self.assertEqual(result["issue_count"], 0)
+        self.assertEqual(result["severity"], "WARN")
+        self.assertTrue(all(f["window"] == "warn" for f in result["findings"]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(section_44_citation_origin(
+                str(self.root), SimpleNamespace(quick=False)), 0)
+        # the historical row (on the effective date) is skipped entirely
+        self.assertEqual(result["stats"]["skipped_historical"], 1)
+
+    def test_fail_date_is_injectable_and_violations_sort_first(self):
+        _make_gov(self.root, decision_rows=[
+            "| DEC-9005 | 2027-01-05 | 裸提 | 参见 DEC-9001 |",
+            "| DEC-9006 | 2027-01-02 | 裸提 | 参见 DEC-9001 |"])
+        result = _run_check(self.root, effective_date="2027-01-01", fail_date="2027-01-04")
+        self.assertEqual(result["fail_date"], "2027-01-04")
+        windows = [f["window"] for f in result["findings"]]
+        self.assertEqual(windows.count("fail"), 1)
+        self.assertEqual(windows.count("warn"), 1)
+        self.assertEqual(windows[0], "fail")
 
     def test_real_governance_read_only_trial(self):
+        """Real repo: zero FAIL-window violations.
+
+        FEAT-152 / D6 (P11): the D2 form asserted ``new_rows == 0`` and
+        ``warnings == 0`` — a snapshot of an empty WARN window that D5's
+        2027-01-01 review rows legitimately broke. Under the FAIL posture the
+        invariant that matters is "no row after the FAIL date violates the
+        citation grammar"; WARN-window findings are disclosures by design.
+        """
         gov = _REPO_ROOT / ".governance"
         if not gov.is_dir():
             self.skipTest("local .governance not present")
         result = cd.check_citation_origin(str(_REPO_ROOT))
-        self.assertEqual(result["stats"]["new_rows"], 0)
-        self.assertEqual(result["stats"]["warnings"], 0, result["findings"])
+        self.assertEqual(result["posture"], "fail")
+        self.assertEqual(result["stats"]["violations"], 0, result["findings"])
+        self.assertEqual(result["issue_count"], 0)
+        self.assertTrue(all(f["window"] != "fail" for f in result["findings"]))
 
 
 if __name__ == "__main__":

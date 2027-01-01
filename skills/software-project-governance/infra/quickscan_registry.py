@@ -635,9 +635,10 @@ SEGMENTS = (
         "host:governance:.governance/plan-tracker.md",
         "host:repo:**",
     ), _excluded("HOST_QUESTION_FULL_ONLY")),
-    # FEAT-145 (0.104.0 D2): Check 44 Citation Origin — host ledger citation
-    # origin validation (DEC / REVIEW / closeout EVD new rows), WARN-only full
-    # check; excluded from quick with its own reason code.
+    # FEAT-145 (0.104.0 D2) + FEAT-152 (0.105.0 D6): Check 44 Citation Origin —
+    # host ledger citation origin validation (DEC / REVIEW / closeout EVD new
+    # rows), FAIL posture since D6 (WARN-window rows grandfathered); full check
+    # excluded from quick with its own reason code.
     SegmentSpec("44", "citation", (
         "host:governance:.governance/decision-log.md",
         "host:governance:.governance/evidence-log.md",

@@ -147,6 +147,18 @@
         "type": "file"
       },
       {
+        "path": "skills/software-project-governance/core/cards/",
+        "type": "dir"
+      },
+      {
+        "path": "skills/software-project-governance/core/cards/manifest.json",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/core/cards/index.json",
+        "type": "file"
+      },
+      {
         "path": "skills/software-project-governance/core/templates/",
         "type": "dir"
       },
@@ -252,6 +264,42 @@
       },
       {
         "path": "skills/software-project-governance/infra/tests/test_windows_d5.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/sync_scenario_cards.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/governance_card.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/checks/card_budget.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/tests/test_scenario_cards.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/tests/test_governance_card.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/tests/test_d6_resident_checklist.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/tests/test_e1_startup_gate.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/tests/test_windows_d6.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/references/execution-packet.md",
         "type": "file"
       },
       {

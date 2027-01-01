@@ -32,8 +32,9 @@ _REPO_ROOT = _INFRA_DIR.parents[2]
 
 #: The product entries of probe-1 A: ``infra/`` 31 + ``adapters/`` 7, plus
 #: the six FEAT-143 D0 baseline CLIs (``infra/baseline/``), the FEAT-144 D1
-#: ``governance_index.py`` entry and the FEAT-151 D5 rule-card generator
-#: ``sync_rule_projection.py`` = 46.
+#: ``governance_index.py`` entry, the FEAT-151 D5 rule-card generator
+#: ``sync_rule_projection.py`` and the two FEAT-152 D6 scenario-card entries
+#: (``sync_scenario_cards.py`` generator, ``governance_card.py`` lookup) = 48.
 ENTRIES = (
     "skills/software-project-governance/infra/archive.py",
     "skills/software-project-governance/infra/authority_ledger.py",
@@ -71,6 +72,8 @@ ENTRIES = (
     "skills/software-project-governance/infra/resolve_entry.py",
     "skills/software-project-governance/infra/sync_entry_projection.py",
     "skills/software-project-governance/infra/sync_rule_projection.py",
+    "skills/software-project-governance/infra/sync_scenario_cards.py",
+    "skills/software-project-governance/infra/governance_card.py",
     "skills/software-project-governance/infra/task_row_update.py",
     "skills/software-project-governance/infra/user_impact_check.py",
     "skills/software-project-governance/infra/verify_workflow.py",
@@ -261,10 +264,11 @@ class EntryIsolationTests(unittest.TestCase):
     def test_entry_set_is_fully_accounted_for(self):
         # The count pins the probe-1 A inventory (infra 31 + adapters 7) plus
         # the six FEAT-143 D0 baseline CLIs, the FEAT-144 D1 governance_index.py
-        # entry and the FEAT-151 D5 sync_rule_projection.py entry = 46; the
-        # tree scan in test_entries_match_the_tree is what actually catches an
-        # unlisted new entry.
-        self.assertEqual(len(ENTRIES), 46)
+        # entry, the FEAT-151 D5 sync_rule_projection.py entry and the two
+        # FEAT-152 D6 scenario-card entries = 48; the tree scan in
+        # test_entries_match_the_tree is what actually catches an unlisted new
+        # entry.
+        self.assertEqual(len(ENTRIES), 48)
         self.assertEqual(len(set(ENTRIES)), len(ENTRIES))
         self.assertEqual(set(TESTED) | set(IMPORT_ONLY_PROBES), set(ENTRIES))
         self.assertEqual(set(IMPORT_ONLY_PROBES), set(EXEMPT))

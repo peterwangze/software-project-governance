@@ -226,7 +226,7 @@ def default_task_set():
 
 
 def extract_section(text, key):
-    """Extract one markdown section by heading key (e.g. ``M7.5``)."""
+    """Extract one markdown section by heading key (e.g. ``M7.4``)."""
     lines = text.splitlines()
     pattern = re.compile(
         r"^(#{1,6})\s+" + re.escape(key) + r"(?:\.\s|\s|$)")
@@ -251,6 +251,171 @@ def extract_section(text, key):
     if body and not body.endswith("\n"):
         body += "\n"
     return body, start + 1, end
+
+
+# ── D6 read chain (FEAT-152 / 0.105.0) ─────────────────────────────────────
+#: Where the generated scenario cards live (``infra/sync_scenario_cards.py``).
+CARDS_DIR = "skills/software-project-governance/core/cards"
+#: The 0.105.0 E1 target (DEC-697 calibration, ``threshold-calibration.json``):
+#: fixed 5-task mean <= 20,000 gate tokens.
+E1_TARGET_TOKENS_D6 = 20000
+#: Entry docs a fresh /governance session actually loads on the D6 tree.
+#: ``commands/governance/overview.md`` left the default set: the router
+#: contract (FEAT-038) keeps it out of the default injection surface and the
+#: D0 baseline carried it only because the 0.103.5 ZCode rollout preloaded it.
+#: ``loop status --brief`` is the D3 optional brief face (DEC-576 option A).
+COMMON_DOCS_D6 = [
+    {"type": "file", "path": "AGENTS.md"},
+    {"type": "file", "path": "commands/governance.md"},
+    {"type": "file", "path": "skills/software-project-governance/SKILL.md"},
+]
+
+
+def _card(*card_ids):
+    return [{"type": "card", "path": "%s/%s.md" % (CARDS_DIR, card_id), "card": card_id}
+            for card_id in card_ids]
+
+
+def d6_task_set():
+    """Fixed E1 task set on the D6 read chain — same five tasks as D0.
+
+    Every ``behavior-protocol.md`` *section* step of the D0 set becomes the
+    one to four scenario cards the SKILL.md「场景卡片读链」table names for that
+    scenario (design §7.3: "典型任务只加载 1–2 张卡片"), and the release task
+    reads the product release-checklist entry (TOOL-004) instead of a frozen
+    historical checklist document. Pricing, task identities and the
+    first-substantive-action rule are unchanged, so the D0 and D6 numbers are
+    comparable task for task.
+    """
+    bootstrap = {"type": "gov_cmd", "args": [
+        "governance-bootstrap", "--format", "json"]}
+    status = {"type": "gov_cmd", "args": [
+        "loop", "status", "--unit", DEFAULT_ACTIVE_UNIT, "--brief", "--json"]}
+    snapshot = {"type": "file", "path": ".governance/session-snapshot.md"}
+    tasks = [
+        {
+            "id": "session_resume", "label": "会话恢复",
+            "description": "New session recovers the current unit, round, "
+                           "latest verdict, next action and pending items.",
+            "steps": list(COMMON_DOCS_D6)
+                     + _card("m2", "m4-1", "m5-5", "m7-5")
+                     + [bootstrap, status, snapshot],
+            "first_substantive_rule": (
+                "first non-governance read/command after bootstrap, status "
+                "and snapshot reads; ask_user_question is governance "
+                "interaction and is skipped"),
+            "pre_work_paths": [
+                ".governance/", "agents.md", "claude.md",
+                "commands/governance", "skills/software-project-governance/",
+                "docs/release/", "docs/research/", "docs/architecture/"],
+        },
+        {
+            "id": "dispatch_review", "label": "派发审查",
+            "description": "Coordinator prepares an independent review "
+                           "dispatch: routing, template, completion protocol.",
+            "steps": list(COMMON_DOCS_D6)
+                     + [{"type": "file", "path": (
+                         "skills/software-project-governance/references/"
+                         "agent-dispatch-template.md")}]
+                     + _card("m7-4-1", "m7-6a", "m5-3")
+                     + [bootstrap, status],
+            "first_substantive_rule": (
+                "first subagent dispatch / write / edit call after the read "
+                "chain; generic reads outside governance paths also stop it"),
+            "pre_work_paths": [
+                ".governance/", "agents.md", "claude.md",
+                "commands/governance", "skills/software-project-governance/",
+                "docs/release/", "docs/release-materials/"],
+        },
+        {
+            "id": "closeout", "label": "收尾",
+            "description": "Version closeout uses bootstrap, status, "
+                           "snapshot and completion/task-before/parallel "
+                           "rules before first closeout action.",
+            "steps": list(COMMON_DOCS_D6)
+                     + _card("m4-2", "m7-4-7", "m7-4-7-1", "m7-6")
+                     + [bootstrap, status, snapshot],
+            "first_substantive_rule": (
+                "first closeout command / write after read chain"),
+            "pre_work_paths": [
+                ".governance/", "agents.md", "claude.md",
+                "commands/governance", "skills/software-project-governance/",
+                "docs/release/"],
+        },
+        {
+            "id": "release", "label": "发布",
+            "description": "Release preparation reads the release checklist "
+                           "and release rules before the first release step.",
+            "steps": list(COMMON_DOCS_D6)
+                     + [{"type": "file", "path": "skills/release-checklist/SKILL.md"}]
+                     + _card("m7-4-7", "m7-8")
+                     + [bootstrap, status],
+            "first_substantive_rule": (
+                "first release-ledger / check-release / tag / publish call"),
+            "pre_work_paths": [
+                ".governance/", "agents.md", "claude.md",
+                "commands/governance", "skills/software-project-governance/",
+                "docs/release/"],
+        },
+        {
+            "id": "exploration", "label": "探索",
+            "description": "Exploration task reads the exploration protocol, "
+                           "governance materials query and a research doc.",
+            "steps": list(COMMON_DOCS_D6)
+                     + _card("m10", "m10-1")
+                     + [{"type": "file", "path": (
+                         "docs/research/"
+                         "process-records-storage-retrieval-2026-11-19.md")}]
+                     + [bootstrap, status,
+                        {"type": "gov_cmd", "args": [
+                            "loop", "materials", "--unit", DEFAULT_ACTIVE_UNIT,
+                            "--query", "D0", "--json"]}],
+            "first_substantive_rule": (
+                "first read of non-governance code/doc or first analysis "
+                "command after the read chain"),
+            "pre_work_paths": [
+                ".governance/", "agents.md", "claude.md",
+                "commands/governance", "skills/software-project-governance/",
+                "docs/research/", "docs/architecture/"],
+        },
+    ]
+    return {
+        "version": "read-chain-tasks/2-d6",
+        "fixed_unit": DEFAULT_ACTIVE_UNIT,
+        "task_count": len(tasks),
+        "tasks": tasks,
+        "caliber": {
+            "entry_docs": [d["path"] for d in COMMON_DOCS_D6],
+            "pricing": "gate function estimate_surface_tokens + host "
+                       "ceil(chars/4)",
+            "cards": "scenario cards (core/cards/<id>.md, <=2,000 tok each) "
+                     "replace behavior-protocol.md sections; cards_loaded is "
+                     "recorded per task",
+            "status": "loop status --brief --json (D3 optional brief face, "
+                      "DEC-576 option A)",
+            "release_checklist": "skills/release-checklist/SKILL.md (TOOL-004 "
+                                 "product entry) replaces the frozen 0.103.5 "
+                                 "historical document",
+            "overview": "commands/governance/overview.md is on-demand (router "
+                        "contract FEAT-038), not in the default entry set",
+            "scope": "new session to first substantive action for each "
+                     "fixed task; actual loaded files + actual read-only "
+                     "governance command output bytes",
+            "e1_target_tokens": E1_TARGET_TOKENS_D6,
+        },
+    }
+
+
+TASK_SETS = {"d0": default_task_set, "d6": d6_task_set}
+
+
+def e1_verdict(result, target=E1_TARGET_TOKENS_D6):
+    """Judge a measurement against the E1 target (DEC-697: 5-task mean)."""
+    mean = ((result.get("summary") or {}).get("tokens_gate") or {}).get("mean")
+    if mean is None:
+        return {"target_tokens": target, "mean_tokens": None, "verdict": "NOT_MEASURED"}
+    return {"target_tokens": target, "mean_tokens": mean,
+            "headroom_tokens": target - mean, "verdict": "PASS" if mean <= target else "FAIL"}
 
 
 def _verify_workflow_path(project_root):
@@ -283,10 +448,12 @@ def _measure_file_step(project_root, step):
     rel_path = step["path"]
     abspath = os.path.join(project_root, rel_path)
     record = {
-        "type": "file",
+        "type": step.get("type", "file"),
         "path": rel_path.replace("\\", "/"),
         "section": step.get("section"),
     }
+    if step.get("card"):
+        record["card"] = step["card"]
     if not os.path.isfile(abspath):
         record.update({"found": False, "bytes": 0, "chars": 0, "lines": 0,
                        "tokens_gate": 0, "tokens_host": 0, "sha256": None,
@@ -374,18 +541,25 @@ def _measure_cmd_step(project_root, step, timeout=180):
     return record
 
 
-def measure_command_chain(project_root, task_ids=None, timeout=180):
-    """Measure E1 read volume on the target tree via deterministic chain."""
+def measure_command_chain(project_root, task_ids=None, timeout=180, task_set=None):
+    """Measure E1 read volume on the target tree via deterministic chain.
+
+    ``task_set`` selects ``"d0"`` (frozen 0.103.5 sections; default) or
+    ``"d6"`` (scenario cards, FEAT-152). Card steps are recorded in
+    ``cards_loaded`` so the design's "typical task loads 1–2 cards" is a
+    measured fact, and the E1 verdict against the DEC-697 target rides along.
+    """
     project_root = os.path.abspath(project_root)
-    task_set = default_task_set()
+    task_set = TASK_SETS.get(task_set or "d0", default_task_set)()
     tasks = []
+    cards_loaded = []
     for task in task_set["tasks"]:
         if task_ids and task["id"] not in task_ids:
             continue
         steps = []
         totals = {"bytes": 0, "chars": 0, "tokens_gate": 0, "tokens_host": 0}
         for step in task["steps"]:
-            if step["type"] == "file":
+            if step["type"] in ("file", "card"):
                 measured = _measure_file_step(project_root, step)
             elif step["type"] == "gov_cmd":
                 measured = _measure_cmd_step(project_root, step, timeout)
@@ -395,12 +569,16 @@ def measure_command_chain(project_root, task_ids=None, timeout=180):
             steps.append(measured)
             for key in totals:
                 totals[key] += measured.get(key, 0) or 0
+            if step["type"] == "card" and measured.get("found"):
+                cards_loaded.append({"task": task["id"], "card": step["card"],
+                                     "tokens_gate": measured["tokens_gate"]})
         tasks.append({
             "id": task["id"],
             "label": task["label"],
             "description": task["description"],
             "steps": steps,
             "totals": totals,
+            "cards": [s["card"] for s in steps if s.get("card")],
             "first_substantive_rule": task["first_substantive_rule"],
         })
     gate_values = [item["totals"]["tokens_gate"] for item in tasks]
@@ -420,12 +598,13 @@ def measure_command_chain(project_root, task_ids=None, timeout=180):
                 "median": median, "sum": sum(values)}
 
     result = common_record(SCRIPT_VERSION)
+    is_d6 = task_set.get("version", "").endswith("-d6")
     result.update({
         "instrument": "E1 read-chain token measurer",
         "mode": "command_chain",
         "mode_disclosure": (
             "Deterministic measurement of actual files loaded and actual "
-            "read-only governance command output on the 0.103.5 tree. It is "
+            "read-only governance command output on the target tree. It is "
             "not a host session trace; DSH trace availability on this "
             "machine is recorded in the prerequisite probe. Host actual "
             "usage is reported separately from the ZCode rollout snapshot."),
@@ -444,11 +623,15 @@ def measure_command_chain(project_root, task_ids=None, timeout=180):
             # a live measurement on other trees.
             "doc_reference_47609_tokens": 47609,
         },
-        "cards_loaded": [],
+        "cards_loaded": cards_loaded,
         "cards_note": (
+            "scenario cards loaded per task (core/cards, FEAT-152 / D6); each "
+            "within the 2,000-token card budget" if is_d6 else
             "0.103.5 tree has no rule cards (D6 not delivered); no card "
             "content is loaded, so cards_loaded is empty by fact."),
     })
+    if is_d6:
+        result["e1"] = e1_verdict(result, task_set["caliber"]["e1_target_tokens"])
     return result
 
 
@@ -739,14 +922,25 @@ def _cmd_prereq(args):
 def _cmd_measure(args):
     result = measure_command_chain(
         args.project_root, task_ids=args.task,
-        timeout=args.timeout)
+        timeout=args.timeout, task_set=getattr(args, "task_set", None))
+    target = getattr(args, "e1_target", None)
+    if target is not None:
+        # FEAT-152 / D6: judge against the E1 target (default DEC-697 line).
+        result["e1"] = e1_verdict(result, int(target))
     write_json(args.out, result)
-    print(json.dumps({
+    summary = {
         "out": os.path.abspath(args.out),
+        "task_set": result["task_set"].get("version"),
         "task_count": len(result["tasks"]),
         "tokens_gate": result["summary"]["tokens_gate"],
         "tokens_host": result["summary"]["tokens_host"],
-    }, ensure_ascii=False))
+        "cards_loaded": len(result.get("cards_loaded") or []),
+    }
+    if result.get("e1"):
+        summary["e1"] = result["e1"]
+    print(json.dumps(summary, ensure_ascii=False))
+    if result.get("e1") and getattr(args, "fail_on_target_miss", False):
+        return 0 if result["e1"]["verdict"] == "PASS" else 1
     return 0
 
 
@@ -878,6 +1072,17 @@ def main(argv=None):
     measure.add_argument("--project-root", default=".")
     measure.add_argument("--task", action="append", default=None)
     measure.add_argument("--timeout", type=int, default=180)
+    measure.add_argument(
+        "--task-set", choices=("d0", "d6"), default="d0",
+        help="d0 = frozen 0.103.5 section chain (baseline_0 caliber); "
+             "d6 = scenario-card read chain (FEAT-152 / 0.105.0)")
+    measure.add_argument(
+        "--e1-target", type=int, default=None,
+        help="Judge the 5-task gate-token mean against this E1 target and "
+             "record result.e1 (DEC-697 0.105.0 line: 20000)")
+    measure.add_argument(
+        "--fail-on-target-miss", action="store_true",
+        help="With --e1-target: exit 1 when the mean exceeds the target")
     measure.add_argument("--out", required=True)
     measure.set_defaults(func=_cmd_measure)
 

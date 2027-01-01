@@ -1,4 +1,4 @@
-"""Check 44 — Citation Origin（引用原件） WARN-only domain check (0.104.0 D2).
+"""Check 44 — Citation Origin（引用原件） domain check (0.104.0 D2 WARN → 0.105.0 D6 FAIL).
 
 Scope (design §3): rows of three record classes in the ledger corpus:
 
@@ -10,13 +10,20 @@ Scope (design §3): rows of three record classes in the ledger corpus:
    rows whose **third table cell** (stage/type cell, e.g.
    ``| EVD-2647 | REL-109 | 治理收尾 | ...``) contains ``收尾`` or ``收口``.
 
-New-row boundary: the row date cell (``YYYY-MM-DD``) must be strictly later
-than :data:`citation_unit.CITATION_ORIGIN_EFFECTIVE_DATE` (injectable through
-``effective_date`` for tests).  Rows without a parseable date are skipped and
-counted; rows on or before the effective date are historical and counted.
+Two date boundaries (design §7.5: "0.104.0 起对新增行 WARN，0.105.0 起升 FAIL
+（沿用「覆盖率达标后单向升级」的既有做法）"), both injectable for tests:
 
-WARN-only in 0.104.0: findings never increment the engine ``issue_count``;
-``--quick`` skips this host full-only check (``HOST_CITATION_FULL_ONLY``).
+* rows dated strictly after :data:`CITATION_ORIGIN_FAIL_DATE` are the **FAIL
+  window** — every finding is a violation, ``issue_count`` counts them, and
+  the engine totals them (class B);
+* rows dated in ``(CITATION_ORIGIN_EFFECTIVE_DATE, CITATION_ORIGIN_FAIL_DATE]``
+  are the **WARN window** — rows written while the posture was WARN are
+  grandfathered: disclosed, never counted (the migration the D2 docstring
+  asked D6 to plan);
+* rows on or before the effective date are historical and only counted.
+
+Rows without a parseable date are skipped and counted. ``--quick`` skips this
+host full-only check (``HOST_CITATION_FULL_ONLY``).
 """
 
 from __future__ import annotations
@@ -27,19 +34,27 @@ import os
 import citation_unit
 import index_corpus
 
-#: Shared posture/severity/issue-count declarations for Check 44.  Flipping
-#: the 0.104.0 WARN posture to D6 FAIL is NOT a single-constant edit: it
-#: requires updating these constants together with registry.ADVISORY_SEGMENTS
-#: (remove "44"), release_gate_classes CHECK_CLASSES["44"] and the health
-#: section's severity/finalise wiring, and planning migration for rows written
-#: during the WARN window.
-POSTURE = "warn"
-POSTURE_SEVERITY = "WARN"
+#: Posture since FEAT-152 / D6 (0.105.0): FAIL. The D2 constants were flipped
+#: together with registry.ADVISORY_SEGMENTS ("44" removed → BLOCKING floor),
+#: release_gate_classes CHECK_CLASSES["44"] = "B" and the health section, which
+#: now adds the violation count to the engine counter (``issue_count +=``).
+POSTURE = "fail"
+POSTURE_SEVERITY = "FAIL"
+#: What the check contributes when it does NOT run (the ``--quick`` skip path).
+#: The full path returns ``result["issue_count"]`` (violations) instead.
 CITATION_ISSUE_COUNT = 0
 DISPLAY_LIMIT = 8
-CITATION_ORIGIN_EFFECTIVE_DATE = citation_unit.CITATION_ORIGIN_EFFECTIVE_DATE
+#: Start of the WARN window (0.104.0 D2 effective date).
+CITATION_ORIGIN_WARN_DATE = citation_unit.CITATION_ORIGIN_EFFECTIVE_DATE
+#: Start of the FAIL window — the D6 implementation date. Rows dated on this
+#: day were written under the WARN posture and stay WARN; anything later FAILs.
+CITATION_ORIGIN_FAIL_DATE = "2027-01-01"
+#: Back-compat alias (the D2 name for the WARN-window start).
+CITATION_ORIGIN_EFFECTIVE_DATE = CITATION_ORIGIN_WARN_DATE
 DETECTION_BOUNDARY = (
-    "检测边界：仅校验有效日之后新增的 DEC/REVIEW/收尾 EVD 账本行；"
+    "检测边界：仅校验 FAIL 日（" + CITATION_ORIGIN_FAIL_DATE + "）之后新增的 DEC/REVIEW/收尾 EVD 账本行，"
+    "违规则计 issue 并 FAIL；WARN 窗口（" + CITATION_ORIGIN_WARN_DATE + " 之后至 FAIL 日，含）内写入的行"
+    "只披露不计数（单向升级的迁移边界）；"
     "行内除本行编号外的编号 token 若为裸提（含关联任务、路径或叙述中的编号）"
     "报 bare_id；仅路径引用须匹配引用文法才校验，普通叙述路径不判违规；"
     "收尾判定仅看 EVD 行第三列是否含 收尾/收口。")
@@ -126,28 +141,41 @@ def _effective_date(value):
     if isinstance(value, datetime.date):
         return value.isoformat()
     parsed = _date_or_none(value)
-    return parsed if parsed is not None else CITATION_ORIGIN_EFFECTIVE_DATE
+    return parsed if parsed is not None else CITATION_ORIGIN_WARN_DATE
 
 
-def _finding(row, target, reason, fingerprint=None, token=None):
+def _fail_date(value):
+    if isinstance(value, datetime.date):
+        return value.isoformat()
+    parsed = _date_or_none(value)
+    return parsed if parsed is not None else CITATION_ORIGIN_FAIL_DATE
+
+
+def _finding(row, target, reason, fingerprint=None, token=None, window="fail"):
     finding = {
         "path": str(row.get("source_path") or ""),
         "line": int(row.get("line_start") or 0),
         "target": target,
         "reason": reason,
         "fingerprint": fingerprint,
+        "window": window,
+        # B-class release scoping narrows findings to the release's tasks.
+        "task_id": str(row.get("task_id") or ""),
     }
     if token is not None:
         finding["token"] = token
     return finding
 
 
-def _empty_result(effective_date, governance_present):
+def _empty_result(effective_date, fail_date, governance_present):
     stats = {
         "new_rows": 0,
+        "fail_rows": 0,
+        "warn_window_rows": 0,
         "references": 0,
         "passed": 0,
         "warnings": 0,
+        "violations": 0,
         "skipped_historical": 0,
         "skipped_no_date": 0,
         "findings_total": 0,
@@ -155,9 +183,10 @@ def _empty_result(effective_date, governance_present):
     }
     return {
         "posture": POSTURE,
-        "severity": POSTURE_SEVERITY,
-        "issue_count": CITATION_ISSUE_COUNT,
+        "severity": "PASS",
+        "issue_count": 0,
         "effective_date": effective_date,
+        "fail_date": fail_date,
         "governance_present": governance_present,
         "stats": stats,
         "findings": [],
@@ -166,29 +195,34 @@ def _empty_result(effective_date, governance_present):
     }
 
 
-def check_citation_origin(root, effective_date=None, *, ledger_index=None):
-    """Run Check 44 read-only and return stats + findings (WARN-only).
+def _severity(violations, warnings):
+    if violations:
+        return "FAIL"
+    if warnings:
+        return "WARN"
+    return "PASS"
 
-    ``effective_date`` overrides the new-row boundary for tests.  ``ledger_index``
-    may inject a prebuilt ``citation_unit.load_ledger_index`` result.
+
+def check_citation_origin(root, effective_date=None, fail_date=None, *, ledger_index=None):
+    """Run Check 44 read-only and return stats + findings.
+
+    ``effective_date`` / ``fail_date`` override the WARN-window start and the
+    FAIL-window start for tests.  ``ledger_index`` may inject a prebuilt
+    ``citation_unit.load_ledger_index`` result.
+
+    Rows dated after ``fail_date`` → violations (``issue_count`` counts them);
+    rows in ``(effective_date, fail_date]`` → WARN window (disclosed, not
+    counted); rows on or before ``effective_date`` → historical.
     """
     effective = _effective_date(effective_date)
+    fail_from = _fail_date(fail_date)
     governance_root = resolve_governance_root(root)
     if not governance_root or not os.path.isdir(governance_root):
-        return _empty_result(effective, False)
+        return _empty_result(effective, fail_from, False)
 
     files = _scope_files(governance_root)
     rows = index_corpus.parse_corpus(governance_root, files)
-    stats = {
-        "new_rows": 0,
-        "references": 0,
-        "passed": 0,
-        "warnings": 0,
-        "skipped_historical": 0,
-        "skipped_no_date": 0,
-        "findings_total": 0,
-        "findings_omitted": 0,
-    }
+    stats = _empty_result(effective, fail_from, True)["stats"]
     new_rows = []
     for row in rows:
         kind = scope_kind(row)
@@ -201,12 +235,13 @@ def check_citation_origin(root, effective_date=None, *, ledger_index=None):
         if row_date <= effective:
             stats["skipped_historical"] += 1
             continue
-        new_rows.append((kind, row))
+        window = "warn" if row_date <= fail_from else "fail"
+        stats["warn_window_rows" if window == "warn" else "fail_rows"] += 1
+        new_rows.append((kind, row, window))
 
     if not new_rows:
-        result = _empty_result(effective, True)
-        result["stats"]["skipped_historical"] = stats["skipped_historical"]
-        result["stats"]["skipped_no_date"] = stats["skipped_no_date"]
+        result = _empty_result(effective, fail_from, True)
+        result["stats"] = stats
         return result
 
     ledger = ledger_index
@@ -214,7 +249,7 @@ def check_citation_origin(root, effective_date=None, *, ledger_index=None):
         ledger = citation_unit.load_ledger_index(governance_root)
 
     findings = []
-    for _kind, row in new_rows:
+    for _kind, row, window in new_rows:
         stats["new_rows"] += 1
         parsed = citation_unit.parse_citations(
             row.get("text") or "", own_id=row.get("id"))
@@ -230,25 +265,32 @@ def check_citation_origin(root, effective_date=None, *, ledger_index=None):
                 reference.get("offset", 0),
                 _finding(
                     row, reference.get("target"), reason,
-                    fingerprint=reference.get("fingerprint"))))
+                    fingerprint=reference.get("fingerprint"), window=window)))
         for issue in parsed["issues"]:
             row_findings.append((
                 issue.get("offset", 0),
                 _finding(
                     row, issue.get("target"), issue.get("reason"),
                     fingerprint=issue.get("fingerprint"),
-                    token=issue.get("token"))))
+                    token=issue.get("token"), window=window)))
         row_findings.sort(key=lambda item: item[0])
         findings.extend(item[1] for item in row_findings)
 
-    stats["warnings"] = len(findings)
+    violations = [finding for finding in findings if finding["window"] == "fail"]
+    warnings = [finding for finding in findings if finding["window"] == "warn"]
+    # Violations first in the display order: a FAIL must never be pushed out
+    # of the bounded display by WARN-window noise.
+    findings = violations + warnings
+    stats["violations"] = len(violations)
+    stats["warnings"] = len(warnings)
     stats["findings_total"] = len(findings)
     stats["findings_omitted"] = max(0, len(findings) - DISPLAY_LIMIT)
     return {
         "posture": POSTURE,
-        "severity": POSTURE_SEVERITY,
-        "issue_count": CITATION_ISSUE_COUNT,
+        "severity": _severity(len(violations), len(warnings)),
+        "issue_count": len(violations),
         "effective_date": effective,
+        "fail_date": fail_from,
         "governance_present": True,
         "stats": stats,
         "findings": findings,

@@ -7,7 +7,7 @@
  "authorities": [
   {
    "path": "skills/software-project-governance/references/behavior-protocol.md",
-   "sha256_16": "2af35f0a25d50a57",
+   "sha256_16": "52f891856b001c7a",
    "line_count": 962,
    "card_count": 64,
    "non_carded": [
@@ -1901,10 +1901,10 @@
    "level": 3,
    "parent": "m7-4",
    "children": [],
-   "tokens": 1347,
-   "bytes": 4395,
+   "tokens": 1333,
+   "bytes": 4337,
    "rebased_links": 0,
-   "sha256_16": "bf8649e458af8fef"
+   "sha256_16": "6af5850e8b5cfb06"
   },
   {
    "id": "m7-4-4",

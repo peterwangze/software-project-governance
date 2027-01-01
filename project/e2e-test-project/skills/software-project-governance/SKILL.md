@@ -69,7 +69,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 前四步执行前 MUST 读 [B1 细则](references/bootstrap-protocol-details.md) §b1：`<plugin_home>` 取本次宿主技能清单中本技能 `SKILL.md` 的父目录。仅给插件包根时取其 `skills/software-project-governance` 子目录。`python "<plugin_home>/infra/verify_workflow.py" governance-bootstrap --format json`，`resolve.resolved_root_ok` 不为 true 即停并出示诊断；按 `loops` 恢复目标、单元、轮次、裁决与待办，从 `root_contract` 核对用户原话与原验收；缺证时 `loop materials --unit <id> --query "<问题词>"`，按 `--ref` 定位原件；会话恢复先核对快照年龄；完整规程见 `../../commands/governance/scenario-d.md`。
 
-**5. 工作流升级**。`migration.required` 表示安装版高于项目固定版；只读查询直接答复，已有裁决沿用；未授权版本选择用 AskUserQuestion 列保留/升级结果与回滚方式，暂缓则待升级、零升级写入。获准后完成 full 深检及 §B2，按 `../../commands/governance/scenario-c.md` 执行：更新受管段、补全计划字段；清理仅限独占安装根（`cleanup.py --target "<plugin_root>" --dry-run` 清单确认后清理）；确认宿主根后 `archive.py migrate --auto --dry-run` 取得实际归档清单；有候选就直接去掉 `--dry-run` 执行，dry-run 报告留存并随升级摘要并列清单通知；随后 `check-archive-integrity`，校验失败记录风险并阻断发布或版本收尾。
+**5. 工作流升级**。`migration.required` 表示安装版本高于项目固定版本；只读查询直接答复，已有裁决沿用；未授权版本选择用 AskUserQuestion 列保留/升级结果与回滚方式，暂缓则待升级、零升级写入。获准后完成 full 深检及 §B2，按 `../../commands/governance/scenario-c.md` 执行：更新受管段、补全计划字段；清理仅限独占安装根（`cleanup.py --target "<plugin_root>" --dry-run` 清单，单独确认该清单后清理）；确认宿主根后 `archive.py migrate --auto --dry-run` 取得实际归档清单；有候选就直接去掉 `--dry-run` 执行，dry-run 报告留存并随升级摘要并列清单通知；随后 `check-archive-integrity`，校验失败记录风险并阻断发布或版本收尾。
 
 ### B2 交叉验证与优先级（entry 模板承接）
 

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import datetime
 import os
+import re
 
 import citation_unit
 import evidence_body
@@ -56,12 +57,34 @@ DETECTION_BOUNDARY = (
     "检测边界：仅校验 FAIL 日（" + CITATION_ORIGIN_FAIL_DATE + "）之后新增的 DEC/REVIEW/收尾 EVD 账本行，"
     "违规则计 issue 并 FAIL；WARN 窗口（" + CITATION_ORIGIN_WARN_DATE + " 之后至 FAIL 日，含）内写入的行"
     "只披露不计数（单向升级的迁移边界）；"
-    "行内除本行编号外的编号 token 若为裸提（含关联任务、路径或叙述中的编号）"
-    "报 bare_id；仅路径引用须匹配引用文法才校验，普通叙述路径不判违规；"
+    "DEC 行仅扫描内容与依据两格，REVIEW 与收尾 EVD 行仅扫描描述、依据与证据位置三格"
+    "（任务列/决定人列/本行编号/机器元数据不计引用）；"
+    "仅已知治理记录编号族（DEC/EVD/REVIEW/RISK/FEAT/FIX/REL/MAINT/AUDIT/DOC/TRIAGE/RECO/DESIGN/REQ/VAL/QA/TOOL/Q/ADR 等）"
+    "的裸提报 bare_id，SHA-256/UTF-8/K-1 等非记录 token 不计；"
+    "仅路径引用须匹配引用文法才校验，普通叙述路径不判违规；"
+    "机器写入 REVIEW 行按报告路径与 report_sha256 12 位前缀校验报告原件"
+    "（成功计 passed 引用，缺失/不符按原窗口报 finding），其报告路径、review 文件名与 pins 不作为 bare_id；"
     "收尾判定仅看 EVD 行第三列是否含 收尾/收口。")
 
 _DECISION_HOT = "decision-log.md"
 _EVIDENCE_HOT = "evidence-log.md"
+_MACHINE_REVIEW_MARKER = "review-record CLI 机器写入"
+_REPORT_PIN_RE = re.compile(
+    r"(?<![A-Za-z0-9_])report_sha256=(?P<pin>[0-9a-fA-F]{12})(?![0-9a-fA-F])")
+_PIN_COMMIT_RE = re.compile(
+    r"(?<![A-Za-z0-9_])commit=[^\s;；,]+")
+_PIN_OBLIGATION_RE = re.compile(
+    r"(?<![A-Za-z0-9_])obligation=[^\s;；]+")
+_TOKEN_RE = re.compile(r"\S+")
+#: DEC-713 scan scope by record class (zero-based table cell indices):
+#: decisions scan content + basis; REVIEW and closeout EVD rows scan
+#: description + basis + evidence location.  The task/actor cell is the
+#: row's identity, not a citation.
+_SCAN_CELLS = {
+    "decision": (3, 4),
+    "review": (3, 4, 5),
+    "closeout-evidence": (3, 4, 5),
+}
 
 
 def resolve_governance_root(root):
@@ -103,6 +126,124 @@ def table_cells(text):
     if not body:
         return []
     return [cell.strip() for cell in body.split("|")]
+
+
+def _machine_review_metadata(cells):
+    """Recognize a machine-written REVIEW row and extract its report pin.
+
+    DEC-712(b) / P2-5: description carries ``review-record CLI 机器写入`` and
+    the evidence cell carries a 12-hex ``report_sha256=`` pin plus the report
+    path.  Only the exact report-path token, exact review-record filename
+    tokens and exact ``key=<value>`` pin value ranges are masked; any text
+    after them (e.g. a bare record id) remains scannable.  Returns the report
+    path, lower-cased pin and the masked evidence cell, or ``None`` when the
+    row is not a machine REVIEW row.
+    """
+    if len(cells) < 6:
+        return None
+    if _MACHINE_REVIEW_MARKER not in str(cells[3] or ""):
+        return None
+    evidence = str(cells[5] or "")
+    pins = list(_REPORT_PIN_RE.finditer(evidence))
+    if not pins:
+        return None
+    segments = []
+    start = 0
+    for index, char in enumerate(evidence):
+        if char in ";；,":
+            segments.append((start, index))
+            start = index + 1
+    segments.append((start, len(evidence)))
+
+    report_token = None
+    for seg_start, seg_end in segments:
+        raw = evidence[seg_start:seg_end]
+        if "=" in raw:
+            continue
+        for match in _TOKEN_RE.finditer(raw):
+            token = match.group(0)
+            clean = token.strip("`").strip()
+            if not clean:
+                continue
+            if "/" in clean or "\\" in clean or "." in clean:
+                report_token = (
+                    seg_start + match.start(), seg_start + match.end(), clean)
+                break
+        if report_token is not None:
+            break
+    if report_token is None:
+        return None
+    report_start, report_end, report_path = report_token
+    mask_ranges = [(report_start, report_end)]
+
+    # Exact review-record filename tokens (e.g. review-<task>-R<n>.md), never
+    # the surrounding segment text.
+    for seg_start, seg_end in segments:
+        raw = evidence[seg_start:seg_end]
+        for match in _TOKEN_RE.finditer(raw):
+            token = match.group(0)
+            clean = token.strip("`").strip()
+            if not clean or "." not in clean:
+                continue
+            base = clean.replace("\\", "/").rsplit("/", 1)[-1].lower()
+            if not base.startswith("review-"):
+                continue
+            token_start = seg_start + match.start()
+            token_end = seg_start + match.end()
+            if token_start == report_start and token_end == report_end:
+                continue
+            mask_ranges.append((token_start, token_end))
+
+    for match in pins:
+        mask_ranges.append((match.start(), match.end()))
+    for match in _PIN_COMMIT_RE.finditer(evidence):
+        mask_ranges.append((match.start(), match.end()))
+    for match in _PIN_OBLIGATION_RE.finditer(evidence):
+        value = match.group(0).split("=", 1)[1]
+        consumed = 0
+        for index, piece in enumerate(value.split(",")):
+            if index > 0 and not piece.startswith("RECHECK-"):
+                break
+            consumed += len(piece) + (1 if index > 0 else 0)
+        mask_ranges.append(
+            (match.start(), match.start() + len("obligation=") + consumed))
+
+    chars = list(evidence)
+    for mask_start, mask_end in mask_ranges:
+        for pos in range(max(0, mask_start), min(len(chars), mask_end)):
+            chars[pos] = " "
+    return {
+        "report_path": report_path,
+        "pin": pins[0].group("pin").lower(),
+        "masked_evidence": "".join(chars),
+    }
+
+
+def _validate_machine_report(row, metadata, governance_root, window):
+    """Validate the report original pinned by a machine REVIEW row."""
+    report_path = metadata["report_path"]
+    pin = metadata["pin"]
+    _parts, problem = citation_unit.normalize_rel_path(report_path)
+    if problem:
+        return _finding(row, report_path, "path_rejected", token=pin,
+                        window=window)
+    full, status = citation_unit.safe_governance_path(
+        governance_root, report_path)
+    if status == "path_rejected":
+        return _finding(row, report_path, "path_rejected", token=pin,
+                        window=window)
+    if status == "path_not_found":
+        return _finding(row, report_path, "object_missing", token=pin,
+                        window=window)
+    try:
+        actual = citation_unit.sha256_file(full)
+    except OSError:
+        return _finding(row, report_path, "object_missing", token=pin,
+                        window=window)
+    if actual[:12].lower() != pin:
+        return _finding(row, report_path, "report_sha256_mismatch",
+                        fingerprint=actual, token=pin, window=window)
+    return None
 
 
 def _closeout_marker(row):
@@ -251,7 +392,7 @@ def check_citation_origin(root, effective_date=None, fail_date=None, *, ledger_i
         ledger = citation_unit.load_ledger_index(governance_root)
 
     findings = []
-    for _kind, row, window in new_rows:
+    for kind, row, window in new_rows:
         stats["new_rows"] += 1
         row_text = row.get("text") or ""
         cells = table_cells(row_text)
@@ -267,7 +408,6 @@ def check_citation_origin(root, effective_date=None, fail_date=None, *, ledger_i
                 cells[3], cells[4], governance_root)
             cells[3] = resolved["description"]
             cells[4] = resolved["fact_basis"]
-            row_text = "| " + " | ".join(cells) + " |"
             for issue in resolved["issues"]:
                 stats["body_issues"] += 1
                 body_findings.append((
@@ -276,9 +416,29 @@ def check_citation_origin(root, effective_date=None, fail_date=None, *, ledger_i
                         row, issue.get("path") or "外置正文",
                         issue.get("text") or "外置正文缺失",
                         window=window)))
-        parsed = citation_unit.parse_citations(
-            row_text, own_id=row.get("id"))
         row_findings = list(body_findings)
+        # DEC-712(b): machine-written REVIEW rows validate the report path +
+        # 12-hex pin as one passed/failed reference and mask their machine
+        # metadata before the generic grammar scan.
+        scan_cells = list(cells)
+        if kind == "review":
+            machine = _machine_review_metadata(cells)
+            if machine is not None:
+                stats["references"] += 1
+                report_finding = _validate_machine_report(
+                    row, machine, governance_root, window)
+                if report_finding is None:
+                    stats["passed"] += 1
+                else:
+                    row_findings.append((0, report_finding))
+                scan_cells[5] = machine["masked_evidence"]
+        # DEC-713: structural columns are row identity/metadata, not
+        # citations; scan only the per-class content cells.
+        scan_text = " | ".join(
+            scan_cells[index] for index in _SCAN_CELLS.get(kind, ())
+            if 0 <= index < len(scan_cells))
+        parsed = citation_unit.parse_citations(
+            scan_text, own_id=row.get("id"))
         for reference in parsed["references"]:
             stats["references"] += 1
             ok, reason = citation_unit.validate_reference(

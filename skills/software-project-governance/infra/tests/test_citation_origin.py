@@ -150,6 +150,17 @@ class CitationGrammarTests(unittest.TestCase):
         self.assertEqual(prose["references"][0]["path"], path)
         self.assertEqual(prose["issues"], [])
 
+    def test_record_family_includes_dsr_and_test(self):
+        # P3-1: families present in load_ledger_index.by_id.
+        self.assertTrue(cu.is_record_id_token("DSR-FIX-533-001"))
+        self.assertTrue(cu.is_record_id_token("TEST-REVIEW-FEAT-001-R0"))
+        parsed = cu.parse_citations(
+            "参见 DSR-FIX-533-001 与 TEST-REVIEW-FEAT-001-R0",
+            own_id="DEC-1")
+        targets = sorted(issue["target"] for issue in parsed["issues"])
+        self.assertEqual(targets,
+                         ["DSR-FIX-533-001", "TEST-REVIEW-FEAT-001-R0"])
+
 
 class ValidationTests(unittest.TestCase):
     def setUp(self):
@@ -363,9 +374,14 @@ class ValidationTests(unittest.TestCase):
         stats = result["stats"]
         self.assertEqual(stats["skipped_historical"], 2)
         self.assertEqual(stats["new_rows"], 3)  # DEC new + closeout EVD + REVIEW
-        self.assertEqual(stats["warnings"], 3)  # each new row has bare id
+        # P11 (FEAT-154 / D8, 0.105.0; DEC-713): the task column (index 1) is
+        # the row's identity, not a citation.  The old expectation counted the
+        # REVIEW task FEAT-121 and closeout EVD task REL-109; that assumption
+        # conflicts with DEC-713.  Only the new DEC content cell's bare
+        # DEC-9001 remains a finding.
+        self.assertEqual(stats["warnings"], 1)
         targets = sorted(finding["target"] for finding in result["findings"])
-        self.assertEqual(targets, ["DEC-9001", "FEAT-121", "REL-109"])
+        self.assertEqual(targets, ["DEC-9001"])
 
         # Inject an earlier effective date: same-day row becomes new.
         earlier = _run_check(self.root, effective_date="2026-12-30")
@@ -424,11 +440,184 @@ class ValidationTests(unittest.TestCase):
         result = _run_check(self.root)
         self.assertEqual(result["stats"]["passed"], 1)
         reasons = sorted(finding["reason"] for finding in result["findings"])
-        self.assertEqual(reasons, ["bare_id", "bare_id", "bare_id"])
+        # P11 (FEAT-154 / D8, 0.105.0; DEC-713): the DEC row's structural
+        # index-2 cell (topic in this fixture; decision-maker in the live
+        # ledger) is not scanned.  The two bare ids in the content cell remain.
+        self.assertEqual(reasons, ["bare_id", "bare_id"])
         targets = {finding["target"] for finding in result["findings"]}
         self.assertEqual(targets, {"REL-113", "DEC-9001"})
         self.assertIn("bare_id", result["boundary"])
         self.assertIn("收尾", result["boundary"])
+
+
+class MachineReviewAndScanScopeTests(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = Path(self._tmp.name) / "project"
+
+    def _machine_row(self, report_path, pin, *, description=None, basis=None,
+                     obligation=None, date="2027-01-03", extra_location=""):
+        desc = description or (
+            "review-record CLI 机器写入 review 结论记录（round 1）")
+        basis = basis or "事实依据：review-record 输出摘要（机器写入）"
+        pins = "report_sha256=%s; commit=abcdef123456" % pin
+        if obligation:
+            pins += "; obligation=%s" % obligation
+        location = "%s; review-FEAT-900-R1.md; %s" % (report_path, pins)
+        if extra_location:
+            location += "; " + extra_location
+        return (
+            "| REVIEW-FEAT-900-R1 | FEAT-900 | 治理记录 | %s | %s | %s | "
+            "Code Reviewer | %s | G11 | APPROVED |"
+            % (desc, basis, location, date))
+
+    def test_machine_review_row_valid_pin_passes_and_ignores_metadata(self):
+        text = "独立审查报告正文\n"
+        full = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        row = self._machine_row(
+            ".governance/materials/FEAT-900/report.md", full[:12],
+            obligation="RECHECK-FEAT-900-R1")
+        _make_gov(self.root, evidence_rows=[row],
+                  materials={"materials/FEAT-900/report.md": text})
+        result = _run_check(self.root)
+        stats = result["stats"]
+        self.assertEqual(stats["new_rows"], 1)
+        self.assertEqual(stats["references"], 1)
+        self.assertEqual(stats["passed"], 1)
+        self.assertEqual(stats["violations"], 0, result["findings"])
+        self.assertEqual(stats["warnings"], 0, result["findings"])
+        self.assertEqual(result["findings"], [])
+
+    def test_machine_review_row_body_bare_ids_still_reported(self):
+        text = "独立审查报告正文\n"
+        full = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        row = self._machine_row(
+            ".governance/materials/FEAT-900/report.md", full[:12],
+            description=("review-record CLI 机器写入 review 结论记录（round 1）"
+                         "参见 DEC-9001"),
+            basis="事实依据：EVD-2944 与 review-record 输出摘要")
+        _make_gov(self.root, evidence_rows=[row],
+                  materials={"materials/FEAT-900/report.md": text})
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["references"], 1)
+        self.assertEqual(result["stats"]["passed"], 1)
+        targets = sorted(finding["target"] for finding in result["findings"])
+        self.assertEqual(targets, ["DEC-9001", "EVD-2944"])
+        self.assertEqual(result["stats"]["violations"], 2)
+
+    def test_machine_review_row_missing_report_fails_in_window(self):
+        row = self._machine_row(
+            ".governance/materials/FEAT-900/missing.md", "abcdef123456")
+        _make_gov(self.root, evidence_rows=[row])
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["references"], 1)
+        self.assertEqual(result["stats"]["passed"], 0)
+        self.assertEqual(result["stats"]["violations"], 1)
+        finding = result["findings"][0]
+        self.assertEqual(finding["reason"], "object_missing")
+        self.assertEqual(finding["window"], "fail")
+
+    def test_machine_review_row_pin_mismatch_fails_in_window(self):
+        text = "独立审查报告正文\n"
+        actual = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        wrong = actual[:11] + ("0" if actual[11] != "0" else "1")
+        row = self._machine_row(
+            ".governance/materials/FEAT-900/report.md", wrong)
+        _make_gov(self.root, evidence_rows=[row],
+                  materials={"materials/FEAT-900/report.md": text})
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["references"], 1)
+        self.assertEqual(result["stats"]["passed"], 0)
+        self.assertEqual(result["stats"]["violations"], 1)
+        finding = result["findings"][0]
+        self.assertEqual(finding["reason"], "report_sha256_mismatch")
+        self.assertEqual(finding["window"], "fail")
+
+    def test_machine_review_row_missing_report_respects_warn_window(self):
+        row = self._machine_row(
+            ".governance/materials/FEAT-900/missing.md", "abcdef123456",
+            date="2027-01-01")
+        _make_gov(self.root, evidence_rows=[row])
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["violations"], 0)
+        self.assertEqual(result["stats"]["warnings"], 1)
+        self.assertEqual(result["issue_count"], 0)
+        self.assertEqual(result["findings"][0]["window"], "warn")
+
+    def test_machine_review_row_rejects_path_escape(self):
+        row = self._machine_row("../outside.md", "abcdef123456")
+        _make_gov(self.root, evidence_rows=[row])
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["violations"], 1)
+        self.assertEqual(result["findings"][0]["reason"], "path_rejected")
+
+    def test_decision_scans_only_content_and_basis(self):
+        row = (
+            "| DEC-9100 | 2027-01-03 | Coordinator（按 DEC-578、DEC-705 授权） | "
+            "内容参见 DEC-9001 | 依据见 EVD-2944 |")
+        _make_gov(self.root, decision_rows=[row])
+        result = _run_check(self.root)
+        targets = sorted(finding["target"] for finding in result["findings"])
+        self.assertEqual(targets, ["DEC-9001", "EVD-2944"])
+        self.assertNotIn("DEC-578", targets)
+        self.assertNotIn("DEC-705", targets)
+
+    def test_non_record_tokens_are_not_bare_id_findings(self):
+        row = (
+            "| DEC-9101 | 2027-01-03 | Coordinator | "
+            "标准 SHA-256 与 UTF-8、K-1、P0-1、M-0、R1-20261213 | "
+            "依据 SHA-256、UTF-8 |")
+        _make_gov(self.root, decision_rows=[row])
+        result = _run_check(self.root)
+        self.assertEqual(result["findings"], [])
+
+    def test_closeout_evd_scans_description_basis_location_only(self):
+        row = (
+            "| EVD-9100 | REL-109 | 治理收尾 | 验证 DEC-9001 | "
+            "描述见 EVD-2944 | 位置见 RISK-037 | dev | 2027-01-03 | G5 | 备注 |")
+        _make_gov(self.root, evidence_rows=[row])
+        result = _run_check(self.root)
+        targets = sorted(finding["target"] for finding in result["findings"])
+        self.assertEqual(targets, ["DEC-9001", "EVD-2944", "RISK-037"])
+        self.assertNotIn("REL-109", targets)
+
+    def test_non_machine_review_row_uses_generic_grammar(self):
+        row = (
+            "| REVIEW-FEAT-900-R0 | FEAT-900 | 治理记录 | 结论参见 DEC-9001 | "
+            "事实依据见 EVD-2944 | loc 提到 RISK-037 | Code Reviewer | "
+            "2027-01-03 | G11 | APPROVED |")
+        _make_gov(self.root, evidence_rows=[row])
+        result = _run_check(self.root)
+        targets = sorted(finding["target"] for finding in result["findings"])
+        self.assertEqual(targets, ["DEC-9001", "EVD-2944", "RISK-037"])
+        self.assertNotIn("FEAT-900", targets)
+
+
+    def test_machine_review_metadata_masking_is_exact(self):
+        # P2-5: trailing bare ids after the review filename and commit pin
+        # must stay visible; only exact metadata tokens are masked.
+        text = "独立审查报告正文\n"
+        full = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        pin = full[:12]
+        evidence = (
+            ".governance/materials/FEAT-900/report.md; "
+            "review-FEAT-900-R1.md DEC-9001; "
+            "report_sha256=%s; commit=abcdef123456 DEC-9002; "
+            "notes.md EVD-2944" % pin)
+        row = (
+            "| REVIEW-FEAT-900-R1 | FEAT-900 | 治理记录 | "
+            "review-record CLI 机器写入 review 结论记录（round 1） | "
+            "事实依据：review-record 输出摘要（机器写入） | %s | "
+            "Code Reviewer | 2027-01-03 | G11 | APPROVED |" % evidence)
+        _make_gov(self.root, evidence_rows=[row],
+                  materials={"materials/FEAT-900/report.md": text})
+        result = _run_check(self.root)
+        self.assertEqual(result["stats"]["references"], 1)
+        self.assertEqual(result["stats"]["passed"], 1)
+        targets = sorted(finding["target"] for finding in result["findings"])
+        self.assertEqual(targets, ["DEC-9001", "DEC-9002", "EVD-2944"])
+        self.assertEqual(result["stats"]["violations"], 3)
 
 
 class SectionAndRegistrationTests(unittest.TestCase):
@@ -471,7 +660,10 @@ class SectionAndRegistrationTests(unittest.TestCase):
         ]
         _make_gov(self.root, evidence_rows=rows)
         raw = _run_check(self.root)
-        self.assertEqual(raw["stats"]["violations"], 4)
+        # P11 (FEAT-154 / D8, 0.105.0; DEC-713): the task column (FIX-900 /
+        # FIX-901) is row identity, not a citation; each row still carries one
+        # bare DEC-9001 in its description cell -> 2 raw violations.
+        self.assertEqual(raw["stats"]["violations"], 2)
         scope = release_scope.ReleaseScope(
             version="test", task_ids=frozenset({"FIX-900"}))
         release_scope.activate(scope)
@@ -484,12 +676,12 @@ class SectionAndRegistrationTests(unittest.TestCase):
         finally:
             release_scope.activate(None)
         text = output.getvalue()
-        self.assertEqual(narrowed["stats"]["violations"], 2)
+        self.assertEqual(narrowed["stats"]["violations"], 1)
         self.assertEqual(count, narrowed["issue_count"])
-        self.assertEqual(count, 2)
+        self.assertEqual(count, 1)
         self.assertIn("FIX-900", text)
         self.assertNotIn("FIX-901", text)
-        self.assertIn("violations: 2", text)
+        self.assertIn("violations: 1", text)
 
     def test_section_pass_summary_and_finding_cap(self):
         rows = [
@@ -527,12 +719,16 @@ class SectionAndRegistrationTests(unittest.TestCase):
         # P11 count adaptation (FEAT-148 / D11a, 0.105.0): Check 45
         # (External Evidence Body Existence & Fingerprint) appended to the
         # frozen check-segment list; count 74 -> 75, last id 44 -> 45.
-        self.assertEqual(segments["count"], 75)
-        self.assertEqual(segments["ids"][-1], "45")
-        self.assertEqual(segments["ids"][-2], "44")
+        # P11 (FEAT-154 / D8, 0.105.0): Check 46 (Closeout Consistency)
+        # appended; count 75 -> 76, last id 45 -> 46.
+        self.assertEqual(segments["count"], 76)
+        self.assertEqual(segments["ids"][-1], "46")
+        self.assertEqual(segments["ids"][-2], "45")
+        self.assertEqual(segments["ids"][-3], "44")
         self.assertEqual(segments["titles"]["44"], "Citation Origin")
         self.assertEqual(segments["titles"]["45"],
                          "External Evidence Body Existence & Fingerprint")
+        self.assertEqual(segments["titles"]["46"], "Closeout Consistency")
 
     def test_fail_window_row_counts_into_the_engine_total(self):
         # FEAT-152 / D6 (design §7.5): a row dated AFTER the FAIL date with a

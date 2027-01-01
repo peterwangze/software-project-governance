@@ -11,7 +11,7 @@ release-readiness face belongs to:
 
 Why a machine-readable registry (registered exception under DEC-606 (2) /
 DEC-594 (4); see section 7.4 of the analysis document): without it the same
-74 + face decisions would
+76 + face decisions would
 be scattered across four ``health_*_sections`` modules and
 ``release_readiness``, and no machine check could tell whether a behaviour
 change stayed inside its class.  Both lookups are fail-closed (``KeyError``
@@ -106,6 +106,11 @@ CHECK_CLASSES: dict[str, str] = {
     "41": "C",    # priority inversion guard
     "42": "C",    # discovery closure rate
     "43": "C",    # question channel
+    # FEAT-154 (0.105.0 D8): closeout consistency — class C deliberately:
+    # daily full check-governance counts its FAIL (blocks closeout / next
+    # version start), while an active release-gate scope zeroes class C
+    # (does NOT block release sign-off).
+    "46": "C",    # closeout consistency
 }
 
 #: Faces judged by ``check_release_readiness`` (design 6.1/6.7).  Keys are

@@ -1324,7 +1324,7 @@ class RendererBypassGuardTest(unittest.TestCase):
     dict has no constant ``code`` key; every subscript assignment,
     ``setdefault`` and ``update``-carried ``error`` is a hit (static code
     cannot see whether the mutated dict has a ``code``).  The hit set must
-    EQUAL the registration set (fifteen exemptions + one deferred item), and
+    EQUAL the registration set (all exemptions plus one deferred item), and
     every entry carries its file, enclosing function, the hit's ordinal
     inside that function (identical digests in one function are separate
     entries), the ``ast.dump`` digest of the ``error`` value, and a reason
@@ -1347,9 +1347,10 @@ class RendererBypassGuardTest(unittest.TestCase):
     registration equality.
     """
 
-    #: The fifteen exemptions (design-addendum §2.4 table, as amended by
-    #: ADR1R1-01/02 and the Architect's R2 classification of the nine
-    #: first-run out-of-list hits).  Reasons use one of the three kinds.
+    #: The registered exemptions (design-addendum §2.4 table, as amended by
+    #: ADR1R1-01/02, the Architect's R2 classification of the nine first-run
+    #: out-of-list hits, and the Architect's classification of the FEAT-154 D8
+    #: out-of-list hits).  Reasons use one of the three kinds.
     EXEMPT_SITES = {
         ("write_guard_state.py", "consume_violations", 1, "ccadad73636cf968"):
             "进程内返回值且不到任何 CLI 出口（reconcile_violation_state 转成 issue）",
@@ -1478,6 +1479,69 @@ class RendererBypassGuardTest(unittest.TestCase):
          "c5eeac5274313420"):
             "不是拒绝的载荷形状（--output 写失败回执面：键 schema、status、"
             "error；拒绝判定在 status 与退出码 1）",
+        # FEAT-154 / D8 (0.105.0): closeout cleanup read/plan/receipt result
+        # surfaces; refusal decisions ride status, exit codes and findings,
+        # not the presence of an ``error`` key.
+        ("checks/closeout_domain.py", "_versioned_entries", 1,
+         "d4d89d2b9a7360ee"):
+            "不是拒绝的载荷形状（收尾清单/回执读取结果条目：读它的键 path、"
+            "data、error、version、kind；读取失败记在条目里，拒绝判定在调用方 "
+            "findings/status）",
+        ("closeout_cleanup.py", "registered_temp_matches", 1,
+         "d4d89d2b9a7360ee"):
+            "不是拒绝的载荷形状（登记临时路径发现结果条目：读它的键 path、"
+            "reason、error、cleanup_eligible；路径被拒只作发现事实，拒绝判定在"
+            "调用方 findings/status）",
+        ("closeout_cleanup.py", "_list_branch_refs", 1,
+         "15f5c96ca6f9726e"):
+            "不是拒绝的载荷形状（分支清单读取结果面：读它的键 available、"
+            "error、local、remote；git 读取失败只降级 available=false，拒绝"
+            "判定在调用方 findings/status）",
+        ("closeout_cleanup.py", "apply_branch_deletes", 1,
+         "15f5c96ca6f9726e"):
+            "不是拒绝的载荷形状（分支删除错误条目：读它的键 ref、error；删除"
+            "失败收集进 errors 列表，拒绝判定在 status 与退出码）",
+        ("closeout_cleanup.py", "_work_directory_entries", 1,
+         "d4d89d2b9a7360ee"):
+            "不是拒绝的载荷形状（工作目录读取结果条目：读它的键 path、exists、"
+            "action、error；路径无效只记 action=invalid_path，拒绝判定在调用方 "
+            "plan status/errors）",
+        ("closeout_cleanup.py", "apply_plan", 1, "fb18f0c759882011"):
+            "不是拒绝的载荷形状（apply 计划校验错误条目：读它的键 path、error；"
+            "路径校验失败收集进 plan_errors，拒绝判定在 status=refused 与退出码 2）",
+        ("closeout_cleanup.py", "apply_plan", 2, "f63c60a84b25f571"):
+            "不是拒绝的载荷形状（apply 计划校验错误条目：读它的键 path、error；"
+            "路径解析失败收集进 plan_errors，拒绝判定在 status=refused 与退出码 2）",
+        ("closeout_cleanup.py", "apply_plan", 3, "8c1caeaa592c43dc"):
+            "不是拒绝的载荷形状（apply 计划校验错误条目：读它的键 path、error；"
+            "硬排除路径被拒收集进 plan_errors，拒绝判定在 status=refused 与退出码 2）",
+        ("closeout_cleanup.py", "apply_plan", 4, "af8753304c6f5cbc"):
+            "不是拒绝的载荷形状（apply 计划校验错误条目：读它的键 path、error；"
+            "符号链接/reparse 被拒收集进 plan_errors，拒绝判定在 status=refused 与退出码 2）",
+        ("closeout_cleanup.py", "apply_plan", 5, "a8403d3e45c90475"):
+            "不是拒绝的载荷形状（apply 计划校验错误条目：读它的键 path、error；"
+            "git 跟踪状态不明被拒收集进 plan_errors，拒绝判定在 status=refused 与退出码 2）",
+        ("closeout_cleanup.py", "apply_plan", 6, "fb18f0c759882011"):
+            "不是拒绝的载荷形状（apply 目录计划校验错误条目：读它的键 path、error；"
+            "路径校验失败收集进 plan_errors，拒绝判定在 status=refused 与退出码 2）",
+        ("closeout_cleanup.py", "apply_plan", 7, "f63c60a84b25f571"):
+            "不是拒绝的载荷形状（apply 目录计划校验错误条目：读它的键 path、error；"
+            "路径解析失败收集进 plan_errors，拒绝判定在 status=refused 与退出码 2）",
+        ("closeout_cleanup.py", "apply_plan", 8, "204ee560a9f907f1"):
+            "不是拒绝的载荷形状（apply 目录计划校验错误条目：读它的键 path、error；"
+            "硬排除目录被拒收集进 plan_errors，拒绝判定在 status=refused 与退出码 2）",
+        ("closeout_cleanup.py", "apply_plan", 9, "af8753304c6f5cbc"):
+            "不是拒绝的载荷形状（apply 目录计划校验错误条目：读它的键 path、error；"
+            "符号链接/reparse 被拒收集进 plan_errors，拒绝判定在 status=refused 与退出码 2）",
+        ("closeout_cleanup.py", "apply_plan", 10, "c5eeac5274313420"):
+            "不是拒绝的载荷形状（apply 文件删除错误条目：读它的键 path、error；"
+            "删除失败收集进 errors 列表，拒绝判定在 status 与退出码）",
+        ("closeout_cleanup.py", "apply_plan", 11, "c5eeac5274313420"):
+            "不是拒绝的载荷形状（apply 目录删除错误条目：读它的键 path、error；"
+            "删除失败收集进 errors 列表，拒绝判定在 status 与退出码）",
+        ("closeout_cleanup.py", "apply_plan", 12, "c5eeac5274313420"):
+            "不是拒绝的载荷形状（apply 回执写入错误条目：读它的键 path、error；"
+            "写入失败收集进 errors 列表并附带 receipt，拒绝判定在 status 与退出码）",
     }
 
     #: The one deferred item (§2.4 decision 3): a different command family's

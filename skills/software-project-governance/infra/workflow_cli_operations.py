@@ -431,6 +431,7 @@ def register_governance_tools(subparsers):
     import governance_search
     import governance_card
     import handoff_export
+    import closeout_cleanup
 
     # governance-cost-report (FEAT-032 / AUDIT-154 slice A-1 — governance
     # cost observability: TTFA, time-to-substantive-work, token breakdown,
@@ -539,6 +540,21 @@ def register_governance_tools(subparsers):
              "--recent-decisions/--format)",
     )
     handoff_export.add_arguments(he_p)
+
+    # closeout-cleanup (FEAT-154 / 0.105.0 D8 — governance closeout cleanup:
+    # default zero-write dry-run plan; --apply deletes only registered
+    # current-round temp paths and confirmed-merged round branch refs, never
+    # hard exclusions / unknown-source discovery files; args and handler live
+    # in closeout_cleanup.py)
+    cc_p = subparsers.add_parser(
+        "closeout-cleanup",
+        help="Closeout cleanup (FEAT-154): default dry-run; --apply removes "
+             "only registered current-round temp paths and confirmed-merged "
+             "round branch refs, never hard exclusions; writes cleanup "
+             "receipt (--register/--apply/--receipt/--version/--since/"
+             "--check-pr/--format)",
+    )
+    closeout_cleanup.add_arguments(cc_p)
 
 
 def register_write_guard(subparsers):

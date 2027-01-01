@@ -59,8 +59,13 @@ from contract_matrix import generator as cmg  # noqa: E402
 # & Fingerprint); regenerated via generator.py --regen (check_segments count
 # 74 -> 75, FROZEN_CHECK_SEGMENT_COUNT 73 -> 74 below keeps the historical
 # +1 shape for the last segment; cli_dispatch keys unchanged).
-FROZEN_CLI_KEY_COUNT = 114
-FROZEN_CHECK_SEGMENT_COUNT = 74
+# 115: FEAT-154 (0.105.0 D8) adds the `closeout-cleanup` command and Check 46
+# (Closeout Consistency); regenerated via generator.py --regen (cli_dispatch
+# key_count 114 -> 115, handler_count 112 -> 113; check_segments count
+# 75 -> 76, FROZEN_CHECK_SEGMENT_COUNT 74 -> 75 below keeps the historical
+# +1 shape for the last segment).
+FROZEN_CLI_KEY_COUNT = 115
+FROZEN_CHECK_SEGMENT_COUNT = 75
 
 
 @lru_cache(maxsize=1)
@@ -317,14 +322,17 @@ class CheckSegmentsFaceTests(unittest.TestCase):
     def test_freeze_point_count(self):
         stored = _stored_snapshot()["faces"]["check_segments"]
         self.assertEqual(stored["count"], FROZEN_CHECK_SEGMENT_COUNT + 1)
-        self.assertEqual(stored["ids"][-1], "45")
-        self.assertEqual(stored["ids"][-2], "44")
-        self.assertEqual(stored["ids"][-3], "43")
+        # P11 (FEAT-154 / D8): Check 46 (Closeout Consistency) appended to the
+        # frozen check-segment list; count 75 -> 76, last id 45 -> 46.
+        self.assertEqual(stored["ids"][-1], "46")
+        self.assertEqual(stored["ids"][-2], "45")
+        self.assertEqual(stored["ids"][-3], "44")
         self.assertEqual(len(stored["ids"][:-1]), FROZEN_CHECK_SEGMENT_COUNT)
         self.assertEqual(stored["titles"]["43"], "question_channel")
         self.assertEqual(stored["titles"]["44"], "Citation Origin")
         self.assertEqual(stored["titles"]["45"],
                          "External Evidence Body Existence & Fingerprint")
+        self.assertEqual(stored["titles"]["46"], "Closeout Consistency")
         self.assertEqual(stored["count"], len(stored["ids"]))
         self.assertEqual(stored["count"], len(stored["titles"]))
         self.assertEqual(len(stored["ids"]), len(set(stored["ids"])))

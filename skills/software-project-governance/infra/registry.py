@@ -211,6 +211,8 @@ LOADER_WHITELIST: Tuple[str, ...] = (
     "checks.capability_registry",
     "checks.citation_domain",
     "checks.ci_domain",
+    # FEAT-154 (0.105.0 D8): Check 46 closeout consistency domain leaf.
+    "checks.closeout_domain",
     "checks.dsh_boundary",
     "checks.evidence_body_domain",
     "checks.evidence_domain",
@@ -267,6 +269,11 @@ LOADER_WHITELIST: Tuple[str, ...] = (
     # loop-engineering registry reviewer_gates table; wired by the engine only,
     # stdlib-only at import time.
     "dispatch_check",
+    # FEAT-154 (0.105.0 D8): closeout cleanup tool — default dry-run,
+    # --apply deletes only registered current-round temp paths / confirmed-
+    # merged round branch refs; hard exclusions never touched; retention
+    # mapping loaded from core/retention-mapping.json; stdlib-only at import.
+    "closeout_cleanup",
     # FEAT-155 (0.105.0 D13): read-only handoff export package handler —
     # active units + root contracts + pending/recent decisions + checksum
     # list; --verify validates package references against hot + archive;
@@ -412,6 +419,10 @@ _COMMANDS: Tuple[Tuple[CommandKey, str], ...] = (
     ("check-version-consistency",
      "release_check_bindings.cmd_check_version_consistency"),
     ("check-vertical-slices", "delivery_check_bindings.cmd_check_vertical_slices"),
+    # FEAT-154 (0.105.0 D8): closeout cleanup (default dry-run; --apply) and
+    # retention mapping tooling — wired by the engine only, stdlib-only at
+    # import time.
+    ("closeout-cleanup", "closeout_cleanup.cmd_closeout_cleanup"),
     ("dsh-doctor", "dsh_doctor.main"),
     ("e2e-check", "workflow_runtime_bindings.cmd_e2e_check"),
     ("enforcement-check", "workflow_guard_bindings.cmd_enforcement_check_engine"),
@@ -559,12 +570,15 @@ _SEGMENT_LOADERS: Tuple[Tuple[str, str], ...] = (
     ("43", "checks.question_checks.check_question_channel"),
     ("44", "checks.citation_domain.check_citation_origin"),
     ("45", "checks.evidence_body_domain.check_external_evidence_body"),
+    # FEAT-154 (0.105.0 D8): Check 46 closeout consistency — class C
+    # (blocks closeout, not release signoff); shares closeout_cleanup helpers.
+    ("46", "checks.closeout_domain.check_closeout_consistency"),
 )
-"""75 segments ↔ the entry point the engine's section actually calls.
+"""76 segments ↔ the entry point the engine's section actually calls.
 
 Machine-derived in two passes: the section's single check-entry call name
 (``check_*`` / ``scan_*``) cross-referenced with that symbol's defining infra
-module. 73 of 75 resolve uniquely; ``24`` / ``28b`` name the implementing
+module. 74 of 76 resolve uniquely; ``24`` / ``28b`` name the implementing
 domain module behind an engine delegating wrapper (``DELEGATED_LOADERS``).
 
 Segment ``40`` (``verify_workflow.check_dsh_skills_manifest``) was removed with

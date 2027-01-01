@@ -500,9 +500,8 @@ class HandoffExportTests(unittest.TestCase):
         raw = he.canonical_package_bytes(payload)
         decision_path = self.gov / "decision-log.md"
         text = decision_path.read_text(encoding="utf-8")
-        decision_path.write_text(
-            text.replace("决定内容101", "决定内容101-已改"),
-            encoding="utf-8", newline="\n")
+        _write(decision_path,
+               text.replace("决定内容101", "决定内容101-已改"))
         report = self._verify(payload, raw)
         self.assertEqual(report["status"], "mismatch")
         reasons = {

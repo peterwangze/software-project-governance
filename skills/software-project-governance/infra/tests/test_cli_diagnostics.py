@@ -1437,6 +1437,47 @@ class RendererBypassGuardTest(unittest.TestCase):
          "aa3f5c601fe3a047"):
             "不是拒绝的载荷形状（FIX-690 任务级线的证据账本读取失败标记；"
             "guard 另行 fail-closed 拒绝）",
+        # FEAT-155 / D13 (handoff-export, 0.105.0): disclosure faces of the
+        # read-only export/verify command; refusal decisions ride status and
+        # exit codes, not the presence of an ``error`` key.
+        ("handoff_export.py", "_load_authority_events", 1,
+         "c5eeac5274313420"):
+            "不是拒绝的载荷形状（读取结果披露面：结果含键 state、events、"
+            "integrity、error（调用方读 state/integrity/skipped_lines）；"
+            "读取失败只降级 state=unavailable，拒绝判定在导出 status/退出码）",
+        ("handoff_export.py", "_load_authority_events", 2,
+         "c5eeac5274313420"):
+            "不是拒绝的载荷形状（读取结果披露面：结果含键 state、events、"
+            "integrity、error（调用方读 state/integrity/skipped_lines）；"
+            "读取失败只降级 state=unavailable，拒绝判定在导出 status/退出码）",
+        ("handoff_export.py", "_pending_questions", 1,
+         "c5eeac5274313420"):
+            "不是拒绝的载荷形状（pending-questions 读取披露面：读它的键 "
+            "state、items、error；解析失败只降级 state=parse_error/"
+            "unavailable，拒绝判定在导出 status/退出码）",
+        ("handoff_export.py", "_pending_questions", 2,
+         "c5eeac5274313420"):
+            "不是拒绝的载荷形状（pending-questions 读取披露面：读它的键 "
+            "state、items、error；解析失败只降级 state=parse_error/"
+            "unavailable，拒绝判定在导出 status/退出码）",
+        ("handoff_export.py", "_pending_questions", 3,
+         "79ad1971f1833147"):
+            "不是拒绝的载荷形状（pending-questions 读取披露面：读它的键 "
+            "state、items、error；结构校验失败只降级 state=parse_error，"
+            "拒绝判定在导出 status/退出码）",
+        ("handoff_export.py", "_pending_questions", 4,
+         "c5eeac5274313420"):
+            "不是拒绝的载荷形状（pending-questions 读取披露面：读它的键 "
+            "state、items、error；状态集读取失败只降级 state=unavailable，"
+            "拒绝判定在导出 status/退出码）",
+        ("handoff_export.py", "_run_verify", 1, "c5eeac5274313420"):
+            "不是拒绝的载荷形状（--verify 校验报告面：键 schema、status、"
+            "reason、error、checksum_manifest、counts、mismatches、missing、"
+            "objects；拒绝判定在 status 与退出码 2）",
+        ("handoff_export.py", "cmd_handoff_export", 1,
+         "c5eeac5274313420"):
+            "不是拒绝的载荷形状（--output 写失败回执面：键 schema、status、"
+            "error；拒绝判定在 status 与退出码 1）",
     }
 
     #: The one deferred item (§2.4 decision 3): a different command family's

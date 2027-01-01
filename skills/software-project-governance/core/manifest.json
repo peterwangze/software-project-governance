@@ -323,6 +323,18 @@
         "type": "file"
       },
       {
+        "path": "skills/software-project-governance/infra/handoff_export.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/tests/test_handoff_export.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/tests/test_windows_d13.py",
+        "type": "file"
+      },
+      {
         "path": "skills/software-project-governance/references/execution-packet.md",
         "type": "file"
       },

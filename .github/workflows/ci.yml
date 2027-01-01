@@ -36,9 +36,10 @@ jobs:
         # (test_scenario_cards, test_governance_card, test_d6_resident_checklist,
         # test_e1_startup_gate, test_windows_d6) into the same entry. FEAT-153 (D7)
         # wires context-burden, dispatch-check and the Windows D7 slice
-        # (test_context_burden, test_dispatch_check, test_windows_d7). Later slices
-        # (D11) add their new cases in their own PRs. This entry names only modules
-        # that exist.
+        # (test_context_burden, test_dispatch_check, test_windows_d7). FEAT-155 (D13)
+        # wires the read-only handoff export and its Windows slice
+        # (test_handoff_export, test_windows_d13). Later slices (D11) add their new
+        # cases in their own PRs. This entry names only modules that exist.
         python-version: ['3.9', '3.10', '3.11']
     runs-on: ubuntu-24.04
     steps:
@@ -63,7 +64,7 @@ jobs:
         working-directory: skills/software-project-governance/infra/tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m unittest -v test_ci_probes test_governance_index test_windows_d1 test_governance_progress test_windows_d4 test_governance_search test_citation_origin test_windows_d2 test_bootstrap_compact_index test_loop_status_brief test_windows_d3 test_rule_projection test_windows_d5 test_scenario_cards test_governance_card test_d6_resident_checklist test_e1_startup_gate test_windows_d6 test_context_burden test_dispatch_check test_windows_d7
+        run: python -m unittest -v test_ci_probes test_governance_index test_windows_d1 test_governance_progress test_windows_d4 test_governance_search test_citation_origin test_windows_d2 test_bootstrap_compact_index test_loop_status_brief test_windows_d3 test_rule_projection test_windows_d5 test_scenario_cards test_governance_card test_d6_resident_checklist test_e1_startup_gate test_windows_d6 test_context_burden test_dispatch_check test_windows_d7 test_handoff_export test_windows_d13
       - name: Fetch the source used by the v0.87.0 compatibility tests
         if: matrix.python-version == '3.11'
         run: git fetch --no-tags --depth=1 origin refs/tags/v0.87.0:refs/tags/v0.87.0
@@ -149,15 +150,15 @@ jobs:
           test_citation_origin
           test_bootstrap_compact_index
           test_loop_status_brief
-      # D12 Windows new-test discovery rule: subsequent slices (D1/D2/D3/D4/D5/D6/D7/D11)
+      # D12 Windows new-test discovery rule: subsequent slices (D1/D2/D3/D4/D5/D6/D7/D11/D13)
       # put their new Windows cases in modules named test_windows_<slice>.py under
       # skills/software-project-governance/infra/tests; the discovery step below
       # picks them up without editing ci.yml. D1's test_windows_d1.py, D2's
       # test_windows_d2.py, D3's test_windows_d3.py, D4's test_windows_d4.py,
-      # D5's test_windows_d5.py, D6's test_windows_d6.py and D7's
-      # test_windows_d7.py are loaded there; the non-test_windows_ D5/D6/D7 modules
-      # run in the Ubuntu 3.11 full suite and the Ubuntu 3.9/3.10 explicit entry
-      # above. Do not name tests that do not exist.
+      # D5's test_windows_d5.py, D6's test_windows_d6.py, D7's
+      # test_windows_d7.py and D13's test_windows_d13.py are loaded there; the
+      # non-test_windows_ D5/D6/D7/D13 modules run in the Ubuntu 3.11 full suite
+      # and the Ubuntu 3.9/3.10 explicit entry above. Do not name tests that do not exist.
       - name: Run discovered Windows slice tests
         working-directory: skills/software-project-governance/infra/tests
         run: >-

@@ -266,6 +266,12 @@ LOADER_WHITELIST: Tuple[str, ...] = (
     # loop-engineering registry reviewer_gates table; wired by the engine only,
     # stdlib-only at import time.
     "dispatch_check",
+    # FEAT-155 (0.105.0 D13): read-only handoff export package handler —
+    # active units + root contracts + pending/recent decisions + checksum
+    # list; --verify validates package references against hot + archive;
+    # --output only outside .governance/; wired by the engine only,
+    # stdlib-only at import time.
+    "handoff_export",
     # FEAT-055 (0.86.0 batch 2.0): governed writer family — three
     # self-contained batch-1 modules whose dispatch the engine wires
     # (governance_cost pattern); stdlib-only at import time, each exposes an
@@ -428,6 +434,7 @@ _COMMANDS: Tuple[Tuple[CommandKey, str], ...] = (
     ("governance-card", "governance_card.cmd_governance_card"),
     ("context-burden", "context_burden.cmd_context_burden"),
     ("dispatch", "dispatch_check.cmd_dispatch"),
+    ("handoff-export", "handoff_export.cmd_handoff_export"),
     ("governance-write-guard", "workflow_guard_bindings.cmd_governance_write_guard"),
     ("goal-bridge", "workflow_guard_bindings.cmd_goal_bridge_engine"),
     ("isolation-capability",

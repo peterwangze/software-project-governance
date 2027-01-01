@@ -382,14 +382,21 @@ class BackwardCompat087ViewTests(unittest.TestCase):
             written = json.loads(state_path.read_text(encoding="utf-8"))
             # 0.88 写入器产出 ⊇ 0.87 已知 3 键形状；0.88 增量键 = updated_at
             # （REL-089 实测——0.87 加载器仅校验 schema_version/files，
-            # 未知键容忍，schema 兼容成立；增量键如实披露于报告）
+            # 未知键容忍，schema 兼容成立；增量键如实披露于报告）。
+            # P11 / FEAT-148 D11b（设计 §7.1）：每个观测面的最近一次结果
+            # 留在 .write-guard-state.json 的 observation_face；0.87 加载器
+            # 仍只校验 schema_version/files、未知键容忍，兼容证明下方子进程
+            # 实跑保留并加强。
             self.assertLessEqual(
                 {"schema_version", "tool", "files"},
                 set(written.keys()))
             self.assertLessEqual(
                 set(written.keys()),
-                {"schema_version", "tool", "files", "updated_at"})
+                {"schema_version", "tool", "files", "updated_at",
+                 "observation_face"})
             self.assertEqual(written["schema_version"], 1)
+            self.assertIsInstance(written.get("observation_face"), dict)
+            self.assertIn("surfaces", written["observation_face"])
             script = (
                 "import json, sys, pathlib\n"
                 "import verify_workflow as v\n"

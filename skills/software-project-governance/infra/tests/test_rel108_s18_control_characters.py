@@ -15,6 +15,7 @@ INFRA = Path(__file__).resolve().parents[1]
 if str(INFRA) not in sys.path:
     sys.path.insert(0, str(INFRA))
 
+import evidence_body
 import governance_store as gs
 import ledger_identifiers as identifiers
 from resolve_entry import read_active_version
@@ -489,7 +490,15 @@ class ReviewedLayoutTests(unittest.TestCase):
                 result = self.call(root, fact, field=field)
                 self.assertEqual(result["code"], "ok", result)
                 row, = log.read_bytes()[len(before):].decode("utf-8").splitlines()
-                cell = gs._split_row(row)[3 if field == "description" else 4]
+                cells = gs._split_row(row)
+                # D11a: a large review-facts cell may be externalized to
+                # materials/<task>/artifacts/<op>.json (single pointer); read
+                # the resolved full body before parsing the structured facts.
+                resolved = evidence_body.resolve_row_fields(
+                    cells[3], cells[4], root / ".governance")
+                self.assertEqual(resolved["issues"], [])
+                cell = resolved["description" if field == "description"
+                                 else "fact_basis"]
                 _, facts, error = gs.read_structured_fact(cell)
                 self.assertIsNone(error)
                 self.assertEqual(facts["commands"][0]["cmd"], "run test")

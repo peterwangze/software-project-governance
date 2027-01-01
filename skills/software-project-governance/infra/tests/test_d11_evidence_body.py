@@ -22,8 +22,12 @@ import receipt_sealing  # noqa: E402
 from checks import evidence_body_domain as check45  # noqa: E402
 from checks import evidence_domain as ed  # noqa: E402
 from checks import review_domain as rd  # noqa: E402
+from resolve_entry import read_active_version  # noqa: E402
 import cleanup as cleanup_mod  # noqa: E402
 import recommendation_checks  # noqa: E402
+
+# DEC-213③: derive the active version at runtime (no literal pin).
+_ACTIVE_VERSION = read_active_version() or "0.0.0"
 
 
 GOAL = "目标对齐：" + ("D11 外置正文验证目标对齐段落" * 4)
@@ -1064,9 +1068,9 @@ class R1ReceiptSealingAndRecoveryTests(unittest.TestCase):
                 op: self._ledger(op, "FEAT-148")}}), encoding="utf-8")
         with mock.patch.object(archive, "ROOT", root):
             with mock.patch.object(archive, "_archived_task_versions",
-                                   return_value={"FEAT-148": "0.104.0"}):
+                                   return_value={"FEAT-148": _ACTIVE_VERSION}):
                 result = archive.migrate_by_version(
-                    "0.104.0", "0.104.0", dry_run=False)
+                    _ACTIVE_VERSION, _ACTIVE_VERSION, dry_run=False)
         self.assertEqual(result["tasks_archived"], 0)
         self.assertEqual(result.get("receipts_sealed"), 1)
         self.assertTrue((gov / "archive" / "receipts" /
@@ -1097,7 +1101,7 @@ class R1ReceiptSealingAndRecoveryTests(unittest.TestCase):
                        "receipts_sealed": 1}
             args2 = SimpleNamespace(
                 auto=False, dry_run=False, row_family="EVD",
-                version_start="0.104.0", version_end="0.104.0",
+                version_start=_ACTIVE_VERSION, version_end=_ACTIVE_VERSION,
                 no_evidence=False)
             impl2 = {"migrate_by_version": lambda *_a, **_kw: result2}
             out2 = io.StringIO()

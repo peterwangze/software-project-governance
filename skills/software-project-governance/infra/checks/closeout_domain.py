@@ -77,6 +77,10 @@ DETECTION_BOUNDARY = (
 # ── discovery helpers ───────────────────────────────────────────────────────
 
 
+def _finding(code, detail, severity="FAIL"):
+    return {"code": code, "severity": severity, "detail": detail}
+
+
 def _rel(project_root, path):
     try:
         rel = os.path.relpath(os.path.abspath(path), os.path.abspath(project_root))
@@ -335,31 +339,39 @@ def _validate_target_doc(doc, version, project_root, governance_dir):
     findings = []
     stats = {"readings": 0, "evidence": 0, "evidence_verified": 0}
     if not isinstance(doc, dict):
-        findings.append({"code": "target_comparison_invalid",
-                         "severity": "FAIL",
-                         "detail": "target comparison document must be a JSON object"})
+        findings.append(_finding(
+            "target_comparison_invalid",
+            "target comparison document must be a JSON object",
+        ))
         return findings, stats
     if doc.get("schema") != cc.TARGET_COMPARISON_SCHEMA:
-        findings.append({"code": "target_comparison_invalid", "severity": "FAIL",
-                         "detail": "target comparison schema must be %s"
-                                   % cc.TARGET_COMPARISON_SCHEMA})
+        findings.append(_finding(
+            "target_comparison_invalid",
+            "target comparison schema must be %s"
+            % cc.TARGET_COMPARISON_SCHEMA,
+        ))
     if doc.get("version") != version:
-        findings.append({"code": "target_comparison_invalid", "severity": "FAIL",
-                         "detail": "target comparison version %r != %r"
-                                   % (doc.get("version"), version)})
+        findings.append(_finding(
+            "target_comparison_invalid",
+            "target comparison version %r != %r"
+            % (doc.get("version"), version),
+        ))
     readings = doc.get("readings")
     if not isinstance(readings, list) or not readings:
-        findings.append({"code": "target_comparison_invalid", "severity": "FAIL",
-                         "detail": "target comparison has no readings"})
+        findings.append(_finding(
+            "target_comparison_invalid",
+            "target comparison has no readings",
+        ))
         return findings, stats
     stats["readings"] = len(readings)
     materials_root = os.path.abspath(os.path.join(governance_dir, "materials"))
     for index, reading in enumerate(readings):
         problems = []
         if not isinstance(reading, dict):
-            findings.append({"code": "target_comparison_reading_invalid",
-                             "severity": "FAIL",
-                             "detail": "reading[%d] is not an object" % index})
+            findings.append(_finding(
+                "target_comparison_reading_invalid",
+                "reading[%d] is not an object" % index,
+            ))
             continue
         for field in ("target", "metric", "baseline", "reading", "conclusion"):
             value = reading.get(field)
@@ -421,12 +433,11 @@ def _validate_target_doc(doc, version, project_root, governance_dir):
                 continue
             stats["evidence_verified"] += 1
         if problems:
-            findings.append({
-                "code": "target_comparison_reading_invalid",
-                "severity": "FAIL",
-                "detail": "reading[%d] (%s): %s"
-                          % (index, reading.get("target") or "?", "; ".join(problems)),
-            })
+            findings.append(_finding(
+                "target_comparison_reading_invalid",
+                "reading[%d] (%s): %s"
+                % (index, reading.get("target") or "?", "; ".join(problems)),
+            ))
     return findings, stats
 
 
@@ -527,7 +538,7 @@ def check_closeout_consistency(project_root, *, register_path=None,
         code, detail = explicit_register_problem
         result["applicability"] = "applicable"
         result["reason"] = "explicit closeout register missing/invalid; fail-closed"
-        result["findings"] = [{"code": code, "severity": "FAIL", "detail": detail}]
+        result["findings"] = [_finding(code, detail)]
         result["issue_count"] = 1
         result["stats"] = {"version": version, "findings": 1}
         if (explicit_register
@@ -547,10 +558,10 @@ def check_closeout_consistency(project_root, *, register_path=None,
             findings = []
             for entry in corrupt_registers:
                 detail = entry.get("error") or "; ".join(entry.get("issues") or [])
-                findings.append({
-                    "code": "register_invalid", "severity": "FAIL",
-                    "detail": "%s: %s" % (_rel(project_root, entry["path"]), detail),
-                })
+                findings.append(_finding(
+                    "register_invalid",
+                    "%s: %s" % (_rel(project_root, entry["path"]), detail),
+                ))
             result["applicability"] = "applicable"
             result["reason"] = "closeout register invalid/unreadable; fail-closed"
             result["findings"] = findings
@@ -600,11 +611,10 @@ def check_closeout_consistency(project_root, *, register_path=None,
         mapping = cc.load_retention_mapping()
         context = cc.build_hard_exclusion_context(project_root, mapping)
     except ValueError as exc:
-        result["findings"] = [{
-            "code": "retention_mapping_invalid",
-            "severity": "FAIL",
-            "detail": str(exc),
-        }]
+        result["findings"] = [_finding(
+            "retention_mapping_invalid",
+            str(exc),
+        )]
         result["issue_count"] = 1
         result["stats"] = {"version": version, "findings": 1}
         return result
@@ -616,50 +626,66 @@ def check_closeout_consistency(project_root, *, register_path=None,
                          if entry.get("error") or entry.get("issues")]
     for entry in invalid_registers:
         detail = entry.get("error") or "; ".join(entry.get("issues") or [])
-        findings.append({"code": "register_invalid", "severity": "FAIL",
-                         "detail": "%s: %s" % (_rel(project_root, entry["path"]), detail)})
+        findings.append(_finding(
+            "register_invalid",
+            "%s: %s" % (_rel(project_root, entry["path"]), detail),
+        ))
     if len(valid_registers) > 1:
-        findings.append({"code": "register_ambiguous", "severity": "FAIL",
-                         "detail": "multiple closeout registers for %s: %s"
-                                   % (version, [_rel(project_root, e["path"])
-                                                for e in valid_registers])})
+        findings.append(_finding(
+            "register_ambiguous",
+            "multiple closeout registers for %s: %s"
+            % (version, [_rel(project_root, e["path"])
+                         for e in valid_registers]),
+        ))
     register_entry = valid_registers[0] if valid_registers else None
     register = register_entry["data"] if register_entry else None
     if register_entry is None:
-        findings.append({"code": "register_missing", "severity": "FAIL",
-                         "detail": "closeout register for %s is missing or unreadable" % version})
+        findings.append(_finding(
+            "register_missing",
+            "closeout register for %s is missing or unreadable" % version,
+        ))
     else:
         result["files"]["register"] = _rel(project_root, register_entry["path"])
 
     # ── closeout receipt (steps 1-3) and (a) ──
     receipt_entry = None
     if len(receipts) > 1:
-        findings.append({"code": "closeout_receipt_ambiguous", "severity": "FAIL",
-                         "detail": "multiple closeout receipts for %s: %s"
-                                   % (version, [_rel(project_root, e["path"])
-                                                for e in receipts])})
+        findings.append(_finding(
+            "closeout_receipt_ambiguous",
+            "multiple closeout receipts for %s: %s"
+            % (version, [_rel(project_root, e["path"])
+                         for e in receipts]),
+        ))
     if receipts:
         receipt_entry = receipts[0]
         result["files"]["closeout_receipt"] = _rel(project_root, receipt_entry["path"])
     else:
-        findings.append({"code": "closeout_receipt_missing", "severity": "FAIL",
-                         "detail": "closeout receipt (%s) for %s is missing"
-                                   % (cc.DEFAULT_RECEIPT_NAME, version)})
+        findings.append(_finding(
+            "closeout_receipt_missing",
+            "closeout receipt (%s) for %s is missing"
+            % (cc.DEFAULT_RECEIPT_NAME, version),
+        ))
     if receipt_entry is not None:
         data = receipt_entry["data"]
         if receipt_entry.get("error") or not isinstance(data, dict):
-            findings.append({"code": "closeout_receipt_invalid", "severity": "FAIL",
-                             "detail": "closeout receipt unreadable: %s"
-                                       % (receipt_entry.get("error") or "not an object")})
+            findings.append(_finding(
+                "closeout_receipt_invalid",
+                "closeout receipt unreadable: %s"
+                % (receipt_entry.get("error") or "not an object"),
+            ))
         else:
             if data.get("schema") != cc.RECEIPT_SCHEMA:
-                findings.append({"code": "closeout_receipt_invalid", "severity": "FAIL",
-                                 "detail": "closeout receipt schema must be %s"
-                                           % cc.RECEIPT_SCHEMA})
+                findings.append(_finding(
+                    "closeout_receipt_invalid",
+                    "closeout receipt schema must be %s"
+                    % cc.RECEIPT_SCHEMA,
+                ))
             if data.get("version") != version:
-                findings.append({"code": "closeout_receipt_invalid", "severity": "FAIL",
-                                 "detail": "closeout receipt version %r != %r"
-                                           % (data.get("version"), version)})
+                findings.append(_finding(
+                    "closeout_receipt_invalid",
+                    "closeout receipt version %r != %r"
+                    % (data.get("version"), version),
+                ))
             step1 = data.get("step1_merge") if isinstance(data.get("step1_merge"), dict) else {}
             step3 = data.get("step3_master_sync") if isinstance(
                 data.get("step3_master_sync"), dict) else {}
@@ -667,35 +693,44 @@ def check_closeout_consistency(project_root, *, register_path=None,
             local_master = str(step3.get("local_master") or "").strip()
             origin_master = str(step3.get("origin_master") or "").strip()
             if not cc._is_sha40(merge_commit):
-                findings.append({"code": "step1_merge_commit_missing",
-                                 "severity": "FAIL",
-                                 "detail": "closeout receipt lacks a full 40-hex "
-                                           "step1_merge.merge_commit"})
+                findings.append(_finding(
+                    "step1_merge_commit_missing",
+                    "closeout receipt lacks a full 40-hex "
+                    "step1_merge.merge_commit",
+                ))
             if not cc._is_sha40(local_master) or not cc._is_sha40(origin_master):
-                findings.append({"code": "master_sync_missing", "severity": "FAIL",
-                                 "detail": "closeout receipt lacks full 40-hex "
-                                           "step3_master_sync local/origin master ids"})
+                findings.append(_finding(
+                    "master_sync_missing",
+                    "closeout receipt lacks full 40-hex "
+                    "step3_master_sync local/origin master ids",
+                ))
             elif local_master.lower() != origin_master.lower():
-                findings.append({"code": "master_sync_mismatch", "severity": "FAIL",
-                                 "detail": "recorded local_master %s != origin_master %s"
-                                           % (local_master, origin_master)})
+                findings.append(_finding(
+                    "master_sync_mismatch",
+                    "recorded local_master %s != origin_master %s"
+                    % (local_master, origin_master),
+                ))
             if step3.get("equal") is False:
-                findings.append({"code": "master_sync_mismatch", "severity": "FAIL",
-                                 "detail": "closeout receipt records step3 equal=false"})
+                findings.append(_finding(
+                    "master_sync_mismatch",
+                    "closeout receipt records step3 equal=false",
+                ))
             register_merge = (register or {}).get("merge_commit")
             if register is not None and not cc._is_sha40(register_merge):
-                findings.append({"code": "register_merge_commit_missing",
-                                 "severity": "FAIL",
-                                 "detail": "closeout register lacks a full 40-hex "
-                                           "merge_commit (step 1 merge commit SHA)"})
+                findings.append(_finding(
+                    "register_merge_commit_missing",
+                    "closeout register lacks a full 40-hex "
+                    "merge_commit (step 1 merge commit SHA)",
+                ))
             if cc._is_sha40(merge_commit):
                 if cc._is_sha40(register_merge) and \
                         merge_commit.lower() != register_merge.strip().lower():
-                    findings.append({
-                        "code": "commit_mismatch", "severity": "FAIL",
-                        "detail": "closeout receipt step1_merge.merge_commit %s != "
-                                  "register merge_commit %s"
-                                  % (merge_commit, register_merge)})
+                    findings.append(_finding(
+                        "commit_mismatch",
+                        "closeout receipt step1_merge.merge_commit %s != "
+                        "register merge_commit %s"
+                        % (merge_commit, register_merge),
+                    ))
 
     # ── (b) branches ──
     inventory = None
@@ -706,35 +741,39 @@ def check_closeout_consistency(project_root, *, register_path=None,
                                         gh_runner=gh_runner)
         result["branch_inventory"] = inventory
         if not inventory.get("git_available") and register.get("round_branches"):
-            findings.append({"code": "git_unavailable", "severity": "FAIL",
-                             "detail": "cannot determine branch merge state: %s"
-                                       % (inventory.get("git_error") or "git unavailable")})
+            findings.append(_finding(
+                "git_unavailable",
+                "cannot determine branch merge state: %s"
+                % (inventory.get("git_error") or "git unavailable"),
+            ))
         for entry in inventory.get("round_branches") or []:
             refs = entry.get("existing_refs") or []
             if not refs:
                 continue
             names = ", ".join(ref["ref"] for ref in refs)
             if entry.get("merged_into_origin_master") is True:
-                findings.append({
-                    "code": "branch_ref_residual", "severity": "FAIL",
-                    "detail": "confirmed-merged round branch %s still has ref(s): %s"
-                              % (entry["name"], names)})
+                findings.append(_finding(
+                    "branch_ref_residual",
+                    "confirmed-merged round branch %s still has ref(s): %s"
+                    % (entry["name"], names),
+                ))
             elif entry.get("merged_into_origin_master") is False:
                 if entry.get("disposition"):
                     info.append("unmerged branch %s retained with disposition: %s"
                                 % (entry["name"], entry["disposition"]))
                 else:
-                    findings.append({
-                        "code": "unmerged_branch_without_disposition",
-                        "severity": "FAIL",
-                        "detail": "unmerged branch %s exists without a registered "
-                                  "disposition: %s" % (entry["name"], names)})
+                    findings.append(_finding(
+                        "unmerged_branch_without_disposition",
+                        "unmerged branch %s exists without a registered "
+                        "disposition: %s" % (entry["name"], names),
+                    ))
             else:
-                findings.append({
-                    "code": "branch_merge_state_unknown", "severity": "FAIL",
-                    "detail": "merge state of round branch %s is unknown (%s); "
-                              "refs retained: %s"
-                              % (entry["name"], entry.get("merge_basis"), names)})
+                findings.append(_finding(
+                    "branch_merge_state_unknown",
+                    "merge state of round branch %s is unknown (%s); "
+                    "refs retained: %s"
+                    % (entry["name"], entry.get("merge_basis"), names),
+                ))
 
     # ── (c) registered temp residual + hard-excluded temp list ──
     temp_residual = 0
@@ -749,37 +788,43 @@ def check_closeout_consistency(project_root, *, register_path=None,
                      for item in temp["entries"]]
             paths.extend(item["path"] + " [empty registered temp directory]"
                          for item in temp.get("empty_dirs") or [])
-            findings.append({
-                "code": "registered_temp_residual", "severity": "FAIL",
-                "detail": "%d registered temp path(s) still exist: %s"
-                          % (temp_residual, ", ".join(paths[:8])
-                             + (" ..." if len(paths) > 8 else ""))})
+            findings.append(_finding(
+                "registered_temp_residual",
+                "%d registered temp path(s) still exist: %s"
+                % (temp_residual, ", ".join(paths[:8])
+                   + (" ..." if len(paths) > 8 else "")),
+            ))
         hard_scan = cc.scan_hard_excluded_temp_files(
             project_root, register.get("version_start"), register,
             context=context, mapping=mapping)
         if hard_scan["files"]:
             paths = [item["path"] for item in hard_scan["files"]]
-            findings.append({
-                "code": "hard_excluded_temp_files_remain", "severity": "FAIL",
-                "detail": "%d hard-excluded current-round temp file(s) remain "
-                          "(list only, never deleted; coordinator must clean "
-                          "manually): %s"
-                          % (len(paths), ", ".join(paths[:8])
-                             + (" ..." if len(paths) > 8 else ""))})
+            findings.append(_finding(
+                "hard_excluded_temp_files_remain",
+                "%d hard-excluded current-round temp file(s) remain "
+                "(list only, never deleted; coordinator must clean "
+                "manually): %s"
+                % (len(paths), ", ".join(paths[:8])
+                   + (" ..." if len(paths) > 8 else "")),
+            ))
     result["hard_excluded_temp_files"] = hard_scan["files"]
 
     # ── (d) target comparison record ──
     target_stats = {"readings": 0, "evidence": 0, "evidence_verified": 0}
     if not target_entries:
-        findings.append({"code": "target_comparison_missing", "severity": "FAIL",
-                         "detail": "target comparison record closeout-%s.md is missing"
-                                   % version})
+        findings.append(_finding(
+            "target_comparison_missing",
+            "target comparison record closeout-%s.md is missing"
+            % version,
+        ))
     else:
         if len(target_entries) > 1:
-            findings.append({"code": "target_comparison_ambiguous", "severity": "FAIL",
-                             "detail": "multiple target comparison records for %s: %s"
-                                       % (version, [_rel(project_root, e["path"])
-                                                    for e in target_entries])})
+            findings.append(_finding(
+                "target_comparison_ambiguous",
+                "multiple target comparison records for %s: %s"
+                % (version, [_rel(project_root, e["path"])
+                             for e in target_entries]),
+            ))
         md_entries = [e for e in target_entries if e.get("ext") == "md"]
         json_entries = [e for e in target_entries if e.get("ext") == "json"]
         md_entry = md_entries[0] if md_entries else None
@@ -788,29 +833,34 @@ def check_closeout_consistency(project_root, *, register_path=None,
         if chosen is not None:
             result["files"]["target_comparison"] = _rel(project_root, chosen["path"])
         if md_entry is None:
-            findings.append({"code": "target_comparison_markdown_missing",
-                             "severity": "FAIL",
-                             "detail": "target comparison markdown closeout-%s.md is "
-                                       "missing (structured json alone is not enough)"
-                                       % version})
+            findings.append(_finding(
+                "target_comparison_markdown_missing",
+                "target comparison markdown closeout-%s.md is "
+                "missing (structured json alone is not enough)"
+                % version,
+            ))
         if md_entry is not None:
             doc, problems, _count = _extract_target_doc(md_entry["path"], version)
             for problem in problems:
-                findings.append({"code": "target_comparison_invalid",
-                                 "severity": "FAIL", "detail": problem})
+                findings.append(_finding(
+                    "target_comparison_invalid",
+                    problem,
+                ))
         elif json_entry is not None:
             doc, error = _load_json(json_entry["path"])
             problems = []
             if error:
-                findings.append({"code": "target_comparison_invalid",
-                                 "severity": "FAIL",
-                                 "detail": "target comparison json unreadable: %s" % error})
+                findings.append(_finding(
+                    "target_comparison_invalid",
+                    "target comparison json unreadable: %s" % error,
+                ))
                 doc = None
             elif not isinstance(doc, dict) or doc.get("schema") != cc.TARGET_COMPARISON_SCHEMA:
-                findings.append({"code": "target_comparison_invalid",
-                                 "severity": "FAIL",
-                                 "detail": "target comparison json must use schema %s"
-                                           % cc.TARGET_COMPARISON_SCHEMA})
+                findings.append(_finding(
+                    "target_comparison_invalid",
+                    "target comparison json must use schema %s"
+                    % cc.TARGET_COMPARISON_SCHEMA,
+                ))
                 doc = None
         else:
             doc = None
@@ -827,51 +877,68 @@ def check_closeout_consistency(project_root, *, register_path=None,
     # ── cleanup receipt consistency ──
     cleanup_entry = None
     if len(cleanup_receipts) > 1:
-        findings.append({"code": "cleanup_receipt_ambiguous", "severity": "FAIL",
-                         "detail": "multiple cleanup receipts for %s: %s"
-                                   % (version, [_rel(project_root, e["path"])
-                                                for e in cleanup_receipts])})
+        findings.append(_finding(
+            "cleanup_receipt_ambiguous",
+            "multiple cleanup receipts for %s: %s"
+            % (version, [_rel(project_root, e["path"])
+                         for e in cleanup_receipts]),
+        ))
     if cleanup_receipts:
         cleanup_entry = cleanup_receipts[0]
         result["files"]["cleanup_receipt"] = _rel(project_root, cleanup_entry["path"])
     else:
-        findings.append({"code": "cleanup_receipt_missing", "severity": "FAIL",
-                         "detail": "cleanup receipt (%s) for %s is missing; run "
-                                   "closeout-cleanup --apply"
-                                   % (cc.DEFAULT_CLEANUP_RECEIPT_NAME, version)})
+        findings.append(_finding(
+            "cleanup_receipt_missing",
+            "cleanup receipt (%s) for %s is missing; run "
+            "closeout-cleanup --apply"
+            % (cc.DEFAULT_CLEANUP_RECEIPT_NAME, version),
+        ))
     if cleanup_entry is not None:
         data = cleanup_entry["data"]
         if cleanup_entry.get("error") or not isinstance(data, dict):
-            findings.append({"code": "cleanup_receipt_invalid", "severity": "FAIL",
-                             "detail": "cleanup receipt unreadable: %s"
-                                       % (cleanup_entry.get("error") or "not an object")})
+            findings.append(_finding(
+                "cleanup_receipt_invalid",
+                "cleanup receipt unreadable: %s"
+                % (cleanup_entry.get("error") or "not an object"),
+            ))
         else:
             if data.get("schema") != cc.CLEANUP_RECEIPT_SCHEMA:
-                findings.append({"code": "cleanup_receipt_invalid", "severity": "FAIL",
-                                 "detail": "cleanup receipt schema must be %s"
-                                           % cc.CLEANUP_RECEIPT_SCHEMA})
+                findings.append(_finding(
+                    "cleanup_receipt_invalid",
+                    "cleanup receipt schema must be %s"
+                    % cc.CLEANUP_RECEIPT_SCHEMA,
+                ))
             if data.get("version") != version:
-                findings.append({"code": "cleanup_receipt_invalid", "severity": "FAIL",
-                                 "detail": "cleanup receipt version %r != %r"
-                                           % (data.get("version"), version)})
+                findings.append(_finding(
+                    "cleanup_receipt_invalid",
+                    "cleanup receipt version %r != %r"
+                    % (data.get("version"), version),
+                ))
             if data.get("applied") is not True:
-                findings.append({"code": "cleanup_receipt_invalid", "severity": "FAIL",
-                                 "detail": "cleanup receipt must record applied=true"})
+                findings.append(_finding(
+                    "cleanup_receipt_invalid",
+                    "cleanup receipt must record applied=true",
+                ))
             if data.get("hard_exclusions_untouched") is not True:
-                findings.append({"code": "cleanup_receipt_invalid", "severity": "FAIL",
-                                 "detail": "cleanup receipt must declare "
-                                           "hard_exclusions_untouched=true"})
+                findings.append(_finding(
+                    "cleanup_receipt_invalid",
+                    "cleanup receipt must declare "
+                    "hard_exclusions_untouched=true",
+                ))
             if data.get("hard_exclusions_touched"):
-                findings.append({"code": "cleanup_receipt_invalid", "severity": "FAIL",
-                                 "detail": "cleanup receipt records touched hard "
-                                           "exclusions: %s"
-                                           % data.get("hard_exclusions_touched")})
+                findings.append(_finding(
+                    "cleanup_receipt_invalid",
+                    "cleanup receipt records touched hard "
+                    "exclusions: %s"
+                    % data.get("hard_exclusions_touched"),
+                ))
             def list_field(key):
                 value = data.get(key)
                 if not isinstance(value, list):
-                    findings.append({
-                        "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                        "detail": "cleanup receipt %s must be a list" % key})
+                    findings.append(_finding(
+                        "cleanup_receipt_invalid",
+                        "cleanup receipt %s must be a list" % key,
+                    ))
                     return []
                 return value
 
@@ -887,74 +954,86 @@ def check_closeout_consistency(project_root, *, register_path=None,
             deleted_bytes_actual = 0
             for item in deleted:
                 if not isinstance(item, dict):
-                    findings.append({
-                        "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                        "detail": "cleanup receipt deleted_temp_files item must be an object"})
+                    findings.append(_finding(
+                        "cleanup_receipt_invalid",
+                        "cleanup receipt deleted_temp_files item must be an object",
+                    ))
                     continue
                 raw_path = item.get("path")
                 if not isinstance(raw_path, str) or not raw_path.strip():
-                    findings.append({
-                        "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                        "detail": "cleanup receipt deleted_temp_files item missing path"})
+                    findings.append(_finding(
+                        "cleanup_receipt_invalid",
+                        "cleanup receipt deleted_temp_files item missing path",
+                    ))
                     continue
                 rel = cc._normalize_rel(raw_path)
                 if cc.is_hard_excluded(rel, context=context):
-                    findings.append({
-                        "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                        "detail": "cleanup receipt deleted hard-excluded path: %s" % rel})
+                    findings.append(_finding(
+                        "cleanup_receipt_invalid",
+                        "cleanup receipt deleted hard-excluded path: %s" % rel,
+                    ))
                 elif not _in_temp_scope(rel, register):
-                    findings.append({
-                        "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                        "detail": "cleanup receipt deleted path outside registered temp "
-                                  "scope: %s" % rel})
+                    findings.append(_finding(
+                        "cleanup_receipt_invalid",
+                        "cleanup receipt deleted path outside registered temp "
+                        "scope: %s" % rel,
+                    ))
                 size = item.get("bytes")
                 if (not isinstance(size, int) or isinstance(size, bool) or size < 0):
-                    findings.append({
-                        "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                        "detail": "cleanup receipt deleted_temp_files item has invalid "
-                                  "bytes: %s" % raw_path})
+                    findings.append(_finding(
+                        "cleanup_receipt_invalid",
+                        "cleanup receipt deleted_temp_files item has invalid "
+                        "bytes: %s" % raw_path,
+                    ))
                 else:
                     deleted_bytes_actual += size
 
             for item in deleted_dirs:
                 if not isinstance(item, str) or not item.strip():
-                    findings.append({
-                        "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                        "detail": "cleanup receipt deleted_temp_dirs item must be a "
-                                  "non-empty path string"})
+                    findings.append(_finding(
+                        "cleanup_receipt_invalid",
+                        "cleanup receipt deleted_temp_dirs item must be a "
+                        "non-empty path string",
+                    ))
                     continue
                 rel = cc._normalize_rel(item)
                 if cc.is_hard_excluded(rel, context=context):
-                    findings.append({
-                        "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                        "detail": "cleanup receipt deleted hard-excluded directory: %s"
-                                  % rel})
+                    findings.append(_finding(
+                        "cleanup_receipt_invalid",
+                        "cleanup receipt deleted hard-excluded directory: %s"
+                        % rel,
+                    ))
                 elif not _in_temp_scope(rel, register):
-                    findings.append({
-                        "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                        "detail": "cleanup receipt deleted directory outside registered "
-                                  "temp scope: %s" % rel})
+                    findings.append(_finding(
+                        "cleanup_receipt_invalid",
+                        "cleanup receipt deleted directory outside registered "
+                        "temp scope: %s" % rel,
+                    ))
 
             for item in hard_reg:
                 rel = item.get("path") if isinstance(item, dict) else item
                 if not isinstance(rel, str) or not rel.strip():
-                    findings.append({
-                        "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                        "detail": "cleanup receipt hard_excluded_registered_temp item "
-                                  "missing path"})
+                    findings.append(_finding(
+                        "cleanup_receipt_invalid",
+                        "cleanup receipt hard_excluded_registered_temp item "
+                        "missing path",
+                    ))
                 elif not cc.is_hard_excluded(rel, context=context):
-                    findings.append({
-                        "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                        "detail": "cleanup receipt hard_excluded_registered_temp contains "
-                                  "non-hard-excluded path: %s" % rel})
+                    findings.append(_finding(
+                        "cleanup_receipt_invalid",
+                        "cleanup receipt hard_excluded_registered_temp contains "
+                        "non-hard-excluded path: %s" % rel,
+                    ))
 
             deleted_unknown = [item.get("path") for item in retained_unknown
                                if isinstance(item, dict)
                                and item.get("deleted") is not False]
             if deleted_unknown:
-                findings.append({"code": "cleanup_receipt_invalid", "severity": "FAIL",
-                                 "detail": "cleanup receipt retained_unknown_files must "
-                                           "record deleted=false: %s" % deleted_unknown})
+                findings.append(_finding(
+                    "cleanup_receipt_invalid",
+                    "cleanup receipt retained_unknown_files must "
+                    "record deleted=false: %s" % deleted_unknown,
+                ))
             retained_unknown_paths = sorted(
                 cc._normalize_rel(item.get("path"))
                 for item in retained_unknown
@@ -963,10 +1042,11 @@ def check_closeout_consistency(project_root, *, register_path=None,
             discovery = data.get("discovery_scan")
             if not isinstance(discovery, dict) or not isinstance(
                     discovery.get("files"), list):
-                findings.append({
-                    "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                    "detail": "cleanup receipt discovery_scan must be an object with a "
-                              "files list for retained_unknown_files cross-check"})
+                findings.append(_finding(
+                    "cleanup_receipt_invalid",
+                    "cleanup receipt discovery_scan must be an object with a "
+                    "files list for retained_unknown_files cross-check",
+                ))
             else:
                 discovery_files = discovery.get("files") or []
                 expected_unknown = sorted(
@@ -977,25 +1057,28 @@ def check_closeout_consistency(project_root, *, register_path=None,
                     and not item.get("registered_temp")
                     and not item.get("work_product"))
                 if expected_unknown != retained_unknown_paths:
-                    findings.append({
-                        "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                        "detail": "cleanup receipt retained_unknown_files does not match "
-                                  "discovery_scan unregistered files (receipt %d vs "
-                                  "discovery %d)"
-                                  % (len(retained_unknown_paths), len(expected_unknown))})
+                    findings.append(_finding(
+                        "cleanup_receipt_invalid",
+                        "cleanup receipt retained_unknown_files does not match "
+                        "discovery_scan unregistered files (receipt %d vs "
+                        "discovery %d)"
+                        % (len(retained_unknown_paths), len(expected_unknown)),
+                    ))
                 if ("total" in discovery
                         and discovery.get("total") != len(discovery_files)):
-                    findings.append({
-                        "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                        "detail": "cleanup receipt discovery_scan total=%r but files "
-                                  "list has %d"
-                                  % (discovery.get("total"), len(discovery_files))})
+                    findings.append(_finding(
+                        "cleanup_receipt_invalid",
+                        "cleanup receipt discovery_scan total=%r but files "
+                        "list has %d"
+                        % (discovery.get("total"), len(discovery_files)),
+                    ))
 
             summary = data.get("summary")
             if not isinstance(summary, dict):
-                findings.append({
-                    "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                    "detail": "cleanup receipt summary must be an object"})
+                findings.append(_finding(
+                    "cleanup_receipt_invalid",
+                    "cleanup receipt summary must be an object",
+                ))
                 summary = {}
             checks = (
                 ("deleted_files", len(deleted)),
@@ -1010,21 +1093,24 @@ def check_closeout_consistency(project_root, *, register_path=None,
             )
             for key, expected in checks:
                 if key not in summary:
-                    findings.append({
-                        "code": "cleanup_receipt_invalid", "severity": "FAIL",
-                        "detail": "cleanup receipt summary.%s is missing" % key})
+                    findings.append(_finding(
+                        "cleanup_receipt_invalid",
+                        "cleanup receipt summary.%s is missing" % key,
+                    ))
                 elif summary.get(key) != expected:
-                    findings.append({"code": "cleanup_receipt_invalid",
-                                     "severity": "FAIL",
-                                     "detail": "cleanup receipt summary.%s=%r but "
-                                               "lists yield %r"
-                                               % (key, summary.get(key), expected)})
+                    findings.append(_finding(
+                        "cleanup_receipt_invalid",
+                        "cleanup receipt summary.%s=%r but "
+                        "lists yield %r"
+                        % (key, summary.get(key), expected),
+                    ))
 
             receipt_reg = data.get("register")
             if not isinstance(receipt_reg, dict):
-                findings.append({
-                    "code": "cleanup_receipt_register_mismatch", "severity": "FAIL",
-                    "detail": "cleanup receipt register block is missing"})
+                findings.append(_finding(
+                    "cleanup_receipt_register_mismatch",
+                    "cleanup receipt register block is missing",
+                ))
             else:
                 expected_sha = None
                 expected_path = None
@@ -1034,29 +1120,29 @@ def check_closeout_consistency(project_root, *, register_path=None,
                 receipt_sha = receipt_reg.get("sha256")
                 receipt_path = receipt_reg.get("path")
                 if not isinstance(receipt_sha, str) or not receipt_sha.strip():
-                    findings.append({
-                        "code": "cleanup_receipt_register_mismatch",
-                        "severity": "FAIL",
-                        "detail": "cleanup receipt register.sha256 is missing"})
+                    findings.append(_finding(
+                        "cleanup_receipt_register_mismatch",
+                        "cleanup receipt register.sha256 is missing",
+                    ))
                 elif expected_sha is None or receipt_sha.strip().lower() != expected_sha.lower():
-                    findings.append({
-                        "code": "cleanup_receipt_register_mismatch",
-                        "severity": "FAIL",
-                        "detail": "cleanup receipt register sha256 %s != current "
-                                  "register %s" % (receipt_sha, expected_sha)})
+                    findings.append(_finding(
+                        "cleanup_receipt_register_mismatch",
+                        "cleanup receipt register sha256 %s != current "
+                        "register %s" % (receipt_sha, expected_sha),
+                    ))
                 if not isinstance(receipt_path, str) or not receipt_path.strip():
-                    findings.append({
-                        "code": "cleanup_receipt_register_mismatch",
-                        "severity": "FAIL",
-                        "detail": "cleanup receipt register.path is missing"})
+                    findings.append(_finding(
+                        "cleanup_receipt_register_mismatch",
+                        "cleanup receipt register.path is missing",
+                    ))
                 elif expected_path is None or (
                         cc._normalize_rel(receipt_path).casefold()
                         != cc._normalize_rel(expected_path).casefold()):
-                    findings.append({
-                        "code": "cleanup_receipt_register_mismatch",
-                        "severity": "FAIL",
-                        "detail": "cleanup receipt register path %s != current "
-                                  "register %s" % (receipt_path, expected_path)})
+                    findings.append(_finding(
+                        "cleanup_receipt_register_mismatch",
+                        "cleanup receipt register path %s != current "
+                        "register %s" % (receipt_path, expected_path),
+                    ))
 
     result["findings"] = findings
     result["info"] = info

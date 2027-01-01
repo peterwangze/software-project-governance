@@ -798,6 +798,10 @@ def section_46_closeout_consistency(root, args):
     print()
     print("┌─ Check 46: Closeout Consistency ─────────────────────┐")
     issue_count = 0
+
+    def _fallback_finding(code, detail):
+        return {"code": code, "severity": "FAIL", "detail": detail}
+
     try:
         from checks.closeout_domain import check_closeout_consistency
         result = check_closeout_consistency(root)
@@ -806,10 +810,8 @@ def section_46_closeout_consistency(root, args):
             "applicability": "applicable",
             "reason": "check error",
             "files": {},
-            "findings": [{
-                "code": "check_error", "severity": "FAIL",
-                "detail": "%s: %s" % (type(exc).__name__, exc),
-            }],
+            "findings": [_fallback_finding(
+                "check_error", "%s: %s" % (type(exc).__name__, exc))],
             "info": [],
             "stats": {},
             "hard_excluded_temp_files": [],

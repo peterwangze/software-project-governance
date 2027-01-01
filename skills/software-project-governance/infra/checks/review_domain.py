@@ -105,6 +105,17 @@ def _read_task_type_index_file(evidence_path):
         content = evidence_path.read_text(encoding="utf-8")
     except (IOError, OSError):
         return {}
+    if "materials/" in content:
+        # D11a (FEAT-148): resolve external evidence bodies for the task-type
+        # heuristic; missing bodies stay best-effort here (Check 30 reports
+        # body-missing explicitly).
+        try:
+            import evidence_body
+            expanded, _issues = evidence_body.expand_lines(
+                content, evidence_path.parent)
+            content = "\n".join(expanded)
+        except ImportError:
+            pass
     state = _review_context.get("task_types")
     slot = state.get() if state is not None else None
     parse = slot[0] if slot is not None else None
@@ -797,6 +808,25 @@ def _parse_review_coverage_details(evidence_path=None, review_dir=None,
             # read was a +1 offset that treated the description as the type.
             evd_type = parts[3] if len(parts) > 3 else ""
             description = parts[4] if len(parts) > 4 else ""
+            fact_basis = parts[5] if len(parts) > 5 else ""
+            if "materials/" in description or "materials/" in fact_basis:
+                try:
+                    import evidence_body
+                    resolved = evidence_body.resolve_row_fields(
+                        description, fact_basis, evidence_path.parent)
+                    description = resolved["description"]
+                    fact_basis = resolved["fact_basis"]
+                    if resolved["issues"]:
+                        ignored.append({
+                            "source": evd_id,
+                            "reason": "；".join(
+                                issue.get("text") or "外置正文缺失"
+                                for issue in resolved["issues"]),
+                            "task_ids": raw_ids,
+                        })
+                        continue
+                except ImportError:
+                    pass
             file_location = parts[6] if len(parts) > 6 else ""
             author = parts[7] if len(parts) > 7 else ""
             notes = " ".join(parts[8:])
@@ -2164,7 +2194,31 @@ def check_m5_runtime_triggers(text=None, contains_askuserquestion=False,
                     if "事实依据" in line or "事实:" in line
                 ]
                 if fact_lines:
+                    # D11a (FEAT-148): resolve external bodies before the M5
+                    # scan; a missing/mismatched body is reported (WARN), never
+                    # silently scanned as the inline summary alone.
+                    body_issues = []
+                    try:
+                        import evidence_body
+                        expanded_lines, body_results = (
+                            evidence_body.expand_lines(
+                                "\n".join(fact_lines),
+                                EVIDENCE_PATH.parent))
+                        if body_results:
+                            body_issues = [
+                                evidence_body.issue_text(item)
+                                for item in body_results]
+                            fact_lines = expanded_lines
+                    except ImportError:
+                        pass
                     segments.append(("evidence-log-facts", "\n".join(fact_lines), False))
+                    if body_issues:
+                        result["body_issues"] = body_issues
+                        result.setdefault("warnings", []).append({
+                            "trigger": "body_missing",
+                            "source": "evidence-log-facts",
+                            "reason": "；".join(body_issues),
+                        })
             except (IOError, OSError):
                 pass
 
@@ -2233,6 +2287,12 @@ def check_m5_runtime_triggers(text=None, contains_askuserquestion=False,
                 })
 
     result["violations"] = violations
+    if not warnings and result.get("warnings"):
+        warnings = list(result["warnings"])
+    if result.get("body_issues") and not any(
+            item.get("trigger") == "body_missing" for item in warnings):
+        warnings.extend(item for item in result.get("warnings", [])
+                        if item.get("trigger") == "body_missing")
     result["warnings"] = warnings
     if violations:
         result["verdict"] = "FAIL"
@@ -3379,10 +3439,25 @@ def _task_level_path_rows(governance_dir):
         cells = [cell.strip() for cell in line.strip("|").split("|")]
         if len(cells) < 8 or cells[2] not in _PATH_EVD_TYPES:
             continue
+        description = cells[3]
+        basis = cells[4] if len(cells) > 4 else ""
+        body_issues = []
+        if "materials/" in description or "materials/" in basis:
+            try:
+                import evidence_body
+                resolved = evidence_body.resolve_row_fields(
+                    description, basis, governance_dir)
+                description = resolved["description"]
+                basis = resolved["fact_basis"]
+                body_issues = resolved["issues"]
+            except ImportError:
+                pass
         row = {"id": cells[0], "task": cells[1], "type": cells[2],
-               "description": cells[3],
-               "basis": cells[4] if len(cells) > 4 else "",
+               "description": description,
+               "basis": basis,
                "date": cells[7]}
+        if body_issues:
+            row["body_issues"] = body_issues
         if cells[2] == "换路径":
             # ``line=goal=<goal_id>`` rows belong to a goal line (read from
             # the artifact); only ``line=record_only`` rows are the
@@ -4488,6 +4563,26 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
                          if task_id in scope_task_ids}
             raw_entries = [entry for entry in raw_entries
                            if str(entry.get("task_ref") or "") in scope_task_ids]
+        # D11a (FEAT-148): pointer-bearing HOT/COLD review rows whose
+        # external body is missing/mismatched are explicit closure-chain
+        # violations, attributed to the row's task and narrowed with the
+        # same raw-entry scope as the rest of Check 30 (one violation per
+        # row even if a legacy row carries more than one pointer).
+        _body_seen = set()
+        for _entry in raw_entries:
+            _issues = _entry.get("body_missing") or []
+            if not _issues:
+                continue
+            _task_ref = str(_entry.get("task_ref") or "")
+            _key = (_task_ref, _entry.get("body_missing_key") or "")
+            if _key in _body_seen:
+                continue
+            _body_seen.add(_key)
+            result["violations"].append({
+                "rule": "body-missing",
+                "task_id": _task_ref,
+                "reason": "；".join(str(item) for item in _issues),
+            })
         _governance_dir = _sources.governance_dir()
         live_reviews = _group_fuse_entries(raw_entries)
         _fuse = _run_review_fuse(live_reviews)
@@ -4558,10 +4653,17 @@ def check_review_closure(review_sequence=None, plan_tracker_completed=None,
                 _limit_face_dir, task_ids=scope_task_ids)
         if _scoped_limit_result is None or not (
                 _scoped_limit_result[0] or _scoped_limit_result[1]):
-            result["verdict"] = "no-verdict"
-            result["reason"] = (
-                "no review evidence found — Check 30 has nothing to validate"
-            )
+            if result["violations"]:
+                result["verdict"] = "FAIL"
+                result["reason"] = (
+                    "review-closure violations: body-missing — external "
+                    "review evidence body missing/mismatched"
+                )
+            else:
+                result["verdict"] = "no-verdict"
+                result["reason"] = (
+                    "no review evidence found — Check 30 has nothing to validate"
+                )
             return result
 
     if routing_table is None:
@@ -5301,7 +5403,7 @@ def _collect_live_review_sequences_full():
                 (l, "cold") for l in _cold_review_evidence_lines())
         except Exception:  # noqa: BLE001
             pass
-        for line, row_channel in row_lines:
+        for line_index, (line, row_channel) in enumerate(row_lines):
             stripped = line.strip()
             if not stripped.startswith("|"):
                 continue
@@ -5312,6 +5414,22 @@ def _collect_live_review_sequences_full():
                 continue
             evd_id = parts[1]
             raw_ids = parts[2]
+            body_missing = []
+            if len(parts) > 5:
+                try:
+                    import evidence_body
+                    if (evidence_body.find_pointer(parts[4])
+                            or evidence_body.find_pointer(parts[5])):
+                        resolved = evidence_body.resolve_row_fields(
+                            parts[4], parts[5], EVIDENCE_PATH.parent)
+                        parts[4] = resolved["description"]
+                        parts[5] = resolved["fact_basis"]
+                        if resolved["issues"]:
+                            body_missing = [
+                                issue.get("text") or "外置正文缺失"
+                                for issue in resolved["issues"]]
+                except ImportError:
+                    pass
             conclusion = ""
             # Conclusion often lives in notes / tail columns.
             for part in parts[3:]:
@@ -5357,6 +5475,12 @@ def _collect_live_review_sequences_full():
                     # archived) — consumed by the V1 cold-only dateless
                     # historical downgrade.
                     "channel": row_channel,
+                    # D11a (FEAT-148): explicit body-missing disclosures
+                    # ride the entry; the channel classification above stays
+                    # untouched ("hot"/"cold") so cold-only downgrade arms
+                    # keep their exact predicate.
+                    "body_missing": body_missing,
+                    "body_missing_key": "%s:%d" % (row_channel, line_index),
                     # FIX-291 R1 (DESIGN-R0 P2-1 / CODE-R0 P2-2): the row
                     # channel classifies by the machine marker so a
                     # current-format ROW contribution ranks machine(2) and

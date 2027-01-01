@@ -64,7 +64,7 @@ jobs:
         working-directory: skills/software-project-governance/infra/tests
         env:
           PYTHONDONTWRITEBYTECODE: "1"
-        run: python -m unittest -v test_ci_probes test_governance_index test_windows_d1 test_governance_progress test_windows_d4 test_governance_search test_citation_origin test_windows_d2 test_bootstrap_compact_index test_loop_status_brief test_windows_d3 test_rule_projection test_windows_d5 test_scenario_cards test_governance_card test_d6_resident_checklist test_e1_startup_gate test_windows_d6 test_context_burden test_dispatch_check test_windows_d7 test_handoff_export test_windows_d13
+        run: python -m unittest -v test_ci_probes test_governance_index test_windows_d1 test_governance_progress test_windows_d4 test_governance_search test_citation_origin test_windows_d2 test_bootstrap_compact_index test_loop_status_brief test_windows_d3 test_rule_projection test_windows_d5 test_scenario_cards test_governance_card test_d6_resident_checklist test_e1_startup_gate test_windows_d6 test_context_burden test_dispatch_check test_windows_d7 test_handoff_export test_windows_d13 test_d11_evidence_body test_windows_d11
       - name: Fetch the source used by the v0.87.0 compatibility tests
         if: matrix.python-version == '3.11'
         run: git fetch --no-tags --depth=1 origin refs/tags/v0.87.0:refs/tags/v0.87.0
@@ -157,7 +157,7 @@ jobs:
       # test_windows_d2.py, D3's test_windows_d3.py, D4's test_windows_d4.py,
       # D5's test_windows_d5.py, D6's test_windows_d6.py, D7's
       # test_windows_d7.py and D13's test_windows_d13.py are loaded there; the
-      # non-test_windows_ D5/D6/D7/D13 modules run in the Ubuntu 3.11 full suite
+      # non-test_windows_ D5/D6/D7/D11/D13 modules run in the Ubuntu 3.11 full suite
       # and the Ubuntu 3.9/3.10 explicit entry above. Do not name tests that do not exist.
       - name: Run discovered Windows slice tests
         working-directory: skills/software-project-governance/infra/tests

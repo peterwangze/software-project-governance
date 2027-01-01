@@ -2058,6 +2058,30 @@ fi
 # The immutable signed product receipt supplies evidence when there is no supplemental row.
 TASK_EVD_LINES=$(task_evidence_lines "$TASK_ID" || true)
 if [ -n "$TASK_EVD_LINES" ]; then
+    # D11a (FEAT-148): resolve external evidence bodies before the fact
+    # grounding scans.  A missing/mismatched body blocks explicitly; the
+    # scans never silently run over the inline summary alone.
+    BODY_HELPER="$SPG_RESOLVED_HOME/infra/evidence_body.py"
+    if [ -f "$BODY_HELPER" ] && printf '%s\n' "$TASK_EVD_LINES" | grep -Eq 'materials/[^[:space:]]*/artifacts/[^[:space:]]*\.json.*sha256'; then
+        BODY_ERR_FILE=$(mktemp "${TMPDIR:-/tmp}/evd-body.XXXXXX" 2>/dev/null || true)
+        BODY_EXPAND_RC=0
+        if [ -n "$BODY_ERR_FILE" ]; then
+            BODY_EXPANDED=$(printf '%s\n' "$TASK_EVD_LINES" | "$py" -X utf8 "$BODY_HELPER" --expand-lines --governance-dir "$REPO_ROOT/.governance" 2>"$BODY_ERR_FILE") || BODY_EXPAND_RC=$?
+        else
+            BODY_EXPANDED=$(printf '%s\n' "$TASK_EVD_LINES" | "$py" -X utf8 "$BODY_HELPER" --expand-lines --governance-dir "$REPO_ROOT/.governance") || BODY_EXPAND_RC=$?
+        fi
+        if [ "$BODY_EXPAND_RC" -ne 0 ]; then
+            gov_diag_line
+            echo "FACT GROUNDING BLOCKED: task '$TASK_ID' has an external evidence body that is missing or fails its fingerprint check (外置正文缺失)." >&2
+            if [ -n "$BODY_ERR_FILE" ] && [ -f "$BODY_ERR_FILE" ]; then
+                cat "$BODY_ERR_FILE" >&2
+                rm -f "$BODY_ERR_FILE"
+            fi
+            exit 1
+        fi
+        if [ -n "$BODY_ERR_FILE" ]; then rm -f "$BODY_ERR_FILE"; fi
+        if [ -n "$BODY_EXPANDED" ]; then TASK_EVD_LINES="$BODY_EXPANDED"; fi
+    fi
     if ! echo "$TASK_EVD_LINES" | grep -q "事实依据[:：]"; then
         gov_diag_line
         echo ""

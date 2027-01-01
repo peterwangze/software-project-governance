@@ -898,6 +898,7 @@ def check_fact_grounding():
     for entry in current_entries():
         desc = entry["description"]
         basis_text = entry.get("fact_basis", "")
+        body_issues = entry.get("body_issues") or []
         fact_match = fact_basis.search(desc)
         fact_source = "description"
         if fact_match is None and basis_text:
@@ -908,7 +909,13 @@ def check_fact_grounding():
         issues = []
         status = "PASS"
 
-        if not fact_text:
+        if body_issues:
+            for body_issue in body_issues:
+                issues.append(body_issue.get("text")
+                              or "外置正文缺失：%s" % body_issue.get("status"))
+            status = "FAIL"
+            result["pass"] = False
+        elif not fact_text:
             issues.append("缺少 事实依据: 字段")
             status = "FAIL"
             result["pass"] = False
@@ -928,8 +935,19 @@ def check_fact_grounding():
         # FIX-722: check 18 and the commit hook share the closed
         # endorsement-framework rules (quoted command exemption + the
         # defect-consequence transfer sentence exemption).
-        scan_text = entry.get("raw_line") or "\n".join(
-            part for part in (desc, basis_text) if part)
+        # D11a: scan the resolved full body when the row is externalized.
+        raw_line = entry.get("raw_line") or ""
+        try:
+            import evidence_body
+            externalized = evidence_body.find_pointer(raw_line) is not None
+        except Exception:
+            externalized = False
+        if externalized:
+            scan_text = "\n".join(
+                part for part in (desc, basis_text) if part) or raw_line
+        else:
+            scan_text = raw_line or "\n".join(
+                part for part in (desc, basis_text) if part)
         endorsement_frames = unexempted_endorsement_frames(scan_text)
         if endorsement_frames:
             issues.append(f"含未否定的背书用语: {endorsement_frames[0]}")
@@ -1194,7 +1212,15 @@ def check_structured_evidence():
         desc = entry["description"]
         basis_text = entry.get("fact_basis", "")
         credential = has_machine_credential(entry.get("raw_line", ""))
-        has_fact, payload, issues = structured_fact_result(desc, basis_text, machine_attested=credential)
+        body_issues = entry.get("body_issues") or []
+        if body_issues:
+            has_fact, payload, issues = False, None, [
+                body_issue.get("text")
+                or "外置正文缺失：%s" % body_issue.get("status")
+                for body_issue in body_issues]
+        else:
+            has_fact, payload, issues = structured_fact_result(
+                desc, basis_text, machine_attested=credential)
         status = "PASS"
 
         if issues:

@@ -311,11 +311,21 @@ def _verify_lock_dispositions(governance_dir, witness):
     ledger = _load_ledger(governance_dir)
     locks_file = governance_dir / "agent-locks.json"
     locks = _read_json(locks_file, what="lock disposition live dispatch state")
-    operations = ledger.get("operations")
+    hot_operations = ledger.get("operations")
     active, file_locks = locks.get("active_tasks"), locks.get("file_locks")
-    if (not all(isinstance(value, dict) for value in (operations, active, file_locks))
+    if (not all(isinstance(value, dict) for value in (hot_operations, active, file_locks))
             or _validate_locks_schema(locks)):
         _fail({"code": "manual_intervention", "detail": "malformed lock disposition source state"})
+    # D11b/B5: archived tasks' receipts live in the cold receipts store; the
+    # hot+cold merged view is the completion-credential source for migration.
+    try:
+        import receipt_sealing
+        cold_operations = receipt_sealing.all_cold_operations(governance_dir)
+    except Exception as exc:  # noqa: BLE001 — fail closed on damaged cold store
+        _fail({"code": "manual_intervention",
+               "detail": f"cold receipts unreadable: {exc}"})
+    operations = dict(cold_operations)
+    operations.update(hot_operations)
     seen = set()
     for entry in witness["entries"]:
         if (not isinstance(entry, dict) or set(entry) != _LOCK_DISPOSITION_FIELDS
@@ -400,11 +410,20 @@ def _scan_pending_transactions(governance_dir, disposed=()) -> list:
                                     or ops["schema_version"] != 1):
         _fail({"code": "manual_intervention",
                "detail": f"{ops_path} carries an unsupported schema_version"})
+    try:
+        import receipt_sealing
+        cold_ops = receipt_sealing.all_cold_operations(governance_dir)
+    except Exception as exc:  # noqa: BLE001 — fail closed on damaged cold store
+        _fail({"code": "manual_intervention",
+               "detail": f"cold receipts unreadable: {exc}"})
+    all_ops = dict(cold_ops)
+    all_ops.update(ops["operations"])
     issues = [
         f"ops ledger: operation {op_id} ({entry.get('command')}) is still pending — "
         "classify or resolve it before freezing decision writes"
-        for op_id, entry in ops["operations"].items()
-        if entry["status"] == "pending" and op_id not in disposed
+        for op_id, entry in all_ops.items()
+        if isinstance(entry, dict) and entry.get("status") == "pending"
+        and op_id not in disposed
     ]
     guard, issue = guard_state.load_ledger(governance_dir)
     if issue is not None:

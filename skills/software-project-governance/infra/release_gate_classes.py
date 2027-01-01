@@ -82,6 +82,7 @@ CHECK_CLASSES: dict[str, str] = {
     "34": "B",    # completion recommendation
     "36": "B",    # risk mitigation closure
     "44": "B",    # citation origin (FEAT-152 / D6: 0.104.0 D2 WARN-only -> 0.105.0 FAIL, design §7.5)
+    "45": "B",    # external evidence body existence & fingerprint (FEAT-148 / D11a)
     # ── C: report only (21) ─────────────────────────────────────────────
     "2": "C",     # risk staleness
     "2b": "C",    # decision premise

@@ -636,6 +636,39 @@ def _run_entity_migrations(result, families, version_start, version_end,
         explain["versions_range"] = (version_start, version_end)
 
 
+def _archived_task_ids_in_range(version_start, version_end):
+    """Task ids already present in archive/tasks/ for the version range."""
+    ids = set()
+    try:
+        for task_id, version in _archived_task_versions().items():
+            if version and version != "unknown" and _version_in_range(
+                    version, version_start, version_end):
+                ids.add(task_id)
+    except Exception:
+        pass
+    return ids
+
+
+def _seal_receipts_for_archive_action(result, task_ids):
+    """D11b/B5: unified receipt-sealing trigger for an archive action.
+
+    Rolls every archived task's complete operation receipts from the hot
+    ledger to ``archive/receipts/`` (cold) in the same archive action.
+    Failures are disclosed on the result, never silently swallowed; the
+    archive itself has already landed.
+    """
+    if not task_ids:
+        return result
+    try:
+        from receipt_sealing import seal_archived_task_receipts
+        sealed = seal_archived_task_receipts(_gov_dir(), task_ids)
+        result["receipts_sealed"] = sealed.get("sealed", 0)
+    except Exception as exc:  # noqa: BLE001 — archive already landed
+        result["receipts_sealed"] = 0
+        result["receipts_seal_error"] = str(exc)
+    return result
+
+
 def migrate_by_version(version_start, version_end, dry_run=False, migrate_evidence=True,
                        explain=None, row_family="EVD"):
     if dry_run:
@@ -755,6 +788,11 @@ def _migrate_by_version(version_start, version_end, dry_run, migrate_evidence,
                            task_rows_explain)
 
     if result["tasks_archived"] == 0:
+        # D11b/B5: a follow-up archive action over an already-archived range
+        # still seals any receipts of tasks archived in that range.
+        if not dry_run:
+            _seal_receipts_for_archive_action(
+                result, _archived_task_ids_in_range(version_start, version_end))
         result["success"] = True
         result["details"] = f"No completed tasks found in version range v{version_start}~v{version_end}"
         return result
@@ -806,6 +844,13 @@ def _migrate_by_version(version_start, version_end, dry_run, migrate_evidence,
     # (FIX-162 decision/risk + FIX-164 evidence migration already executed
     # above, before the tasks_archived==0 early-return, so it runs even with
     # no new tasks.)
+
+    # D11b (FEAT-148/B5): complete operation receipts of the tasks archived in
+    # this archive action (newly archived plus already-archived tasks in the
+    # range) roll to the cold receipts file in the SAME action.
+    _seal_task_ids = {tid for _idx, _line, tid, _ver in archived_task_lines}
+    _seal_task_ids.update(_archived_task_ids_in_range(version_start, version_end))
+    _seal_receipts_for_archive_action(result, _seal_task_ids)
 
     result["success"] = True
     result["details"] = (f"Archived {result['tasks_archived']} tasks "
@@ -1601,6 +1646,12 @@ def migrate_auto(dry_run=False, row_family="ALL"):
     # FIX-385 衔接面: surface a decision-store authority deferral loudly.
     result["decision_migration_deferred"] = migrate_result.get(
         "decision_migration_deferred")
+    # D11b/B5: surface the unified receipt-sealing outcome/error from the
+    # nested migrate action (dry-run has no sealing keys).
+    if "receipts_sealed" in migrate_result:
+        result["receipts_sealed"] = migrate_result.get("receipts_sealed", 0)
+    if "receipts_seal_error" in migrate_result:
+        result["receipts_seal_error"] = migrate_result["receipts_seal_error"]
 
     # Build index
     build_index()

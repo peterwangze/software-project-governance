@@ -449,10 +449,29 @@ def archive_row(project, *, render_index, task=None, version=None, operation_id=
             if not dry_run:
                 for path in (runtime, target, ledger, index_path):
                     locks.enter_context(writer._write_lock(path))
-            return _run(project, target, index_path, render_index, task, version, operation_id,
-                        undo=undo, dry_run=dry_run)
+            result = _run(project, target, index_path, render_index, task, version,
+                          operation_id, undo=undo, dry_run=dry_run)
     except writer.LockContention as exc:
         raise ArchiveRowError(f"task archive write lock is busy; retry: {exc}") from exc
+    if not dry_run and not undo:
+        task_id = task
+        if not task_id:
+            journal = _read_journals(project).get(result.get("operation_id"))
+            task_id = journal.get("task") if isinstance(journal, dict) else None
+        if task_id:
+            _seal_receipts_into_result(result, project / ".governance", task_id)
+    return result
+
+
+def _seal_receipts_into_result(result, governance_dir, task_id):
+    """D11b/B5: single-row archive action also seals the task's receipts."""
+    try:
+        from receipt_sealing import seal_archived_task_receipts
+        sealed = seal_archived_task_receipts(governance_dir, [task_id])
+        result["receipts_sealed"] = sealed.get("sealed", 0)
+    except Exception as exc:  # noqa: BLE001 — archive already landed
+        result["receipts_sealed"] = 0
+        result["receipts_seal_error"] = str(exc)
 
 
 def _require_no_pending_mutation(target):

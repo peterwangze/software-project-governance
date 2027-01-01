@@ -161,6 +161,22 @@ def _row_credentialed(record, *, surface, has_receipt, receipt_cause):
     return False, None, None
 
 
+def _bump_surface_observation(observation, surface, key, delta=1):
+    """D11b (FEAT-148): keep the latest per-observation-surface counters.
+
+    The zero-hit observation record is no longer appended on every guard run;
+    the latest result per surface lives in ``.write-guard-state.json``
+    (``observation_face.surfaces``), so no run history is silently lost.
+    """
+    try:
+        surfaces = observation.setdefault("surfaces", {})
+        entry = surfaces.setdefault(surface, {
+            "rows_judged": 0, "hits": 0, "fired": 0, "detector_errors": 0})
+        entry[key] = int(entry.get(key, 0) or 0) + int(delta)
+    except Exception:  # noqa: BLE001 — attribution is advisory bookkeeping
+        pass
+
+
 def _stamp_deferred_observation(observation):
     """FEAT-081 B4 / CR-R1-2: stamp the SKIP 分态 attribution onto the
     face-5 observation counters (mutates ``observation`` in place).
@@ -265,6 +281,7 @@ def _judge_row_delta(
         # disclosure (fail-closed disclosure, ADR §2.4 L4 — never silent).
         if observation is not None:
             observation["rows_judged"] = observation.get("rows_judged", 0) + 1
+            _bump_surface_observation(observation, surface, "rows_judged")
         try:
             _deferred = _lgp.judge_deferred_row(
                 surface, record["key"], record["text"])
@@ -272,6 +289,8 @@ def _judge_row_delta(
             if observation is not None:
                 observation["detector_errors"] = (
                     observation.get("detector_errors", 0) + 1)
+                _bump_surface_observation(
+                    observation, surface, "detector_errors")
             issues.append({
                 "type": "deferred_registration_detector_error",
                 "file": rel,
@@ -288,8 +307,12 @@ def _judge_row_delta(
             if observation is not None:
                 observation["hits"] = (
                     observation.get("hits", 0) + len(_deferred["hits"]))
+                _bump_surface_observation(
+                    observation, surface, "hits", len(_deferred["hits"]))
                 if _deferred["fired"]:
                     observation["fired"] = observation.get("fired", 0) + 1
+                    _bump_surface_observation(
+                        observation, surface, "fired", 1)
             if _deferred["fired"]:
                 issues.append({
                     "type": _lgp.DEFERRED_REGISTRATION_ISSUE_TYPE,
@@ -446,7 +469,8 @@ def _reconcile_row_families(governance_dir, persist_state=False, detections_out=
     """
     face = {"status": "SKIPPED", "issues": [], "baselined": []}
     observation = {"rows_judged": 0, "hits": 0, "fired": 0,
-                   "detector_errors": 0, "skip_kind": None, "reason": ""}
+                   "detector_errors": 0, "skip_kind": None, "reason": "",
+                   "surfaces": {}}
     face["deferred_observation"] = observation
     next_state = None
     if not governance_dir.is_dir():
@@ -460,6 +484,11 @@ def _reconcile_row_families(governance_dir, persist_state=False, detections_out=
     state, load_issue = load_baseline(governance_dir)
     if load_issue is not None:
         issues.append(load_issue)
+    previous_observation = (state.get("observation_face")
+                            if isinstance(state, dict) else None)
+    previous_surfaces = (
+        previous_observation.get("surfaces")
+        if isinstance(previous_observation, dict) else None)
     baseline_files = state["files"]
     next_files = {}
     # A pre-existing state file counts as a seen surface even when every
@@ -596,6 +625,16 @@ def _reconcile_row_families(governance_dir, persist_state=False, detections_out=
         return face, next_state  # SKIPPED — nothing managed, nothing written
 
     _stamp_deferred_observation(observation)
+    for _surface_obs in observation.get("surfaces", {}).values():
+        _stamp_deferred_observation(_surface_obs)
+    # D11b/N2: the unchanged fast path (and runs judging only some surfaces)
+    # must not overwrite other surfaces' last result with an empty map; keep
+    # the previous per-surface result for surfaces not judged this run.
+    if isinstance(previous_surfaces, dict):
+        for _surface, _prev in previous_surfaces.items():
+            if (_surface not in observation.get("surfaces", {})
+                    and isinstance(_prev, dict)):
+                observation.setdefault("surfaces", {})[_surface] = dict(_prev)
 
 
     # FEAT-064: FAIL iff at least one BLOCK-class disclosure is present
@@ -608,5 +647,8 @@ def _reconcile_row_families(governance_dir, persist_state=False, detections_out=
             "tool": tool,
             "updated_at": now().isoformat(timespec="seconds"),
             "files": next_files,
+            # D11b (FEAT-148): the latest observation-face result per surface
+            # lives here (zero-hit runs no longer append ledger rows).
+            "observation_face": dict(observation),
         }
     return face, next_state

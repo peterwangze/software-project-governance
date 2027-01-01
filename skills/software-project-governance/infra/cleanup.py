@@ -151,6 +151,27 @@ def _resolve_path(rel: str) -> str:
     return rel.replace("\\", "/")
 
 
+def _is_evidence_artifact_path(rel_path: str) -> bool:
+    """D11a (FEAT-148) hard exclusion: ``materials/<task>/artifacts/...``.
+
+    External evidence bodies are the highest retention class (never auto-
+    cleaned, never deleted by this tool).  The predicate matches the
+    artifacts subtree both relative to a governance root and inside any
+    scanned plugin tree, and is consulted independently of manifest
+    exclude entries so a manifest edit cannot silently drop the protection.
+    """
+    normalized = _resolve_path(str(rel_path or ""))
+    parts = [part for part in normalized.split("/") if part]
+    for index, part in enumerate(parts):
+        if part != "materials":
+            continue
+        if (index + 3 < len(parts)
+                and parts[index + 2] == "artifacts"
+                and parts[index + 3]):
+            return True
+    return False
+
+
 def _is_path_excluded(rel_path: str, excludes: Set[str]) -> bool:
     """Check whether *rel_path* matches any exclude pattern.
 
@@ -289,6 +310,8 @@ def scan_actual(root: Path, excludes: Set[str], scope_dirs: Optional[Set[str]] =
                 continue
             rel = _resolve_path(str(f.relative_to(root)))
             if _is_path_excluded(rel, excludes):
+                continue
+            if _is_evidence_artifact_path(rel):
                 continue
             actual.add(rel)
     return actual
@@ -489,6 +512,8 @@ def _strip_protected(files: List[str]) -> List[str]:
         if f_clean in _HARD_PROTECTED or any(
             f_clean.startswith(p.rstrip("/") + "/") for p in _HARD_PROTECTED
         ):
+            continue
+        if _is_evidence_artifact_path(f_clean):
             continue
         result.append(f)
     return result

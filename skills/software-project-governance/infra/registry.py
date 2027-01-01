@@ -212,6 +212,7 @@ LOADER_WHITELIST: Tuple[str, ...] = (
     "checks.citation_domain",
     "checks.ci_domain",
     "checks.dsh_boundary",
+    "checks.evidence_body_domain",
     "checks.evidence_domain",
     "checks.gate_domain",
     # FEAT-039 (0.84.0 slice A-8): injection-size budget leaf — surface
@@ -557,12 +558,13 @@ _SEGMENT_LOADERS: Tuple[Tuple[str, str], ...] = (
     ("42", "checks.provenance_domain.session_closure_rate"),
     ("43", "checks.question_checks.check_question_channel"),
     ("44", "checks.citation_domain.check_citation_origin"),
+    ("45", "checks.evidence_body_domain.check_external_evidence_body"),
 )
-"""74 segments ↔ the entry point the engine's section actually calls.
+"""75 segments ↔ the entry point the engine's section actually calls.
 
 Machine-derived in two passes: the section's single check-entry call name
 (``check_*`` / ``scan_*``) cross-referenced with that symbol's defining infra
-module. 72 of 74 resolve uniquely; ``24`` / ``28b`` name the implementing
+module. 73 of 75 resolve uniquely; ``24`` / ``28b`` name the implementing
 domain module behind an engine delegating wrapper (``DELEGATED_LOADERS``).
 
 Segment ``40`` (``verify_workflow.check_dsh_skills_manifest``) was removed with

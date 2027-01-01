@@ -89,6 +89,37 @@ def check_completion_recommendation(evidence_rows=None, snapshot_text=None, *, i
                     return None
         return None
 
+    # D11a: resolve an externalized description/basis cell; a missing body
+    # is reported explicitly (never silently judged from the summary).
+    body_issue_rows = set()
+
+    def _resolved_desc(parts, row_id):
+        desc = parts[4] if len(parts) > 4 else ""
+        basis = parts[5] if len(parts) > 5 else ""
+        if "materials/" not in desc and "materials/" not in basis:
+            return desc
+        evidence_path = getattr(inputs, "evidence_path", None)
+        if evidence_path is None:
+            return desc
+        try:
+            import evidence_body
+            from pathlib import Path as _Path
+            resolved = evidence_body.resolve_row_fields(
+                desc, basis, _Path(evidence_path).parent)
+        except Exception:
+            return desc
+        if resolved["issues"]:
+            if row_id not in body_issue_rows:
+                body_issue_rows.add(row_id)
+                result["violations"].append({
+                    "rule": "body-missing",
+                    "task_id": "",
+                    "reason": "；".join(
+                        issue.get("text") or "外置正文缺失"
+                        for issue in resolved["issues"]),
+                })
+        return resolved["description"]
+
     # Pass 1: collect snapshot associations + evidence ids.
     known_ids = set()
     assoc = set()  # task ids that have a snapshot association
@@ -99,7 +130,7 @@ def check_completion_recommendation(evidence_rows=None, snapshot_text=None, *, i
         row_id = parts[1]
         if row_id:
             known_ids.add(row_id)
-        desc = parts[4] if len(parts) > 4 else ""
+        desc = _resolved_desc(parts, row_id)
         is_machine = row_id.startswith("RECO-") and inputs.machine_marker in desc
         is_legacy = inputs.legacy_marker in desc
         if not (is_machine or is_legacy):

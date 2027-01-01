@@ -2643,17 +2643,31 @@ def _cancel_reconciliation(root: Path, task: str, dec_leg: Dict[str, Any],
     gov = Path(root) / ".governance"
     ledger_ops: Dict[str, Any] = {}
     ledger_path = gov / "governance-store-ops.json"
+    operations: Dict[str, Any] = {}
+    hot_error = None
     if ledger_path.is_file():
         try:
             data = json.loads(ledger_path.read_text(encoding="utf-8"))
             operations = data.get("operations") or {}
-            for op_id in (dec_leg.get("operation_id"),
-                          locks_leg.get("operation_id")):
-                if op_id:
-                    ledger_ops[op_id] = (operations.get(op_id) or {}) \
-                        .get("status")
         except (OSError, ValueError) as exc:
-            ledger_ops["_error"] = "ops ledger unreadable: {0}".format(exc)
+            hot_error = "ops ledger unreadable: {0}".format(exc)
+            ledger_ops["_error"] = hot_error
+    if hot_error is None:
+        for op_id in (dec_leg.get("operation_id"),
+                      locks_leg.get("operation_id")):
+            if not op_id:
+                continue
+            entry = operations.get(op_id)
+            if not isinstance(entry, dict):
+                # D11b/B5: archived tasks' receipts roll to the cold file;
+                # the cancel reconciliation looks up hot + cold.
+                try:
+                    import receipt_sealing
+                    entry = receipt_sealing.lookup_cold_receipt_any(gov, op_id)
+                except Exception:  # noqa: BLE001 — read-only fail-safe face
+                    entry = None
+            ledger_ops[op_id] = ((entry or {}).get("status")
+                                 if isinstance(entry, dict) else None)
     dec_op = dec_leg.get("operation_id")
     dec_in_world = bool(dec_op and _decision_operation_committed(gov, dec_op))
     world = _read_locks_world(gov, task)

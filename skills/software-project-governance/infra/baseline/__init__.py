@@ -49,6 +49,7 @@ PROBE_VERSIONS = {
     "inventory": "baseline/inventory.py@0.104.0-d0.1",
     "closeout": "baseline/closeout.py@0.104.0-d0.1",
     "installed_versions": "baseline/installed_versions.py@0.104.0-d0.1",
+    "d11_probe": "baseline/d11_probe.py@0.105.0-d11.1",
 }
 
 # Put the infra directory on sys.path so ``checks.injection_budget`` (the

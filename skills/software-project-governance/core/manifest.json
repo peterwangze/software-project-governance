@@ -463,6 +463,30 @@
         "type": "file"
       },
       {
+        "path": "skills/software-project-governance/infra/evidence_body.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/receipt_sealing.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/checks/evidence_body_domain.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/baseline/d11_probe.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/tests/test_d11_evidence_body.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/tests/test_windows_d11.py",
+        "type": "file"
+      },
+      {
         "path": "adapters/pi/extension/dispatch-agent.ts",
         "type": "file"
       },

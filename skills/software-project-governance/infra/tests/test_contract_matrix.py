@@ -55,8 +55,12 @@ from contract_matrix import generator as cmg  # noqa: E402
 # 114: FEAT-155 (0.105.0 D13) adds the read-only `handoff-export` command;
 # regenerated via generator.py --regen (key_count 114, handler_count 112,
 # keys updated; alias_groups and check_segments unchanged).
+# 115: FEAT-148 (0.105.0 D11) adds Check 45 (External Evidence Body Existence
+# & Fingerprint); regenerated via generator.py --regen (check_segments count
+# 74 -> 75, FROZEN_CHECK_SEGMENT_COUNT 73 -> 74 below keeps the historical
+# +1 shape for the last segment; cli_dispatch keys unchanged).
 FROZEN_CLI_KEY_COUNT = 114
-FROZEN_CHECK_SEGMENT_COUNT = 73
+FROZEN_CHECK_SEGMENT_COUNT = 74
 
 
 @lru_cache(maxsize=1)
@@ -313,11 +317,14 @@ class CheckSegmentsFaceTests(unittest.TestCase):
     def test_freeze_point_count(self):
         stored = _stored_snapshot()["faces"]["check_segments"]
         self.assertEqual(stored["count"], FROZEN_CHECK_SEGMENT_COUNT + 1)
-        self.assertEqual(stored["ids"][-1], "44")
-        self.assertEqual(stored["ids"][-2], "43")
+        self.assertEqual(stored["ids"][-1], "45")
+        self.assertEqual(stored["ids"][-2], "44")
+        self.assertEqual(stored["ids"][-3], "43")
         self.assertEqual(len(stored["ids"][:-1]), FROZEN_CHECK_SEGMENT_COUNT)
         self.assertEqual(stored["titles"]["43"], "question_channel")
         self.assertEqual(stored["titles"]["44"], "Citation Origin")
+        self.assertEqual(stored["titles"]["45"],
+                         "External Evidence Body Existence & Fingerprint")
         self.assertEqual(stored["count"], len(stored["ids"]))
         self.assertEqual(stored["count"], len(stored["titles"]))
         self.assertEqual(len(stored["ids"]), len(set(stored["ids"])))
@@ -430,8 +437,12 @@ class GuardOutputPinTests(unittest.TestCase):
             "      期望列形: "))
         self.assertTrue(stored["result_pass_line"].startswith("Result: PASS"))
         # FIX-423: the PASS line is dual-state since FEAT-081 (empty host
-        # carries the M2 ledger-write WARN; well-formed host renders the
+        # carried the M2 ledger-write WARN; well-formed host rendered the
         # clean zero-WARN line) — both fixtures' lines are pinned separately.
+        # FEAT-148 / D11b (N2): zero-hit observation records are no longer
+        # appended, so the empty host no longer attempts the M2 ledger write
+        # and now renders the same clean PASS line; snapshots.json was
+        # regenerated accordingly (both keys kept for pin-shape stability).
         self.assertTrue(stored["result_pass_line_wellformed"].startswith(
             "Result: PASS"))
         self.assertTrue(stored["result_fail_prefix"].startswith(
@@ -464,9 +475,10 @@ class GuardOutputPinTests(unittest.TestCase):
                     any(fail_re.match(ln) for ln in lines),
                     "FAIL Result line must match pinned format")
             else:
-                # FIX-423: PASS lines are pinned per fixture — the empty
-                # host discloses the FEAT-081 M2 ledger WARN while the
-                # well-formed host renders the clean zero-WARN line.
+                # FIX-423: PASS lines are pinned per fixture — since D11b
+                # (zero-hit observation early-exit) both the empty host and
+                # the well-formed host render the clean zero-WARN line; the
+                # two keys stay pinned separately (N2 disclosure).
                 pass_key = ("result_pass_line" if scenario == "pass"
                             else "result_pass_line_wellformed")
                 self.assertIn(pin[pass_key], lines,

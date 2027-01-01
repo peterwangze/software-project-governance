@@ -36,11 +36,13 @@ _REPO_ROOT = _INFRA_DIR.parents[2]
 #: ``sync_rule_projection.py``, the two FEAT-152 D6 scenario-card entries
 #: (``sync_scenario_cards.py`` generator, ``governance_card.py`` lookup) and
 #: the two FEAT-153 D7 entries (``context_burden.py`` signal,
-#: ``dispatch_check.py`` pre-dispatch check) = 50.
+#: ``dispatch_check.py`` pre-dispatch check) and the two FEAT-148 D11 entries
+#: (``evidence_body.py`` helper CLI, ``baseline/d11_probe.py`` probe) = 52.
 ENTRIES = (
     "skills/software-project-governance/infra/archive.py",
     "skills/software-project-governance/infra/authority_ledger.py",
     "skills/software-project-governance/infra/baseline/closeout.py",
+    "skills/software-project-governance/infra/baseline/d11_probe.py",
     "skills/software-project-governance/infra/baseline/installed_versions.py",
     "skills/software-project-governance/infra/baseline/inventory.py",
     "skills/software-project-governance/infra/baseline/read_chain.py",
@@ -60,6 +62,7 @@ ENTRIES = (
     "skills/software-project-governance/infra/dsh_goal_native.py",
     "skills/software-project-governance/infra/enforcement.py",
     "skills/software-project-governance/infra/execution_isolation.py",
+    "skills/software-project-governance/infra/evidence_body.py",
     "skills/software-project-governance/infra/fact_grounding_notes.py",
     "skills/software-project-governance/infra/fact_grounding_terms.py",
     "skills/software-project-governance/infra/goal_bridge.py",
@@ -276,7 +279,7 @@ class EntryIsolationTests(unittest.TestCase):
         # (context_burden, dispatch_check) = 50; the tree scan in
         # test_entries_match_the_tree is what actually catches an unlisted new
         # entry.
-        self.assertEqual(len(ENTRIES), 50)
+        self.assertEqual(len(ENTRIES), 52)
         self.assertEqual(len(set(ENTRIES)), len(ENTRIES))
         self.assertEqual(set(TESTED) | set(IMPORT_ONLY_PROBES), set(ENTRIES))
         self.assertEqual(set(IMPORT_ONLY_PROBES), set(EXEMPT))

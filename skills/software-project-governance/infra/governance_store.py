@@ -186,6 +186,7 @@ from contracts import (  # L0 — consumed read-only, never redefined  # noqa: E
 # accessor is out of this ticket's file surface, and a third hand-copy of
 # the list here would re-create the drift the alignment removes.
 from task_priority import _TASK_FAMILY_PREFIXES as _TASK_FAMILY_PREFIXES_SOURCE  # noqa: E402
+import evidence_body  # noqa: E402  (D11a external evidence body helper)
 
 __all__ = [
     "COMMANDS",
@@ -2524,12 +2525,20 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
             date_str=date_str, gate=gate, conclusion="已停放",
             refs=[], op_id=op_id)
 
+    plan_holder = {}
+
     def build_rows(text):
         """The primary row and, when the line is exhausted, the parking row.
 
         FIX-690 §3.8: the parking row is appended in the SAME write; its id
         is the next free EVD number after the primary row (archive
         collisions refused like every other id assignment).
+
+        D11a (FEAT-148): fields over the calibrated threshold (or a row over
+        the row threshold) are externalized to the task's artifacts file; the
+        hot row keeps the pointer/fingerprint + a short summary and the
+        old-version-read anchors.  The body file itself is written by the
+        caller BEFORE the hot row (see ``_write_external_body_file``).
         """
         # FIX-665 F4: the SAME target validation as the real write path runs
         # on the full decoded ledger before the row id is even assigned.
@@ -2538,7 +2547,15 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
                 text, corrects_id, task_id, root, active_task_ids,
                 completed_task_ids, governance_dir)
         cells[0] = _next_row_id(governance_dir, text, EVD_ROW_PREFIX)
-        rows = [_render_evidence_row(cells)]
+        try:
+            plan = evidence_body.plan_externalization(
+                cells, task_id=task_id, operation_id=op_id,
+                render_row=_render_row)
+        except evidence_body.RowTooLongError as exc:
+            _refuse(_error_result(op_id, "schema_violation", "row_too_long: " + str(exc)))
+        plan_holder["plan"] = plan
+        primary_cells = plan["hot_cells"] if plan is not None else cells
+        rows = [_render_evidence_row(primary_cells)]
         if not parking_needed:
             return rows
         # The parking row is the NEXT free id after the primary row; feed
@@ -2555,10 +2572,20 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
             # again under the target lock (N-5).
             task_line, parking_needed = _path_line_decision(
                 governance_dir, task_id, path_fields, path_evidence_text)
-        return _dry_run_append(
+        preview = _dry_run_append(
             target, build_rows,
             validator=validator, op_id=op_id,
             fingerprint=fingerprint, checked_refs=checked_refs)
+        preview_plan = plan_holder.get("plan")
+        if preview_plan is not None:
+            preview["external_body"] = {
+                "path": preview_plan["relative_path"],
+                "sha256": preview_plan["sha256"],
+                "fields": preview_plan["fields"],
+                "bytes": preview_plan["payload_size"],
+                "written": False,
+            }
+        return preview
 
     with _TargetLock(target, timeout_seconds):
         original = _read_append_base(target, op_id, expected_revision)
@@ -2587,6 +2614,32 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
                 _, facts, _ = structured_fact_result(stored_cells[3], stored_cells[4], machine_attested=True)
                 saved_review = facts.get("review") if isinstance(facts, dict) else None
                 saved = saved_review.get("input_fingerprint") if isinstance(saved_review, dict) else None
+                if saved is None and (
+                        evidence_body.find_pointer(stored_cells[3])
+                        or evidence_body.find_pointer(stored_cells[4])):
+                    # D11a/N1: the review fingerprint JSON may live in the
+                    # external body now; resolve it before judging recovery.
+                    _resolved = evidence_body.resolve_row_fields(
+                        stored_cells[3], stored_cells[4], governance_dir)
+                    if _resolved["issues"]:
+                        _refuse(_error_result(
+                            op_id, "manual_intervention",
+                            "cannot verify crashed review evidence: external "
+                            "body unreadable/missing — "
+                            + "；".join(item.get("text", "")
+                                       for item in _resolved["issues"])))
+                    _, facts, _ = structured_fact_result(
+                        _resolved["description"], _resolved["fact_basis"],
+                        machine_attested=True)
+                    saved_review = (facts.get("review")
+                                    if isinstance(facts, dict) else None)
+                    saved = (saved_review.get("input_fingerprint")
+                             if isinstance(saved_review, dict) else None)
+                    if saved is None and review_records:
+                        _refuse(_error_result(
+                            op_id, "manual_intervention",
+                            "cannot verify crashed review evidence: external "
+                            "body carries no review input_fingerprint"))
             if (review_records or saved) and saved != fingerprint:
                 _refuse(_error_result(op_id, "operation_id_conflict",
                                       "persisted review evidence belongs to a different request",
@@ -2642,6 +2695,15 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
         # structural parity (DoD 4), never as the first line of defense.
         for row_text in rows:
             validator(row_text, op_id)
+        plan = plan_holder.get("plan")
+        if plan is not None:
+            # D11a write order: body file first (written + re-read/fingerprint
+            # verified), then the hot row, then the receipt.  A body write
+            # failure refuses here — no row is written, so no dangling pointer
+            # can exist.  A row write failure AFTER this leaves an unreferenced
+            # body file, which the external-body check reports as WARN
+            # (reverse reconciliation: report only, never delete).
+            _write_external_body_file(governance_dir, op_id, plan)
         new_bytes = _append_rows_bytes(original, rows)
         _atomic_write_bytes(target, new_bytes)
         _post_write_append_check(
@@ -2659,6 +2721,15 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
             op_id, revision, detail=f"appended {evd_id} to {target}",
             row_id=evd_id, command="evidence-append",
             idempotency_model=IDEMPOTENCY_MODEL)
+        if plan is not None:
+            result["external_body"] = {
+                "path": plan["relative_path"],
+                "sha256": plan["sha256"],
+                "fields": plan["fields"],
+                "bytes": plan["payload_size"],
+                "row_bytes": plan["hot_row_bytes"],
+                "written": True,
+            }
         if task_line is not None:
             if parking_needed:
                 parking_id = _split_row(rows[1])[0]
@@ -2667,6 +2738,50 @@ def evidence_append(*, task_id, evd_type, description, basis, artifacts="",
                     governance_dir, task_id, parking_id))
             result["task_line"] = task_line
         return result
+
+
+def _write_external_body_file(governance_dir, op_id, plan):
+    """Write + re-read/verify the D11a external body file (immutable object).
+
+    Failure refuses the whole append BEFORE any hot-row byte is written.
+    An existing file with identical bytes is reused (retry-safe); different
+    bytes under the same operation id are an operation_id_conflict.
+    """
+    relative_path = plan["relative_path"]
+    expected = plan["sha256"]
+    try:
+        target = Path(evidence_body.artifact_absolute_path(
+            governance_dir, relative_path))
+    except ValueError as exc:
+        _refuse(_error_result(op_id, "schema_violation", str(exc)))
+        return
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            existing = target.read_bytes()
+            if existing != plan["payload_bytes"]:
+                _refuse(_error_result(
+                    op_id, "operation_id_conflict",
+                    f"external body file {relative_path} already exists with "
+                    f"different content — the object is immutable; mint a "
+                    f"new operation id"))
+                return
+        else:
+            _atomic_write_bytes(target, plan["payload_bytes"])
+        reread = target.read_bytes()
+    except OSError as exc:
+        _refuse(_error_result(
+            op_id, "manual_intervention",
+            f"external body write failed for {relative_path}: {exc} — the "
+            f"hot row was NOT written (no dangling pointer)"))
+        return
+    actual = evidence_body.sha256_bytes(reread)
+    if actual != expected:
+        _refuse(_error_result(
+            op_id, "manual_intervention",
+            f"external body reread fingerprint mismatch for {relative_path}: "
+            f"expected {expected}, got {actual} — the hot row was NOT written"))
+    return None
 
 
 def _recover_append(governance_dir, op_id, command, task_id, fingerprint,

@@ -280,7 +280,10 @@ def cmd_check_goal_alignment(args, *, check_goal_alignment):
         for e in result["entries"]:
             if e["status"] == "FAIL":
                 fail = True
-                if not e["has_goal"]:
+                if e.get("body_issues"):
+                    for body_issue in e["body_issues"]:
+                        print(f"  [FAIL] {e['task_id']} ({e['evd_id']}): {body_issue.get('text') or '外置正文缺失'}")
+                elif not e["has_goal"]:
                     print(f"  [FAIL] {e['task_id']} ({e['evd_id']}): 缺少 目标对齐: 字段")
                 else:
                     print(f"  [FAIL] {e['task_id']} ({e['evd_id']}): 目标对齐: 仅 {e['goal_len']} chars (需 >= 30)")

@@ -220,6 +220,7 @@ def _cli_cmd_migrate(args, migrate_parser, impl):
         explain_report = _format_explain_report(result.get("explain"))
         if explain_report:
             print(explain_report)
+        _print_receipts_seal(result)
         if not result["skipped"] and not result["success"]:
             sys.exit(1)
     else:
@@ -240,6 +241,7 @@ def _cli_cmd_migrate(args, migrate_parser, impl):
                   f"authority state {deferred.get('authority_state')!r} "
                   f"— store-backed DEC route is the cutover ticket's "
                   f"obligation")
+        _print_receipts_seal(result)
         if not result["success"]:
             sys.exit(1)
 
@@ -301,6 +303,16 @@ def _cli_cmd_scan_families(args, impl):
         print(f"  Per-line TSV report: {args.output}")
 
 
+def _print_receipts_seal(result):
+    """D11b/B5: CLI disclosure of receipt sealing outcome/error."""
+    if not isinstance(result, dict):
+        return
+    if "receipts_sealed" in result:
+        print(f"  Receipts sealed: {result.get('receipts_sealed', 0)}")
+    if result.get("receipts_seal_error"):
+        print(f"  Receipts seal ERROR: {result['receipts_seal_error']}")
+
+
 def _cli_cmd_archive_row(args, impl):
     try:
         result = impl["archive_task_row"](
@@ -312,6 +324,7 @@ def _cli_cmd_archive_row(args, impl):
     print(result["details"])
     print(f"  Operation: {result['operation_id']}")
     print(f"  Archive file: {result['archive_file']}")
+    _print_receipts_seal(result)
 
 
 def _cli_index_action(impl, method):

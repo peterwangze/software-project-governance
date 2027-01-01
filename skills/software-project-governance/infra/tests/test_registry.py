@@ -1495,13 +1495,16 @@ class LoaderWhitelistTests(unittest.TestCase):
         # FEAT-152 (0.105.0 D6) adds the scenario-card lookup leaf
         # (``governance_card``, design §7.3 ≤4,096 B card return): bound raised
         # 35 -> 36 deliberately (same hand-kept declaration, same red line).
+        # FEAT-153 (0.105.0 D7) adds the context-burden signal leaf
+        # (``context_burden``) and the pre-dispatch check leaf
+        # (``dispatch_check``): bound raised 36 -> 38 deliberately.
         bindings = {"host_check_bindings", "delivery_check_bindings", "governance_check_bindings",
                     "release_check_bindings", "governance_check_cli", "workflow_context_bindings",
                     "workflow_runtime_bindings", "workflow_gate_bindings", "workflow_guard_bindings"}
         question_leaf = reg.loader_module(reg.check_spec(reg.check_id_of("43")).loader)
         self.assertEqual(question_leaf, "checks.question_checks")
         self.assertIn(question_leaf, reg.LOADER_WHITELIST)
-        self.assertLess(len(set(reg.LOADER_WHITELIST) - bindings - {question_leaf}), 36)
+        self.assertLess(len(set(reg.LOADER_WHITELIST) - bindings - {question_leaf}), 38)
         self.assertTrue(bindings <= {reg.loader_module(row.handler) for row in reg.COMMAND_SPECS})
 
     def test_declared_loader_resolves(self):

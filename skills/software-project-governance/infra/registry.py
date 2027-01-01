@@ -256,6 +256,16 @@ LOADER_WHITELIST: Tuple[str, ...] = (
     # generated core/cards/index.json (sync_scenario_cards); 4096 B JSON/text
     # budget; wired by the engine only (D2 pattern), stdlib-only at import time.
     "governance_card",
+    # FEAT-153 (0.105.0 D7): context-burden machine signal handler — read-only
+    # classification from D0-collected fields (input/cache_read/closed
+    # transactions/tool-return bytes), missing fields disclosed not estimated;
+    # wired by the engine only (governance_cost pattern), stdlib-only at import.
+    "context_burden",
+    # FEAT-153 (0.105.0 D7): pre-dispatch work-order type + gate signing role
+    # check (dispatch check) — read-only over core/dispatch-policy.json and the
+    # loop-engineering registry reviewer_gates table; wired by the engine only,
+    # stdlib-only at import time.
+    "dispatch_check",
     # FEAT-055 (0.86.0 batch 2.0): governed writer family — three
     # self-contained batch-1 modules whose dispatch the engine wires
     # (governance_cost pattern); stdlib-only at import time, each exposes an
@@ -416,6 +426,8 @@ _COMMANDS: Tuple[Tuple[CommandKey, str], ...] = (
     ("governance-progress", "governance_progress.cmd_governance_progress"),
     ("governance-search", "governance_search.cmd_governance_search"),
     ("governance-card", "governance_card.cmd_governance_card"),
+    ("context-burden", "context_burden.cmd_context_burden"),
+    ("dispatch", "dispatch_check.cmd_dispatch"),
     ("governance-write-guard", "workflow_guard_bindings.cmd_governance_write_guard"),
     ("goal-bridge", "workflow_guard_bindings.cmd_goal_bridge_engine"),
     ("isolation-capability",

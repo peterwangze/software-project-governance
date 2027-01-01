@@ -589,6 +589,9 @@ def section_35_snapshot_freshness(check_snapshot_freshness):
     age = "—" if st35["age_days"] is None else f"{st35['age_days']}d"
     print(f"│  Snapshot: {st35['session_date'] or '—'} (age: {age}; "
           f"baseline: {baseline}; commit lag: {lag})")
+    if st35.get("line_count") is not None:
+        print(f"│  Lines: {st35['line_count']} / {st35.get('line_budget')} "
+              f"(D7 one-screen pointer page; over by {max(0, st35['line_count'] - st35.get('line_budget', 50))})")
     print(f"│  Verdict: {cr35['verdict']}")
     if cr35["violations"]:
         issue_count += len(cr35["violations"])

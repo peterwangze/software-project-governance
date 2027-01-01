@@ -273,12 +273,12 @@ def register_task_review(subparsers):
                       help="Flow-unit id (wiring; optional — else registry mapping)")
     rr_p.add_argument("--gate", default=None,
                       help="Gate id G1..G11 (wiring; optional — else registry mapping)")
-    rr_p.add_argument("--scope", default="full", choices=["full", "delta"],
-                      help="Review injection scope (FEAT-091): 'delta' = "
-                           "R2+ revisit reviews the fix diff + prev-round "
-                           "report + acceptance criteria (M7.4 T1 R2 "
-                           "injection face); default 'full' is backward "
-                           "compatible")
+    rr_p.add_argument("--scope", default=None, choices=["full", "delta"],
+                      help="Review injection scope (FEAT-091/FEAT-153): 'delta' "
+                           "= revisit reviews the fix diff + prev-round report "
+                           "+ acceptance criteria (M7.4 T1 R2 injection face); "
+                           "when omitted, round >= 2 defaults to 'delta' and "
+                           "round 0/1 to 'full' (explicit full overrides)")
     rr_p.add_argument("--delta-base", default=None,
                       help="Delta anchor for --scope delta (FEAT-091): "
                            "prev-round review report path or diff anchor")
@@ -424,6 +424,8 @@ def register_change_requests(subparsers):
 
 def register_governance_tools(subparsers):
     import bootstrap_aggregate
+    import context_burden
+    import dispatch_check
     import governance_cost
     import governance_progress
     import governance_search
@@ -493,6 +495,34 @@ def register_governance_tools(subparsers):
              "JSON/text budget; read only the needed card(s) (--limit/--format/--root)",
     )
     governance_card.add_arguments(gc_p)
+
+    # context-burden (FEAT-153 / 0.105.0 D7 — context-burden machine signal:
+    # light/medium/heavy from D0-collected fields only; missing fields disclosed
+    # and excluded; read-only; args and handler live in context_burden.py)
+    cb_p = subparsers.add_parser(
+        "context-burden",
+        help="Context-burden machine signal (FEAT-153): light/medium/heavy "
+             "from D0-collected cost-report fields, closed transactions and "
+             "tool-return bytes; missing fields disclosed, never estimated "
+             "(--cost-report/--action-cost/--sessions-root/--format)",
+    )
+    context_burden.add_arguments(cb_p)
+
+    # dispatch check (FEAT-153 / 0.105.0 D7 — pre-dispatch work-order type and
+    # gate sign-off role check against core/dispatch-policy.json + the single
+    # loop-engineering-registry reviewer_gates table; refusal exits 2)
+    dis_p = subparsers.add_parser(
+        "dispatch",
+        help="Pre-dispatch checks (FEAT-153): dispatch check verifies "
+             "work-order type, gate sign-off role and minimal injection "
+             "surface before a subagent is spawned",
+    )
+    dis_actions = dis_p.add_subparsers(dest="dispatch_action", required=True)
+    dis_check_p = dis_actions.add_parser(
+        "check",
+        help="Check work-order type and gate signing role before dispatch",
+    )
+    dispatch_check.add_arguments(dis_check_p)
 
 
 def register_write_guard(subparsers):

@@ -4079,7 +4079,7 @@ def write_review_record(
     plugin_home=None,
     actor=None,
     force=False,
-    scope="full",
+    scope=None,
     delta_base=None,
     bind_files=(),
     bind_tree=None,
@@ -4137,7 +4137,11 @@ def write_review_record(
             read (``backup_unreadable``), or when it names a reviewer and the
             request supplies none. An unreadable ledger fails closed
             (``ledger_refused``).
-        scope / delta_base: FEAT-091 injection-scope record (unchanged).
+        scope / delta_base: FEAT-091 injection-scope record. FEAT-153 D7:
+            when scope is omitted/None it defaults to ``delta`` for
+            round_n >= 2 and ``full`` for round 0/1 (summary discloses
+            ``scope_defaulted``); an explicit ``full`` overrides the
+            delta default; delta_base is only valid with delta.
         bind_files: FEAT-094 ① — repo paths to pin with ``git hash-object``
             blob hashes (untracked-safe immutable binding of the reviewed
             object's files).
@@ -4187,10 +4191,18 @@ def write_review_record(
     if abort_reason is not None and result_norm not in ("ABORTED", "UNKNOWN"):
         return refused("abort_reason requires result ABORTED|UNKNOWN (FEAT-094 ⑤ "
             "supervisor terminal states; got {0})".format(result_norm))
-    # FEAT-091: review injection-scope record (delta revisit). Default
-    # "full" keeps every pre-FEAT-091 caller byte-compatible; "delta"
-    # requires an anchor (prev-round report path or diff anchor).
-    scope_norm = str(scope or "full").strip().lower()
+    # FEAT-091 + FEAT-153 (D7): review injection-scope record (delta revisit).
+    # FEAT-153 makes the documented R2+ default real: when --scope is omitted
+    # (None) and round >= 2 the scope resolves to "delta" (fix diff + previous
+    # report + acceptance criteria); round 0/1 keep "full". An explicit
+    # --scope full still overrides (structural change). Explicit "delta"
+    # continues to work on any round; delta_base stays optional.
+    scope_defaulted = False
+    if scope is None or str(scope).strip() == "":
+        scope_norm = "delta" if round_n >= 2 else "full"
+        scope_defaulted = True
+    else:
+        scope_norm = str(scope).strip().lower()
     if scope_norm not in ("full", "delta"):
         return refused("scope must be full | delta (FEAT-091; got {0!r})".format(scope))
     if delta_base is not None and not str(delta_base).strip():
@@ -4946,6 +4958,8 @@ def write_review_record(
         summary["awaiting_user"] = True
     if delta_base is not None:
         summary["delta_base"] = str(delta_base)
+    if scope_defaulted:
+        summary["scope_defaulted"] = scope_norm
     if result_norm == "NEEDS_CHANGE":
         summary["next_round"] = "REVIEW-{0}-R{1}".format(task_id, round_n + 1)
         summary["prev_report"] = str(report_path)
@@ -5012,7 +5026,7 @@ def cmd_review_record(args, *, host_root):
             reviewer=args.reviewer,
             unit_id=args.unit,
             gate_id=args.gate,
-            scope=getattr(args, "scope", "full"),
+            scope=getattr(args, "scope", None),
             delta_base=getattr(args, "delta_base", None),
             bind_files=getattr(args, "bind_file", None) or (), bind_tree=getattr(args, "bind_tree", None),
             abort_reason=getattr(args, "abort_reason", None),

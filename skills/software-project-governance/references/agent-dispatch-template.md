@@ -16,6 +16,8 @@
 - 执行约束：{hard_gates}
 - 真实环境约束：{destructive_redlines}
 - 取代的工单版本：{supersedes}
+- 工单类型 / 门 / 角色 / 复审：{workorder_type} / {gate} / {agent_role} / R{review_round} {review_scope} {agent_mode}
+- 注入面 / 回传预算：{injection_surface} / {return_budget}
 
 条目带 `{pending}` 标记的，是未经用户确认的解读：该条暂不执行，其余条目照常推进；走到依赖该条的步骤即停下，在回传里说明停在哪。回传里写明所用工单的版本号。
 
@@ -32,22 +34,26 @@
 | --- | --- |
 | `{task_id}`、`{task_summary}`、`{priority}` | 现有任务编号、摘要和优先级。 |
 | `{agent_role}`、`{role_definition_path}`、`{task_skill_path}` | 角色名、角色定义和绑定的 SKILL 路径。 |
-| `{task_description}` | 用户原意、单元 ID、父单元及本轮需要解决的缺口。交给接收者的材料只附相关短结论及其可复验标识。宿主 `.governance/<intake.record>` 给出受理依据和候选资源 `prior_art`。当前来源沿用 `task-priority-analysis` 的裁决；有修订时从 `intake.demand_revisions` 取依据，旧包缺少定位可用 `execution-packet --task <ID>` 刷新预览。按[行为协议 M10](behavior-protocol.md) 从宿主授权渠道补缺，引用试用回执或标明待试项。跳过或受限时注明依据和可行路径。 |
+| `{task_description}` | 用户原意、单元 ID、父单元及本轮缺口。材料只附相关短结论及可复验标识；受理依据与候选资源取宿主 `.governance/<intake.record>`；来源沿用 `task-priority-analysis` 裁决（有修订取 `intake.demand_revisions`，旧包可用 `execution-packet --task <ID>` 刷新预览）；按[行为协议 M10](behavior-protocol.md) 从授权渠道补缺并引用回执或标明待试项，受限时注明依据与可行路径。 |
 | `{file_list}` | 获准路径。沿用已明确的 `allowed_change_scope`，只读任务标明只读。 |
 | `{acceptance_criteria}` | 沿用已明确的 `acceptance_contract`，给出工件、正常验收入口、可观察的完成条件和结果位置。 |
 | `{hard_gates}` | 本事务的硬门槛。有建议步数预算时注明建议值。 |
 | 审查工单附加约束 | 派给审查者的工单在 `{hard_gates}` 里附上这一条约束：不预设、暗示或要求审查结论，也不预设、暗示或要求 `unresolved_blockers` 的取值；结论行用 ASCII 机器记号原样输出（审查结论是 APPROVED、APPROVED_WITH_NOTES、NEEDS_CHANGE、BLOCKED 之一，`unresolved_blockers=<数字>`），不翻译、不改写。其余工单不附。 |
+| `{workorder_type}`、`{gate}` | `dispatch-policy.json` 枚举；审查工单 MUST 带 `--gate`（尽量带 `--injection`）；派发前 `dispatch check` 核对（`reviewer_gates` 唯一权威；未带 gate 输出 `warnings`，不得视为已核对签门角色）；误派先改派；非审查填「不适用」。 |
+| `{review_round}`、`{review_scope}`、`{agent_mode}` | 第二轮起复审默认 `--scope delta`（注入面=修复 diff、前轮报告、验收标准）；round 0/1 默认 `full`，结构变更显式 `full`；复审新开代理（`new`，不续写），首次 `{review_round}=0`。 |
+| `{injection_surface}` | 路径指针、验收标准、前轮报告/fix-diff 指针；不内联正文；不足时 `BLOCKED` 退回写明缺什么，不得给出通过。 |
+| `{return_budget}` | 摘要 1,000–2,000 tok，带产物路径与回执编号回链；大输出落盘传指针。Coordinator 按 `dispatch check` registration 登记 E8 台账（类型/角色/门/注入面/复审轮次/范围/新开代理；宿主返回后补 tokens/tool_uses/duration_s）。 |
 | `{destructive_redlines}` | 按下节填写。 |
 | `{work_order_version}`、`{supersedes}` | 工单版本号与被取代的版本号，写法见下文「工单修订」：版本号从 1 起，每次派发（含修订）各占一个；首版的被取代版本填「无」。 |
 | `{pending}` | 行内标记，写在该条之前，不替换：标的是未经用户确认的解读，执行者对该条暂不执行。写法见下文「工单修订」。 |
 
 ## 工单修订
 
-1. **版本**：每份工单带版本号（标题行 `{work_order_version}`，从 1 起）；修订版带 `{supersedes}`（被取代的版本号）。
-2. **逐项待确认**：未经用户确认的解读，按项在工单里标「待确认」，不是整单一个字段——执行者对每一待确认项**暂不执行**，其余项照常推进；走到依赖该项的步骤即停下，在回传里说明停在哪。确认后用修订版替换该项并注明依据的用户原话。标记是行内的 `{pending}`，不设整单的确认字段。
-3. **生效时点**（两种情形）：(a) 宿主支持中途回复——执行者在回传里引用所用工单的版本号，即确认收到；修订在确认后生效，被取代的工单即作废。(b) 只能最终回传——修订对**下一次派发**生效，本次在途工作按旧版完成。等待时长不会因本条缩短；缩短它靠第 2 条（待确认项不下发为执行依据）与可写角色的增量编辑。
-4. **作废范围**：Coordinator 发出修订时写**预期**作废范围（按旧版可能已做的部分）；执行者回传后，按它引用的版本号核对实际作废范围，在修订说明里写明；按旧版产出且被作废的工作计入成本披露。
-5. **范围有变先改锁**：修订改变可修改范围时，先按 M7.6a 的锁机制改锁（`locks-amend`），再下发修订。
+1. **版本**：标题行 `{work_order_version}` 从 1 起；修订版带 `{supersedes}`。
+2. **逐项待确认**：未确认解读按项标「待确认」（行内 `{pending}`，不设整单字段）；执行者对该项**暂不执行**、其余照常，走到依赖项即停并在回传说明停在哪；确认后修订版替换该项并注明依据的用户原话。
+3. **生效时点**：(a) 支持中途回复——执行者回传引用工单版本号即确认收到，修订生效、被取代工单作废；(b) 只能最终回传——修订对**下一次派发**生效，在途按旧版完成。等待时长不因此缩短，缩短靠第 2 条与可写角色的增量编辑。
+4. **作废范围**：发出修订时写**预期**作废范围；执行者回传后按引用的版本号核对实际范围，在修订说明写明；按旧版产出且作废的工作计入成本披露。
+5. **范围有变先改锁**：修订改变可修改范围时先按 M7.6a 改锁（`locks-amend`），再下发修订。
 
 ## 真实环境任务
 

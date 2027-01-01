@@ -375,6 +375,13 @@ class OutcomeWorkflowTest(unittest.TestCase):
             args += ["--bind-tree", tree]
         if delta:
             args += ["--scope", "delta", "--delta-base", "pin-review-0.md"]
+        else:
+            # P11 (FEAT-153 / D7): review-record now defaults round >= 2 to
+            # delta, while the release-recheck contract requires a NEW FULL
+            # review. Request full explicitly here so round 1/2 fixtures keep
+            # the contract's full-review semantics; delta=True still exercises
+            # the rejection path (test_release_recheck_rejects_delta_signoff).
+            args += ["--scope", "full"]
         for name in bind_files:
             args += ["--bind-file", name]
         return args

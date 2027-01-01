@@ -181,7 +181,10 @@ class CardBudgetFaceTests(unittest.TestCase):
     def test_real_tree_card_budget_is_clean_and_bounded(self):
         result = card_budget.check_card_budget(REPO)
         self.assertEqual(result["issues"], [])
-        self.assertEqual(result["cards"], 127)
+        # P11 (FEAT-153 / D7): the D7 protocol section m7-6c and two new tool
+        # entries (TOOL-062 context-burden, TOOL-063 dispatch check) add 3
+        # cards; the D6 pin 127 is adjusted to 130 (all cards <= 2,000 tok).
+        self.assertEqual(result["cards"], 130)
         self.assertLessEqual(result["max_card_tokens"], card_budget.CARD_BUDGET_TOKENS)
         self.assertLessEqual(result["worst_return_bytes"], card_budget.CARD_RETURN_BYTES)
         self.assertLessEqual(result["worst_text_bytes"], card_budget.CARD_RETURN_BYTES)

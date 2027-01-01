@@ -620,5 +620,43 @@ class Check35P1HardeningTests(unittest.TestCase):
         self.assertIn("fresh", r["reason"])
 
 
+
+class SnapshotLineBudgetTests(unittest.TestCase):
+    """FEAT-153 / D7: session-snapshot.md one-screen pointer page <= 50 lines."""
+
+    def test_line_budget_helper_boundaries_and_odd_input(self):
+        self.assertEqual(sd.SNAPSHOT_LINE_BUDGET, 50)
+        fifty = "\n".join("line %d" % i for i in range(50)) + "\n"
+        fifty_one = fifty + "one more\n"
+        self.assertFalse(sd.check_session_snapshot_budget(fifty)["exceeded"])
+        self.assertEqual(sd.check_session_snapshot_budget(fifty)["line_count"], 50)
+        over = sd.check_session_snapshot_budget(fifty_one)
+        self.assertTrue(over["exceeded"])
+        self.assertEqual(over["over_by"], 1)
+        self.assertFalse(sd.check_session_snapshot_budget(None)["exceeded"])
+
+    def test_over_budget_snapshot_is_warn_s1e_never_fail(self):
+        today = date.today().isoformat()
+        base = _snap(today)
+        long_text = base + "".join("filler line %d\n" % i for i in range(55))
+        r = vw.check_snapshot_freshness(snapshot_text=long_text, commit_date=today)
+        self.assertEqual(r["verdict"], "WARN")
+        self.assertEqual(r["violations"], [])
+        self.assertIn("S1e", [w["rule"] for w in r["warnings"]])
+        self.assertTrue(r["stats"]["line_budget_exceeded"])
+        self.assertEqual(r["stats"]["line_budget"], 50)
+
+    def test_within_budget_snapshot_stays_pass(self):
+        today = date.today().isoformat()
+        lines = _snap(today).splitlines()
+        while len(lines) < 50:
+            lines.append("- pointer line")
+        text = "\n".join(lines[:50]) + "\n"
+        r = vw.check_snapshot_freshness(snapshot_text=text, commit_date=today)
+        self.assertEqual(r["verdict"], "PASS")
+        self.assertEqual(r["warnings"], [])
+        self.assertFalse(r["stats"]["line_budget_exceeded"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -1,15 +1,15 @@
 {
  "schema_version": 1,
  "budget_tokens": 2000,
- "card_count": 127,
+ "card_count": 130,
  "max_card_tokens": 1923,
  "rebased_links": 4,
  "authorities": [
   {
    "path": "skills/software-project-governance/references/behavior-protocol.md",
-   "sha256_16": "c312aafe024a8c9b",
-   "line_count": 951,
-   "card_count": 63,
+   "sha256_16": "52f891856b001c7a",
+   "line_count": 962,
+   "card_count": 64,
    "non_carded": [
     {
      "start": 1,
@@ -21,22 +21,22 @@
   },
   {
    "path": "skills/software-project-governance/infra/TOOLS.md",
-   "sha256_16": "1c5ad1ef756b1698",
-   "line_count": 769,
-   "card_count": 64,
+   "sha256_16": "5a87e8e94b5a59e8",
+   "line_count": 795,
+   "card_count": 66,
    "non_carded": [
     {
      "start": 1,
-     "end": 68,
-     "tokens": 6970
+     "end": 70,
+     "tokens": 7671
     },
     {
-     "start": 705,
-     "end": 769,
-     "tokens": 1236
+     "start": 729,
+     "end": 795,
+     "tokens": 1295
     }
    ],
-   "non_carded_tokens": 8206
+   "non_carded_tokens": 8966
   }
  ],
  "cards": [
@@ -46,8 +46,8 @@
    "path": "skills/software-project-governance/core/cards/tool-001.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    69,
-    78
+    71,
+    80
    ],
    "level": 3,
    "parent": null,
@@ -55,7 +55,7 @@
    "tokens": 180,
    "bytes": 615,
    "rebased_links": 0,
-   "sha256_16": "0a6ec07e247ccbf8"
+   "sha256_16": "b274b50efa5f9aad"
   },
   {
    "id": "tool-002",
@@ -63,8 +63,8 @@
    "path": "skills/software-project-governance/core/cards/tool-002.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    79,
-    88
+    81,
+    90
    ],
    "level": 3,
    "parent": null,
@@ -72,7 +72,7 @@
    "tokens": 200,
    "bytes": 671,
    "rebased_links": 0,
-   "sha256_16": "661992267ab51ce2"
+   "sha256_16": "6dc462a108137bcd"
   },
   {
    "id": "tool-003",
@@ -80,16 +80,16 @@
    "path": "skills/software-project-governance/core/cards/tool-003.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    89,
-    98
+    91,
+    100
    ],
    "level": 3,
    "parent": null,
    "children": [],
    "tokens": 173,
-   "bytes": 594,
+   "bytes": 595,
    "rebased_links": 0,
-   "sha256_16": "820129bc721e64a0"
+   "sha256_16": "c6a325f90222d2d3"
   },
   {
    "id": "tool-004",
@@ -97,16 +97,16 @@
    "path": "skills/software-project-governance/core/cards/tool-004.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    99,
-    108
+    101,
+    110
    ],
    "level": 3,
    "parent": null,
    "children": [],
    "tokens": 175,
-   "bytes": 593,
+   "bytes": 594,
    "rebased_links": 0,
-   "sha256_16": "2d51079527b47cc7"
+   "sha256_16": "1809a98667917087"
   },
   {
    "id": "tool-005",
@@ -114,8 +114,8 @@
    "path": "skills/software-project-governance/core/cards/tool-005.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    109,
-    118
+    111,
+    120
    ],
    "level": 3,
    "parent": null,
@@ -123,7 +123,7 @@
    "tokens": 207,
    "bytes": 692,
    "rebased_links": 0,
-   "sha256_16": "5a5856f35967ab3a"
+   "sha256_16": "0ce6200803b10b0a"
   },
   {
    "id": "tool-006",
@@ -131,8 +131,8 @@
    "path": "skills/software-project-governance/core/cards/tool-006.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    119,
-    128
+    121,
+    130
    ],
    "level": 3,
    "parent": null,
@@ -140,7 +140,7 @@
    "tokens": 204,
    "bytes": 689,
    "rebased_links": 0,
-   "sha256_16": "f467f860822bd199"
+   "sha256_16": "206efb3d4db88040"
   },
   {
    "id": "tool-007",
@@ -148,8 +148,8 @@
    "path": "skills/software-project-governance/core/cards/tool-007.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    129,
-    138
+    131,
+    140
    ],
    "level": 3,
    "parent": null,
@@ -157,7 +157,7 @@
    "tokens": 178,
    "bytes": 613,
    "rebased_links": 0,
-   "sha256_16": "b9cdd7016cb9ce9c"
+   "sha256_16": "1f572b9de9e2c42c"
   },
   {
    "id": "tool-008",
@@ -165,8 +165,8 @@
    "path": "skills/software-project-governance/core/cards/tool-008.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    139,
-    142
+    141,
+    144
    ],
    "level": 3,
    "parent": null,
@@ -174,7 +174,7 @@
    "tokens": 197,
    "bytes": 662,
    "rebased_links": 0,
-   "sha256_16": "4494d0ace7b57cba"
+   "sha256_16": "51929fe904897055"
   },
   {
    "id": "tool-009",
@@ -182,8 +182,8 @@
    "path": "skills/software-project-governance/core/cards/tool-009.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    143,
-    152
+    145,
+    154
    ],
    "level": 3,
    "parent": null,
@@ -191,7 +191,7 @@
    "tokens": 203,
    "bytes": 727,
    "rebased_links": 0,
-   "sha256_16": "9afee6d8b137917e"
+   "sha256_16": "6c6bc044b06df1d7"
   },
   {
    "id": "tool-010",
@@ -199,8 +199,8 @@
    "path": "skills/software-project-governance/core/cards/tool-010.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    153,
-    162
+    155,
+    164
    ],
    "level": 3,
    "parent": null,
@@ -208,7 +208,7 @@
    "tokens": 283,
    "bytes": 974,
    "rebased_links": 0,
-   "sha256_16": "33110080befd8580"
+   "sha256_16": "2be2dd0bb1a4ae12"
   },
   {
    "id": "tool-011",
@@ -216,8 +216,8 @@
    "path": "skills/software-project-governance/core/cards/tool-011.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    163,
-    172
+    165,
+    174
    ],
    "level": 3,
    "parent": null,
@@ -225,7 +225,7 @@
    "tokens": 175,
    "bytes": 601,
    "rebased_links": 0,
-   "sha256_16": "4bc833f0e846fcde"
+   "sha256_16": "db18e3721615ee04"
   },
   {
    "id": "tool-012",
@@ -233,8 +233,8 @@
    "path": "skills/software-project-governance/core/cards/tool-012.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    173,
-    182
+    175,
+    184
    ],
    "level": 3,
    "parent": null,
@@ -242,7 +242,7 @@
    "tokens": 183,
    "bytes": 657,
    "rebased_links": 0,
-   "sha256_16": "a3a4efad00e44875"
+   "sha256_16": "601cb08e36686bb3"
   },
   {
    "id": "tool-013",
@@ -250,8 +250,8 @@
    "path": "skills/software-project-governance/core/cards/tool-013.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    183,
-    192
+    185,
+    194
    ],
    "level": 3,
    "parent": null,
@@ -259,7 +259,7 @@
    "tokens": 184,
    "bytes": 652,
    "rebased_links": 0,
-   "sha256_16": "477857c2a7622eeb"
+   "sha256_16": "bd8aae49694d9ac3"
   },
   {
    "id": "tool-014",
@@ -267,8 +267,8 @@
    "path": "skills/software-project-governance/core/cards/tool-014.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    193,
-    204
+    195,
+    206
    ],
    "level": 3,
    "parent": null,
@@ -276,7 +276,7 @@
    "tokens": 397,
    "bytes": 1385,
    "rebased_links": 0,
-   "sha256_16": "4dcf445da88b5b97"
+   "sha256_16": "f41e628bad0c0fc1"
   },
   {
    "id": "tool-015",
@@ -284,8 +284,8 @@
    "path": "skills/software-project-governance/core/cards/tool-015.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    205,
-    214
+    207,
+    216
    ],
    "level": 3,
    "parent": null,
@@ -293,7 +293,7 @@
    "tokens": 224,
    "bytes": 796,
    "rebased_links": 0,
-   "sha256_16": "f0f8de8b7b968112"
+   "sha256_16": "70e6b7284f353e5c"
   },
   {
    "id": "tool-016",
@@ -301,8 +301,8 @@
    "path": "skills/software-project-governance/core/cards/tool-016.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    215,
-    225
+    217,
+    227
    ],
    "level": 3,
    "parent": null,
@@ -310,7 +310,7 @@
    "tokens": 312,
    "bytes": 1121,
    "rebased_links": 1,
-   "sha256_16": "317f49ea37cb7cd6"
+   "sha256_16": "8fd78d3908036e66"
   },
   {
    "id": "tool-017",
@@ -318,8 +318,8 @@
    "path": "skills/software-project-governance/core/cards/tool-017.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    226,
-    235
+    228,
+    237
    ],
    "level": 3,
    "parent": null,
@@ -327,7 +327,7 @@
    "tokens": 246,
    "bytes": 839,
    "rebased_links": 0,
-   "sha256_16": "a7b298b2e02d1436"
+   "sha256_16": "bdce0fbca8834722"
   },
   {
    "id": "tool-018",
@@ -335,8 +335,8 @@
    "path": "skills/software-project-governance/core/cards/tool-018.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    236,
-    245
+    238,
+    247
    ],
    "level": 3,
    "parent": null,
@@ -344,7 +344,7 @@
    "tokens": 272,
    "bytes": 948,
    "rebased_links": 0,
-   "sha256_16": "de2ad7d633878e13"
+   "sha256_16": "cec6f3b1ef669d75"
   },
   {
    "id": "tool-019",
@@ -352,8 +352,8 @@
    "path": "skills/software-project-governance/core/cards/tool-019.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    246,
-    255
+    248,
+    257
    ],
    "level": 3,
    "parent": null,
@@ -361,7 +361,7 @@
    "tokens": 264,
    "bytes": 917,
    "rebased_links": 0,
-   "sha256_16": "be2b1ec62458a49c"
+   "sha256_16": "981579616b4210d0"
   },
   {
    "id": "tool-020",
@@ -369,8 +369,8 @@
    "path": "skills/software-project-governance/core/cards/tool-020.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    256,
-    265
+    258,
+    267
    ],
    "level": 3,
    "parent": null,
@@ -378,7 +378,7 @@
    "tokens": 225,
    "bytes": 785,
    "rebased_links": 0,
-   "sha256_16": "3346c2e9ae0c4d90"
+   "sha256_16": "f50841e3bd2532fe"
   },
   {
    "id": "tool-021",
@@ -386,8 +386,8 @@
    "path": "skills/software-project-governance/core/cards/tool-021.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    266,
-    275
+    268,
+    277
    ],
    "level": 3,
    "parent": null,
@@ -395,7 +395,7 @@
    "tokens": 273,
    "bytes": 943,
    "rebased_links": 0,
-   "sha256_16": "2f5f044aa96da3ce"
+   "sha256_16": "cb67a22433e88c00"
   },
   {
    "id": "tool-022",
@@ -403,8 +403,8 @@
    "path": "skills/software-project-governance/core/cards/tool-022.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    276,
-    285
+    278,
+    287
    ],
    "level": 3,
    "parent": null,
@@ -412,7 +412,7 @@
    "tokens": 326,
    "bytes": 1166,
    "rebased_links": 0,
-   "sha256_16": "fced06c03124a451"
+   "sha256_16": "edf4415d80217e2f"
   },
   {
    "id": "tool-023",
@@ -420,8 +420,8 @@
    "path": "skills/software-project-governance/core/cards/tool-023.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    286,
-    295
+    288,
+    297
    ],
    "level": 3,
    "parent": null,
@@ -429,7 +429,7 @@
    "tokens": 317,
    "bytes": 1121,
    "rebased_links": 0,
-   "sha256_16": "49a3e831932583a6"
+   "sha256_16": "df2dc8a9505c2798"
   },
   {
    "id": "tool-024",
@@ -437,8 +437,8 @@
    "path": "skills/software-project-governance/core/cards/tool-024.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    296,
-    305
+    298,
+    307
    ],
    "level": 3,
    "parent": null,
@@ -446,7 +446,7 @@
    "tokens": 284,
    "bytes": 1051,
    "rebased_links": 0,
-   "sha256_16": "69032e24e5240253"
+   "sha256_16": "d9c00bb33009cd91"
   },
   {
    "id": "tool-025",
@@ -454,8 +454,8 @@
    "path": "skills/software-project-governance/core/cards/tool-025.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    306,
-    315
+    308,
+    317
    ],
    "level": 3,
    "parent": null,
@@ -463,7 +463,7 @@
    "tokens": 294,
    "bytes": 1075,
    "rebased_links": 0,
-   "sha256_16": "05a1c391febadf16"
+   "sha256_16": "375c1e086defd36d"
   },
   {
    "id": "tool-026",
@@ -471,8 +471,8 @@
    "path": "skills/software-project-governance/core/cards/tool-026.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    316,
-    325
+    318,
+    327
    ],
    "level": 3,
    "parent": null,
@@ -480,7 +480,7 @@
    "tokens": 294,
    "bytes": 1062,
    "rebased_links": 0,
-   "sha256_16": "05a7abb674081a74"
+   "sha256_16": "01f46ff00d6ffbcc"
   },
   {
    "id": "tool-027",
@@ -488,8 +488,8 @@
    "path": "skills/software-project-governance/core/cards/tool-027.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    326,
-    335
+    328,
+    337
    ],
    "level": 3,
    "parent": null,
@@ -497,7 +497,7 @@
    "tokens": 315,
    "bytes": 1153,
    "rebased_links": 0,
-   "sha256_16": "d93b062af28652fc"
+   "sha256_16": "2973ec3fba1389a1"
   },
   {
    "id": "tool-028",
@@ -505,8 +505,8 @@
    "path": "skills/software-project-governance/core/cards/tool-028.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    336,
-    345
+    338,
+    347
    ],
    "level": 3,
    "parent": null,
@@ -514,7 +514,7 @@
    "tokens": 277,
    "bytes": 1017,
    "rebased_links": 0,
-   "sha256_16": "cadfd7279f3d577b"
+   "sha256_16": "55d68c4cbe34bde0"
   },
   {
    "id": "tool-029",
@@ -522,8 +522,8 @@
    "path": "skills/software-project-governance/core/cards/tool-029.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    346,
-    355
+    348,
+    357
    ],
    "level": 3,
    "parent": null,
@@ -531,7 +531,7 @@
    "tokens": 280,
    "bytes": 1012,
    "rebased_links": 0,
-   "sha256_16": "f1c056ea2f60e21c"
+   "sha256_16": "e658f3cb19ba9827"
   },
   {
    "id": "tool-030",
@@ -539,8 +539,8 @@
    "path": "skills/software-project-governance/core/cards/tool-030.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    356,
-    365
+    358,
+    367
    ],
    "level": 3,
    "parent": null,
@@ -548,7 +548,7 @@
    "tokens": 368,
    "bytes": 1382,
    "rebased_links": 0,
-   "sha256_16": "3d78314f223c99fb"
+   "sha256_16": "4717e77792b665d9"
   },
   {
    "id": "tool-031",
@@ -556,8 +556,8 @@
    "path": "skills/software-project-governance/core/cards/tool-031.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    366,
-    376
+    368,
+    378
    ],
    "level": 3,
    "parent": null,
@@ -565,7 +565,7 @@
    "tokens": 452,
    "bytes": 1651,
    "rebased_links": 0,
-   "sha256_16": "e2f574f86c006525"
+   "sha256_16": "58154f493d9dd096"
   },
   {
    "id": "tool-032",
@@ -573,8 +573,8 @@
    "path": "skills/software-project-governance/core/cards/tool-032.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    377,
-    387
+    379,
+    389
    ],
    "level": 3,
    "parent": null,
@@ -582,7 +582,7 @@
    "tokens": 466,
    "bytes": 1702,
    "rebased_links": 0,
-   "sha256_16": "86b040425ee01102"
+   "sha256_16": "5d00ef13d1dbef59"
   },
   {
    "id": "tool-033",
@@ -590,8 +590,8 @@
    "path": "skills/software-project-governance/core/cards/tool-033.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    388,
-    398
+    390,
+    400
    ],
    "level": 3,
    "parent": null,
@@ -599,7 +599,7 @@
    "tokens": 476,
    "bytes": 1751,
    "rebased_links": 0,
-   "sha256_16": "69bf166d7863b3e0"
+   "sha256_16": "b24301f600c91626"
   },
   {
    "id": "tools-history-replay",
@@ -607,8 +607,8 @@
    "path": "skills/software-project-governance/core/cards/tools-history-replay.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    399,
-    407
+    401,
+    409
    ],
    "level": 3,
    "parent": null,
@@ -616,7 +616,7 @@
    "tokens": 358,
    "bytes": 1252,
    "rebased_links": 0,
-   "sha256_16": "0eafc1868bfd485e"
+   "sha256_16": "2db50a53eee1d38f"
   },
   {
    "id": "tool-035",
@@ -624,8 +624,8 @@
    "path": "skills/software-project-governance/core/cards/tool-035.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    408,
-    418
+    410,
+    420
    ],
    "level": 3,
    "parent": null,
@@ -633,7 +633,7 @@
    "tokens": 503,
    "bytes": 1892,
    "rebased_links": 0,
-   "sha256_16": "0a64219dd54f4676"
+   "sha256_16": "f6bdc32149b05837"
   },
   {
    "id": "tool-036",
@@ -641,8 +641,8 @@
    "path": "skills/software-project-governance/core/cards/tool-036.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    419,
-    429
+    421,
+    431
    ],
    "level": 3,
    "parent": null,
@@ -650,7 +650,7 @@
    "tokens": 363,
    "bytes": 1304,
    "rebased_links": 0,
-   "sha256_16": "7ac229b0e7365fde"
+   "sha256_16": "fd0b18a9c46dc663"
   },
   {
    "id": "tool-037",
@@ -658,8 +658,8 @@
    "path": "skills/software-project-governance/core/cards/tool-037.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    430,
-    433
+    432,
+    435
    ],
    "level": 3,
    "parent": null,
@@ -667,7 +667,7 @@
    "tokens": 93,
    "bytes": 324,
    "rebased_links": 0,
-   "sha256_16": "23230970383e45eb"
+   "sha256_16": "1a335b7ada8bc55b"
   },
   {
    "id": "tool-038",
@@ -675,8 +675,8 @@
    "path": "skills/software-project-governance/core/cards/tool-038.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    434,
-    437
+    436,
+    439
    ],
    "level": 3,
    "parent": null,
@@ -684,7 +684,7 @@
    "tokens": 128,
    "bytes": 426,
    "rebased_links": 0,
-   "sha256_16": "70beed6925128311"
+   "sha256_16": "c6a7a6489392caa3"
   },
   {
    "id": "tool-039",
@@ -692,8 +692,8 @@
    "path": "skills/software-project-governance/core/cards/tool-039.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    438,
-    448
+    440,
+    450
    ],
    "level": 3,
    "parent": null,
@@ -701,7 +701,7 @@
    "tokens": 527,
    "bytes": 1898,
    "rebased_links": 0,
-   "sha256_16": "b6a43aeb23042ee7"
+   "sha256_16": "510f94a41ab8df8f"
   },
   {
    "id": "tool-040",
@@ -709,8 +709,8 @@
    "path": "skills/software-project-governance/core/cards/tool-040.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    449,
-    454
+    451,
+    456
    ],
    "level": 3,
    "parent": null,
@@ -718,7 +718,7 @@
    "tokens": 92,
    "bytes": 318,
    "rebased_links": 0,
-   "sha256_16": "ce68ef4fcb064671"
+   "sha256_16": "7adf90dcd82d9eec"
   },
   {
    "id": "tool-042",
@@ -726,8 +726,8 @@
    "path": "skills/software-project-governance/core/cards/tool-042.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    455,
-    465
+    457,
+    467
    ],
    "level": 3,
    "parent": null,
@@ -735,7 +735,7 @@
    "tokens": 557,
    "bytes": 1943,
    "rebased_links": 0,
-   "sha256_16": "927d6d5f0472f9c1"
+   "sha256_16": "a0c62459af16a51c"
   },
   {
    "id": "tool-051",
@@ -743,8 +743,8 @@
    "path": "skills/software-project-governance/core/cards/tool-051.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    466,
-    477
+    468,
+    479
    ],
    "level": 3,
    "parent": null,
@@ -752,7 +752,7 @@
    "tokens": 435,
    "bytes": 1528,
    "rebased_links": 0,
-   "sha256_16": "aea6eb13b35a57b7"
+   "sha256_16": "24307f3056c46e49"
   },
   {
    "id": "tool-043",
@@ -760,8 +760,8 @@
    "path": "skills/software-project-governance/core/cards/tool-043.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    478,
-    488
+    480,
+    490
    ],
    "level": 3,
    "parent": null,
@@ -769,7 +769,7 @@
    "tokens": 405,
    "bytes": 1426,
    "rebased_links": 0,
-   "sha256_16": "a6853c7cb9c8babb"
+   "sha256_16": "95ca5ee57b48e8f9"
   },
   {
    "id": "tool-047",
@@ -777,8 +777,8 @@
    "path": "skills/software-project-governance/core/cards/tool-047.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    489,
-    496
+    491,
+    498
    ],
    "level": 3,
    "parent": null,
@@ -786,7 +786,7 @@
    "tokens": 169,
    "bytes": 617,
    "rebased_links": 0,
-   "sha256_16": "5a8a131695401cf0"
+   "sha256_16": "8f5ffa707c4df25d"
   },
   {
    "id": "tool-048",
@@ -794,8 +794,8 @@
    "path": "skills/software-project-governance/core/cards/tool-048.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    497,
-    505
+    499,
+    507
    ],
    "level": 3,
    "parent": null,
@@ -803,7 +803,7 @@
    "tokens": 216,
    "bytes": 756,
    "rebased_links": 1,
-   "sha256_16": "e59e9ea6ce92bcae"
+   "sha256_16": "6d75cbfdaaa73180"
   },
   {
    "id": "tool-049",
@@ -811,8 +811,8 @@
    "path": "skills/software-project-governance/core/cards/tool-049.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    506,
-    512
+    508,
+    514
    ],
    "level": 3,
    "parent": null,
@@ -820,7 +820,7 @@
    "tokens": 126,
    "bytes": 444,
    "rebased_links": 0,
-   "sha256_16": "9fdcc063e168560f"
+   "sha256_16": "6ba8d4e6771a4c65"
   },
   {
    "id": "tool-052",
@@ -828,8 +828,8 @@
    "path": "skills/software-project-governance/core/cards/tool-052.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    513,
-    522
+    515,
+    524
    ],
    "level": 3,
    "parent": null,
@@ -837,7 +837,7 @@
    "tokens": 641,
    "bytes": 2235,
    "rebased_links": 0,
-   "sha256_16": "bb2e5e4289e6b55d"
+   "sha256_16": "d36a834a1031804f"
   },
   {
    "id": "tool-053",
@@ -845,8 +845,8 @@
    "path": "skills/software-project-governance/core/cards/tool-053.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    523,
-    535
+    525,
+    537
    ],
    "level": 3,
    "parent": null,
@@ -854,7 +854,7 @@
    "tokens": 894,
    "bytes": 3077,
    "rebased_links": 0,
-   "sha256_16": "33d24eeb67efb1e8"
+   "sha256_16": "ee0a6340e5c6c84d"
   },
   {
    "id": "tool-054",
@@ -862,8 +862,8 @@
    "path": "skills/software-project-governance/core/cards/tool-054.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    536,
-    545
+    538,
+    547
    ],
    "level": 3,
    "parent": null,
@@ -873,7 +873,7 @@
    "tokens": 1229,
    "bytes": 4122,
    "rebased_links": 1,
-   "sha256_16": "723d330ad9930f2d"
+   "sha256_16": "4cd75a86a03603ef"
   },
   {
    "id": "question-batch",
@@ -881,8 +881,8 @@
    "path": "skills/software-project-governance/core/cards/question-batch.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    546,
-    562
+    548,
+    564
    ],
    "level": 4,
    "parent": "tool-054",
@@ -890,7 +890,7 @@
    "tokens": 920,
    "bytes": 3036,
    "rebased_links": 0,
-   "sha256_16": "28d7590c58365471"
+   "sha256_16": "2f15ae8eb600dc16"
   },
   {
    "id": "tool-055",
@@ -898,8 +898,8 @@
    "path": "skills/software-project-governance/core/cards/tool-055.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    563,
-    576
+    565,
+    578
    ],
    "level": 3,
    "parent": null,
@@ -909,7 +909,7 @@
    "tokens": 1717,
    "bytes": 5934,
    "rebased_links": 0,
-   "sha256_16": "4a9a3cd457690878"
+   "sha256_16": "462cfe6166a791e1"
   },
   {
    "id": "tool-055-1",
@@ -917,8 +917,8 @@
    "path": "skills/software-project-governance/core/cards/tool-055-1.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    577,
-    580
+    579,
+    582
    ],
    "level": 3,
    "parent": "tool-055",
@@ -926,7 +926,7 @@
    "tokens": 1220,
    "bytes": 4135,
    "rebased_links": 0,
-   "sha256_16": "846ed8afecd1d789"
+   "sha256_16": "a7d695c6bd01edd9"
   },
   {
    "id": "tool-056",
@@ -934,8 +934,8 @@
    "path": "skills/software-project-governance/core/cards/tool-056.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    581,
-    593
+    583,
+    595
    ],
    "level": 3,
    "parent": null,
@@ -943,7 +943,7 @@
    "tokens": 853,
    "bytes": 2936,
    "rebased_links": 0,
-   "sha256_16": "070676ea564802e1"
+   "sha256_16": "a8a402ac1f230b51"
   },
   {
    "id": "tool-057",
@@ -951,8 +951,8 @@
    "path": "skills/software-project-governance/core/cards/tool-057.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    594,
-    600
+    596,
+    602
    ],
    "level": 3,
    "parent": null,
@@ -962,7 +962,7 @@
    "tokens": 729,
    "bytes": 2484,
    "rebased_links": 0,
-   "sha256_16": "68c9f2e46c514e12"
+   "sha256_16": "8a3cdf4dc0a1993f"
   },
   {
    "id": "tool-057-1",
@@ -970,8 +970,8 @@
    "path": "skills/software-project-governance/core/cards/tool-057-1.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    601,
-    609
+    603,
+    611
    ],
    "level": 3,
    "parent": "tool-057",
@@ -979,7 +979,7 @@
    "tokens": 1842,
    "bytes": 6209,
    "rebased_links": 0,
-   "sha256_16": "730f03e91da92893"
+   "sha256_16": "be1a3425a4f453a6"
   },
   {
    "id": "tool-057a",
@@ -987,8 +987,8 @@
    "path": "skills/software-project-governance/core/cards/tool-057a.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    610,
-    622
+    612,
+    624
    ],
    "level": 3,
    "parent": null,
@@ -996,7 +996,7 @@
    "tokens": 894,
    "bytes": 2907,
    "rebased_links": 0,
-   "sha256_16": "967b2124d2b32d6b"
+   "sha256_16": "aff662a6410b54f8"
   },
   {
    "id": "tool-058",
@@ -1004,8 +1004,8 @@
    "path": "skills/software-project-governance/core/cards/tool-058.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    623,
-    631
+    625,
+    633
    ],
    "level": 3,
    "parent": null,
@@ -1015,7 +1015,7 @@
    "tokens": 1280,
    "bytes": 4321,
    "rebased_links": 0,
-   "sha256_16": "64bb1ceec9e1cdd3"
+   "sha256_16": "3ba4b3fde277ba7f"
   },
   {
    "id": "tool-058-1",
@@ -1023,8 +1023,8 @@
    "path": "skills/software-project-governance/core/cards/tool-058-1.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    632,
-    635
+    634,
+    637
    ],
    "level": 3,
    "parent": "tool-058",
@@ -1032,7 +1032,7 @@
    "tokens": 1374,
    "bytes": 4500,
    "rebased_links": 0,
-   "sha256_16": "96e3800e6905b1f3"
+   "sha256_16": "1b50442dda0598f3"
   },
   {
    "id": "tool-044",
@@ -1040,8 +1040,8 @@
    "path": "skills/software-project-governance/core/cards/tool-044.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    636,
-    646
+    638,
+    648
    ],
    "level": 3,
    "parent": null,
@@ -1049,7 +1049,7 @@
    "tokens": 349,
    "bytes": 1241,
    "rebased_links": 0,
-   "sha256_16": "4c318be18e744f58"
+   "sha256_16": "1d75a38b7acb4ec7"
   },
   {
    "id": "tool-045",
@@ -1057,8 +1057,8 @@
    "path": "skills/software-project-governance/core/cards/tool-045.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    647,
-    657
+    649,
+    659
    ],
    "level": 3,
    "parent": null,
@@ -1066,7 +1066,7 @@
    "tokens": 367,
    "bytes": 1274,
    "rebased_links": 0,
-   "sha256_16": "11e9d9fd74057a0f"
+   "sha256_16": "d898d027202e81a2"
   },
   {
    "id": "tool-046",
@@ -1074,8 +1074,8 @@
    "path": "skills/software-project-governance/core/cards/tool-046.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    658,
-    668
+    660,
+    670
    ],
    "level": 3,
    "parent": null,
@@ -1083,7 +1083,7 @@
    "tokens": 225,
    "bytes": 801,
    "rebased_links": 0,
-   "sha256_16": "441cf1498a2a3ccf"
+   "sha256_16": "09386e13dea6d0a5"
   },
   {
    "id": "tool-059",
@@ -1091,8 +1091,8 @@
    "path": "skills/software-project-governance/core/cards/tool-059.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    669,
-    678
+    671,
+    680
    ],
    "level": 3,
    "parent": null,
@@ -1100,7 +1100,7 @@
    "tokens": 611,
    "bytes": 2061,
    "rebased_links": 0,
-   "sha256_16": "b5d0de732a75b915"
+   "sha256_16": "70ccbd19692eaf91"
   },
   {
    "id": "tool-060",
@@ -1108,8 +1108,8 @@
    "path": "skills/software-project-governance/core/cards/tool-060.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    679,
-    691
+    681,
+    693
    ],
    "level": 3,
    "parent": null,
@@ -1117,7 +1117,7 @@
    "tokens": 1429,
    "bytes": 4934,
    "rebased_links": 0,
-   "sha256_16": "76e684fa0448f3ec"
+   "sha256_16": "8d647e7b026c4c34"
   },
   {
    "id": "tool-061",
@@ -1125,8 +1125,8 @@
    "path": "skills/software-project-governance/core/cards/tool-061.md",
    "source": "skills/software-project-governance/infra/TOOLS.md",
    "lines": [
-    692,
-    704
+    694,
+    706
    ],
    "level": 3,
    "parent": null,
@@ -1134,7 +1134,41 @@
    "tokens": 1182,
    "bytes": 4117,
    "rebased_links": 0,
-   "sha256_16": "a8aa5356a896888c"
+   "sha256_16": "09d9974713d519ea"
+  },
+  {
+   "id": "tool-062",
+   "title": "TOOL-062：上下文负担机器信号（context-burden，FEAT-153）",
+   "path": "skills/software-project-governance/core/cards/tool-062.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    707,
+    718
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 899,
+   "bytes": 3188,
+   "rebased_links": 0,
+   "sha256_16": "bd869af2a493ae6a"
+  },
+  {
+   "id": "tool-063",
+   "title": "TOOL-063：派发前核对（dispatch check，FEAT-153）",
+   "path": "skills/software-project-governance/core/cards/tool-063.md",
+   "source": "skills/software-project-governance/infra/TOOLS.md",
+   "lines": [
+    719,
+    728
+   ],
+   "level": 3,
+   "parent": null,
+   "children": [],
+   "tokens": 779,
+   "bytes": 2756,
+   "rebased_links": 0,
+   "sha256_16": "5dc338dc582769ba"
   },
   {
    "id": "m0",
@@ -1400,10 +1434,10 @@
    "level": 3,
    "parent": "m4",
    "children": [],
-   "tokens": 901,
-   "bytes": 3042,
+   "tokens": 953,
+   "bytes": 3208,
    "rebased_links": 0,
-   "sha256_16": "1ad572ba3e7b93e6"
+   "sha256_16": "218489d1bfd2f18a"
   },
   {
    "id": "m5",
@@ -1639,10 +1673,10 @@
    "children": [
     "m5-8-1"
    ],
-   "tokens": 1618,
-   "bytes": 5003,
+   "tokens": 1666,
+   "bytes": 5159,
    "rebased_links": 0,
-   "sha256_16": "c844fdf5018a9df6"
+   "sha256_16": "e126b57a4485142a"
   },
   {
    "id": "m5-8-1",
@@ -1734,6 +1768,7 @@
     "m7-6",
     "m7-6a",
     "m7-6b",
+    "m7-6c",
     "m7-7",
     "m7-8"
    ],
@@ -2061,13 +2096,30 @@
    "sha256_16": "19407fea9d2d92db"
   },
   {
+   "id": "m7-6c",
+   "title": "M7.6c 工单字段、复审默认增量与回传预算（D7，FEAT-153）",
+   "path": "skills/software-project-governance/core/cards/m7-6c.md",
+   "source": "skills/software-project-governance/references/behavior-protocol.md",
+   "lines": [
+    788,
+    798
+   ],
+   "level": 3,
+   "parent": "m7",
+   "children": [],
+   "tokens": 689,
+   "bytes": 2257,
+   "rebased_links": 0,
+   "sha256_16": "a69cd8583cd88ede"
+  },
+  {
    "id": "m7-7",
    "title": "M7.7 用户真实环境操作防护（AUDIT-146 / FIX-271 — R1/R4/R5）",
    "path": "skills/software-project-governance/core/cards/m7-7.md",
    "source": "skills/software-project-governance/references/behavior-protocol.md",
    "lines": [
-    788,
-    809
+    799,
+    820
    ],
    "level": 3,
    "parent": "m7",
@@ -2075,7 +2127,7 @@
    "tokens": 1494,
    "bytes": 4792,
    "rebased_links": 0,
-   "sha256_16": "a46595daa38879ab"
+   "sha256_16": "9f7c76b412c6bdc8"
   },
   {
    "id": "m7-8",
@@ -2083,8 +2135,8 @@
    "path": "skills/software-project-governance/core/cards/m7-8.md",
    "source": "skills/software-project-governance/references/behavior-protocol.md",
    "lines": [
-    810,
-    819
+    821,
+    830
    ],
    "level": 3,
    "parent": "m7",
@@ -2092,7 +2144,7 @@
    "tokens": 844,
    "bytes": 2795,
    "rebased_links": 0,
-   "sha256_16": "c3a8fb96e6b1b312"
+   "sha256_16": "8dfa1b4cf1d49a11"
   },
   {
    "id": "m8",
@@ -2100,8 +2152,8 @@
    "path": "skills/software-project-governance/core/cards/m8.md",
    "source": "skills/software-project-governance/references/behavior-protocol.md",
    "lines": [
-    820,
-    842
+    831,
+    853
    ],
    "level": 2,
    "parent": null,
@@ -2111,7 +2163,7 @@
    "tokens": 478,
    "bytes": 1591,
    "rebased_links": 0,
-   "sha256_16": "b1e03d3f41dd5a4b"
+   "sha256_16": "9b54176ca2511bdb"
   },
   {
    "id": "m8-1",
@@ -2119,8 +2171,8 @@
    "path": "skills/software-project-governance/core/cards/m8-1.md",
    "source": "skills/software-project-governance/references/behavior-protocol.md",
    "lines": [
-    843,
-    870
+    854,
+    881
    ],
    "level": 3,
    "parent": "m8",
@@ -2128,7 +2180,7 @@
    "tokens": 775,
    "bytes": 2568,
    "rebased_links": 0,
-   "sha256_16": "2fe4525bec7a1088"
+   "sha256_16": "e366491441bdb0ea"
   },
   {
    "id": "m9",
@@ -2136,8 +2188,8 @@
    "path": "skills/software-project-governance/core/cards/m9.md",
    "source": "skills/software-project-governance/references/behavior-protocol.md",
    "lines": [
-    871,
-    886
+    882,
+    897
    ],
    "level": 2,
    "parent": null,
@@ -2145,7 +2197,7 @@
    "tokens": 695,
    "bytes": 2151,
    "rebased_links": 0,
-   "sha256_16": "a7207bc4d55b493d"
+   "sha256_16": "5169ae677c99723c"
   },
   {
    "id": "m10",
@@ -2153,8 +2205,8 @@
    "path": "skills/software-project-governance/core/cards/m10.md",
    "source": "skills/software-project-governance/references/behavior-protocol.md",
    "lines": [
-    887,
-    890
+    898,
+    901
    ],
    "level": 2,
    "parent": null,
@@ -2167,7 +2219,7 @@
    "tokens": 225,
    "bytes": 783,
    "rebased_links": 0,
-   "sha256_16": "699f9a6ed0c620a1"
+   "sha256_16": "0e15d49b7ab96cae"
   },
   {
    "id": "m10-1",
@@ -2175,8 +2227,8 @@
    "path": "skills/software-project-governance/core/cards/m10-1.md",
    "source": "skills/software-project-governance/references/behavior-protocol.md",
    "lines": [
-    891,
-    904
+    902,
+    915
    ],
    "level": 3,
    "parent": "m10",
@@ -2184,7 +2236,7 @@
    "tokens": 851,
    "bytes": 2719,
    "rebased_links": 0,
-   "sha256_16": "03c539d6386f0c6b"
+   "sha256_16": "11a26ffd526a2295"
   },
   {
    "id": "m10-2",
@@ -2192,8 +2244,8 @@
    "path": "skills/software-project-governance/core/cards/m10-2.md",
    "source": "skills/software-project-governance/references/behavior-protocol.md",
    "lines": [
-    905,
-    922
+    916,
+    933
    ],
    "level": 3,
    "parent": "m10",
@@ -2201,7 +2253,7 @@
    "tokens": 877,
    "bytes": 2831,
    "rebased_links": 0,
-   "sha256_16": "d44a95002b3fd301"
+   "sha256_16": "79f9db12179fdc4d"
   },
   {
    "id": "m10-3",
@@ -2209,8 +2261,8 @@
    "path": "skills/software-project-governance/core/cards/m10-3.md",
    "source": "skills/software-project-governance/references/behavior-protocol.md",
    "lines": [
-    923,
-    935
+    934,
+    946
    ],
    "level": 3,
    "parent": "m10",
@@ -2218,7 +2270,7 @@
    "tokens": 357,
    "bytes": 1218,
    "rebased_links": 0,
-   "sha256_16": "51c26889d3323505"
+   "sha256_16": "9db5304a8937602d"
   },
   {
    "id": "m10-4",
@@ -2226,8 +2278,8 @@
    "path": "skills/software-project-governance/core/cards/m10-4.md",
    "source": "skills/software-project-governance/references/behavior-protocol.md",
    "lines": [
-    936,
-    940
+    947,
+    951
    ],
    "level": 3,
    "parent": "m10",
@@ -2235,7 +2287,7 @@
    "tokens": 229,
    "bytes": 780,
    "rebased_links": 0,
-   "sha256_16": "7dbcbc56b5e83c85"
+   "sha256_16": "06a172d091e8f4b5"
   },
   {
    "id": "run-and-strength",
@@ -2243,8 +2295,8 @@
    "path": "skills/software-project-governance/core/cards/run-and-strength.md",
    "source": "skills/software-project-governance/references/behavior-protocol.md",
    "lines": [
-    941,
-    944
+    952,
+    955
    ],
    "level": 2,
    "parent": null,
@@ -2252,7 +2304,7 @@
    "tokens": 106,
    "bytes": 361,
    "rebased_links": 0,
-   "sha256_16": "52b79fe0fa3a3e93"
+   "sha256_16": "b566f8910ae4e121"
   },
   {
    "id": "replacement-boundary",
@@ -2260,8 +2312,8 @@
    "path": "skills/software-project-governance/core/cards/replacement-boundary.md",
    "source": "skills/software-project-governance/references/behavior-protocol.md",
    "lines": [
-    945,
-    951
+    956,
+    962
    ],
    "level": 2,
    "parent": null,
@@ -2269,7 +2321,7 @@
    "tokens": 140,
    "bytes": 508,
    "rebased_links": 0,
-   "sha256_16": "999a37ee923a326d"
+   "sha256_16": "c08a4cdb1303e56e"
   }
  ]
 }

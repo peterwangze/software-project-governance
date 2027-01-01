@@ -524,9 +524,15 @@ class SectionAndRegistrationTests(unittest.TestCase):
             (_INFRA_DIR / "contract_matrix" / "snapshots.json")
             .read_text(encoding="utf-8"))
         segments = snapshot["faces"]["check_segments"]
-        self.assertEqual(segments["count"], 74)
-        self.assertEqual(segments["ids"][-1], "44")
+        # P11 count adaptation (FEAT-148 / D11a, 0.105.0): Check 45
+        # (External Evidence Body Existence & Fingerprint) appended to the
+        # frozen check-segment list; count 74 -> 75, last id 44 -> 45.
+        self.assertEqual(segments["count"], 75)
+        self.assertEqual(segments["ids"][-1], "45")
+        self.assertEqual(segments["ids"][-2], "44")
         self.assertEqual(segments["titles"]["44"], "Citation Origin")
+        self.assertEqual(segments["titles"]["45"],
+                         "External Evidence Body Existence & Fingerprint")
 
     def test_fail_window_row_counts_into_the_engine_total(self):
         # FEAT-152 / D6 (design §7.5): a row dated AFTER the FAIL date with a

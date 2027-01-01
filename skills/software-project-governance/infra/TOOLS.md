@@ -548,7 +548,7 @@
 
 #### question-batch 提问单
 
-`governance-bootstrap --format json` 汇总待裁决事项。`check-governance --scope full` 中的 Check 43 检查冻结题面、等待时限、暂行假设和决定回指。Check 44（Citation Origin）检查新增 DEC / REVIEW / 收尾 EVD 账本行的引用原件文法与指纹（0.105.0 D6 起 FAIL 姿态：2027-01-01 之后 FAIL 窗口违规计 issue；2026-12-31 之后至 2027-01-01 的 WARN 窗口行只披露不计数；`--quick` 跳过；class B 按 release scope 收窄）。
+`governance-bootstrap --format json` 汇总待裁决事项。`check-governance --scope full` 中的 Check 43 检查冻结题面、等待时限、暂行假设和决定回指。Check 44（Citation Origin）检查新增 DEC / REVIEW / 收尾 EVD 账本行的引用原件文法与指纹（0.105.0 D6 起 FAIL 姿态：2027-01-01 之后 FAIL 窗口违规计 issue；2026-12-31 之后至 2027-01-01 的 WARN 窗口行只披露不计数；`--quick` 跳过；class B 按 release scope 收窄）。 Check 45（External Evidence Body Existence & Fingerprint）检查 EVD 账本热表与归档里带外置正文指针的行：逐条核对 `.governance/` 下正文文件存在且整文件 SHA-256 与行内指纹一致；晚于 2026-12-31 的新增行违规计 issue 并 FAIL，历史行只披露；`materials/*/artifacts/` 下无引用正文文件只报 WARN（逆向核对，不删除）；quick 面保留，class B 按 release scope 收窄。
 
 以项目为根运行 `verify_workflow.py --project-root <项目> question-batch <动作>`。输出为 JSON；成功退出 0，拒绝退出 2。提问单草稿是 UTF-8 JSON，用 `--sheet <文件>` 指定，省略或传 `-` 时读标准输入。相对文件路径从项目根解析。
 

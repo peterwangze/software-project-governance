@@ -235,11 +235,20 @@ def _append_deferred_ledger(governance_dir, ledger_name, entries, row_face):
         from datetime import date as _d
         _today = _d.today().isoformat()
         _records = list(entries)
-        _records.append(_lgp.observation_face_record(
-            row_face.get("deferred_observation")
-            or {"rows_judged": 0, "hits": 0, "fired": 0,
-                "detector_errors": 0},
-            _today))
+        _observation = (row_face.get("deferred_observation")
+                        or {"rows_judged": 0, "hits": 0, "fired": 0,
+                            "detector_errors": 0})
+        # D11b (FEAT-148): zero-hit observation rows are NOT appended per run
+        # (the latest result per surface lives in .write-guard-state.json);
+        # fired/negated hits and detector-error runs are still recorded.
+        _zero_hit = (not int(_observation.get("hits", 0) or 0)
+                     and not int(_observation.get("fired", 0) or 0)
+                     and not int(_observation.get("detector_errors", 0) or 0))
+        if not _zero_hit:
+            _records.append(_lgp.observation_face_record(
+                _observation, _today))
+        if not _records:
+            return
         _ledger_path = governance_dir / ledger_name
         with _ledger_path.open("a", encoding="utf-8") as _fh:
             for _entry in _records:

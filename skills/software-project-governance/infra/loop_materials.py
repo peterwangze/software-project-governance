@@ -138,9 +138,24 @@ def _evidence_records(root, task, ref):
         if len(cells) != 10:
             continue
         source = row["file"] if row["source"] == "hot" else ".governance/" + row["file"]
-        purpose = " · ".join(filter(None, (_summary(cells[9]), _summary(cells[3]))))
+        description, fact_basis = cells[3], cells[4]
+        body_issues = []
+        if "materials/" in description or "materials/" in fact_basis:
+            import evidence_body
+            resolved = evidence_body.resolve_row_fields(
+                description, fact_basis, gov)
+            description = resolved["description"]
+            fact_basis = resolved["fact_basis"]
+            body_issues = resolved["issues"]
+        purpose = " · ".join(filter(None, (_summary(cells[9]), _summary(description))))
+        keywords = f"{cells[2]} {cells[8]}"
+        if body_issues:
+            issue_texts = "；".join(
+                issue.get("text") or "外置正文缺失" for issue in body_issues)
+            purpose = "外置正文缺失（{0}） · {1}".format(issue_texts, purpose)
+            keywords += " 正文缺失"
         yield Material(row["row_id"], "task", "recorded", purpose, source,
-                       keywords=f"{cells[2]} {cells[8]}", artifacts=cells[5])
+                       keywords=keywords, artifacts=cells[5])
 
 
 class _ReviewSourceError(ValueError):

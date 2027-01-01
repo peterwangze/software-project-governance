@@ -1455,6 +1455,7 @@ def _fix658_env(base):
 _FIX689_HELPER_CLOSURE = (
     "user_impact_check.py",
     "plan_impact.py",
+    "evidence_body.py",
     "governance_store.py",
     "contracts.py",
     "task_priority.py",

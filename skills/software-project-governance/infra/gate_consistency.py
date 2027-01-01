@@ -443,6 +443,23 @@ def check_protocol_compliance(
                 continue
 
             evd_id = cells[0]
+            # D11a (FEAT-148): a pointer-bearing description/basis cell must
+            # resolve to an existing artifact with a matching SHA-256 — the
+            # missing/mismatched body is reported explicitly here (Check 5
+            # stays a non-empty-shape check plus this fail-closed read leg).
+            try:
+                import evidence_body
+                if len(cells) > 4:
+                    _resolved_row = evidence_body.resolve_row_fields(
+                        cells[3], cells[4], governance_dir)
+                    for _issue in _resolved_row["issues"]:
+                        issues["evidence_format"].append(
+                            f"{evd_id}: {_issue.get('text')}")
+                        issues["evidence_format_tasks"].append(
+                            release_scope.task_id_of_cell(
+                                cells[1] if len(cells) > 1 else "") or "")
+            except ImportError:
+                pass
             missing = []
             if not cells[1]:
                 missing.append("TaskID")

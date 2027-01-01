@@ -1210,6 +1210,34 @@ def _triage_records_fingerprint(governance_dir):
             "entry_count": len(entries), "entries": entries}
 
 
+def _evidence_body_fingerprint(governance_dir):
+    """D11a cache-guard input: external evidence-body artifacts metadata.
+
+    The task-priority report's evidence reads go through external bodies
+    (``materials/<task>/artifacts/*.json``); a restored/removed body changes
+    the analysis inputs even when ``evidence-log.md`` itself is unchanged.
+    Returns a JSON-stable digest or ``None`` when unreadable.
+    """
+    import hashlib as _hashlib
+    try:
+        materials = Path(governance_dir) / "materials"
+        entries = []
+        if materials.is_dir():
+            for path in sorted(materials.glob("*/artifacts/*.json")):
+                try:
+                    st = path.stat()
+                except OSError:
+                    return None
+                entries.append([
+                    path.relative_to(governance_dir).as_posix(),
+                    st.st_size, st.st_mtime_ns])
+        blob = json.dumps(entries, ensure_ascii=False, sort_keys=True)
+        return {"count": len(entries),
+                "digest": _hashlib.sha256(blob.encode("utf-8")).hexdigest()}
+    except OSError:
+        return None
+
+
 def _premise_events_mtime(governance_dir):
     """st_mtime of ``premise-events.jsonl``, or None when absent.
 
@@ -3542,6 +3570,11 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
         # full run, never a stale report (the same FIX-341 upgrade shape).
         reuse = (state.get("premise_events_mtime")
                  == _premise_events_mtime(governance_dir))
+    if reuse:
+        # D11a (FEAT-148): external evidence-body artifacts are an analysis
+        # input; a cache without the key (pre-D11) is never reused.
+        reuse = (state.get("evidence_body_fingerprint")
+                 == _evidence_body_fingerprint(governance_dir))
 
     report = None
     if reuse:
@@ -3592,6 +3625,7 @@ def run_cli_analysis(tracker_path, governance_dir, evidence_path,
             "triage_records_mtime": triage_fingerprint,
             "runtime_mtime_ns": runtime_mtime,
             "premise_events_mtime": _premise_events_mtime(governance_dir),
+            "evidence_body_fingerprint": _evidence_body_fingerprint(governance_dir),
             "revision_lag_warnings": revision_lag_warnings,
             "report_text": report_text})
 

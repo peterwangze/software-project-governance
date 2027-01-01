@@ -709,3 +709,77 @@ def section_44_citation_origin(root, args):
         print(f"│  {result.get('boundary', '')}")
         print("└──────────────────────────────────────────────────────┘")
     return release_scope.finalise("44", issue_count)
+
+
+def section_45_external_evidence_body(root, args):
+    """Check 45 — D11a external evidence body existence & fingerprint.
+
+    FAIL-window findings (rows dated after the effective date, plus
+    undated/bad-date pointer rows fail-closed) are counted; historical
+    notifications and reverse-reconciliation WARNs are disclosed without
+    counting.  Class B: the result is narrowed to this release's tasks
+    BEFORE rendering/counting (Check 44 precedent).  Display truncation is
+    applied here only; counts use the full narrowed issue_count/stats.
+    """
+    print()
+    print("┌─ Check 45: External Evidence Body Existence & Fingerprint ──┐")
+    from checks.evidence_body_domain import check_external_evidence_body
+    issue_count = 0
+    result = release_scope.narrow("45", check_external_evidence_body(root))
+    stats = result["stats"]
+    print("│  posture: {0} | effective date: {1} | pointer rows: {2} | "
+          "pointers: {3} | verified: {4} | missing: {5} | "
+          "fingerprint mismatch: {6} | invalid: {7} | unreferenced: {8} | "
+          "historical rows: {9}".format(
+              result["posture"], result["effective_date"],
+              stats["pointer_rows"], stats["pointers"], stats["verified"],
+              stats["missing"], stats["fingerprint_mismatch"],
+              stats["invalid"], stats["unreferenced_artifacts"],
+              stats["historical_rows"]))
+    findings = result.get("findings") or []
+    failing = [item for item in findings if item.get("window") == "fail"]
+    historical = [item for item in findings if item.get("window") != "fail"]
+    counted = result.get("issue_count", len(failing))
+    if counted:
+        issue_count += counted
+        emit_health_issue(
+            "45", "FAIL",
+            "{0} external evidence body violation(s) — pointed body file "
+            "missing or fingerprint mismatch (rows after {1} or undated):".format(
+                counted, result["effective_date"]))
+        shown = failing[:8]
+        for finding in shown:
+            print("│    - {0}:{1} {2} [{3}] {4}".format(
+                finding["path"], finding["line"], finding["id"],
+                finding["status"], finding["pointer"]))
+        if counted > len(shown):
+            print("│    ... and {0} more violations".format(counted - len(shown)))
+    if historical:
+        emit_health_issue(
+            "45", "WARN",
+            "{0} historical external-body finding(s) disclosed, not "
+            "counted:".format(len(historical)))
+        for finding in historical[:8]:
+            print("│    - {0}:{1} {2} [{3}] {4}".format(
+                finding["path"], finding["line"], finding["id"],
+                finding["status"], finding["pointer"]))
+        if len(historical) > 8:
+            print("│    ... and {0} more historical findings".format(
+                len(historical) - 8))
+    unreferenced = result.get("unreferenced") or []
+    if unreferenced:
+        emit_health_issue(
+            "45", "WARN",
+            "{0} unreferenced artifact file(s) under materials/*/artifacts/ "
+            "(reverse reconciliation — report only, never delete):".format(
+                len(unreferenced)))
+        for item in unreferenced[:8]:
+            print("│    - {0}".format(item["path"]))
+        if len(unreferenced) > 8:
+            print("│    ... and {0} more unreferenced artifacts".format(
+                len(unreferenced) - 8))
+    if not findings and not unreferenced:
+        print("│  [PASS] 外置正文均存在且指纹一致；无未引用正文文件")
+    print("│  {0}".format(result.get("boundary", "")))
+    print("└──────────────────────────────────────────────────────┘")
+    return release_scope.finalise("45", issue_count)

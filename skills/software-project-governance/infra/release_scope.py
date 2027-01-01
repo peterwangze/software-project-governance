@@ -224,6 +224,34 @@ def _narrow_citation_origin(scope, result):
             "issue_count": len(violations)}
 
 
+def _narrow_external_body(scope, result):
+    """FEAT-148 / D11a: Check 45 is class B — keep this release's rows only.
+
+    Narrowing runs on the FULL findings list returned by the check (display
+    truncation is a rendering concern only), so a violation beyond the first
+    display page can never be dropped and a release gate cannot false-PASS.
+    Findings carry the ledger row's ``task_id``; rows without one (or
+    belonging to the release's tasks) stay.  The violation count and the
+    visible status counters are recomputed from the filtered findings.
+    """
+    findings = result.get("findings") or ()
+    keep = [item for item in findings
+            if not item.get("task_id")
+            or scope.includes_task(str(item["task_id"]))]
+    violations = [item for item in keep if item.get("window", "fail") == "fail"]
+    historical = [item for item in keep
+                  if item.get("window", "fail") != "fail"]
+    stats = {**(result.get("stats") or {})}
+    limit = int(result.get("display_limit") or 8)
+    stats["findings_total"] = len(keep)
+    stats["findings_omitted"] = max(0, len(keep) - limit)
+    for status_key in ("missing", "fingerprint_mismatch", "invalid"):
+        stats[status_key] = sum(
+            1 for item in keep if item.get("status") == status_key)
+    return {**result, "findings": violations + historical, "stats": stats,
+            "issue_count": len(violations)}
+
+
 def _narrow_change_triage(scope, result):
     """Keep this release's missing-record tasks; rewrite the aggregate line.
 
@@ -314,6 +342,7 @@ _NARROWERS = {
     "34": _narrow_completion_recommendation,
     "36": _narrow_risk_mitigation,
     "44": _narrow_citation_origin,  # FEAT-152 / D6: WARN → FAIL, class B
+    "45": _narrow_external_body,    # FEAT-148 / D11a: external body FAIL, class B
 }
 
 #: The scope of the current release-gate run (None on the daily path).

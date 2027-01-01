@@ -66,12 +66,13 @@ def parse_impact_analysis_entries_with_exemptions(*, evidence_path, current_rele
     }
     hot_task_ids = current_release_task_ids() | set(hot_task_statuses)
 
+    governance_dir = evidence_path.parent
     for line in content.split("\n"):
         # FIX-689 §2.1: one row predicate / splitter / task fanout shared
         # with the hook's carrier selection.
         parsed = parse_evidence_row(
             line, split_row=split_governance_table_row,
-            expand_task_ids=expand_task_ids)
+            expand_task_ids=expand_task_ids, governance_dir=governance_dir)
         if parsed is None:
             continue
         evd_id = parsed["evd_id"]
@@ -102,7 +103,7 @@ def parse_impact_analysis_entries_with_exemptions(*, evidence_path, current_rele
                         "status": hot_task_statuses.get(covered_task_id, ""),
                     })
                     continue
-                entries.append({
+                entry = {
                     "evd_id": evd_id,
                     "task_id": covered_task_id,
                     "description": description,
@@ -115,7 +116,10 @@ def parse_impact_analysis_entries_with_exemptions(*, evidence_path, current_rele
                     "fact_basis": parsed["fact_basis"],
                     "file_location": file_location,
                     "raw_line": parsed["raw_line"],
-                })
+                }
+                if parsed.get("body_issues"):
+                    entry["body_issues"] = parsed["body_issues"]
+                entries.append(entry)
     return entries, historical_exempted
 
 
@@ -173,7 +177,11 @@ def check_goal_alignment(*, parse_impact_analysis_entries_with_exemptions, parse
 
         has_goal = bool(goal_text)
         status = "PASS"
-        if not has_goal:
+        if entry.get("body_issues"):
+            # D11a fail-closed: missing external body is an explicit FAIL.
+            status = "FAIL"
+            result["pass"] = False
+        elif not has_goal:
             status = "FAIL"
             result["pass"] = False
         elif goal_len < 30:
@@ -186,14 +194,17 @@ def check_goal_alignment(*, parse_impact_analysis_entries_with_exemptions, parse
             else:
                 goal_map[goal_text] = [(entry["evd_id"], entry["task_id"])]
 
-        result["entries"].append({
+        goal_entry = {
             "task_id": entry["task_id"],
             "evd_id": entry["evd_id"],
             "has_goal": has_goal,
             "goal_text": goal_text[:80] + ("..." if goal_len > 80 else ""),
             "goal_len": goal_len,
             "status": status,
-        })
+        }
+        if entry.get("body_issues"):
+            goal_entry["body_issues"] = entry["body_issues"]
+        result["entries"].append(goal_entry)
 
     # 3. Check duplicates
     # FIX-349 ③: compare only entries from DIFFERENT evd_id rows. One EVD row
@@ -428,13 +439,19 @@ def evaluate_migration_guide(description, *, path_exists, missing_context):
     return decision
 
 
-def parse_evidence_row(line, *, split_row, expand_task_ids):
+def parse_evidence_row(line, *, split_row, expand_task_ids, governance_dir=None):
     """Parse one evidence-table row into the shared carrier/entry shape.
 
     FIX-689 §2.1: ONE row predicate (``| EVD-`` after strip), ONE splitter
     (the same ``_split_governance_table_row`` entries use) and ONE task
     fanout (``expand_task_ids``).  The hook and the full check consume this
     function, so a carrier can never be parsed differently from an entry.
+
+    D11a (FEAT-148): when *governance_dir* is supplied, external-body
+    pointers in the description/basis cells are resolved through the shared
+    ``evidence_body`` helper; a missing/mismatched body is reported through
+    ``body_issues`` (callers surface it explicitly, never silently use the
+    inline summary).
     """
     stripped = (line or "").strip()
     if not stripped.startswith("| EVD-"):
@@ -446,16 +463,29 @@ def parse_evidence_row(line, *, split_row, expand_task_ids):
     task_ids = set()
     if task_cell and re.search(r"[A-Z]+-\d+", task_cell):
         task_ids = set(expand_task_ids(task_cell))
-    return {
+    description = parts[4] if len(parts) > 4 else ""
+    fact_basis = parts[5] if len(parts) > 5 else ""
+    body_issues = []
+    if governance_dir is not None:
+        import evidence_body
+        resolved = evidence_body.resolve_row_fields(
+            description, fact_basis, governance_dir)
+        description = resolved["description"]
+        fact_basis = resolved["fact_basis"]
+        body_issues = resolved["issues"]
+    parsed = {
         "evd_id": parts[1],
         "task_cell": task_cell,
         "task_ids": task_ids,
         "evd_type": parts[3] if len(parts) > 3 else "",
-        "description": parts[4] if len(parts) > 4 else "",
-        "fact_basis": parts[5] if len(parts) > 5 else "",
+        "description": description,
+        "fact_basis": fact_basis,
         "file_location": parts[6] if len(parts) > 6 else "",
         "raw_line": stripped,
     }
+    if body_issues:
+        parsed["body_issues"] = body_issues
+    return parsed
 
 
 def _has_user_impact(description):
@@ -499,9 +529,11 @@ def scan_user_impact_rows(evidence_path, *, task_ids, excluded_pairs=(),
         return carriers, correction_rows
     excluded = {(row.get("evd_id"), row.get("task_id"))
                 for row in (excluded_pairs or ())}
+    governance_dir = path.parent
     for line in path.read_text(encoding="utf-8").split("\n"):
         parsed = parse_evidence_row(
-            line, split_row=split_row, expand_task_ids=expand_task_ids)
+            line, split_row=split_row, expand_task_ids=expand_task_ids,
+            governance_dir=governance_dir)
         if parsed is None:
             continue
         task_hits = parsed["task_ids"] & wanted
@@ -510,12 +542,13 @@ def scan_user_impact_rows(evidence_path, *, task_ids, excluded_pairs=(),
         if parse_evidence_correction_target(parsed["fact_basis"]) is not None:
             correction_rows.append(parsed)
             continue
-        if not _has_user_impact(parsed["description"]):
+        if not _has_user_impact(parsed["description"]) and not parsed.get(
+                "body_issues"):
             continue
         for task_id in task_hits:
             if (parsed["evd_id"], task_id) in excluded:
                 continue
-            carriers[task_id] = {
+            carrier = {
                 "evd_id": parsed["evd_id"],
                 "task_id": task_id,
                 "description": parsed["description"],
@@ -523,6 +556,9 @@ def scan_user_impact_rows(evidence_path, *, task_ids, excluded_pairs=(),
                 "file_location": parsed["file_location"],
                 "raw_line": parsed["raw_line"],
             }
+            if parsed.get("body_issues"):
+                carrier["body_issues"] = parsed["body_issues"]
+            carriers[task_id] = carrier
     return carriers, correction_rows
 
 
@@ -737,6 +773,14 @@ def resolve_evidence_corrections(entries, product_root, *, migration_root=None,
             issues.append(_correction_issue(
                 corrector_id, target_id, "different-task"))
             continue
+        if entry.get("body_issues"):
+            issues.append(_correction_issue(
+                corrector_id, target_id, "corrector-body-missing"))
+            continue
+        if any(target.get("body_issues") for target in same_task):
+            issues.append(_correction_issue(
+                corrector_id, target_id, "target-body-missing"))
+            continue
         if len(same_task) > 1:
             # F-5 (G6 R0): a duplicate target id cannot identify ONE object.
             # Fail closed — n/either copy may be suppressed (the archive
@@ -937,7 +981,14 @@ def check_user_impact(*, product_root, parse_impact_analysis_entries_with_exempt
             migration_root=migration_root,
             migration_root_label=migration_root_label)
         status = verdict["status"]
-        issues = verdict["issues"]
+        issues = list(verdict["issues"])
+        if entry.get("body_issues"):
+            # D11a fail-closed: a missing/mismatched external body is an
+            # explicit FAIL — never silently judged from the inline summary.
+            for body_issue in entry["body_issues"]:
+                issues.append(body_issue.get("text")
+                              or "外置正文缺失：%s" % body_issue.get("status"))
+            status = "FAIL"
         _judged_status[key] = status
 
         if status == "FAIL" and key in _valid:

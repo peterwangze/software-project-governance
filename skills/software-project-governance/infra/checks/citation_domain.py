@@ -32,6 +32,7 @@ import datetime
 import os
 
 import citation_unit
+import evidence_body
 import index_corpus
 
 #: Posture since FEAT-152 / D6 (0.105.0): FAIL. The D2 constants were flipped
@@ -180,6 +181,7 @@ def _empty_result(effective_date, fail_date, governance_present):
         "skipped_no_date": 0,
         "findings_total": 0,
         "findings_omitted": 0,
+        "body_issues": 0,
     }
     return {
         "posture": POSTURE,
@@ -251,9 +253,32 @@ def check_citation_origin(root, effective_date=None, fail_date=None, *, ledger_i
     findings = []
     for _kind, row, window in new_rows:
         stats["new_rows"] += 1
+        row_text = row.get("text") or ""
+        cells = table_cells(row_text)
+        body_findings = []
+        # D11a (FEAT-148): an externalized closeout EVD row (or any row
+        # carrying a body pointer) must be parsed from its resolved full
+        # body, not the hot summary/pointer; a missing/mismatched body is an
+        # explicit finding in the same date window.
+        if len(cells) >= 5 and (
+                evidence_body.find_pointer(cells[3])
+                or evidence_body.find_pointer(cells[4])):
+            resolved = evidence_body.resolve_row_fields(
+                cells[3], cells[4], governance_root)
+            cells[3] = resolved["description"]
+            cells[4] = resolved["fact_basis"]
+            row_text = "| " + " | ".join(cells) + " |"
+            for issue in resolved["issues"]:
+                stats["body_issues"] += 1
+                body_findings.append((
+                    0,
+                    _finding(
+                        row, issue.get("path") or "外置正文",
+                        issue.get("text") or "外置正文缺失",
+                        window=window)))
         parsed = citation_unit.parse_citations(
-            row.get("text") or "", own_id=row.get("id"))
-        row_findings = []
+            row_text, own_id=row.get("id"))
+        row_findings = list(body_findings)
         for reference in parsed["references"]:
             stats["references"] += 1
             ok, reason = citation_unit.validate_reference(

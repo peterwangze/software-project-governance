@@ -46,7 +46,10 @@ def section_16_goal_alignment(check_goal_alignment):
         for e in ga_result["entries"]:
             if e["status"] == "FAIL":
                 ga_issues += 1
-                if not e["has_goal"]:
+                if e.get("body_issues"):
+                    for body_issue in e["body_issues"]:
+                        emit_health_issue("16", "FAIL", f"{e['task_id']} ({e['evd_id']}): {body_issue.get('text') or '外置正文缺失'}")
+                elif not e["has_goal"]:
                     emit_health_issue("16", "FAIL", f"{e['task_id']} ({e['evd_id']}): 缺少 目标对齐: 字段")
                 else:
                     emit_health_issue("16", "FAIL", f"{e['task_id']} ({e['evd_id']}): 目标对齐: 仅 {e['goal_len']} chars (需 >= 30)")

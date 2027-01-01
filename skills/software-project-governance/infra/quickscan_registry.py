@@ -646,6 +646,15 @@ SEGMENTS = (
         "host:governance:.governance/archive/evidence/**",
         "host:governance:.governance/materials/**",
     ), _excluded("HOST_CITATION_FULL_ONLY")),
+    # FEAT-148 (0.105.0 D11a): Check 45 External Evidence Body Existence &
+    # Fingerprint — host evidence ledger rows carrying external-body pointers
+    # are verified (file exists + whole-file SHA-256); fail-closed for new
+    # rows, reverse reconciliation WARN. Retained in quick (cheap read).
+    SegmentSpec("45", "evidence", (
+        "host:governance:.governance/evidence-log.md",
+        "host:governance:.governance/archive/evidence/**",
+        "host:governance:.governance/materials/**",
+    ), _RETAIN),
 )
 
 # ── C3 逐段裁决（FX-195 §136 C3 行 + 代码核验；默认保留 quick 面）──────────

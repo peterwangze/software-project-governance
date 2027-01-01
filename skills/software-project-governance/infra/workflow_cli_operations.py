@@ -430,6 +430,7 @@ def register_governance_tools(subparsers):
     import governance_progress
     import governance_search
     import governance_card
+    import handoff_export
 
     # governance-cost-report (FEAT-032 / AUDIT-154 slice A-1 — governance
     # cost observability: TTFA, time-to-substantive-work, token breakdown,
@@ -523,6 +524,21 @@ def register_governance_tools(subparsers):
         help="Check work-order type and gate signing role before dispatch",
     )
     dispatch_check.add_arguments(dis_check_p)
+
+    # handoff-export (FEAT-155 / 0.105.0 D13 — read-only handoff export
+    # package: active units, root contracts, pending decisions, recent
+    # decisions and checksum list; --verify validates package references
+    # read-only; --output writes to a caller-named path outside .governance/;
+    # default stdout with zero writes; args and handler live in handoff_export)
+    he_p = subparsers.add_parser(
+        "handoff-export",
+        help="Read-only handoff export package (FEAT-155): active units, "
+             "root contracts, pending decisions, recent decisions and the "
+             "checksum list; --verify validates package references read-only; "
+             "default stdout, zero writes to .governance/ (--output/--verify/"
+             "--recent-decisions/--format)",
+    )
+    handoff_export.add_arguments(he_p)
 
 
 def register_write_guard(subparsers):

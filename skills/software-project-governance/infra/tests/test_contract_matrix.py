@@ -52,7 +52,10 @@ from contract_matrix import generator as cmg  # noqa: E402
 # the `dispatch` (dispatch check) pre-dispatch command; regenerated via
 # generator.py --regen (key_count 113, handler_count 111, keys updated;
 # alias_groups and check_segments unchanged).
-FROZEN_CLI_KEY_COUNT = 113
+# 114: FEAT-155 (0.105.0 D13) adds the read-only `handoff-export` command;
+# regenerated via generator.py --regen (key_count 114, handler_count 112,
+# keys updated; alias_groups and check_segments unchanged).
+FROZEN_CLI_KEY_COUNT = 114
 FROZEN_CHECK_SEGMENT_COUNT = 73
 
 

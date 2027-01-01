@@ -1,7 +1,7 @@
 """FIX-709 G1 — release gate class registry and scope object.
 
 The registry (design 1.1/1.2) is the ONE place that says which class every
-one of the 75 governance checks and every release-readiness face belongs to;
+one of the 76 governance checks and every release-readiness face belongs to;
 the scope object (design 2.1) applies it to a release-gate run.  These tests
 pin the registry against the live ``registry._SEGMENT_LOADERS`` table and the
 faces actually written into ``check_release_readiness``'s ``details`` — a new
@@ -34,6 +34,9 @@ _ACTIVE_VERSION = read_active_version() or "0.0.0"
 # FEAT-152 / D6 (design §7.5): Check 44 flipped WARN -> FAIL and moved C -> B (A 27 / B 25 / C 22).
 # FEAT-148 / D11a: Check 45 (external evidence body existence & fingerprint) added to B
 # (A 27 / B 26 / C 22).
+# P11 (FEAT-154 / D8, 0.105.0): Check 46 (closeout consistency) added to C
+# deliberately — it blocks closeout (daily check-governance) but NOT release
+# sign-off (class C is zeroed under an active release scope): A 27 / B 26 / C 23.
 EXPECTED_A = frozenset({
     "10", "11", "12", "18", "18b", "18h", "24", "28", "28b", "28c", "28d",
     "28e", "28f", "28g", "28h", "28i", "28j", "28k", "28l", "28n", "28o",
@@ -46,7 +49,7 @@ EXPECTED_B = frozenset({
 })
 EXPECTED_C = frozenset({
     "2", "2b", "6", "7", "8", "9", "15", "23", "26", "27", "28p", "28q",
-    "28r", "28s", "28t", "29", "35", "38", "39", "41", "42", "43",
+    "28r", "28s", "28t", "29", "35", "38", "39", "41", "42", "43", "46",
 })
 
 
@@ -122,13 +125,15 @@ class SectionFinaliseIdTests(unittest.TestCase):
                         f"{node.name}: finalise id {value.args[0].value!r} "
                         f"!= section id {check_id!r}")
                 seen.add(check_id)
-        self.assertEqual(len(seen), 75)
+        # P11 (FEAT-154 / D8): Check 46 (section_46_closeout_consistency)
+        # added; 75 -> 76 sections.
+        self.assertEqual(len(seen), 76)
 
 
 class CheckClassRegistryTests(unittest.TestCase):
     def test_check_classes_cover_every_registry_segment(self):
         segment_ids = {segment for segment, _ in registry._SEGMENT_LOADERS}
-        self.assertEqual(len(segment_ids), 75)
+        self.assertEqual(len(segment_ids), 76)
         self.assertEqual(set(release_gate_classes.CHECK_CLASSES), segment_ids)
 
     def test_class_counts_match_the_design(self):
@@ -142,7 +147,7 @@ class CheckClassRegistryTests(unittest.TestCase):
         self.assertEqual(by_class["C"], set(EXPECTED_C))
         self.assertEqual(
             (len(by_class["A"]), len(by_class["B"]), len(by_class["C"])),
-            (27, 26, 22),
+            (27, 26, 23),
         )
 
     def test_class_of_check_returns_the_registered_class_and_fails_closed(self):

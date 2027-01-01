@@ -163,6 +163,10 @@
         "type": "file"
       },
       {
+        "path": "skills/software-project-governance/core/retention-mapping.json",
+        "type": "file"
+      },
+      {
         "path": "skills/software-project-governance/core/templates/",
         "type": "dir"
       },
@@ -484,6 +488,22 @@
       },
       {
         "path": "skills/software-project-governance/infra/tests/test_windows_d11.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/closeout_cleanup.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/checks/closeout_domain.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/tests/test_d8_closeout.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/tests/test_windows_d8.py",
         "type": "file"
       },
       {

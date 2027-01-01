@@ -1,0 +1,606 @@
+{
+  "schema": "retention-mapping/1",
+  "design_ref": "docs/architecture/governance-records-evolution-design.md#72-记录粒度与保留映射裁决项-3-的设计依据",
+  "authority": "D8 retention mapping — machine-readable source for design §7.2. It fixes failure consequences, mandatory fields, earliest archive points, expiry actions, hard exclusions and temp-file styles. Archive authorization is NOT changed: DEC-557 per-batch user authorization still applies.",
+  "rules": {
+    "uncertain_policy": "highest",
+    "downgrade_scope": "earliest_archive_point_only",
+    "field_reduction_allowed": false,
+    "destroy_allowed": false,
+    "archive_authorization": "DEC-557 per-batch user authorization unchanged; this mapping never authorizes archive or deletion",
+    "cleanup_boundary": "only current-round temp files registered in the closeout register and not hard-excluded; branches only when registered as round_branches and confirmed merged; work directories listed only",
+    "source_priority": "unlisted record type or disputed classification -> highest retention (full fields, never destroy, never auto-clean); downgrade only after registering the type in this mapping",
+    "write_guard_deferred_ledger_rule": "keep, append-only; never listed as cleanable; existing rows are never rewritten or deleted",
+    "zero_hit_observation_rule": "D11b / DEC-579 item 3: zero-hit guard observation rows are not appended; latest per-surface result stays in .write-guard-state.json observation_face.surfaces; historical rows are append-only and never rewritten",
+    "archive_trigger": "expiry actions run when the existing archive rule triggers (task terminal state, one cycle after the owning version release, or single-row archive entry), never on a calendar timer; archive moves whole rows and keeps index rows; no type is destroyed"
+  },
+  "unlisted_record_type": {
+    "id": "unlisted-record-type",
+    "name": "未列入或不确定记录类型（兜底）",
+    "failure_consequence": "highest",
+    "failure_consequence_detail": "未登记类型或分级有争议，按最高级处理：全量字段、不销毁、不自动清理",
+    "required_fields": [
+      "full_record_all_current_fields",
+      "no_field_reduction"
+    ],
+    "earliest_archive_point": "仅在本映射登记之后才可降级；未登记前不归档、不销毁",
+    "expiry_action": "never_auto_delete; never_destroy; keep_full_fields",
+    "archiveable": false,
+    "never_destroy": true,
+    "cleanup_eligible": false,
+    "requires_registration_before_downgrade": true
+  },
+  "record_types": [
+    {
+      "id": "decision-record",
+      "name": "决策记录",
+      "failure_consequence": "high",
+      "failure_consequence_detail": "授权链与取舍不可追溯",
+      "required_fields": [
+        "现行 11 格全量（编号、日期、决策人、决策内容、依据等，不得减字段）"
+      ],
+      "earliest_archive_point": "所属版本发布一个周期之后",
+      "expiry_action": "整行搬入 archive/decisions/，留索引行；永不销毁",
+      "archiveable": true,
+      "never_destroy": true,
+      "cleanup_eligible": false
+    },
+    {
+      "id": "review-receipt",
+      "name": "审查回执（REVIEW 行、报告、审查事件）",
+      "failure_consequence": "high",
+      "failure_consequence_detail": "独立审查链断裂",
+      "required_fields": [
+        "检查 30 契约行全量",
+        "报告原件"
+      ],
+      "earliest_archive_point": "REVIEW 行同完成证据（任务终态且所属版本发布一个周期之后）",
+      "expiry_action": "REVIEW 行随证据行族整行搬入归档，留索引行；报告原件与审查事件留在原处；永不销毁",
+      "archiveable": true,
+      "never_destroy": true,
+      "cleanup_eligible": false
+    },
+    {
+      "id": "completion-evidence",
+      "name": "完成证据（evidence-append 机器行）",
+      "failure_consequence": "high",
+      "failure_consequence_detail": "闭环依据丢失",
+      "required_fields": [
+        "10 列全量",
+        "事实依据:",
+        "目标对齐:",
+        "用户影响:（获得、感知、体验变化、迁移指南）对所有任务一律必带"
+      ],
+      "earliest_archive_point": "任务终态且所属版本发布一个周期之后",
+      "expiry_action": "整行搬入 archive/evidence/，留索引行；永不销毁。D9 后新增行另有事件日志",
+      "archiveable": true,
+      "never_destroy": true,
+      "cleanup_eligible": false
+    },
+    {
+      "id": "correction-record",
+      "name": "更正记录（--corrects）",
+      "failure_consequence": "high",
+      "failure_consequence_detail": "审计链的一环",
+      "required_fields": [
+        "同完成证据",
+        "被更正目标"
+      ],
+      "earliest_archive_point": "同完成证据",
+      "expiry_action": "整行搬入归档；永不销毁，不参与 latest-wins 取代",
+      "archiveable": true,
+      "never_destroy": true,
+      "cleanup_eligible": false
+    },
+    {
+      "id": "real-environment-trail",
+      "name": "真实环境留痕（R4 上报、incidents 留痕）",
+      "failure_consequence": "medium-high",
+      "failure_consequence_detail": "事故不可归因",
+      "required_fields": [
+        "命令",
+        "时间",
+        "退出码",
+        "影响路径"
+      ],
+      "earliest_archive_point": "证据行同完成证据",
+      "expiry_action": "证据行随证据行族归档；incidents/ 目录不进自动清理；永不销毁",
+      "archiveable": true,
+      "never_destroy": true,
+      "cleanup_eligible": false
+    },
+    {
+      "id": "task-row",
+      "name": "任务行",
+      "failure_consequence": "medium",
+      "failure_consequence_detail": "状态不可信",
+      "required_fields": [
+        "task-row-create 的行形状全量"
+      ],
+      "earliest_archive_point": "任务终态且所属版本发布一个周期之后",
+      "expiry_action": "现行归档规则，搬入 archive/tasks/",
+      "archiveable": true,
+      "never_destroy": true,
+      "cleanup_eligible": false
+    },
+    {
+      "id": "risk-record",
+      "name": "风险记录",
+      "failure_consequence": "medium",
+      "failure_consequence_detail": "逾期与缓解失跟",
+      "required_fields": [
+        "现行 13 格全量"
+      ],
+      "earliest_archive_point": "关闭且所属版本发布一个周期之后",
+      "expiry_action": "现行归档规则",
+      "archiveable": true,
+      "never_destroy": true,
+      "cleanup_eligible": false
+    },
+    {
+      "id": "navigation-snapshot",
+      "name": "导航快照、推荐快照（EVD 行族内按描述列标记）",
+      "failure_consequence": "low",
+      "failure_consequence_detail": "属工作状态，可被后续快照取代",
+      "required_fields": [
+        "快照标识",
+        "时间",
+        "指向的单元与证据编号"
+      ],
+      "earliest_archive_point": "被后续导航快照吸收且所属版本发布一个周期之后",
+      "expiry_action": "整行搬入归档，留索引行，不销毁。快照 JSON 外置，行内留指针；独立 ID 族（原 §10-39）落地前维持行族标记",
+      "archiveable": true,
+      "never_destroy": true,
+      "cleanup_eligible": false
+    },
+    {
+      "id": "runtime-projection",
+      "name": "运行态投影（flow-unit-runtime、execution-packets、pending-questions、tpa-last-run）",
+      "failure_consequence": "low-to-medium",
+      "failure_consequence_detail": "工作状态，服务当下",
+      "required_fields": [
+        "机器生成"
+      ],
+      "earliest_archive_point": "随所属单元",
+      "expiry_action": "随单元归档封存；缓存类可再生",
+      "archiveable": true,
+      "never_destroy": true,
+      "cleanup_eligible": false
+    },
+    {
+      "id": "idempotency-receipt",
+      "name": "幂等键与操作回执",
+      "failure_consequence": "low",
+      "failure_consequence_detail": "用于幂等去重，兼作完成凭证",
+      "required_fields": [
+        "operation_id",
+        "命令",
+        "任务",
+        "输入指纹",
+        "时间",
+        "evidence-append/decision-append 完整回执；锁类回执按 D11b 与 DEC-579 裁决项 3 的消费者盘点结果执行"
+      ],
+      "earliest_archive_point": "幂等键不封存；完整回执在所属任务归档之后",
+      "expiry_action": "幂等键永久保留；完整回执随同一次归档动作滚动封存到冷文件（archive/receipts/）；§6.3 对账判定回执存在时三处都查：热文件幂等键、冷文件完整回执、紧凑模式记录",
+      "archiveable": true,
+      "never_destroy": true,
+      "cleanup_eligible": false
+    },
+    {
+      "id": "machine-observation",
+      "name": "机器观测记录（写入守卫的观测面）",
+      "failure_consequence": "low",
+      "failure_consequence_detail": "工作状态",
+      "required_fields": [
+        "有命中的观测记录照旧记录",
+        "零命中不再逐次落盘（D11b / DEC-579 裁决项 3）；每个观测面的最近一次结果留在 .write-guard-state.json 的 observation_face.surfaces"
+      ],
+      "earliest_archive_point": "不适用",
+      "expiry_action": "新版本零命中不落盘；存量只追加不改写；永不销毁",
+      "archiveable": false,
+      "never_destroy": true,
+      "cleanup_eligible": false
+    },
+    {
+      "id": "event-log-and-switchpoint-snapshot",
+      "name": "事件日志与切换点快照（ledger-events.jsonl；ledger-snapshots/ 下的切换点快照、水位集合与尾迹修复截出的字节）",
+      "failure_consequence": "high",
+      "failure_consequence_detail": "切换点之后新增证据的重放依据、切换点之前的对照原文丢失，两段式权威不可复核",
+      "required_fields": [
+        "事件信封全量（§4.2）",
+        "快照、水位集合与清单文件照切换时刻的账本，不改不删"
+      ],
+      "earliest_archive_point": "不归档",
+      "expiry_action": "不清理：同未列入者按最高级处理，永不自动清理，清理工具写成硬排除（§7.6）",
+      "archiveable": false,
+      "never_destroy": true,
+      "cleanup_eligible": false
+    },
+    {
+      "id": "external-evidence-body",
+      "name": "外置证据正文（materials/<任务>/artifacts/<operation_id>.json）",
+      "failure_consequence": "highest",
+      "failure_consequence_detail": "D11a 外置正文是证据正文原件，丢失后行内摘要不可还原正文（§7.1）",
+      "required_fields": [
+        "整文件 SHA-256（行内指针指纹）",
+        "行内指针相对路径（以 .governance/ 为基准）",
+        "按字段名为键的 JSON 正文"
+      ],
+      "earliest_archive_point": "随所属任务材料保留；不自动归档/不清理",
+      "expiry_action": "永不进入自动清理；硬排除；账本备份清单必须包含 artifacts/；永不销毁",
+      "archiveable": false,
+      "never_destroy": true,
+      "cleanup_eligible": false
+    },
+    {
+      "id": "process-temp-file",
+      "name": "过程临时文件",
+      "failure_consequence": "none",
+      "failure_consequence_detail": "无",
+      "required_fields": [],
+      "earliest_archive_point": "本轮",
+      "expiry_action": "收尾即清（DEC-572 第 3 条）；仅限本轮登记且非硬排除的临时路径，默认 dry-run，清理留回执；硬排除内本轮临时文件由协调者人工清理",
+      "archiveable": false,
+      "never_destroy": false,
+      "cleanup_eligible": true,
+      "cleanup_scope": "current-round-registered-temp-only"
+    }
+  ],
+  "hard_exclusions": [
+    {
+      "id": "four-ledgers",
+      "name": "四本账",
+      "kind": "exact_files",
+      "patterns": [
+        ".governance/plan-tracker.md",
+        ".governance/evidence-log.md",
+        ".governance/decision-log.md",
+        ".governance/risk-log.md"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6 硬排除：四本账与 archive/"
+    },
+    {
+      "id": "archive",
+      "name": "归档目录",
+      "kind": "dir_prefix",
+      "patterns": [
+        ".governance/archive"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6 硬排除"
+    },
+    {
+      "id": "materials",
+      "name": "治理材料目录（含外置证据正文 artifacts/）",
+      "kind": "dir_prefix",
+      "patterns": [
+        ".governance/materials"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6 硬排除：materials/ 全部内容，含外置证据正文 artifacts/；硬排除范围内本轮临时文件（如 materials/**/__pycache__）由协调者人工清理"
+    },
+    {
+      "id": "governance-artifacts",
+      "name": "治理根 artifacts 目录",
+      "kind": "dir_prefix",
+      "patterns": [
+        ".governance/artifacts"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "D8 硬排除：artifacts 目录（外置正文位于 materials/<任务>/artifacts/；治理根 artifacts/ 同样按最高级保护）"
+    },
+    {
+      "id": "incidents",
+      "name": "事故与真实环境留痕",
+      "kind": "dir_prefix",
+      "patterns": [
+        ".governance/incidents"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6 / §7.2"
+    },
+    {
+      "id": "authority-ledger",
+      "name": "权威事件账本",
+      "kind": "dir_prefix",
+      "patterns": [
+        ".governance/authority-ledger"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6 硬排除"
+    },
+    {
+      "id": "event-log-and-ledger-snapshots",
+      "name": "事件日志与切换点快照",
+      "kind": "mixed",
+      "patterns": [
+        ".governance/ledger-events.jsonl",
+        ".governance/ledger-snapshots"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.2 / §7.6：事件日志与 ledger-snapshots/ 永不自动清理"
+    },
+    {
+      "id": "review-receipt-files",
+      "name": "审查回执文件（报告原件、审查事件）",
+      "kind": "review_receipt_rule",
+      "rule": "review_receipt_per_section_4_2",
+      "patterns": [],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §4.2 认定规则：authority-ledger/events.jsonl 的 review_recorded 事件 report_path，或文件名含 review（含 workorder 的工单不算）；拿不准按审查回执处理"
+    },
+    {
+      "id": "write-guard-state",
+      "name": "写入守卫状态与延迟台账",
+      "kind": "glob",
+      "patterns": [
+        ".governance/.write-guard-*"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6 硬排除：.write-guard-* 状态与延迟台账"
+    },
+    {
+      "id": "write-guard-deferred-ledger",
+      "name": "写入守卫延迟台账（保留、只追加）",
+      "kind": "exact_files",
+      "patterns": [
+        ".governance/.write-guard-deferred-ledger.jsonl"
+      ],
+      "retention": "keep-append-only",
+      "append_only": true,
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6 与 §10.1 D8：归「保留、只追加」，清理工具不列为可清项；存量只追加不改写（D11b 零命中观测收敛）"
+    },
+    {
+      "id": "pending-questions",
+      "name": "待裁决事项",
+      "kind": "exact_files",
+      "patterns": [
+        ".governance/pending-questions.json"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6 硬排除"
+    },
+    {
+      "id": "change-triage",
+      "name": "变更分级记录",
+      "kind": "dir_prefix",
+      "patterns": [
+        ".governance/change-triage"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6 硬排除"
+    },
+    {
+      "id": "corrections",
+      "name": "更正记录目录",
+      "kind": "dir_prefix",
+      "patterns": [
+        ".governance/corrections"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6 硬排除"
+    },
+    {
+      "id": "review-snapshots-and-evidence",
+      "name": "审查快照、审查证据与审查辅助目录",
+      "kind": "dir_prefix",
+      "patterns": [
+        ".governance/review-snapshots",
+        ".governance/review-artifacts",
+        ".governance/review-evidence",
+        ".governance/primary-review-evidence",
+        ".governance/loop-evidence",
+        ".governance/qa-artifacts",
+        ".governance/review-authority",
+        ".governance/reviews",
+        ".governance/goal-bridge"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6 硬排除：审查快照；其余为既有审查/治理运行态，按不确定最高级保护"
+    },
+    {
+      "id": "index-library",
+      "name": "索引库与索引锁",
+      "kind": "glob",
+      "patterns": [
+        ".governance/.index.sqlite",
+        ".governance/.index.sqlite-*",
+        ".governance/.index.sqlite.*",
+        ".governance/.index.lock"
+      ],
+      "retention": "rebuildable-derived",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6 硬排除：索引库由索引自身的重建管理"
+    },
+    {
+      "id": "closeout-materials",
+      "name": "收尾材料（清单、回执、目标对照）",
+      "kind": "glob",
+      "patterns": [
+        ".governance/closeout-*"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "D8 收尾记录属治理记录；materials/ 下的收尾材料另由 materials 硬排除覆盖"
+    },
+    {
+      "id": "other-governance-state",
+      "name": "其它治理运行态与账本附属文件",
+      "kind": "exact_files",
+      "patterns": [
+        ".governance/agent-locks.json",
+        ".governance/execution-packets.json",
+        ".governance/flow-unit-runtime.json",
+        ".governance/delivery-contract.json",
+        ".governance/delivery-receipt.json",
+        ".governance/baselines.json",
+        ".governance/exceptions.json",
+        ".governance/execution-isolation.json",
+        ".governance/session-snapshot.md",
+        ".governance/loop-event-log.jsonl",
+        ".governance/plan-tracker.md.ops.jsonl",
+        ".governance/enforcement-log.jsonl",
+        ".governance/premise-events.jsonl",
+        ".governance/pending-audits19-receipt.jsonl",
+        ".governance/governance-store-ops.json",
+        ".governance/project-principles.md",
+        ".governance/flow-unit-approval-manifest.json",
+        ".governance/loop-exit-candidates.json",
+        ".governance/paused-wip-hashes.json",
+        ".governance/sequential-id-baseline.json",
+        ".governance/tpa-last-run.json",
+        ".governance/tpa-last-run.txt",
+        ".governance/.governance-store-locks",
+        ".governance/.execution-isolation-locks"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6 未列入者按最高级处理；这些是治理状态/账本附属文件，清理工具不列为可清项"
+    },
+    {
+      "id": "governance-locks-and-unlisted-state",
+      "name": "治理锁文件/锁目录及未列入治理状态（默认最高级）",
+      "kind": "mixed",
+      "patterns": [
+        ".governance/*.lock",
+        ".governance/**/*.lock",
+        ".governance/.governance-store-locks",
+        ".governance/.execution-isolation-locks"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.2/§7.6 未列入或不确定按最高级；.governance/** 非临时样式路径默认拒绝清理（P3-4）"
+    },
+    {
+      "id": "user-files",
+      "name": "用户文件",
+      "kind": "rule",
+      "rule": "user_files_outside_registered_temp",
+      "patterns": [],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6 硬排除：用户文件一律不动；只有本版收尾清单登记的临时路径才在清理范围，且 git 跟踪文件拒绝删除"
+    },
+    {
+      "id": "earth-online-game-master",
+      "name": "EarthOnlineGameMaster",
+      "kind": "dir_prefix",
+      "patterns": [
+        "EarthOnlineGameMaster"
+      ],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6 硬排除"
+    },
+    {
+      "id": "non-current-round-branches-and-workdirs",
+      "name": "非本轮分支与工作目录",
+      "kind": "rule",
+      "rule": "non_current_round_branches_and_workdirs",
+      "patterns": [],
+      "retention": "keep-forever",
+      "cleanup_eligible": false,
+      "basis": "设计 §7.6：只清理本轮登记分支中已确认合入的引用；非本轮分支、旧工作目录、用户文件一律不动；工作目录只列清单提示"
+    }
+  ],
+  "append_only_ledgers": [
+    {
+      "id": "write-guard-deferred-ledger",
+      "path": ".governance/.write-guard-deferred-ledger.jsonl",
+      "retention": "keep-append-only",
+      "append_only": true,
+      "cleanup_eligible": false,
+      "notes": "保留、只追加；清理工具不列为可清项；历史行不删不改（D11b 零命中观测收敛，DEC-579 裁决项 3）"
+    }
+  ],
+  "temp_file_styles": [
+    {
+      "id": "python_bytecode_cache",
+      "patterns": [
+        "dir_component:__pycache__",
+        "suffix:.pyc",
+        "suffix:.pyo"
+      ],
+      "basis": "Python 解释器生成、.gitignore 忽略；硬排除目录内由协调者人工清理"
+    },
+    {
+      "id": "test_lint_cache",
+      "patterns": [
+        "dir_component:.pytest_cache",
+        "dir_component:.mypy_cache",
+        "dir_component:.ruff_cache",
+        "basename:.coverage"
+      ],
+      "basis": "测试/静态检查缓存；只在登记为本轮临时路径且非硬排除时由工具清理"
+    },
+    {
+      "id": "command_output_temp",
+      "patterns": [
+        "basename_prefix:.tmp-",
+        "basename_prefix:.tmp."
+      ],
+      "basis": "命令帮助/输出临时文件；历史 .governance/.tmp-* 非本轮，不自动清理"
+    },
+    {
+      "id": "generic_temp_file",
+      "patterns": [
+        "suffix:.tmp"
+      ],
+      "basis": "通用临时文件；按登记归属"
+    },
+    {
+      "id": "editor_backup_temp",
+      "patterns": [
+        "suffix:.bak",
+        "suffix:.orig",
+        "suffix:.rej",
+        "suffix:.swp",
+        "suffix:.swo",
+        "suffix:.swn",
+        "basename_suffix:~"
+      ],
+      "basis": "编辑器备份/冲突临时文件；按登记归属"
+    },
+    {
+      "id": "os_metadata_temp",
+      "patterns": [
+        "basename:.DS_Store",
+        "basename:Thumbs.db",
+        "basename:desktop.ini"
+      ],
+      "basis": "操作系统元数据临时文件；按登记归属"
+    }
+  ],
+  "non_temp_styles": [
+    {
+      "id": "logs",
+      "patterns": ["suffix:.log"],
+      "basis": "日志可能是证据或留痕（incidents/、change-triage/），不归临时样式；不自动清理"
+    },
+    {
+      "id": "locks",
+      "patterns": ["suffix:.lock"],
+      "basis": "常驻锁文件/治理状态，不归临时样式"
+    },
+    {
+      "id": "dependency_caches",
+      "patterns": ["dir_component:node_modules", "dir_component:_cacache"],
+      "basis": "存量可再生内容，非本轮创建；按 §7.6 需授权后清，不进本工具自动范围"
+    }
+  ]
+}

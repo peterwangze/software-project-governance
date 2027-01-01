@@ -186,7 +186,10 @@ class CardBudgetFaceTests(unittest.TestCase):
         # cards; the D6 pin 127 is adjusted to 130 (all cards <= 2,000 tok).
         # P11 (FEAT-155 / D13): the new tool entry TOOL-064 (handoff-export)
         # adds 1 card; the pin is adjusted 130 -> 131 (all cards <= 2,000 tok).
-        self.assertEqual(result["cards"], 131)
+        # P11 (FEAT-154 / D8): the new tool entry TOOL-065 (closeout-cleanup /
+        # Check 46) adds 1 card; the pin is adjusted 131 -> 132 (all cards
+        # <= 2,000 tok).
+        self.assertEqual(result["cards"], 132)
         self.assertLessEqual(result["max_card_tokens"], card_budget.CARD_BUDGET_TOKENS)
         self.assertLessEqual(result["worst_return_bytes"], card_budget.CARD_RETURN_BYTES)
         self.assertLessEqual(result["worst_text_bytes"], card_budget.CARD_RETURN_BYTES)

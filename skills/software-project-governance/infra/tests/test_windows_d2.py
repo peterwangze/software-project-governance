@@ -188,18 +188,21 @@ class WindowsD2CitationTests(unittest.TestCase):
     def test_closeout_selector_and_effective_date(self):
         result = cd.check_citation_origin(str(self.root))
         # FEAT-152 / D6 (P11): the D2 form asserted posture "warn"; from
-        # 2027-01-02 onward Check 44 is FAIL (design §7.5), so rows dated
-        # 2027-01-02 are violations counted in issue_count.
+        # 2027-01-02 onward Check 44 is FAIL (design §7.5).  Under DEC-713 the
+        # 2027-01-02 rows are in the FAIL window but carry no bare record id
+        # in their scanned cells, so severity is PASS and issue_count is 0.
         self.assertEqual(result["posture"], "fail")
-        self.assertEqual(result["severity"], "FAIL")
+        self.assertEqual(result["severity"], "PASS")
         # Both 2027-01-02 rows (closeout EVD + DEC-571) are in the FAIL window.
+        # P11 (FEAT-154 / D8, 0.105.0; DEC-713): the closeout EVD task column
+        # REL-109 is the row's identity, not a citation; the old expectation
+        # counted it as a bare id.  The DEC-571 content has no record id and
+        # the closeout description/basis/location carry none either -> 0.
         self.assertEqual(result["stats"]["new_rows"], 2)
-        self.assertEqual(result["stats"]["violations"], 1)
+        self.assertEqual(result["stats"]["violations"], 0)
         self.assertEqual(result["stats"]["warnings"], 0)
-        self.assertEqual(result["issue_count"], 1)
-        # The closeout row carries REL-109 (associated task) without a citation.
-        self.assertEqual(
-            [finding["target"] for finding in result["findings"]], ["REL-109"])
+        self.assertEqual(result["issue_count"], 0)
+        self.assertEqual(result["findings"], [])
         earlier = cd.check_citation_origin(str(self.root),
                                            effective_date="2026-12-31")
         self.assertEqual(earlier["stats"]["new_rows"], 2)

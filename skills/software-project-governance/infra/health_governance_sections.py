@@ -783,3 +783,83 @@ def section_45_external_evidence_body(root, args):
     print("│  {0}".format(result.get("boundary", "")))
     print("└──────────────────────────────────────────────────────┘")
     return release_scope.finalise("45", issue_count)
+
+
+def section_46_closeout_consistency(root, args):
+    """Check 46 — D8 closeout consistency (design §10.4 / §10.1 D8).
+
+    Blocks closeout (daily full check counts FAIL; do not start the next
+    version) and does NOT block release sign-off: class C in
+    ``release_gate_classes`` is zeroed by ``release_scope.finalise`` under an
+    active release scope.  Applicability follows G5: a lone register or no
+    closeout material yields NOT_APPLICABLE so development-time daily
+    ``check-governance`` runs do not false-FAIL.
+    """
+    print()
+    print("┌─ Check 46: Closeout Consistency ─────────────────────┐")
+    issue_count = 0
+    try:
+        from checks.closeout_domain import check_closeout_consistency
+        result = check_closeout_consistency(root)
+    except Exception as exc:  # fail-closed: never a silent PASS
+        result = {
+            "applicability": "applicable",
+            "reason": "check error",
+            "files": {},
+            "findings": [{
+                "code": "check_error", "severity": "FAIL",
+                "detail": "%s: %s" % (type(exc).__name__, exc),
+            }],
+            "info": [],
+            "stats": {},
+            "hard_excluded_temp_files": [],
+            "boundary": "",
+        }
+    if result.get("applicability") != "applicable":
+        print("│  [INFO] 收尾一致性未适用：{0}".format(result.get("reason", "")))
+    else:
+        stats = result.get("stats") or {}
+        print("│  version: {0} | register: {1} | closeout receipt: {2} | "
+              "cleanup receipt: {3} | target comparison: {4}".format(
+                  result.get("version"),
+                  (result.get("files") or {}).get("register") or "-",
+                  (result.get("files") or {}).get("closeout_receipt") or "-",
+                  (result.get("files") or {}).get("cleanup_receipt") or "-",
+                  (result.get("files") or {}).get("target_comparison") or "-"))
+        print("│  round branches: {0} | residual branch refs: {1} | "
+              "unmerged without disposition: {2} | registered temp residual: {3} | "
+              "hard-excluded temp files: {4} | target readings: {5}/{6} "
+              "evidence verified".format(
+                  stats.get("round_branch_register_count", 0),
+                  stats.get("residual_branch_refs", 0),
+                  stats.get("unmerged_without_disposition", 0),
+                  stats.get("registered_temp_residual", 0),
+                  stats.get("hard_excluded_temp_files", 0),
+                  stats.get("target_evidence_verified", 0),
+                  stats.get("target_evidence", 0)))
+        findings = result.get("findings") or []
+        if findings:
+            issue_count += len(findings)
+            emit_health_issue(
+                "46", "FAIL",
+                "{0} closeout consistency issue(s) — blocks closeout, not "
+                "release signoff:".format(len(findings)))
+            for finding in findings[:8]:
+                print("│    - [{0}] {1}".format(
+                    finding.get("code"), finding.get("detail")))
+            if len(findings) > 8:
+                print("│    ... and {0} more".format(len(findings) - 8))
+        else:
+            print("│  [PASS] 收尾清单、回执、分支/临时残留、目标对照与"
+                  "硬排除临时文件核对一致")
+        for line in (result.get("info") or [])[:8]:
+            print("│  [INFO] {0}".format(line))
+        hard_files = result.get("hard_excluded_temp_files") or []
+        if hard_files:
+            print("│  [LIST-ONLY] 硬排除内本轮临时文件（只列清单、不删除；"
+                  "由协调者人工清理）: {0}".format(
+                      ", ".join(item.get("path", "?") for item in hard_files[:8])
+                      + (" ..." if len(hard_files) > 8 else "")))
+        print("│  {0}".format(result.get("boundary", "")))
+    print("└──────────────────────────────────────────────────────┘")
+    return release_scope.finalise("46", issue_count)

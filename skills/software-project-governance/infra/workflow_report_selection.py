@@ -284,6 +284,7 @@ def _full_check_results(args):
     yield governance.section_43_question_channel(paths.HOST_PROJECT_ROOT, args)
     yield governance.section_44_citation_origin(paths.HOST_PROJECT_ROOT, args)
     yield governance.section_45_external_evidence_body(paths.HOST_PROJECT_ROOT, args)
+    yield governance.section_46_closeout_consistency(paths.HOST_PROJECT_ROOT, args)
     yield product.section_28u_dsh_smoke(
         product_gate_active, release_checks.check_dsh_preset_smoke, _print_product_gate_skipped,
     )

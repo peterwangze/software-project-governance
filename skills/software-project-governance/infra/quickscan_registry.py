@@ -655,6 +655,18 @@ SEGMENTS = (
         "host:governance:.governance/archive/evidence/**",
         "host:governance:.governance/materials/**",
     ), _RETAIN),
+    # FEAT-154 (0.105.0 D8): Check 46 Closeout Consistency — host closeout
+    # register/receipts/target comparison + round branch refs.  Retained in
+    # quick (cheap; NOT_APPLICABLE during development); class C (blocks
+    # closeout, not release signoff).
+    SegmentSpec("46", "closeout", (
+        "host:governance:.governance/materials/**",
+        "host:governance:.governance/closeout-register.json",
+        "host:governance:.governance/closeout-receipt.json",
+        "host:governance:.governance/closeout-cleanup-receipt.json",
+        "host:governance:.governance/closeout-*.md",
+        "host:git:for-each-ref refs/heads refs/remotes",
+    ), _RETAIN),
 )
 
 # ── C3 逐段裁决（FX-195 §136 C3 行 + 代码核验；默认保留 quick 面）──────────

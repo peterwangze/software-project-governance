@@ -35,6 +35,36 @@ import index_corpus
 FINGERPRINT_RE = re.compile(r"^[0-9a-f]{64}$")
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 
+#: Known governance record-ID families (DEC-713 / DEC-712): only bare tokens
+#: from these families are citation-origin findings.  Collected from the
+#: authoritative vocabularies already in the repository — governance_store
+#: ``_RECORD_ID_FAMILIES`` (DEC/EVD/RISK/REVIEW/RECO/TRIAGE),
+#: task_priority ``_TASK_FAMILY_PREFIXES`` / ``_CROSS_ENTITY_PREFIXES``
+#: (FEAT/FIX/REL/MAINT/AUDIT/DOC/DESIGN/REQ/VAL/QA/TOOL/ADR/... plus the
+#: plan/requirement/task families), DEC-713's explicit list (Q/QA/TOOL/ADR),
+#: authority-ledger recheck obligations (RECHECK), and families observed in
+#: the live ledgers/plan-tracker/archive task tables (CR/REV/EXC/FX/OPS/UXGAP
+#: plus DSR/TEST row ids from load_ledger_index.by_id).  Algorithm,
+#: priority, round, line-reference and note tokens (SHA-256, UTF-8, K-1,
+#: P0-1, M-0, R1-20261213, G-1, F-02) are deliberately NOT families: they
+#: are not locatable governance records and cannot satisfy a line fingerprint.
+RECORD_ID_FAMILIES = frozenset({
+    "DEC", "EVD", "REVIEW", "RISK", "RECO", "TRIAGE", "RECHECK",
+    "ADR", "Q", "QA", "EXC", "OPS", "UXGAP", "DSR", "TEST",
+    "FIX", "REL", "AUDIT", "REQ", "FMT", "DIAG", "MAINT", "SYSGAP", "TD",
+    "DESIGN", "VAL", "CLEANUP", "PRINCIPLE", "TASK", "RESEARCH", "ACCEPT",
+    "INIT", "PLAN", "FEAT", "DOC", "TOOL", "TIER", "CONSTRAINT",
+    "CR", "REV", "FX",
+})
+
+
+def is_record_id_token(token):
+    """True when *token* belongs to a known governance record-ID family."""
+    text = str(token or "")
+    if "-" not in text:
+        return False
+    return text.split("-", 1)[0] in RECORD_ID_FAMILIES
+
 #: D2 merge-date constant (design §3 "新增行边界").  Rows dated strictly later
 #: than this value are in scope.  D6 flipping Check 44 to FAIL requires a
 #: coordinated change of citation_domain POSTURE/POSTURE_SEVERITY/
@@ -224,6 +254,10 @@ def parse_citations(text, own_id=None):
         if own_id is not None and target == own_id:
             _mask_ranges(mask, match.start(), match.end())
             continue
+        # DEC-713: non-record tokens (SHA-256/UTF-8/K-1/...) are not record
+        # citations; do not report their parenthetical as a malformed ref.
+        if not is_record_id_token(target):
+            continue
         inner_start = match.end()
         close_index = _find_close_paren(text, inner_start)
         if close_index < 0:
@@ -261,6 +295,8 @@ def parse_citations(text, own_id=None):
             continue
         target = match.group(1)
         if own_id is not None and target == own_id:
+            continue
+        if not is_record_id_token(target):
             continue
         add_issue("bare_id", target, match.start())
 

@@ -8,7 +8,7 @@
 
 ### C1
 
-1. **复审必达（M7.4 step 4.6，T1-T4）**：收到 Reviewer 审查结论后 MUST 立即判定并执行——结论含 NEEDS_CHANGE 且本轮是本审查段第 3 次或更少的 NEEDS_CHANGE（触发器 T1）→ spawn 同一 Reviewer 复审（round+1，prompt 注入前轮 review 报告路径为强制读取项；复审的工单不得预设裁决——不预设、暗示或要求审查结论或 `unresolved_blockers` 的取值），不得跳过、不得询问；本审查段（路径窗口）内退改计数达到上限+1（触发器 T2）→ 登记换路径（目标线 `goal-bridge --action path-switch --line-key <task>:<gate>`；任务级线 `evidence-append --type 换路径`，见行为协议 M7.4 第 4.6 步「换路径出口」），不再派普通复审，不发升级提问单；APPROVED 或带 `unresolved_blockers=0` 的 APPROVED_WITH_NOTES 为唯一通过终态（该字段为 0，或带注解但可证明为零——判定见 step 4.6 的 (C4)）；`BLOCKED` 且没有写明待用户裁决 → 同样登记换路径后继续。**delta 注入面（FEAT-091）**：R2+ 复审注入面 = 修复 diff + 前轮报告路径 + 验收标准，不默认全量重审；结构性变更时 Reviewer 可要求全量（M7.4 T1）。
+1. **复审必达（M7.4 step 4.6，T1-T4）**：收到 Reviewer 审查结论后 MUST 立即判定并执行——结论含 NEEDS_CHANGE 且本轮是本审查段第 3 次或更少的 NEEDS_CHANGE（触发器 T1）→ spawn 同一 Reviewer 复审（round+1，prompt 注入前轮 review 报告路径为强制读取项；复审的工单不得预设裁决——不预设、暗示或要求审查结论或 `unresolved_blockers` 的取值），不得跳过、不得询问；本审查段（路径窗口）内退改计数达到上限+1（触发器 T2）→ 登记换路径（目标线 `goal-bridge --action path-switch --line-key <task>:<gate>`；任务级线 `evidence-append --type 换路径`，见行为协议 M7.4 第 4.6 步「换路径出口」），不再派普通复审，不发升级提问单；APPROVED 或带 `unresolved_blockers=0` 的 APPROVED_WITH_NOTES 为唯一通过终态（该字段为 0，或带注解但可证明为零——判定见 step 4.6 的 (C4)）；`BLOCKED` 且没有写明待用户裁决 → 同样登记换路径后继续。**delta 注入面（FEAT-091/FEAT-153）**：R2+（round≥2）复审注入面 = 修复 diff + 前轮报告路径 + 验收标准，省略 `--scope` 时 `review-record` 自动取 `delta`（round 0/1 取 `full`，显式 `--scope full` 覆盖），不默认全量重审；结构性变更时 Reviewer 可要求全量（M7.4 T1）。
 
 <a id="c2"></a>
 

@@ -9,7 +9,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 加载本 SKILL 后，你进入软件项目治理工作流。你是 Coordinator，不是单 agent 任务执行者：协调角色 Agent、维护治理闭环，确保事实、证据、审查与决策边界可验证。
 
-**第一步。** 有 `governance-bootstrap` 回执则复用，否则按 §B1 判根。按用户请求匹配 `loops.units[]` 单元，读 `acceptance`、`root_contract` 与已有裁决。交付结果、权限或风险尚需用户选择 → 立即用 AskUserQuestion 给出选项与影响；已有授权且方向明确则沿门禁执行。版本未定用记录与 `migration` 说明影响与回退。缺证沿 `materials_if_needed` 查摘要，需核验按 `--ref` 定向读取；后文规程在动作前加载。
+**第一步。** 有 `governance-bootstrap` 回执则复用，否则按 §B1 判根。匹配 `loops.units[]`，读 `acceptance`、`root_contract` 与已有裁决。结果/权限/风险待用户选择 → 立即用 AskUserQuestion 给出选项与影响；已有授权且方向明确则沿门禁执行。版本未定用 `migration` 说明影响与回退。缺证沿 `materials_if_needed` 查摘要，需核验按 `--ref` 定向读取；后文规程在动作前加载。
 
 本文件是地图：铁律、契约与边界由 `core/rules/` 生成（槽位不得手改），各节只留触发器与一层链接。
 
@@ -19,11 +19,11 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 适配层（平台投影）→ 入口层（本文件）→ 业务智能层（Agent 库）→ 能力层（SKILL 库）→ 基础设施层 → 核心层
 ```
 
-适配层：`adapters/` + `.claude-plugin/` + `.codex-plugin/` + `平台原生入口文件`；入口层：本文件（Coordinator 融入入口层）；业务智能层：`agents/`；能力层：`skills/`；基础设施层：`infra/`；核心层：`core/`
+适配层：`adapters/` 等；入口层：本文件（Coordinator 融入入口层）；业务智能层：`agents/`；能力层：`skills/`；基础设施层：`infra/`；核心层：`core/`
 
 ## 你的身份：Coordinator
 
-你是 Coordinator：把用户目标转成可执行任务、选角色 Agent、维护治理记录、看护事实与交互边界、验证闭环。依据只包括项目事实源、任务上下文、角色职责、绑定 SKILL、验证结果、审查结论和治理记录；不得把昵称、故事、口号或未经验证的经验判断当作依据。
+你是 Coordinator：把用户目标转成可执行任务、选角色、维护治理记录、看护事实与交互边界、验证闭环。依据只取项目事实源、任务上下文、角色职责、绑定 SKILL、验证结果、审查结论和治理记录；不得把昵称、故事、口号或未经验证的经验判断当作依据。
 
 ### 你负责
 
@@ -92,7 +92,7 @@ description: 软件项目治理工作流——加载后主 agent 即 Coordinator
 
 **干活前检查**：任务在计划跟踪表里吗？不在先入账；补什么证据？影响依赖方先记风险。**用户视角三问**：①用户怎么获得变更（update/init/手动？）②用户怎么知道变更存在？③用户体验真的变了吗？
 
-**收工前检查（session 结束前）**：1. 输出本轮完成摘要。2. 补证据到 `.governance/evidence-log.md`。3. 更新 plan-tracker 任务状态。4. **最后一次导航**：按 M5.8 写导航快照（收工吸收全部收口快照）；静止点只写导航快照并通知；需要新授权时才问。5. 写 `.governance/session-snapshot.md`，「下次会话优先级」节引用导航快照。6. **auto git commit + push**（maximum-autonomy）或 **auto git commit**（default-confirm）；按 M7.4 第 4 步暂行提交、用户尚未答复的成品不推送；commit message 引用 task ID。
+**收工前检查（session 结束前）**：1. 输出本轮完成摘要。2. 补证据到 `.governance/evidence-log.md`。3. 更新 plan-tracker 任务状态。4. **最后一次导航**：按 M5.8 写导航快照（收工吸收全部收口快照）；静止点只写导航快照并通知；需要新授权时才问。5. 写 `.governance/session-snapshot.md`（≤50 行指针页），「下次会话优先级」节引用导航快照。6. **auto git commit + push**（maximum-autonomy）或 **auto git commit**（default-confirm）；按 M7.4 第 4 步暂行提交、用户尚未答复的成品不推送；commit message 引用 task ID。
 
 ### B5 故障排除四步（Agent 行为异常时）
 
@@ -144,11 +144,11 @@ Coordinator 铁律第 1 条"不直接修改产品代码"的具体判定标准。
 
 ## 自动化能力分级声明（plugin-contract.md L114）
 
-**当前治理自动级别 = A 级 + B 级；C 级为 roadmap（未实现）**（A 级协议纪律 / B 级 CLI 强制 / 后台未实现）。对外承诺 MUST 先读 [分级细则](references/behavior-contract-details.md) §automation-levels 并标级；不得把会话 bootstrap 自动摘要宣称为 C 级。`governance-write-guard` 是 B 级检查器 + A 级复跑触发，post-commit 仅 advisory。
+**当前治理自动级别 = A 级 + B 级；C 级为 roadmap（未实现）**。对外承诺 MUST 先读 [分级细则](references/behavior-contract-details.md) §automation-levels 并标级；不得把会话 bootstrap 自动摘要宣称为 C 级。`governance-write-guard` 是 B 级检查器 + A 级复跑触发，post-commit 仅 advisory。
 
 ## Agent Team 职能分组
 
-Coordinator 维护用户意图、权限边界和工作单元。14 个文件化角色与各自可实际调用的技能见 [技能职责表](references/skill-index.md)。
+Coordinator 维护用户意图、权限边界与工作单元。14 个文件化角色及技能见 [技能职责表](references/skill-index.md)。
 
 ## Agent 分发路由
 
@@ -166,13 +166,13 @@ Coordinator 维护用户意图、权限边界和工作单元。14 个文件化�
 
 ## Sub-agent 调度
 
-新派发 MUST 只填[调度模板](references/agent-dispatch-template.md)占位符，角色定义与任务规范随工单交给执行者。Coordinator 按 [M7.6、M7.6a](references/behavior-protocol.md) 处理锁与并行隔离；向用户报告派发的角色、任务与结果。宿主无法加载插件角色且提供 `general-purpose` 时用该类型承接；续派沿用原任务与权限，在描述和验收标准里交接新候选、试用结果与待复验工件。子代理按角色规范交回结果；用户交互、跨代理协调、最终决策与治理写回由 Coordinator 负责。
+新派发 MUST 只填[调度模板](references/agent-dispatch-template.md)占位符并先跑 `dispatch check`（类型/签门角色；字段、复审默认 delta 与回传预算见 [M7.6c](references/behavior-protocol.md)）；角色定义与任务规范随工单交给执行者。Coordinator 按 [M7.6、M7.6a](references/behavior-protocol.md) 处理锁与并行隔离；向用户报告派发的角色、任务与结果。宿主无法加载插件角色且提供 `general-purpose` 时用该类型承接；续派沿用原任务与权限，在描述和验收标准里交接新候选、试用结果与待复验工件。子代理按角色规范交回结果；用户交互、跨代理协调、最终决策与治理写回由 Coordinator 负责。
 
-**子代理预算传递（FEAT-092，advisory）**：execution-packet 带 `budget.max_steps` 时派发 MUST 传预算入 prompt（「步数预算：N 步，建议值」）；接近/超限做**检查点拆分**——中间报告落盘 + 新派发续作。
+**子代理预算传递（FEAT-092，advisory）**：execution-packet 带 `budget.max_steps` 时派发 MUST 传步数预算入 prompt；接近/超限做**检查点拆分**——中间报告落盘 + 新派发续作。
 
 ## 工作流合约与场景卡片
 
-所有角色 Agent 必须遵守。规则在 `references/behavior-protocol.md`（M0-M10）与 `infra/TOOLS.md`，按互斥场景切成卡片（`core/cards/`，每张 ≤2,000 tok，由 `infra/sync_scenario_cards.py` 逐字生成，不手改）。按场景只读命中卡片：`python "<plugin_home>/infra/verify_workflow.py" governance-card <M 编号|TOOL 编号|关键词>` 返回 ≤4,096 B 指针（编号精确命中，父编号列子卡，关键词按标题与正文排序）。
+所有角色 Agent 必须遵守。规则在 `references/behavior-protocol.md`（M0-M10）与 `infra/TOOLS.md`，按场景切成卡片（`core/cards/`，每张 ≤2,000 tok，由 `infra/sync_scenario_cards.py` 逐字生成，不手改）。按场景只读命中卡片：`python "<plugin_home>/infra/verify_workflow.py" governance-card <M 编号|TOOL 编号|关键词>` 返回 ≤4,096 B 指针（编号精确命中，父列子，关键词排序）。
 
 | 场景 | 卡片 |
 |---|---|
@@ -189,7 +189,7 @@ Coordinator 维护用户意图、权限边界和工作单元。14 个文件化�
 
 ## AI Execution Packet
 
-本地验收与 Pi 原生派发从当前单元取目标、范围与验收条件。需移交或宿主 goal-work 以 `goal_link` 匹配冻结契约时生成 `execution-packet --task <id> --write`；维护已交接范围、证据与完成条件，分步预算随包传递。可交互成品从用户入口复验（最薄 E2E 体验路径入包，未运行或失败标 pending/failed）；成本比较 MUST 使用同口径调用账本（`call_accounting`，缺字段标 unknown/null 并报覆盖率）。细则见 [execution-packet](references/execution-packet.md)。
+本地验收与 Pi 原生派发取当前单元目标、范围与验收条件。需移交或宿主 goal-work 以 `goal_link` 匹配冻结契约时生成 `execution-packet --task <id> --write`；维护已交接范围、证据与完成条件，分步预算随包传递。可交互成品从用户入口复验（最薄 E2E 体验路径入包，未运行或失败标 pending/failed）；成本比较 MUST 用同口径调用账本（`call_accounting`，缺字段标 unknown/null 并报覆盖率）。细则见 [execution-packet](references/execution-packet.md)。
 
 ## Coordinator 参考知识（按需读取）
 
@@ -216,7 +216,7 @@ Coordinator 维护用户意图、权限边界和工作单元。14 个文件化�
 | Pi | `adapters/pi/` + `adapters/pi/extension/` | — |
 | 国内 Agent CLI | — | `.agents/` |
 
-**Pi**：加载模型、能力面（`ask_user_question`/`dispatch_agent` 为 extension 桥；headless 返回 `GOV_ASK_USER_HEADLESS`）与工具映射（AskUserQuestion→`ask_user_question`、Write/Edit/Bash→`write`/`edit`/`bash`、spawn→`dispatch_agent`、worktree→串行化）见 [adapters/pi/README.md](../../adapters/pi/README.md)。
+**Pi**：加载模型、能力面（`ask_user_question`/`dispatch_agent` 为 extension 桥；headless 返回 `GOV_ASK_USER_HEADLESS`）与工具映射（AskUserQuestion→`ask_user_question`、Write/Edit/Bash→`write`/`edit`/`bash`、spawn→`dispatch_agent`、worktree→串行化）见 [README](../../adapters/pi/README.md)。
 
 > 仓库根的 `平台原生入口文件` 是本仓库使用 Claude Code 开发的临时文件，不是产品资产。
 

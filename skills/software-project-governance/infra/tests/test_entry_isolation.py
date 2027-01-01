@@ -33,8 +33,10 @@ _REPO_ROOT = _INFRA_DIR.parents[2]
 #: The product entries of probe-1 A: ``infra/`` 31 + ``adapters/`` 7, plus
 #: the six FEAT-143 D0 baseline CLIs (``infra/baseline/``), the FEAT-144 D1
 #: ``governance_index.py`` entry, the FEAT-151 D5 rule-card generator
-#: ``sync_rule_projection.py`` and the two FEAT-152 D6 scenario-card entries
-#: (``sync_scenario_cards.py`` generator, ``governance_card.py`` lookup) = 48.
+#: ``sync_rule_projection.py``, the two FEAT-152 D6 scenario-card entries
+#: (``sync_scenario_cards.py`` generator, ``governance_card.py`` lookup) and
+#: the two FEAT-153 D7 entries (``context_burden.py`` signal,
+#: ``dispatch_check.py`` pre-dispatch check) = 50.
 ENTRIES = (
     "skills/software-project-governance/infra/archive.py",
     "skills/software-project-governance/infra/authority_ledger.py",
@@ -74,6 +76,8 @@ ENTRIES = (
     "skills/software-project-governance/infra/sync_rule_projection.py",
     "skills/software-project-governance/infra/sync_scenario_cards.py",
     "skills/software-project-governance/infra/governance_card.py",
+    "skills/software-project-governance/infra/context_burden.py",
+    "skills/software-project-governance/infra/dispatch_check.py",
     "skills/software-project-governance/infra/task_row_update.py",
     "skills/software-project-governance/infra/user_impact_check.py",
     "skills/software-project-governance/infra/verify_workflow.py",
@@ -268,7 +272,11 @@ class EntryIsolationTests(unittest.TestCase):
         # FEAT-152 D6 scenario-card entries = 48; the tree scan in
         # test_entries_match_the_tree is what actually catches an unlisted new
         # entry.
-        self.assertEqual(len(ENTRIES), 48)
+        # FEAT-152 D6 scenario-card entries and the two FEAT-153 D7 entries
+        # (context_burden, dispatch_check) = 50; the tree scan in
+        # test_entries_match_the_tree is what actually catches an unlisted new
+        # entry.
+        self.assertEqual(len(ENTRIES), 50)
         self.assertEqual(len(set(ENTRIES)), len(ENTRIES))
         self.assertEqual(set(TESTED) | set(IMPORT_ONLY_PROBES), set(ENTRIES))
         self.assertEqual(set(IMPORT_ONLY_PROBES), set(EXEMPT))

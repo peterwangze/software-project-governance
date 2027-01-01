@@ -48,7 +48,11 @@ from contract_matrix import generator as cmg  # noqa: E402
 # (key_count 111, handler_count 109, keys updated; alias_groups unchanged;
 # check_segments unchanged at 74 — Check 44's WARN->FAIL posture (design
 # §7.5) kept its segment shape).
-FROZEN_CLI_KEY_COUNT = 111
+# 113: FEAT-153 (0.105.0 D7) adds the read-only `context-burden` signal and
+# the `dispatch` (dispatch check) pre-dispatch command; regenerated via
+# generator.py --regen (key_count 113, handler_count 111, keys updated;
+# alias_groups and check_segments unchanged).
+FROZEN_CLI_KEY_COUNT = 113
 FROZEN_CHECK_SEGMENT_COUNT = 73
 
 

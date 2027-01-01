@@ -159,6 +159,10 @@
         "type": "file"
       },
       {
+        "path": "skills/software-project-governance/core/dispatch-policy.json",
+        "type": "file"
+      },
+      {
         "path": "skills/software-project-governance/core/templates/",
         "type": "dir"
       },
@@ -296,6 +300,26 @@
       },
       {
         "path": "skills/software-project-governance/infra/tests/test_windows_d6.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/context_burden.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/dispatch_check.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/tests/test_context_burden.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/tests/test_dispatch_check.py",
+        "type": "file"
+      },
+      {
+        "path": "skills/software-project-governance/infra/tests/test_windows_d7.py",
         "type": "file"
       },
       {

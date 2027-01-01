@@ -34,6 +34,11 @@ from pathlib import Path
 SNAPSHOT_STALE_DAYS = 7
 SNAPSHOT_STALE_COMMITS = 10
 
+#: FEAT-153 / D7 (design §7.4, M4.2): session-snapshot.md is locked to a
+#: one-screen pointer page of at most 50 lines.  Over-budget is a WARN
+#: disclosure (S1e), never a FAIL: the coordinator closes the snapshot.
+SNAPSHOT_LINE_BUDGET = 50
+
 _DEFAULT_PATH = object()
 
 _GIT_TIMEOUT = 15  # mirrors checks.projection._tracked_target_files (15s)
@@ -151,9 +156,28 @@ def _live_mtime_baseline(plan_path, evidence_path):
 def _set_verdict(result, verdict, reason):
     result["stats"]["warn_count"] = len(result["warnings"])
     result["stats"]["violation_count"] = len(result["violations"])
+    if verdict == "PASS" and result["warnings"]:
+        # A line-budget disclosure (S1e) rides an otherwise fresh snapshot:
+        # downgrade the verdict to WARN so it is not silently swallowed.
+        verdict = "WARN"
     result["verdict"] = verdict
     result["reason"] = reason
     return result
+
+
+def check_session_snapshot_budget(text, max_lines=SNAPSHOT_LINE_BUDGET):
+    """FEAT-153 / D7: one-screen pointer page budget (<= max_lines lines).
+
+    Pure helper exposed for tests and callers; never raises on odd input.
+    Returns ``{line_count, max_lines, exceeded, over_by}``.
+    """
+    if not isinstance(text, str):
+        return {"line_count": None, "max_lines": max_lines,
+                "exceeded": False, "over_by": 0}
+    line_count = len(text.splitlines())
+    over_by = max(0, line_count - max_lines)
+    return {"line_count": line_count, "max_lines": max_lines,
+            "exceeded": over_by > 0, "over_by": over_by}
 
 
 # ── Check 35 ───────────────────────────────────────────────────────
@@ -225,6 +249,9 @@ def check_snapshot_freshness(plan_content=None, snapshot_text=None,
             "age_days": None,
             "warn_count": 0,
             "violation_count": 0,
+            "line_count": None,
+            "line_budget": SNAPSHOT_LINE_BUDGET,
+            "line_budget_exceeded": False,
         },
     }
     if any(item is _DEFAULT_PATH for item in (host_root, snapshot_path, plan_path, evidence_path)):
@@ -258,6 +285,26 @@ def check_snapshot_freshness(plan_content=None, snapshot_text=None,
                 result, "no-verdict",
                 "session-snapshot.md unreadable — no snapshot to judge")
     result["stats"]["snapshot_found"] = True
+
+    # FEAT-153 / D7: one-screen pointer page budget (WARN disclosure only).
+    if isinstance(text, str):
+        budget = check_session_snapshot_budget(text)
+        result["stats"]["line_count"] = budget["line_count"]
+        result["stats"]["line_budget_exceeded"] = budget["exceeded"]
+        if budget["exceeded"]:
+            result["warnings"].append({
+                "rule": "S1e",
+                "line_count": budget["line_count"],
+                "line_budget": budget["max_lines"],
+                "over_by": budget["over_by"],
+                "reason": (
+                    "session-snapshot.md is {0} lines, over the D7 one-screen "
+                    "pointer-page budget of {1} lines by {2} — keep pointers "
+                    "(paths + receipt ids), move detail to ledgers/materials "
+                    "(WARN disclosure, never FAIL)".format(
+                        budget["line_count"], budget["max_lines"],
+                        budget["over_by"])),
+            })
 
     # P1-2 hardening (DEC-152 ①): a non-str injected snapshot content
     # (int / list / bytes …) is "present but unparseable" — S1a fail-safe

@@ -1,0 +1,135 @@
+{
+  "schema_version": 1,
+  "description": "FEAT-153 / D7 派发前核对策略（dispatch check 的单一权威源）：工单类型枚举、非审查工单的允许角色、最小注入面词表与复审/回传预算默认值。签门角色映射不在这里复制——审查工单的签门角色一律从 core/loop-engineering-registry.json 的 reviewer_gates 读取（loop_engine.load_loop_registry / reviewer_gates），本文件只登记工单类型与非签门角色约束。",
+  "workorder_types": {
+    "review": {
+      "description": "独立审查/签门工单；角色必须是 loop-engineering-registry.json reviewer_gates 中覆盖目标门（--gate）的签门角色",
+      "signer_table": "core/loop-engineering-registry.json#reviewer_gates",
+      "requires_gate": true,
+      "roles": []
+    },
+    "implementation": {
+      "description": "实现/开发/治理改造工单",
+      "roles": [
+        "developer",
+        "governance-developer",
+        "architect",
+        "maintenance"
+      ]
+    },
+    "research": {
+      "description": "调研/分析工单",
+      "roles": [
+        "analyst"
+      ]
+    },
+    "test": {
+      "description": "测试/QA 工单（执行与验证，不签门）",
+      "roles": [
+        "qa",
+        "devops"
+      ]
+    },
+    "release": {
+      "description": "发布执行工单（执行发布，不替代发布审查签核）",
+      "roles": [
+        "release",
+        "devops"
+      ]
+    },
+    "exploration": {
+      "description": "探索/试用类工单（先跑脚本，只打印命中片段）",
+      "roles": [
+        "analyst",
+        "architect",
+        "developer",
+        "qa"
+      ]
+    }
+  },
+  "workorder_type_aliases": {
+    "review": "review",
+    "审查": "review",
+    "签门": "review",
+    "signoff": "review",
+    "sign-off": "review",
+    "rereview": "review",
+    "re-review": "review",
+    "复审": "review",
+    "implementation": "implementation",
+    "implement": "implementation",
+    "develop": "implementation",
+    "development": "implementation",
+    "实现": "implementation",
+    "开发": "implementation",
+    "research": "research",
+    "调研": "research",
+    "研究": "research",
+    "test": "test",
+    "qa": "test",
+    "测试": "test",
+    "验收": "test",
+    "release": "release",
+    "发布": "release",
+    "exploration": "exploration",
+    "explore": "exploration",
+    "trial": "exploration",
+    "spike": "exploration",
+    "探索": "exploration",
+    "试用": "exploration",
+    "审查工单": "review",
+    "签门工单": "review",
+    "复审工单": "review",
+    "实现工单": "implementation",
+    "开发工单": "implementation",
+    "调研工单": "research",
+    "测试工单": "test",
+    "发布工单": "release",
+    "探索工单": "exploration"
+  },
+  "injection_surface": {
+    "description": "规程 B 最小注入面词表：工单只带路径指针、验收标准与前轮回执路径，不内联材料正文",
+    "allowed": [
+      "role_definition",
+      "task_skill",
+      "file_pointer",
+      "acceptance",
+      "prev_report",
+      "fix_diff",
+      "receipt_pointer",
+      "gate"
+    ],
+    "forbidden": [
+      "inline_material",
+      "full_ledger",
+      "whole_document",
+      "full_context",
+      "full_report"
+    ],
+    "default_review": [
+      "role_definition",
+      "task_skill",
+      "file_pointer",
+      "acceptance",
+      "prev_report"
+    ]
+  },
+  "rereview": {
+    "new_agent_required": true,
+    "default_delta_from_round": 2,
+    "delta_injection_face": [
+      "fix_diff",
+      "prev_report",
+      "acceptance"
+    ]
+  },
+  "return_budget": {
+    "summary_tokens_min": 1000,
+    "summary_tokens_max": 2000,
+    "backlinks_required": [
+      "artifacts",
+      "receipt_id"
+    ],
+    "large_output": "write_to_file_and_pass_pointer"
+  }
+}

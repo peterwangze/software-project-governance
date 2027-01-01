@@ -1005,6 +1005,32 @@ class ReviewRecordScopeTests(unittest.TestCase):
         self.assertEqual(call_kwargs["scope"], "delta")
         self.assertEqual(call_kwargs["delta_base"], str(self.root / "prev.md"))
 
+    def test_round_two_defaults_delta_when_scope_is_omitted(self):
+        """FEAT-153 / D7: R2+ re-reviews default to delta; round 1 stays full."""
+        prev = str(self.root / "review-FIX-236-R1.md")
+        report = self.root / "report-r2.md"
+        report.write_text("R2 review report" + chr(10), encoding="utf-8")
+        summary = self._write(round_n=2, result="APPROVED",
+                              report_path=str(report),
+                              delta_base=prev)
+        self.assertFalse(summary.get("error"), summary)
+        self.assertEqual(summary["scope"], "delta")
+        self.assertEqual(summary["scope_defaulted"], "delta")
+        content = (self.root / ".governance" / "review-FIX-236-R2.md"
+                   ).read_text(encoding="utf-8")
+        self.assertIn("- scope: delta", content)
+        self.assertIn("- delta_base: {0}".format(prev), content)
+
+    def test_explicit_full_at_round_two_overrides_the_delta_default(self):
+        report = self.root / "report-r2-full.md"
+        report.write_text("R2 full review report" + chr(10), encoding="utf-8")
+        summary = self._write(round_n=2, result="APPROVED",
+                              report_path=str(report),
+                              scope="full")
+        self.assertFalse(summary.get("error"), summary)
+        self.assertEqual(summary["scope"], "full")
+        self.assertNotIn("scope_defaulted", summary)
+
 
 class ReviewRecordWiringTests(unittest.TestCase):
     """Wiring A: mapping resolution, explicit unit/gate wiring, best-effort degrade."""

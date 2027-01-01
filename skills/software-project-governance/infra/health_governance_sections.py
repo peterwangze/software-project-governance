@@ -785,6 +785,10 @@ def section_45_external_evidence_body(root, args):
     return release_scope.finalise("45", issue_count)
 
 
+def _fallback_finding(code, detail):
+    return {"code": code, "severity": "FAIL", "detail": detail}
+
+
 def section_46_closeout_consistency(root, args):
     """Check 46 — D8 closeout consistency (design §10.4 / §10.1 D8).
 
@@ -798,10 +802,6 @@ def section_46_closeout_consistency(root, args):
     print()
     print("┌─ Check 46: Closeout Consistency ─────────────────────┐")
     issue_count = 0
-
-    def _fallback_finding(code, detail):
-        return {"code": code, "severity": "FAIL", "detail": detail}
-
     try:
         from checks.closeout_domain import check_closeout_consistency
         result = check_closeout_consistency(root)

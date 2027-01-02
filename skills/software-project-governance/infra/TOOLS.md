@@ -534,7 +534,7 @@
 - **安全边界**：对 sessions root 纯只读（rglob + 读字节）；zstandard 缺失 → 清晰报错 exit 1，不静默降级；模块 import 期 stdlib-only（引擎冷启动面 +1），zstandard 懒加载
 - **依赖**：zstandard（可选运行时依赖，缺失 fail-closed——依赖登记由 Coordinator 决策，未修改 requirements/pyproject）
 - **验收面（`--ttfa-acceptance`，FEAT-040 / RISK-055 一键复验路径）**：追加成对 TTFA+TTW 验收块——阈值常量在代码（`TTFA_ACCEPTANCE_P50_MS = 25000` / `TTFA_ACCEPTANCE_P95_MS = 45000` / `TTFA_ACCEPTANCE_MIN_TURNS = 3`），采样口径与 `totals.ttfa_ms` 同一全体（DEC-207① 要求的同快照口径，与 EVD-1073/RISK-052 基线可直接对比）；`TTW` 逐行配对（首次 ask → 首个非治理工具 | 轮结束），因为单看 TTFA 可以用"更早发问"买分。verdict ∈ `PASS` / `FAIL` / `PENDING`——样本 < 3 时 **PENDING 而非绿**：机制未跑就宣称达标正是 AUDIT-154 点名的度量诚实性问题。**一键命令**（在新会话跑过新协议后执行）：
-  `python <plugin_home>/infra/verify_workflow.py governance-cost-report --sessions-root "$env:DSH_SESSIONS_ROOT" --workspace project_management_workflow --ttfa-acceptance --format text`
+  `python <plugin_home>/infra/verify_workflow.py governance-cost-report --sessions-root "$env:DSH_SESSIONS_ROOT" --workspace <workspace-name> --ttfa-acceptance --format text`
 - **被以下子工作流使用**：架构、开发、测试、维护（FEAT-033/034/039 消费其指标；RISK-055 复验）
 
 ### TOOL-054：工作单元启动、恢复和门禁

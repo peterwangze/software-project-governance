@@ -48,32 +48,32 @@
           "end": "     不得自行\"拍板通过\"。"
         },
         "line_span": [
-          570,
-          647
+          534,
+          620
         ],
         "content_sha256": "8b420fe10f37ede2772b05770f113486cfca97831f52c036ab4a79f8354795a8",
-        "file_sha256": "effe7fabc0a9af335e1d6c3100c9c562eac8bb2fce603814caeb520354b5fb21",
-        "source_blob": "2c96692f8d709c8f67326617b9c9a746ef2d1160"
+        "file_sha256": "52f891856b001c7ac5a799dbbd3190dfe4f89f277459dd0a04686f9696bad17c",
+        "source_blob": "51de349686fcb976f7170a118c008d1abd9557d7"
       },
       {
         "path": "skills/software-project-governance/SKILL.md",
         "section": "关键行为契约完整注入节（C1–C11）——含完整细则必读与不可读停止边界；FIX-450 已审正文迁移",
         "heading": "### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）",
         "line_span": [
-          135,
-          151
+          105,
+          121
         ],
         "content_sha256": "de76ab41f11c8ebccbc04700e2730b932562f16a9601439477a60d22a4999c02",
-        "file_sha256": "a87d426dea7566e74ded771161dc80c39aaafe71934c7c71c049b35a1543ac89",
-        "source_blob": "012ea95ba3bebd9002f3e9dff29341bc14530a89"
+        "file_sha256": "c8c8da68fb058ac97173d24d36fa9cde93c6b6b88edfa6f41f659579f0d42641",
+        "source_blob": "6e9175de54b7ff1455169b345896fcc909566a24"
       }
     ],
     "rebaseline": {
       "last": {
-        "at": "2026-12-31",
-        "task": "FEAT-151",
-        "authorization": "FEAT-151 / D5 知识层单一权威源与生成投影（DEC-576、DEC-578、DEC-705；范围补充 DEC-706）；本记录由 Developer 随实现提交，协调者按审查绑定暂存树后提交",
-        "scope": "契约内容未变：SKILL.md「关键行为契约」节的标题、必读句与十一条正文逐字保留，节内新增两行 spg-projected 槽位标记（该节自 core/rules/behavior-contract.md 的 items 锚点逐字生成），故区间 line_span 由 [155, 169] 变为 [135, 151]、content_sha256 随标记行变化；SKILL.md 其余节为入口压缩（B0/B1/B2 正文按需后置到 references/bootstrap-protocol-details.md）与铁律/边界槽位化，整文件 file_sha256 与 source_blob 更新为实测值（UTF-8 LF）。behavior-protocol.md 本票未改动，其钉值（区间 line_span、content_sha256、file_sha256、source_blob）沿用上一条记录；五个夹具未动；其余冻结字段未动。",
+        "at": "2027-01-02",
+        "task": "REL-118",
+        "authorization": "候选冻结提交的版本投影重钉（REL-117 / 0.104.0 先例）；本提交由协调者以 REL-118 执行",
+        "scope": "版本投影 0.104.0→0.105.0：只改 SKILL.md front matter 的 version 一行（第 4 行），位于钉区间 [105, 121] 之外；SKILL.md 钉区段 content_sha256（de76ab41…）不变，区间 line_span 按升版后实测更新为 [105, 121]（D6/D7 入口压缩使 FEAT-151 记录的 [135, 151] 顺移；本版未改钉区段内容），整文件 file_sha256 与 source_blob 更新为升版后实测值（UTF-8 LF）；behavior-protocol.md 钉区段（M7.4 4.6，content_sha256 8b420fe1…）未改，D7 在区间外新增 M7.6c/M4.2/M5.8 等改动使 line_span 由 [570, 647] 变为 [534, 620]、整文件 file_sha256 与 source_blob 同步更新为实测值；五个夹具逐个与文件实测核对一致、未动；其余冻结字段未动。",
         "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
         "prior": [
           {
@@ -96,17 +96,17 @@
             "section": "关键行为契约完整注入节（C1–C11）——含完整细则必读与不可读停止边界；FIX-450 已审正文迁移",
             "heading": "### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）",
             "line_span": [
-              155,
-              169
+              135,
+              151
             ],
-            "content_sha256": "11a78d2a0ce1c651cfc20975d3cabdb8f9b4138d5ffa69f5dcce7763097d288b",
-            "file_sha256": "92ff5e431a6c9a309bef1c73179ed16bfe9a844613c48827e53f4ea56b92cb86",
-            "source_blob": "fcbab42dab285625778dc13fa6f00ae216a25115"
+            "content_sha256": "de76ab41f11c8ebccbc04700e2730b932562f16a9601439477a60d22a4999c02",
+            "file_sha256": "a87d426dea7566e74ded771161dc80c39aaafe71934c7c71c049b35a1543ac89",
+            "source_blob": "012ea95ba3bebd9002f3e9dff29341bc14530a89"
           }
         ],
         "source_blobs": {
-          "skills/software-project-governance/references/behavior-protocol.md": "2c96692f8d709c8f67326617b9c9a746ef2d1160",
-          "skills/software-project-governance/SKILL.md": "012ea95ba3bebd9002f3e9dff29341bc14530a89"
+          "skills/software-project-governance/references/behavior-protocol.md": "51de349686fcb976f7170a118c008d1abd9557d7",
+          "skills/software-project-governance/SKILL.md": "6e9175de54b7ff1455169b345896fcc909566a24"
         }
       },
       "history": [
@@ -846,6 +846,46 @@
           "source_blobs": {
             "skills/software-project-governance/references/behavior-protocol.md": "2c96692f8d709c8f67326617b9c9a746ef2d1160",
             "skills/software-project-governance/SKILL.md": "fcbab42dab285625778dc13fa6f00ae216a25115"
+          }
+        },
+        {
+          "at": "2026-12-31",
+          "task": "FEAT-151",
+          "authorization": "FEAT-151 / D5 知识层单一权威源与生成投影（DEC-576、DEC-578、DEC-705；范围补充 DEC-706）；本记录由 Developer 随实现提交，协调者按审查绑定暂存树后提交",
+          "scope": "契约内容未变：SKILL.md「关键行为契约」节的标题、必读句与十一条正文逐字保留，节内新增两行 spg-projected 槽位标记（该节自 core/rules/behavior-contract.md 的 items 锚点逐字生成），故区间 line_span 由 [155, 169] 变为 [135, 151]、content_sha256 随标记行变化；SKILL.md 其余节为入口压缩（B0/B1/B2 正文按需后置到 references/bootstrap-protocol-details.md）与铁律/边界槽位化，整文件 file_sha256 与 source_blob 更新为实测值（UTF-8 LF）。behavior-protocol.md 本票未改动，其钉值（区间 line_span、content_sha256、file_sha256、source_blob）沿用上一条记录；五个夹具未动；其余冻结字段未动。",
+          "file_hash_recipe": "SHA-256 and Git blob ID of the source in UTF-8 with LF",
+          "prior": [
+            {
+              "path": "skills/software-project-governance/references/behavior-protocol.md",
+              "section": "M7.4 step 4.6 Review 闭环状态机（MANDATORY）——含转移表 + 强制条款 C1~C8（C8 含 FEAT-091 --scope/--delta-base 记录）+ FIX-253/REQ-112 最小契约投影 + FIX-224 确定性触发器 T1~T4（T1 含 FEAT-091 R2 复审注入面 delta 语义）",
+              "markers": {
+                "start": "4.6 **Review 闭环状态机（MANDATORY）** ——",
+                "end": "     不得自行\"拍板通过\"。"
+              },
+              "line_span": [
+                570,
+                647
+              ],
+              "content_sha256": "8b420fe10f37ede2772b05770f113486cfca97831f52c036ab4a79f8354795a8",
+              "file_sha256": "effe7fabc0a9af335e1d6c3100c9c562eac8bb2fce603814caeb520354b5fb21",
+              "source_blob": "2c96692f8d709c8f67326617b9c9a746ef2d1160"
+            },
+            {
+              "path": "skills/software-project-governance/SKILL.md",
+              "section": "关键行为契约完整注入节（C1–C11）——含完整细则必读与不可读停止边界；FIX-450 已审正文迁移",
+              "heading": "### 关键行为契约（MUST；完整规则：references/behavior-protocol.md M7.4/M7.7/M7.8）",
+              "line_span": [
+                155,
+                169
+              ],
+              "content_sha256": "11a78d2a0ce1c651cfc20975d3cabdb8f9b4138d5ffa69f5dcce7763097d288b",
+              "file_sha256": "92ff5e431a6c9a309bef1c73179ed16bfe9a844613c48827e53f4ea56b92cb86",
+              "source_blob": "fcbab42dab285625778dc13fa6f00ae216a25115"
+            }
+          ],
+          "source_blobs": {
+            "skills/software-project-governance/references/behavior-protocol.md": "2c96692f8d709c8f67326617b9c9a746ef2d1160",
+            "skills/software-project-governance/SKILL.md": "012ea95ba3bebd9002f3e9dff29341bc14530a89"
           }
         }
       ]

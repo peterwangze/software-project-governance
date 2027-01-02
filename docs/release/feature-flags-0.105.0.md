@@ -1,6 +1,6 @@
 # 0.105.0 功能开关
 
-本版为治理记录演进二期（D5–D8、D13 与按 `DEC-699` 顺延的 D11）。**本版新增一个环境变量 `GOVERNANCE_EVIDENCE_BODY_INLINE`**（D11a 证据正文外置的内联回退开关；默认未设/非真值 = 按阈值外置正文，真值 = 强制内联正文）。既有 `GOVERNANCE_LEGACY_BEHAVIOR`、`GOVERNANCE_GOAL_BRIDGE`、`GOVERNANCE_ENFORCEMENT`、`STRATEGY` 的取值与默认值沿用 0.104.0，本版未改其语义。除下表中的环境开关、可选参数、只读命令、生成文件、`closeout-cleanup --apply` 显式执行与检查姿态外，其余改动无开关；回退靠还原文件、恢复升级前 `.governance` 快照或设置 `GOVERNANCE_EVIDENCE_BODY_INLINE=1`。
+本版为治理记录演进二期（D5–D8、D13 与按 `DEC-699` 顺延的 D11）。**本版新增一个环境变量 `GOVERNANCE_EVIDENCE_BODY_INLINE`**（D11a 证据正文外置的内联回退开关；默认未设/非真值 = 按阈值外置正文，真值 = 强制内联正文）。既有 `GOVERNANCE_LEGACY_BEHAVIOR`、`GOVERNANCE_GOAL_BRIDGE`、`GOVERNANCE_ENFORCEMENT`、`STRATEGY` 的取值与默认值沿用 0.104.0，本版未改其语义。除下表中的环境开关、可选参数、只读命令、生成文件、`closeout-cleanup --apply` 显式执行与检查姿态外，其余改动无开关；回退靠还原文件、恢复升级前 `.governance` 快照或设置 `GOVERNANCE_EVIDENCE_BODY_INLINE=1`。状态：候选 `b3a3097c` 已通过 G9 独立签核（`APPROVED_WITH_NOTES`，未解决阻断 0）与正式候选门（退出码 0、`pass=true`、`issues=[]`），转换提交 T 已登记 released 发布清单，待发行；本版最终开关清单随转换提交 T 定稿。
 
 | 改动 | 开关／注册表项／默认值 | 回退方式 |
 | --- | --- | --- |
@@ -28,7 +28,7 @@
 - D11a 外置正文与 D11b 冷回执属于新增文件（只追加/可校验）；0.104.0 不读取冷回执；旧版本读取外置行的行为按 G7 口径：QA 2027-01-02 非冻结工作树读数为 partial（G7-2 PARTIAL，旧 0.103.3/0.99.0 可写内联行并读新行，D9 事件日志对账补录属 0.106.0 → `not_applicable_pre_D9`；G7-5 回退演练 PASS，Check 45 verified 1/1；仅本机 Windows 两旧版，WSL/其他宿主未覆盖）；Check 45 生效日如与正式发布日期不同可按参数确认（不改变口径）。
 - D7 的 `context-burden` 输入仅取 D0 采集字段与 M5.8 会话自报/显式 CLI 的 `closed_transactions`（非 D0 字段）；缺失字段如实披露、不估算；`cache_creation` 在 D0 缺失；`dispatch check` 未带 `--gate` 的审查工单输出 `warnings` 并保持 exit 0 兼容（M7.6c/派发模板要求 MUST 带 `--gate`）；会话快照 50 行预算为 Check 35 S1e WARN。
 - D13 的 `--output` 拒绝 `.governance/` 内路径，默认 stdout；运行态 JSON 按 `DEC-709` 用路径+行文本指纹；整文件 SHA 仅用于不变对象与包自摘要；`degraded` 时仍写结构化包并 exit 2。
-- E1 余量薄（QA 2027-01-02 非冻结工作树 19,149.2 / headroom 850.8 tok；切片 D6 155.4 tok、D7 约 878–1,002 tok；候选树需复测）；SKILL.md 7,348 tok 仍高于 5,000 tok 建议上限；G6 gate 级 not_measured（需隔离副本独立新协调者子代理会话，不得写成 gate 达标）；G7 partial（G7-2 `not_applicable_pre_D9`）；E6 7/30 天真实增速 pending。
+- E1 余量薄（QA 2027-01-02 非冻结工作树 19,149.2 / headroom 850.8 tok；切片 D6 155.4 tok、D7 约 878–1,002 tok；候选树未重取，G9 按备注接受并披露）；SKILL.md 7,348 tok 仍高于 5,000 tok 建议上限；G6 gate 级 not_measured（需隔离副本独立新协调者子代理会话，不得写成 gate 达标）；G7 partial（G7-2 `not_applicable_pre_D9`）；E6 7/30 天真实增速 pending。
 - 本版不改写历史账本、不新增权威数据模型、无不可逆迁移；D8 `--apply` 删除的本轮临时文件不可恢复（默认 dry-run、只清本轮登记并留回执）。
 
 验收边界见[版本计划](version-plan-0.105.0.md)。如需恢复旧版判定或回退外置写入，请按[回退计划](rollback-plan-0.105.0.md)操作。
